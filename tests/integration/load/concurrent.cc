@@ -44,6 +44,7 @@ _image (source_id source)
   const instance_id a{ 4 };
   const mask_id shared{ 3 };
   edit image{};
+  image.working = DT_COLORSPACE_LIN_REC709;
   image.source = source;
   image.output.type = DT_COLORSPACE_LIN_REC709;
   image.stack = { { a, exposure_settings{ 1 }, true, shared },
@@ -153,6 +154,7 @@ main (int argc, char **argv)
       return 7;
     auto unsaved = document_session::open (store, a);
     auto edit = *unsaved.editor.current ();
+    edit.working = DT_COLORSPACE_LIN_REC709;
     edit.output.type = DT_COLORSPACE_LIN_REC709;
     edit.stack
         = { { instance_id{ 20 }, overlay_settings{ { layer.version ().head,
@@ -192,7 +194,9 @@ main (int argc, char **argv)
       || !_same (second->get ().pixels,
                  evaluate_photo (other, decoded).pixels))
     return 10;
-  const auto exported = decode_source (pinned_source::read (output).value ());
+  const auto exported
+      = decode_source (pinned_source::read (output).value (),
+                       decode_quality::full, DT_COLORSPACE_LIN_REC709);
   if (!(std::abs (exported.rgb () (0, 0, 0) - .4296875f) < 1e-6f))
     return 11;
 

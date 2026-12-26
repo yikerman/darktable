@@ -163,7 +163,7 @@ _originals (const pinned_source &file)
   check (originals.find (other) == originals.first ());
 
   // another space does, and undo finds the first one
-  const auto spaced = changed ({ .working = DT_COLORSPACE_LIN_REC2020 }),
+  const auto spaced = changed ({ .working = DT_COLORSPACE_LIN_REC709 }),
              assigned
              = changed ({ .input = input_color{ DT_COLORSPACE_LIN_REC2020 } });
   want ({ spaced });

@@ -66,6 +66,7 @@ main ()
   value.stack[0].params = rawprepare_settings{ cases::unbalanced };
   value.stack.erase (value.stack.begin () + 2);
   value.output.type = DT_COLORSPACE_LIN_REC709;
+  value.working = DT_COLORSPACE_LIN_REC709;
   doc.editor.apply (cases::valid (value));
   const auto full = photo_bounds (value, decoded);
   if (full != pixel_rect{ 0, 0, 3, 5 })
@@ -175,7 +176,9 @@ main ()
   const auto file = paths.output / "raw.tif";
   if (deliver_file ({ sdr, { file } }).status != file_status::delivered)
     return 14;
-  const auto readback = decode_source (*pinned_source::read (file));
+  const auto readback
+      = decode_source (*pinned_source::read (file), decode_quality::full,
+                       DT_COLORSPACE_LIN_REC709);
   if (!_same (readback.rgb (), narrow.pixels)
       || !readback.facts.embedded_profile)
     return 15;
@@ -192,7 +195,9 @@ main ()
   if (waitpid (child, &status, 0) != child || !WIFEXITED (status)
       || WEXITSTATUS (status))
     return 17;
-  if (!_same (decode_source (*pinned_source::read (filename)).rgb (),
+  if (!_same (decode_source (*pinned_source::read (filename),
+                             decode_quality::full, DT_COLORSPACE_LIN_REC709)
+                  .rgb (),
               narrow.pixels))
     return 18;
 }

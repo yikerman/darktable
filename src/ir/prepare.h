@@ -82,6 +82,9 @@ struct prepared_render
   std::stop_token stop{};
 };
 
+sensor_levels camera_levels (const valid_edit &image,
+                             operation_frame original);
+
 // takes the frame of the original of an edit. its facts must live as long as
 // the result
 prepared_render

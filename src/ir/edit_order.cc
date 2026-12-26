@@ -132,8 +132,8 @@ _valid_document (const edit &image)
          && (image.input.color_sensor () || recorded == sensor_color::as_shot)
          && assignable (c.profile, image.input)
          && c.icc.has_value () == (c.profile == DT_COLORSPACE_FILE)
-         && c.gamut >= color_gamut::unlimited
-         && c.gamut <= color_gamut::rec2020 && linear_working (image.working)
+         && c.gamut >= color_gamut::unlimited && c.gamut <= color_gamut::srgb
+         && linear_working (image.working)
          && dt_color_output_supported (t.type)
          && strnlen (t.filename, sizeof (t.filename)) < sizeof (t.filename)
          && t.intent >= DT_INTENT_PERCEPTUAL && t.intent < DT_INTENT_LAST
@@ -303,7 +303,11 @@ assignable (dt_colorspaces_color_profile_type_t type,
     return true;
   // a sensor is linear, and a DNG can have a profile of its own
   if (original.color_sensor ())
-    return type == DT_COLORSPACE_DNG_LOOK;
+    return type == DT_COLORSPACE_DNG_LOOK
+           || type == DT_COLORSPACE_STANDARD_MATRIX
+           || type == DT_COLORSPACE_ENHANCED_MATRIX
+           || type == DT_COLORSPACE_VENDOR_MATRIX
+           || type == DT_COLORSPACE_ALTERNATE_MATRIX;
   switch (type)
     {
     case DT_COLORSPACE_SRGB:

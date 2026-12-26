@@ -270,7 +270,8 @@ _deliveries (const cases::profile &paths)
                              DT_INTENT_RELATIVE_COLORIMETRIC, 0, 203 } },
                          {}),
       path, export_format::tiff, precision::f32);
-  auto decoded = decode_source (file);
+  auto decoded
+      = decode_source (file, decode_quality::full, DT_COLORSPACE_LIN_REC709);
   check (decoded.facts.embedded_profile
          == linear_icc (DT_COLORSPACE_LIN_REC2020));
   for (int i = 0; i < 15; ++i)
@@ -289,7 +290,8 @@ _deliveries (const cases::profile &paths)
              == (type == DT_COLORSPACE_PQ_REC2020 ? 600.f
                                                   : DT_HDR_HLG_PEAK_NITS));
       decoded = decode_source (
-          _export (chosen, path, export_format::png, precision::u16));
+          _export (chosen, path, export_format::png, precision::u16),
+          decode_quality::full, DT_COLORSPACE_LIN_REC709);
       check (decoded.facts.cicp == type);
       for (int i = 0; i < 15; ++i)
         if (std::ranges::min (cases::chart[i]) >= 0)

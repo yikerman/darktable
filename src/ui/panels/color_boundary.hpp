@@ -42,7 +42,7 @@ struct color_panel
   const char *name; // of its icon and its presets
   const char *label;
   color_controls (*build) (const color_document &);
-  color_change defaults;
+  color_change (*defaults) (const input_traits &);
 };
 
 extern const color_panel input_colors, output_colors;

@@ -58,6 +58,10 @@ inline constexpr sensor_columns camera_rgb{ 1, 0, 0, 0, 1, 0, 0, 0, 1 };
 // one, as if it was in the working space already
 sensor_columns camera_to_working (const operation_context &context);
 
+sensor_columns camera_to_pcs (const std::array<float, 9> &matrix,
+                              const std::optional<fourth_channel> &fourth
+                              = {});
+
 // four colors leave the camera's space while they are combined, and the
 // samples of a monochrome sensor are neutral in any space
 inline bool

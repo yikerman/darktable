@@ -350,6 +350,7 @@ _four_color (const std::filesystem::path &path, backend device)
       _close (balanced (x, y), sensor_signal (x, y) * scene[f.cfa.at (x, y)]);
   _check (!valid_operation (rawprepare_settings{ { { 2, 1, 1, 0 } } }));
 
+  photo.image.working = DT_COLORSPACE_LIN_REC709;
   // from a separate evaluation of iop/demosaicing/vng.c:20-335 followed by the
   // pseudoinverse of common/colorspaces.c:2495-2645, relative to the active
   // origin

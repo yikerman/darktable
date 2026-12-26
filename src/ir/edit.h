@@ -158,10 +158,10 @@ struct edit
   source_id source{};
   input_traits input{};
   input_color color{};
-  dt_colorspaces_color_profile_type_t working = DT_COLORSPACE_LIN_REC709;
+  dt_colorspaces_color_profile_type_t working = default_working;
   std::vector<instance> stack;
   std::map<mask_id, mask> masks;
-  dt_color_target_t output{ DT_COLORSPACE_SRGB, "", DT_INTENT_PERCEPTUAL, 0,
+  dt_color_target_t output{ DT_COLORSPACE_SRGB, "", DT_INTENT_PERCEPTUAL, 1,
                             DT_HDR_REFERENCE_WHITE_NITS };
   std::optional<asset_id> output_profile;
   bool operator== (const edit &) const = default;

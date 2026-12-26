@@ -109,6 +109,7 @@ authored_sensor ()
 {
   edit image{};
   image.source.bytes.fill (0x32);
+  image.output.bpc = 0;
   image.input.kind = input_kind::bayer;
   image.color = { DT_COLORSPACE_FILE, asset_id{ { 0x42, 3 } } };
   image.working = DT_COLORSPACE_PROPHOTO_RGB;
@@ -182,6 +183,8 @@ authored_operations ()
     { 9, "velvia", { { "strength", 65.f }, { "bias", .5f } } }
   };
   edit image{};
+  image.working = DT_COLORSPACE_LIN_REC709;
+  image.output.bpc = 0;
   image.source.bytes.fill (0x33);
   for (const auto &[n, name, authored] : entries)
     image.stack.push_back (

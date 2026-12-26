@@ -15,8 +15,7 @@ namespace dt::cases
 // an original of these RGB samples, without a file
 inline decoded_image
 rgb_original (source_id source, const image_buffer &pixels,
-              dt_colorspaces_color_profile_type_t working
-              = DT_COLORSPACE_LIN_REC709)
+              dt_colorspaces_color_profile_type_t working = default_working)
 {
   input_facts facts{};
   facts.decoder = image_decoder::tiff;

@@ -16,6 +16,7 @@
 #include "tests/unit/support/edits.h"
 #include "tests/unit/support/press.h"
 #include "tests/unit/support/profile.h"
+#include "ui/bauhaus/controls.h"
 #include "ui/gtk_ffi.hpp"
 #include "ui/libs/modulegroups.hpp"
 #include "ui/panels/color_boundary.hpp"
@@ -115,7 +116,7 @@ struct desk
   {
     // they are closed until the user needs them
     check (!gtk_widget_get_mapped (GTK_WIDGET (list ("input profile")))
-           && !gtk_widget_get_mapped (GTK_WIDGET (list ("export profile"))));
+           && !gtk_widget_get_mapped (GTK_WIDGET (list ("output profile"))));
     check (panels->focus (input_colors) && panels->focus (output_colors));
     gtk_test_widget_wait_for_draw (root ());
   }
@@ -248,29 +249,33 @@ _picture (const cases::profile &paths)
          && std::ranges::find (inputs, "embedded profile") == inputs.end ());
   check (std::ranges::count (inputs, d.chosen ("input profile")) == 1);
   check (d.options ("working profile")
-         == names{ "linear Rec. 709", "linear Rec. 2020",
+         == names{ "linear Rec709 RGB", "linear Rec2020 RGB",
                    "linear ProPhoto RGB" });
   const auto start = d.now ();
 
   // each choice is a step, and undo takes the controls along
-  d.choose ("input profile", "Display P3");
+  d.choose ("input profile", "Display P3 RGB");
   check (d.now ().color == input_color{ DT_COLORSPACE_DISPLAY_P3 });
-  d.choose ("working profile", "linear Rec. 2020");
-  check (d.now ().working == DT_COLORSPACE_LIN_REC2020);
-  d.choose ("gamut clipping", "Adobe RGB");
+  check (d.chosen ("working profile") == "linear Rec2020 RGB");
+  d.choose ("working profile", "linear Rec709 RGB");
+  check (d.now ().working == DT_COLORSPACE_LIN_REC709);
+  check (d.options ("gamut clipping")
+         == names{ "off", "sRGB", "Adobe RGB (compatible)",
+                   "linear Rec709 RGB", "linear Rec2020 RGB" });
+  d.choose ("gamut clipping", "Adobe RGB (compatible)");
   check (
       d.now ().color
       == input_color{ DT_COLORSPACE_DISPLAY_P3, {}, color_gamut::adobe_rgb });
   d.send (undo{});
   check (d.chosen ("gamut clipping") == "off");
   d.send (undo{});
-  check (d.chosen ("working profile") == "linear Rec. 709");
+  check (d.chosen ("working profile") == "linear Rec2020 RGB");
   d.send (undo{});
   check (d.now () == start && d.chosen ("input profile") == inputs.front ());
   for (int i = 0; i < 3; ++i)
     d.send (redo{});
-  check (d.chosen ("input profile") == "Display P3"
-         && d.chosen ("gamut clipping") == "Adobe RGB");
+  check (d.chosen ("input profile") == "Display P3 RGB"
+         && d.chosen ("gamut clipping") == "Adobe RGB (compatible)");
   check (d.panels->reset (input_colors) && d.now () == start
          && !d.panels->reset (input_colors));
 
@@ -294,7 +299,7 @@ _picture (const cases::profile &paths)
   auto *pending = _control (d.root (), GTK_TYPE_ENTRY, "file");
   gtk_editable_set_text (GTK_EDITABLE (pending), icc.c_str ());
   g_signal_emit_by_name (pending, "activate");
-  d.choose ("input profile", "Display P3");
+  d.choose ("input profile", "Display P3 RGB");
   d.finish_reads ();
   check (d.now ().color.profile == DT_COLORSPACE_DISPLAY_P3);
   check (d.panels->reset (input_colors));
@@ -322,10 +327,11 @@ _picture (const cases::profile &paths)
          == profile_name (p3));
 
   // the output
-  check (d.chosen ("export profile") == "sRGB"
+  check (d.chosen ("output profile") == "sRGB (web-safe)"
          && d.chosen ("output intent") == "perceptual");
-  d.choose ("export profile", "Adobe RGB");
-  d.choose ("output intent", "relative colorimetric");
+  d.choose ("output profile", "Adobe RGB (compatible)");
+  auto *intent = GTK_WIDGET (d.list ("output intent"));
+  check (!gtk_widget_get_mapped (intent));
   auto *bpc
       = _find (d.root (),
                [] (GtkWidget *w)
@@ -333,59 +339,107 @@ _picture (const cases::profile &paths)
                    return GTK_IS_CHECK_BUTTON (w)
                           && gtk_check_button_get_label (GTK_CHECK_BUTTON (w));
                  });
-  check (bpc && gtk_widget_get_sensitive (bpc));
-  gtk_check_button_set_active (GTK_CHECK_BUTTON (bpc), true);
-  check (d.now ().output
-         == dt_color_target_t{ DT_COLORSPACE_ADOBERGB, "",
-                               DT_INTENT_RELATIVE_COLORIMETRIC, 1, 203 });
-  auto *peak = GTK_SPIN_BUTTON (
-      _control (d.root (), GTK_TYPE_SPIN_BUTTON, "peak (nits)"));
-  check (peak && !gtk_widget_get_mapped (GTK_WIDGET (peak)));
-  // PQ is of use only with light above white
-  d.choose ("export profile", "Rec. 2020 PQ");
-  check (gtk_widget_get_mapped (GTK_WIDGET (peak))
-         && d.now ().output.peak == DT_HDR_DEFAULT_PEAK_NITS);
-  gtk_spin_button_set_value (peak, 600);
+  check (bpc && !gtk_widget_get_mapped (bpc));
+  const auto visible_peak = [&]
+    {
+      return _find (d.root (),
+                    [] (GtkWidget *w)
+                      {
+                        return gtk_widget_has_css_class (w, "bauhaus-slider")
+                               && gtk_widget_get_mapped (w)
+                               && _label (w, "target peak");
+                      });
+    };
+  check (!visible_peak ());
+  d.choose ("output profile", "PQ Rec2020 RGB");
+  auto *peak = visible_peak ();
+  check (peak && d.now ().output.peak == DT_HDR_DEFAULT_PEAK_NITS);
+  auto *spin = bauhaus::entry (peak);
+  check (gtk_adjustment_get_lower (gtk_spin_button_get_adjustment (spin))
+         == 204);
+  d.choose ("output profile", "ICC file", false);
+  check (!visible_peak () && !d.problem ().empty ());
+  d.choose ("output profile", "PQ Rec2020 RGB", false);
+  check (visible_peak () == peak && d.problem ().empty ()
+         && !gtk_widget_get_mapped (
+             _control (d.root (), GTK_TYPE_ENTRY, "ICC file")));
+  gtk_spin_button_set_value (spin, 600);
   check (d.now ().output.peak == 600);
-  d.choose ("export profile", "Rec. 2020 HLG");
-  check (!gtk_widget_get_mapped (GTK_WIDGET (peak))
-         && d.now ().output.peak == DT_HDR_HLG_PEAK_NITS);
+  d.choose ("output profile", "HLG Rec2020 RGB");
+  check (!visible_peak () && d.now ().output.peak == DT_HDR_HLG_PEAK_NITS);
   d.send (undo{});
   check (d.now ().output.peak == 600);
   d.send (undo{});
   d.send (undo{});
   check (d.now ().output.peak == 203
-         && d.chosen ("export profile") == "Adobe RGB");
+         && d.chosen ("output profile") == "Adobe RGB (compatible)");
+
+  // a stored peak can predate the bounds of its profile
+  for (auto type : { DT_COLORSPACE_PQ_REC2020, DT_COLORSPACE_LIN_REC2020 })
+    {
+      auto target = edit{}.output;
+      target.type = type;
+      target.peak = type == DT_COLORSPACE_PQ_REC2020 ? 203 : 0;
+      d.send (set_colors{ { .output = output_color{ target } } });
+      check (d.now ().output == target && visible_peak ()
+             && gtk_spin_button_get_value (bauhaus::entry (visible_peak ()))
+                    == (type == DT_COLORSPACE_PQ_REC2020 ? 1000 : 203));
+      d.send (undo{});
+    }
 
   // a choice that still lacks its file stays while something else changes
-  d.choose ("export profile", "ICC file", false);
+  d.choose ("output profile", "ICC file", false);
+  check (d.problem () == "output profile not found");
   d.send (set_colors{ { .working = DT_COLORSPACE_PROPHOTO_RGB } });
-  check (d.chosen ("export profile") == "ICC file");
+  check (d.chosen ("output profile") == "ICC file");
   const auto before = d.now ();
   for (const auto &unusable : { dcp, paths.output / "missing" })
     {
       d.open ("ICC file", unusable, false);
       check (!d.problem ().empty () && d.now () == before
-             && d.chosen ("export profile") == "Adobe RGB");
-      d.choose ("export profile", "ICC file", false);
+             && d.chosen ("output profile") == "Adobe RGB (compatible)");
+      d.choose ("output profile", "ICC file", false);
     }
   d.open ("ICC file", ink, true);
   check (d.now ().output_profile == inks.id () && !*d.now ().output.filename);
   std::filesystem::remove (ink);
+  check (gtk_widget_get_mapped (intent) && !gtk_widget_get_mapped (bpc));
+  d.choose ("output intent", "relative colorimetric");
+  check (gtk_widget_get_mapped (bpc) && d.now ().output.bpc);
+  gtk_check_button_set_active (GTK_CHECK_BUTTON (bpc), false);
+  check (!d.now ().output.bpc);
   // this one has no tables for it
   d.choose ("output intent", "saturation", false);
   check (!d.problem ().empty ()
          && d.chosen ("output intent") == "relative colorimetric");
   d.choose ("output intent", "perceptual");
-  check (d.problem ().empty ());
-  d.choose ("export profile", "sRGB");
+  check (d.problem ().empty () && !gtk_widget_get_mapped (bpc));
+  d.choose ("output intent", "relative colorimetric");
+  check (gtk_widget_get_mapped (bpc) && !d.now ().output.bpc);
+  save_color_preset (
+      d.store, "colorout", "print",
+      { { .output = output_color{ d.now ().output, inks.id () } },
+        { { inks.id (), inks } } });
+  d.choose ("output profile", "sRGB (web-safe)");
   check (!d.now ().output_profile && !*d.now ().output.filename);
-  d.choose ("export profile", "ICC file");
+  d.choose ("output profile", "ICC file");
   check (d.now ().output_profile == inks.id ());
+  const auto linear = linear_icc (DT_COLORSPACE_LIN_REC709);
+  d.open ("ICC file", _write (paths.output / "linear.icc", linear), true);
+  check (!gtk_widget_get_mapped (intent) && !gtk_widget_get_mapped (bpc)
+         && visible_peak ());
+  gtk_spin_button_set_value (bauhaus::entry (visible_peak ()), 406);
+  check (d.now ().output.peak == 406);
+  d.panels->preset (output_colors, "print");
+  check (d.now ().output_profile == inks.id () && gtk_widget_get_mapped (bpc)
+         && !d.now ().output.bpc && !visible_peak ());
+  d.send (undo{});
+  check (d.now ().output_profile == linear.id () && d.now ().output.peak == 406
+         && visible_peak ());
   check (d.panels->reset (output_colors) && d.now ().output == edit{}.output
          && !d.now ().output_profile);
 
-  check (d.chosen ("export profile") == "sRGB");
+  check (d.chosen ("output profile") == "sRGB (web-safe)");
 
   // an instance between them changes nothing here
   d.send (add_instance{ { instance_id{ 5 }, exposure_settings{} } });
@@ -423,7 +477,7 @@ _picture (const cases::profile &paths)
   check (cases::refuses ([&] { d.panels->preset (input_colors, "press"); })
          && d.now () == kept);
   d.panels->preset (output_colors, "screen");
-  check (d.chosen ("export profile") == "Display P3");
+  check (d.chosen ("output profile") == "Display P3 RGB");
   auto *menu = d.panels->menu (output_colors);
   check (menu && _label (GTK_WIDGET (menu), "reset")
          && _label (GTK_WIDGET (menu), "screen")
@@ -442,6 +496,65 @@ _picture (const cases::profile &paths)
 static void
 _sensors (const cases::profile &paths)
 {
+  const auto no_matrix = paths.home / "unknown.dng";
+  cases::write_sensor (no_matrix, { input_kind::bayer }, cases::sensor_signal,
+                       [] (TIFF *t)
+                         { TIFFUnsetField (t, TIFFTAG_COLORMATRIX1); });
+  {
+    desk d (paths, no_matrix);
+    check (d.chosen ("input profile") == "linear Rec709 RGB");
+    d.choose ("input profile", "linear ProPhoto RGB");
+    d.choose ("working profile", "linear Rec709 RGB");
+    check (d.panels->reset (input_colors));
+    check (d.now ().color.profile == DT_COLORSPACE_LIN_REC709
+           && d.now ().working == DT_COLORSPACE_LIN_REC2020);
+  }
+  const auto matrix = paths.home / "matrix.dng";
+  cases::write_sensor (
+      matrix, { input_kind::bayer }, cases::sensor_signal,
+      [] (TIFF *t)
+        {
+          TIFFSetField (t, TIFFTAG_MAKE, "Canon");
+          TIFFSetField (t, TIFFTAG_UNIQUECAMERAMODEL, "Canon EOS 400D");
+          cases::write_dng_profile (t, { .forward_a = {}, .forward_d65 = {} },
+                                    { .5, 1, .7 });
+        });
+  {
+    desk d (paths, matrix);
+    const auto original = d.now ();
+    check (d.options ("input profile")
+           == names{ "embedded matrix", "standard color matrix",
+                     "enhanced color matrix", "vendor color matrix",
+                     "alternate color matrix", "linear Rec709 RGB",
+                     "linear Rec2020 RGB", "linear ProPhoto RGB",
+                     "ICC or DCP file" });
+    const auto from_other = color_document{ d.image, d.original, d.workers };
+    check (cases::refuses (
+               [&]
+                 {
+                   from_other.change (
+                       { .input = input_color{ DT_COLORSPACE_DNG_LOOK } });
+                 })
+           && d.now () == original);
+    d.choose ("input profile", "standard color matrix");
+    d.choose ("input profile", "vendor color matrix");
+    d.choose ("gamut clipping", "sRGB");
+    check (d.now ().color.gamut == color_gamut::srgb);
+    d.choose ("gamut clipping", "linear Rec709 RGB");
+    check (d.now ().color.gamut == color_gamut::rec709);
+    d.send (undo{});
+    save_color_preset (d.store, "colorin", "vendor",
+                       { { .input = d.now ().color } });
+    check (d.image->document.save (d.store, d.events));
+    d.image = std::make_shared<bound_image> (d.store, d.version, d.events);
+    d.bind ();
+    d.open_panels ();
+    check (d.chosen ("input profile") == "vendor color matrix"
+           && d.chosen ("gamut clipping") == "sRGB");
+    check (d.panels->reset (input_colors) && d.now () == original);
+    d.panels->preset (input_colors, "vendor");
+    check (d.now ().color.profile == DT_COLORSPACE_VENDOR_MATRIX);
+  }
   const auto path = paths.home / "sensor.dng";
   cases::write_sensor (path, { input_kind::bayer, 32, true },
                        cases::sensor_signal, [] (TIFF *t)
@@ -451,9 +564,13 @@ _sensors (const cases::profile &paths)
   {
     desk d (paths, path);
     check (d.options ("input profile")
-           == names{ "camera matrix", "DNG forward matrix", "linear Rec. 709",
-                     "linear Rec. 2020", "linear ProPhoto RGB",
+           == names{ "embedded matrix", "DNG forward matrix",
+                     "standard color matrix", "linear Rec709 RGB",
+                     "linear Rec2020 RGB", "linear ProPhoto RGB",
                      "ICC or DCP file" });
+    const auto original = d.now ();
+    check (cases::refuses ([&] { d.panels->preset (input_colors, "vendor"); })
+           && d.now () == original);
     d.choose ("input profile", "DNG forward matrix");
     check (d.now ().color.profile == DT_COLORSPACE_DNG_LOOK);
     d.choose ("input profile", "ICC or DCP file", false);
@@ -467,7 +584,7 @@ _sensors (const cases::profile &paths)
                          [] (TIFF *t)
                            { TIFFUnsetField (t, TIFFTAG_ASSHOTNEUTRAL); });
     desk e (paths, other);
-    check (e.options ("input profile").size () == 5);
+    check (e.options ("input profile").size () == 6);
     // D65 gives a negative response in red. without a recorded neutral,
     // a well-formed DCP file for this other camera cannot balance the sensor
     check (!e.original->facts.as_shot_neutral);
@@ -527,7 +644,7 @@ _teardown (const cases::profile &paths)
 {
   const auto file = paths.home / "chart.tif";
   desk d (paths, file);
-  auto *input = d.list ("input profile"), *output = d.list ("export profile");
+  auto *input = d.list ("input profile"), *output = d.list ("output profile");
   const auto retained_input = gtk::hold (input),
              retained_output = gtk::hold (output);
   const auto retained_intent = gtk::hold (d.list ("output intent"));
@@ -546,7 +663,7 @@ _teardown (const cases::profile &paths)
   gtk_drop_down_set_selected (retained_intent.get (), 1);
   for (int i = 0; i < 20; ++i)
     d.bind ();
-  d.choose ("export profile", "Display P3");
+  d.choose ("output profile", "Display P3 RGB");
 }
 
 int

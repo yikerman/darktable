@@ -92,6 +92,7 @@ edits_and_batches (workspace &w, std::int64_t a, std::int64_t b)
          == action_result::changed);
   check (document.save (w.store, w.events));
   const auto root = load_revision (w.store, after).root;
+  check (root->working == DT_COLORSPACE_LIN_REC2020);
   check (root->stack == document.editor.current ()->stack);
 
   const auto folder = w.paths.output / "batch";
@@ -107,12 +108,14 @@ edits_and_batches (workspace &w, std::int64_t a, std::int64_t b)
   check (
       first.id ()
       == pinned_source::read (folder / (std::to_string (b) + ".pfm"))->id ());
-  const auto pixels = decode_source (first).rgb ();
+  const auto pixels
+      = decode_source (first, decode_quality::full, DT_COLORSPACE_LIN_REC709)
+            .rgb ();
   for (int x : { 0, 3 })
     for (int c = 0; c < 3; ++c)
       check (std::abs (pixels (pixels.bounds ().x + x, pixels.bounds ().y, c)
                        - std::clamp (chart[x][c] * 2, x ? 0.f : -9.f, 9.f))
-             < 1e-5f);
+             < 1e-4f);
 
   // an existing file is kept, and the reply says so
   const auto again

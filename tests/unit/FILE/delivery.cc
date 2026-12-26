@@ -43,6 +43,7 @@ main ()
   cases::write_chart (original);
   const auto source = pinned_source::read (original).value ();
   edit image{};
+  image.working = DT_COLORSPACE_LIN_REC709;
   image.source = source.id ();
   image.output.type = DT_COLORSPACE_LIN_REC709;
   image.stack = { { instance_id{ 1 }, exposure_settings{ 1 } } };
@@ -83,7 +84,8 @@ main ()
   if (deliver_file (job).status != file_status::skipped)
     return 4;
   const auto bytes = pinned_source::read (path).value ();
-  const auto decoded = decode_source (bytes);
+  const auto decoded
+      = decode_source (bytes, decode_quality::full, DT_COLORSPACE_LIN_REC709);
   if (saved.content != bytes.id ()
       || decoded.facts.embedded_profile->id ()
              != linear_icc (value->working).id ())
@@ -114,7 +116,9 @@ main ()
       if (deliver_file (integer).status != file_status::delivered
           || !_check (path, depth == precision::u8 ? 8 : 16, "morning"))
         return 10;
-      auto packed = decode_source (*pinned_source::read (path));
+      auto packed
+          = decode_source (*pinned_source::read (path), decode_quality::full,
+                           DT_COLORSPACE_LIN_REC709);
       const auto &rgb = packed.rgb ();
       const float tolerance = depth == precision::u8 ? .005f : .0001f;
       if (std::abs (rgb (0, 0, 0) - .625f) > tolerance

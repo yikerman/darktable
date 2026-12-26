@@ -19,6 +19,7 @@ set_output (photo_import &photo, dt_colorspaces_color_profile_type_t type)
 {
   edit next = *photo.defaults;
   next.output.type = type;
+  next.output.peak = bind_target (next.output).settings.peak;
   photo.defaults = checked (validate_order (std::move (next)));
 }
 

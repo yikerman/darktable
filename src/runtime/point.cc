@@ -68,6 +68,7 @@ gamut_profile (color_gamut gamut)
   };
   switch (gamut)
     {
+    case color_gamut::srgb:
     case color_gamut::rec709:
       return working_profile (DT_COLORSPACE_LIN_REC709);
     case color_gamut::adobe_rgb:

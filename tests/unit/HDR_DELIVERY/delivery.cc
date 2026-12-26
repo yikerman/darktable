@@ -46,6 +46,7 @@ main ()
   resources.originals.emplace (source.id (), source);
 
   edit image{};
+  image.working = DT_COLORSPACE_LIN_REC709;
   image.source = source.id ();
   image.output.type = DT_COLORSPACE_LIN_REC709;
   image.output.peak = 203;
@@ -84,7 +85,8 @@ main ()
   if (deliver_file (full).status != file_status::delivered)
     return 3;
   const auto decoded
-      = decode_source (pinned_source::read (full.output.path).value ());
+      = decode_source (pinned_source::read (full.output.path).value (),
+                       decode_quality::full, DT_COLORSPACE_LIN_REC709);
   if (!(std::abs (decoded.rgb () (0, 0, 2) - 2.f) < 1e-5f))
     return 4;
   const auto original = deliver_file (job (hdr, copy, u8, "copy.tif"));

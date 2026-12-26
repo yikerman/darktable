@@ -37,15 +37,22 @@ _matrix (const operation_context &context)
       return result;
     }
 
+  return camera_to_pcs (*facts.xyz_to_camera, facts.fourth);
+}
+
+sensor_columns
+camera_to_pcs (const std::array<float, 9> &matrix,
+               const std::optional<fourth_channel> &fourth)
+{
+  sensor_columns result{};
   // normalize the rows so an equal camera response maps to the white
   // (common/colorspaces.c:2609-2626), then adapt the primaries to the ICC PCS
   const auto white = _d65 ();
-  const int colors = facts.fourth ? 4 : 3;
+  const int colors = fourth ? 4 : 3;
   std::array<cmsVEC3, 4> camera{};
   for (int i = 0; i < colors; ++i)
     {
-      const auto *row = i < 3 ? facts.xyz_to_camera->data () + 3 * i
-                              : facts.fourth->xyz.data ();
+      const auto *row = i < 3 ? matrix.data () + 3 * i : fourth->xyz.data ();
       const double response
           = row[0] * white.X + row[1] * white.Y + row[2] * white.Z;
       if (!(response > 0))
@@ -59,7 +66,7 @@ _matrix (const operation_context &context)
   std::array<cmsVEC3, 4> sites{
     { { { 1, 0, 0 } }, { { 0, 1, 0 } }, { { 0, 0, 1 } } }
   };
-  if (facts.fourth)
+  if (fourth)
     {
       sites = camera;
       system = {};

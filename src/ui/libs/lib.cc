@@ -502,7 +502,8 @@ struct panel_stack::state : std::enable_shared_from_this<state>
   bool
   reset (const color_panel &panel)
   {
-    const auto changed = send (set_colors{ panel.defaults });
+    const auto changed = send (
+        set_colors{ panel.defaults (context.editor.current ()->input) });
     // also discard an unfinished file choice if the defaults already apply
     if (auto *r = find (panel))
       r->content.refresh (true);

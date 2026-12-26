@@ -149,8 +149,8 @@ _workflow (GtkApplication *app, const cases::profile &paths)
     return 2;
 
   p = preferences_window ();
-  _select (p, "output profile", "linear Rec. 709");
-  _select (p, "profile", "Display P3");
+  _select (p, "output profile", "linear Rec709 RGB");
+  _select (p, "profile", "Display P3 RGB");
   _select (p, "theme", "dark");
   gtk_spin_button_set_value (
       GTK_SPIN_BUTTON (_field (p, "tile size (pixels)")), 256);
@@ -234,7 +234,7 @@ _workflow (GtkApplication *app, const cases::profile &paths)
     gtk_drop_down_set_selected (format, i);
   _select (dialog, "format", "TIFF");
   _select (dialog, "precision", "16-bit");
-  _select (dialog, "profile", "sRGB");
+  _select (dialog, "profile", "sRGB (web-safe)");
   gtk_editable_set_text (GTK_EDITABLE (_field (dialog, "folder")),
                          paths.output.c_str ());
   auto *artist
@@ -250,7 +250,7 @@ _workflow (GtkApplication *app, const cases::profile &paths)
 
   library.browse ().hover ({});
   dialog = export_dialog ();
-  _select (dialog, "profile", "linear Rec. 2020");
+  _select (dialog, "profile", "linear Rec2020 RGB");
   _select (dialog, "precision", "32-bit float");
   _click (GTK_WIDGET (dialog), "cancel");
   wait ();

@@ -314,7 +314,8 @@ open_image (const std::filesystem::path &path, bool lab_pfm)
   const auto source = pinned_source::read (path);
   if (!source)
     throw std::runtime_error ("cannot read chart image");
-  const auto file = decode_source (*source);
+  const auto file = decode_source (*source, decode_quality::full,
+                                   DT_COLORSPACE_LIN_REC709);
   if (!std::holds_alternative<image_buffer> (file.pixels))
     throw std::invalid_argument ("expected an RGB chart image");
   auto rgb = file.rgb ();

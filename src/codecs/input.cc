@@ -5,6 +5,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "codecs/camera_matrices.h"
 #include "codecs/decoders/decoder.h"
 #include "codecs/dng_profile.h"
 #include "codecs/icc.h"
@@ -534,6 +535,8 @@ decode_source (const pinned_source &source, decode_quality quality,
   auto image = codec.read ({ source, quality, color, admit });
   if (!image.facts.mosaic ())
     image.facts.assigned = color.assigned;
+  else if (image.facts.traits ().color_sensor () && !image.facts.fourth)
+    camera_matrices (image.facts);
   // a sensor, or a curve of the input profile
   if (const auto *samples = std::get_if<image_buffer> (&image.pixels))
     _bound (*samples);

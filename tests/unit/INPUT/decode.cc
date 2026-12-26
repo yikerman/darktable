@@ -49,14 +49,19 @@ main ()
   cases::write_chart (file);
   const auto pinned = pinned_source::read (file).value ();
   cases::write_chart (file, 6, false);
-  const auto first = decode_source (pinned);
+  const auto rec709 = [] (const pinned_source &source)
+    {
+      return decode_source (source, decode_quality::full,
+                            DT_COLORSPACE_LIN_REC709);
+    };
+  const auto first = rec709 (pinned);
   if (first.source != pinned.id ()
       || first.facts.working != DT_COLORSPACE_LIN_REC709
       || first.facts.decoder != image_decoder::tiff
       || first.rgb ().bounds () != pixel_rect{ 0, 0, 5, 3 })
     return 1;
 
-  const auto rotated = decode_source (pinned_source::read (file).value ());
+  const auto rotated = rec709 (pinned_source::read (file).value ());
   if (rotated.source == pinned.id ()
       || rotated.rgb ().bounds () != pixel_rect{ 0, 0, 3, 5 })
     return 2;
@@ -72,17 +77,16 @@ main ()
 
   const auto linear = linear_icc (DT_COLORSPACE_LIN_REC709);
   cases::write_chart (file, 1, true, linear.bytes ());
-  const auto tagged = decode_source (pinned_source::read (file).value ());
+  const auto tagged = rec709 (pinned_source::read (file).value ());
   if (tagged.facts.embedded_profile->id () != linear.id ()
       || tagged.rgb () (0, 0, 1) != -.25f)
     return 4;
   cases::write_chart (file, 1, true, _srgb ());
-  const auto encoded = decode_source (pinned_source::read (file).value ());
+  const auto encoded = rec709 (pinned_source::read (file).value ());
   if (std::abs (encoded.rgb () (3, 0, 0) - .214041f) > .0001f
       || encoded.rgb () (3, 0, 3) != .875f)
     return 5;
-  const auto wide = decode_source (pinned, decode_quality::full,
-                                   DT_COLORSPACE_LIN_REC2020);
+  const auto wide = decode_source (pinned);
   if (std::abs (wide.rgb () (0, 1, 0) - .6274f) > .001f
       || wide.rgb () (0, 1, 3) != .25f)
     return 6;
@@ -152,7 +156,7 @@ main ()
         || !TIFFRewriteDirectory (t.get ()))
       return 15;
   }
-  const auto integer = decode_source (pinned_source::read (file).value ());
+  const auto integer = rec709 (pinned_source::read (file).value ());
   if (integer.facts.camera_bias != -.5f
       || std::abs (integer.rgb () (0, 0, 2) - .21405f) > .0001f
       || integer.rgb () (0, 0, 3) != 1)

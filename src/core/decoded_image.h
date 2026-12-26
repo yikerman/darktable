@@ -12,6 +12,7 @@
 #include "core/source.h"
 
 #include <functional>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -100,6 +101,8 @@ struct dng_profile
 // how the camera of a DNG differs from its model
 struct dng_camera
 {
+  // the decoder's standard matrix, before applying embedded calibration
+  std::optional<std::array<float, 9>> standard{};
   std::array<float, 3> balance{ 1, 1, 1 };
   // for the illuminants of a profile with the same signature
   std::array<std::optional<std::array<float, 9>>, 3> calibration{};
@@ -126,6 +129,9 @@ struct input_facts
   std::optional<std::array<float, 3>> as_shot_neutral{};
   std::optional<std::array<float, 9>> xyz_to_camera{};
   std::shared_ptr<const dng_camera> dng{};
+  // measured columns from balanced sensor RGB to XYZ D50
+  std::map<dt_colorspaces_color_profile_type_t, std::array<float, 9>>
+      matrices{};
 
   // of samples that are no mosaic, as the file stores them. gray is rgb
   color_model samples = color_model::rgb;

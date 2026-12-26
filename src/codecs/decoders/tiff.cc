@@ -124,7 +124,8 @@ _camera (TIFF *file, input_facts &facts)
     facts.make = value;
   if (TIFFGetField (file, TIFFTAG_MODEL, &value))
     facts.model = value;
-  if (TIFFGetField (file, TIFFTAG_UNIQUECAMERAMODEL, &value))
+  if (TIFFGetField (file, TIFFTAG_UNIQUECAMERAMODEL, &value)
+      && !canonical_camera (facts))
     facts.model = value;
   TIFFGetField (file, TIFFTAG_BASELINEEXPOSURE, &facts.baseline_exposure);
   if (!std::isfinite (facts.baseline_exposure))

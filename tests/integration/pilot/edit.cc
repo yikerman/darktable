@@ -52,7 +52,9 @@ _cli (const fs::path &catalog, version_id version, const fs::path &output)
 static image_buffer
 _read (const fs::path &path)
 {
-  const auto decoded = decode_source (pinned_source::read (path).value ());
+  const auto decoded
+      = decode_source (pinned_source::read (path).value (),
+                       decode_quality::full, DT_COLORSPACE_LIN_REC709);
   if (decoded.facts.embedded_profile->id ()
           != linear_icc (DT_COLORSPACE_LIN_REC709).id ()
       || decoded.rgb ().bounds () != pixel_rect{ 0, 0, 5, 3 })
@@ -99,6 +101,7 @@ main ()
     version = import_source (store, events, source);
     auto seed = document_session::open (store, version);
     saved = *seed.editor.current ();
+    saved.working = DT_COLORSPACE_LIN_REC709;
     saved.output.type = DT_COLORSPACE_LIN_REC709;
     saved.stack = { { first, exposure_settings{}, true, shared },
                     { second, exposure_settings{}, true, shared },

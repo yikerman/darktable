@@ -194,6 +194,7 @@ main (int argc, char **argv)
   cases::write_chart (original);
   const auto source = pinned_source::read (original).value ();
   edit image{};
+  image.working = DT_COLORSPACE_LIN_REC709;
   image.source = source.id ();
   image.output.type = DT_COLORSPACE_LIN_REC709;
   image.stack

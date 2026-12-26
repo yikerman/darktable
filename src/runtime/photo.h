@@ -11,6 +11,7 @@
 
 namespace dt
 {
+input_color initial_color (const input_traits &input);
 valid_edit initial_edit (const decoded_image &image);
 // the original of an edit, with the colors that the edit gives it. the
 // resources hold both files

@@ -160,6 +160,7 @@ _color (const pinned_asset &press)
   const pinned_source source (
       { reinterpret_cast<const std::uint8_t *> (values), sizeof (values) });
   edit image{};
+  image.working = DT_COLORSPACE_LIN_REC709;
   image.source = source.id ();
   revision_resources inputs;
   inputs.originals.emplace (source.id (), source);

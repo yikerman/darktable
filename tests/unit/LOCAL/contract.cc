@@ -90,6 +90,7 @@ main (int argc, char **argv)
 
   pinned_source source (std::array<std::uint8_t, 1>{ 4 });
   edit authored{};
+  authored.working = working;
   authored.source = source.id ();
   authored.stack = { { instance_id{ 8 }, p, true, mask_id{ 2 } } };
   authored.masks.emplace (mask_id{ 2 }, mask{ instance_id{ 8 }, .5f });

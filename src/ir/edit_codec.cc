@@ -440,7 +440,7 @@ _input (IO &io, auto &color)
     _enum (io, color.profile, DT_COLORSPACE_LAST - 1);
   if (_present (io, color.icc))
     io.bytes (color.icc->bytes.data (), color.icc->bytes.size ());
-  _enum (io, color.gamut, std::uint32_t (color_gamut::rec2020));
+  _enum (io, color.gamut, std::uint32_t (color_gamut::srgb));
 }
 
 template <typename IO>

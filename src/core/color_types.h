@@ -98,8 +98,11 @@ enum class color_gamut
   unlimited,
   rec709,
   adobe_rgb,
-  rec2020
+  rec2020,
+  srgb
 };
+
+inline constexpr auto default_working = DT_COLORSPACE_LIN_REC2020;
 }
 
 /* CIE 1931 chromaticity, with the digits of the built-in profiles */

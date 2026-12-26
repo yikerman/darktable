@@ -173,6 +173,7 @@ main ()
 
     const auto raster = encode_raster (plane);
     edit image{};
+    image.working = DT_COLORSPACE_LIN_REC709;
     image.source = version.source;
     image.stack = { { producer, exposure_settings{ 1 }, true, selected } };
     image.masks.emplace (selected, mask{ producer, raster.id () });
@@ -192,7 +193,8 @@ main ()
   options.plane = selected;
   const auto request
       = capture_request (document.root, document.resources, options);
-  const auto original = decode_source (request->original ());
+  const auto original = decode_source (
+      request->original (), decode_quality::full, DT_COLORSPACE_LIN_REC709);
   const auto full = evaluate_photo (request, original);
   const auto tiled
       = evaluate_tiled (request, original, memory_budget (1 << 20), { 2, 1 });

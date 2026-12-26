@@ -32,6 +32,7 @@ main ()
   {
     auto doc = document_session::open (store, a);
     edit value = *doc.editor.current ();
+    value.working = DT_COLORSPACE_LIN_REC709;
     value.stack.push_back ({ target, exposure_settings{} });
     doc.editor.apply (cases::valid (value));
     if (!doc.save (store, events))

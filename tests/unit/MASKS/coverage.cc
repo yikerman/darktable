@@ -229,6 +229,7 @@ main (int argc, char **argv)
   facts.working = DT_COLORSPACE_LIN_REC709;
   const decoded_image original{ source.id (), facts, input };
   edit image{};
+  image.working = facts.working;
   image.source = source.id ();
   image.stack = { { creator, exposure_settings{ 1 }, false },
                   { consumer, exposure_settings{ .5 }, true, group } };

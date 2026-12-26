@@ -220,6 +220,7 @@ main ([[maybe_unused]] int argc, [[maybe_unused]] char **argv)
   const auto input = paths.home / "source.tif";
   cases::write_chart (input);
   edit photo{};
+  photo.working = DT_COLORSPACE_LIN_REC709;
   const auto source = pinned_source::read (input).value ();
   photo.source = source.id ();
   photo.output.type = DT_COLORSPACE_LIN_REC709;

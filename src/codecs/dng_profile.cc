@@ -232,6 +232,16 @@ read_calibration (input_facts &facts, const Exiv2::ExifData &data)
   if (profile.lights.empty ())
     return;
   auto camera = std::make_shared<dng_camera> ();
+  // RawSpeed's DngDecoder::parseColorMatrix uses the first D65 tag
+  // without applying the individual calibration or analog balance
+  for (const auto &light : profile.lights)
+    if (light.index < 2 && tags.integer (illuminants[light.index]) == 21)
+      {
+        camera->standard = light.color;
+        break;
+      }
+  if (!camera->standard && facts.backend == raw_backend::libraw)
+    camera->standard = facts.xyz_to_camera;
   if (const auto balance = tags.numbers (analog_balance, 3);
       !balance.empty () && std::ranges::min (balance) > 0)
     std::ranges::copy (balance, camera->balance.begin ());

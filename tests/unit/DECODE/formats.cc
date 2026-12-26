@@ -148,7 +148,8 @@ _single (const fs::path &path, int photo, int format,
     if (TIFFWriteScanline (t, pixel.data (), 0) < 0)
       throw std::runtime_error ("TIFF write failed");
   }
-  return decode_source (*pinned_source::read (path));
+  return decode_source (*pinned_source::read (path), decode_quality::full,
+                        DT_COLORSPACE_LIN_REC709);
 }
 
 static pinned_source
@@ -197,14 +198,19 @@ main ()
       = _raster ("#?RADIANCE\nPRIMARIES=.64 .33 .3 .6 .15 .06 .31271 .32902\n"
                  "FORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 9\n",
                  { 2, 2, 0, 9, 137, 128, 137, 64, 137, 32, 137, 130 });
-  const auto j = decode_source (jpeg);
+  const auto rec709 = [] (const pinned_source &file)
+    {
+      return decode_source (file, decode_quality::full,
+                            DT_COLORSPACE_LIN_REC709);
+    };
+  const auto j = rec709 (jpeg);
   if (j.facts.decoder != image_decoder::jpeg || j.facts.exif_orientation != 6
       || j.rgb ().bounds () != pixel_rect{ 0, 0, 1, 3 }
       || !_near (j.rgb () (0, 2, 0), 128.f / 255)
       || j.facts.embedded_profile->id ()
              != linear_icc (DT_COLORSPACE_LIN_REC709).id ())
     return 1;
-  const auto p = decode_source (png);
+  const auto p = rec709 (png);
   if (p.facts.decoder != image_decoder::png || p.facts.exif_orientation != 6
       || !_near (p.rgb () (0, 0, 0), .5f) || !_near (p.rgb () (0, 0, 3), .25f)
       || !_near (p.rgb () (0, 1, 1), 45678.f / 65535, .00001f))
@@ -214,7 +220,7 @@ main ()
   if (hdr.facts.cicp != DT_COLORSPACE_PQ_REC2020
       || !_near (hdr.rgb () (0, 2, 0), 10000.f / 203, .002f))
     return 3;
-  const auto t = decode_source (tile);
+  const auto t = rec709 (tile);
   if (t.rgb ().bounds () != pixel_rect{ 0, 0, 19, 17 }
       || !_near (t.rgb () (18, 0, 0), .214041f) || t.rgb () (15, 0, 0) != 0
       || !_near (t.rgb () (18, 0, 3), .5f))
@@ -232,30 +238,28 @@ main ()
                             SAMPLEFORMAT_UINT, { 65280, 32768, 32768 });
   if (!_near (lab.rgb () (0, 0, 0), 1, .001f) || lab.rgb () (0, 0, 3) != 1)
     return 7;
-  if (!_near (decode_source (ppm).rgb () (0, 0, 0), .21405f))
+  if (!_near (rec709 (ppm).rgb () (0, 0, 0), .21405f))
     return 8;
-  const auto floats = decode_source (pfm);
+  const auto floats = rec709 (pfm);
   if (floats.rgb () (0, 0, 0) != -2 || floats.rgb () (0, 1, 2) != 4)
     return 9;
-  if (!_near (decode_source (qoi).rgb () (2, 0, 3), 64.f / 255))
+  if (!_near (rec709 (qoi).rgb () (2, 0, 3), 64.f / 255))
     return 10;
-  if (!_near (decode_source (rgbe).rgb () (8, 0, 0), 2))
+  if (!_near (rec709 (rgbe).rgb () (8, 0, 0), 2))
     return 11;
-  const auto bitmap = decode_source (_raster ("P4\n3 1\n", { 0xa0 }));
+  const auto bitmap = rec709 (_raster ("P4\n3 1\n", { 0xa0 }));
   if (bitmap.rgb () (0, 0, 0) != 0 || !_near (bitmap.rgb () (1, 0, 1), 1))
     return 12;
   const auto pam
-      = decode_source (_raster ("P7\nWIDTH 1\nHEIGHT 1\nDEPTH 2\nMAXVAL 255\n"
-                                "TUPLTYPE GRAYSCALE_ALPHA\nENDHDR\n",
-                                { 35, 10 }));
+      = rec709 (_raster ("P7\nWIDTH 1\nHEIGHT 1\nDEPTH 2\nMAXVAL 255\n"
+                         "TUPLTYPE GRAYSCALE_ALPHA\nENDHDR\n",
+                         { 35, 10 }));
   if (!_near (pam.rgb () (0, 0, 3), 10.f / 255))
     return 13;
-  if (!_near (
-          decode_source (_raster ("P3\n1 1\n9\n9 0 0", {})).rgb () (0, 0, 0),
-          1))
+  if (!_near (rec709 (_raster ("P3\n1 1\n9\n9 0 0", {})).rgb () (0, 0, 0), 1))
     return 14;
 
-  const auto pbm = decode_source (_raster ("P1\n3 1\n101", {}));
+  const auto pbm = rec709 (_raster ("P1\n3 1\n101", {}));
   if (pbm.rgb () (2, 0, 0) || !_near (pbm.rgb () (1, 0, 1), 1))
     return 18;
   const auto camera = paths.home / "camera.dng";

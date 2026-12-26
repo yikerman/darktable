@@ -243,7 +243,8 @@ main ()
       CHECK (revision.root->source == frame.source
              && rendered.pixels.bounds () == frame.rgb ().bounds ());
       CHECK (std::isfinite (rendered.pixels (0, 0, 0)));
-      return frame;
+      return decode_source (source, decode_quality::full,
+                            DT_COLORSPACE_LIN_REC709);
     };
 
   const bytes ppm{ 'P', '6',  '\n', '2', ' ', '1', '\n', '2', '5',

@@ -31,6 +31,7 @@ main ()
     }
 
   edit image{};
+  image.working = DT_COLORSPACE_LIN_REC709;
   image.stack.push_back ({ instance_id{ 5 }, defaults ("colorize") });
   auto &p = image.stack.front ().params;
   auto apply = [&]

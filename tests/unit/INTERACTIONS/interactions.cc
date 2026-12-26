@@ -193,7 +193,8 @@ _files (desk &d, const cases::profile &paths)
   const auto frame = room.view ()->accepted ()->frame;
   check (frame->delivery.settings.type == DT_COLORSPACE_SRGB);
   // the output clips at 1 before the device limit of 2
-  check (frame->pixels (0, 0, 0) == 1.f && frame->pixels (0, 0, 1) == .25f);
+  check (frame->pixels (0, 0, 0) == 1.f
+         && std::abs (frame->pixels (0, 0, 1) - .25f) < 5e-5f);
   send ("key ctrl+e");
   wait ([&] { return !d.busy () && fs::exists (folder / "a_02.jpg"); });
   check (d.run ("proof") && d.run ("export"));
@@ -238,7 +239,9 @@ _files (desk &d, const cases::profile &paths)
   check (doc.save (d.store (), d.events ()));
   check (d.open (page.cell (0).id));
   _wait (d);
-  check (d.editor ()->view ()->accepted ()->frame->pixels (0, 0, 0) == 1.5f);
+  check (std::abs (d.editor ()->view ()->accepted ()->frame->pixels (0, 0, 0)
+                   - 1.5f)
+         < 5e-5f);
   fs::rename (folder, paths.home / "earlier-exports");
   send ("key ctrl+e");
   wait ([&] { return !d.busy () && posted (d, "0 / 1 delivered"); });
@@ -478,7 +481,7 @@ _proof (desk &d)
   const auto simulated = room.view ()->accepted ();
   check (simulated->frame->display->proof.has_value ());
   check (simulated->frame->pixels (0, 0, 0) == 1.f
-         && simulated->frame->pixels (0, 0, 1) == .25f);
+         && std::abs (simulated->frame->pixels (0, 0, 1) - .25f) < 5e-5f);
   check (!room.window (true));
   check (simulated->frame->delivery == screen->frame->delivery
          && simulated->frame->display->proof->settings.type
@@ -490,7 +493,8 @@ _proof (desk &d)
   check (peak && simulated->frame->display->proof->settings.peak == 203);
   gtk_spin_button_set_value (bauhaus::entry (peak), 406);
   _wait (d);
-  check (room.view ()->accepted ()->frame->pixels (0, 0, 0) == 1.5f);
+  check (std::abs (room.view ()->accepted ()->frame->pixels (0, 0, 0) - 1.5f)
+         < 5e-5f);
   _choose (d, "linear Rec2020 RGB");
   check (room.view ()->accepted ()->frame->display->proof->settings.peak
          == 203);

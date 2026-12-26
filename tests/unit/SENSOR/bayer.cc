@@ -70,6 +70,7 @@ main ()
   const auto source = pinned_source::read (path).value ();
   auto sensor = decode_source (source);
   edit image{};
+  image.working = DT_COLORSPACE_LIN_REC709;
   image.source = source.id ();
   image.input.kind = input_kind::bayer;
   image.stack

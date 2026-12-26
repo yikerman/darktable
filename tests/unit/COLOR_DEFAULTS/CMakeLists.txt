@@ -1,0 +1,5 @@
+dt_test(COLOR_DEFAULTS defaults.cc dt_import dt_cpu dt_operations dt_codec dt_input_image TIFF::TIFF)
+target_compile_definitions(test_COLOR_DEFAULTS PRIVATE DT_TEST_RAWSPEED=$<BOOL:${DT_RAWSPEED}>)
+if((DT_RAWSPEED OR DT_LIBRAW) AND EXISTS "${DT_RAW_FIXTURES}/mire1.cr2")
+  add_test(NAME COLOR_DEFAULTS_camera COMMAND test_COLOR_DEFAULTS "${DT_RAW_FIXTURES}")
+endif()

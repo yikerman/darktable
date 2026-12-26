@@ -58,6 +58,7 @@ main ()
     id = import_source (store, events, original);
     auto doc = document_session::open (store, id);
     edit image = *doc.editor.current ();
+    image.working = DT_COLORSPACE_LIN_REC709;
     image.output.type = DT_COLORSPACE_LIN_REC709;
     constexpr mask_id shared{ 3 };
     image.stack
@@ -77,7 +78,9 @@ main ()
     if (deliver_file (job).status != file_status::delivered)
       return 2;
 
-    const auto valid = decode_source (job.request->original ());
+    const auto valid
+        = decode_source (job.request->original (), decode_quality::full,
+                         DT_COLORSPACE_LIN_REC709);
     const auto reject = [&] (const decoded_image &input)
       {
         auto wrong = job;
@@ -106,7 +109,8 @@ main ()
   const auto published = pinned_source::read (output).value ();
   if (published.id () != pinned_source::read (direct).value ().id ())
     return 7;
-  const auto decoded = decode_source (published);
+  const auto decoded = decode_source (published, decode_quality::full,
+                                      DT_COLORSPACE_LIN_REC709);
   if (decoded.facts.embedded_profile->id ()
       != linear_icc (DT_COLORSPACE_LIN_REC709).id ())
     return 8;

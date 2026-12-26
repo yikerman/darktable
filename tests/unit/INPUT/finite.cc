@@ -93,12 +93,17 @@ main ()
   const cases::profile paths;
   const auto path = paths.output / "samples";
 
+  const auto read = [] (const pinned_source &source)
+    {
+      return decode_source (source, decode_quality::full,
+                            DT_COLORSPACE_LIN_REC709);
+    };
   // a half float ends at 65504
-  _expect (decode_source (_tiff<std::uint16_t> (path, false)).rgb (), 65504);
+  _expect (read (_tiff<std::uint16_t> (path, false)).rgb (), 65504);
   for (const bool alpha : { false, true })
     {
       const auto source = _tiff<std::uint32_t> (path, alpha);
-      _expect (decode_source (source).rgb (), 1e9f);
+      _expect (read (source).rgb (), 1e9f);
       // a matrix mixes the channels, and a curve makes bright light brighter
       for (const auto profile :
            { DT_COLORSPACE_LIN_REC2020, DT_COLORSPACE_ADOBERGB,

@@ -37,12 +37,27 @@ bool
 matches (const edit &image, const decoded_image &original)
 {
   const auto &facts = original.facts;
-  const bool own_profile = image.color.profile == DT_COLORSPACE_DNG_LOOK;
+  const auto profile = image.color.profile;
+  if (facts.mosaic () && profile != DT_COLORSPACE_NONE
+      && profile != DT_COLORSPACE_FILE && !linear_working (profile))
+    {
+      if (profile == DT_COLORSPACE_DNG_LOOK)
+        {
+          if (!facts.dng || !facts.dng->profile)
+            return false;
+        }
+      else if (profile == DT_COLORSPACE_STANDARD_MATRIX)
+        {
+          if (!(facts.dng ? facts.dng->standard : facts.xyz_to_camera))
+            return false;
+        }
+      else if (!facts.matrices.contains (profile))
+        return false;
+    }
   // older edits can predate recognition of the as-shot light in a file
   const auto available = facts.traits ();
   return available.kind == image.input.kind
          && available.color >= image.input.color
-         && (!own_profile || (facts.dng && facts.dng->profile))
          && facts.quality == decode_quality::full
          && decode_binding (image) == decode_binding (original);
 }

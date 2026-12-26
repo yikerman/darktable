@@ -45,7 +45,8 @@ main ()
   const auto chart = paths.home / "chart.tif";
   cases::write_chart (chart);
   const auto source = pinned_source::read (chart).value ();
-  auto input = decode_source (source);
+  auto input
+      = decode_source (source, decode_quality::full, DT_COLORSPACE_LIN_REC709);
   revision_resources available;
   available.originals.emplace (source.id (), source);
   const instance_id first{ 3 }, second{ 4 };
@@ -376,7 +377,8 @@ main ()
   const auto prior = key ();
   cases::write_chart (chart, 1, false);
   const auto changed = pinned_source::read (chart).value ();
-  const auto replaced = decode_source (changed);
+  const auto replaced = decode_source (changed, decode_quality::full,
+                                       DT_COLORSPACE_LIN_REC709);
   available.originals.emplace (changed.id (), changed);
   image = *initial_edit (replaced);
   if (make_cache_key (*capture (), replaced) == prior

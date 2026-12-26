@@ -152,6 +152,7 @@ main ()
   const instance_id light{ 1 }, frame{ 2 };
   auto doc = document_session::open (store, photo);
   auto initial = *doc.editor.current ();
+  initial.working = DT_COLORSPACE_LIN_REC709;
   initial.stack = { { light, exposure_settings{ 1 } },
                     { frame, crop_settings{ .2f, 0, .8f, 1 } } };
   doc.editor.apply (cases::valid (initial));

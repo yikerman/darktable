@@ -312,8 +312,17 @@ camera_profile::camera_profile (const input_facts &facts,
   std::optional<linear> to_xyz;
   if (file)
     to_xyz = linear_primaries (*file);
-  else
+  else if (chosen.profile == DT_COLORSPACE_STANDARD_MATRIX)
+    {
+      const auto &matrix
+          = facts.dng ? facts.dng->standard : facts.xyz_to_camera;
+      std::ranges::copy_n (camera_to_pcs (present (matrix)).begin (), 9,
+                           to_xyz.emplace ().begin ());
+    }
+  else if (linear_working (chosen.profile))
     to_xyz = working_profile (chosen.profile).to_xyz;
+  else
+    to_xyz = facts.matrices.at (chosen.profile);
   if (to_xyz)
     colors = columns (product (from_pcs, matrix_of (*to_xyz)));
   else

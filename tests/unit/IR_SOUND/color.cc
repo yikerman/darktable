@@ -9,6 +9,7 @@
 // follows from the definition of D65, the primaries and the camera matrix
 
 #include "codecs/input.h"
+#include "ir/edit_codec.h"
 #include "ops/channelmixerrgb/settings.h"
 #include "ops/exposure/settings.h"
 #include "ops/rawprepare/settings.h"
@@ -200,7 +201,8 @@ _sensor (const std::filesystem::path &path)
   for (int i = 0; i < 3; ++i)
     for (int j = 0; j < 3; ++j)
       xyz[i] += rec709[i][j] * color[j];
-  const photograph patch (path, d65, _response (xyz));
+  photograph patch (path, d65, _response (xyz));
+  patch.image.working = DT_COLORSPACE_LIN_REC709;
   const auto pixels = patch.render ();
   for (int c = 0; c < 3; ++c)
     _close (pixels (30, 30, c), color[c] * white[1], 1e-4);
@@ -242,13 +244,43 @@ _unknown (const std::filesystem::path &path)
         _check (photo.image.input.color == expected);
         _check (photo.image.stack.size () == (recorded ? 4 : 3));
         const auto pixels = photo.render ();
-        // without a matrix, the camera's colors are those of the working space
         if (!matrix)
-          for (int c = 0; c < 3; ++c)
-            _close (pixels (30, 30, c),
-                    patch[c]
-                        / (neutral ? (*photo.decoded.facts.as_shot_neutral)[c]
-                                   : 1));
+          {
+            _check (photo.image.color.profile == DT_COLORSPACE_LIN_REC709);
+            auto prior = photo;
+            prior.image.color = {};
+            prior.image
+                = *decode_edit (encode_edit (cases::valid (prior.image)));
+            for (const auto space : spaces)
+              {
+                auto converted = photo;
+                converted.image.working = space;
+                const auto rgb = converted.render ();
+                const auto legacy = prior.render ();
+                for (int c = 0; c < 3; ++c)
+                  {
+                    const auto expected_channel = [&] (int k)
+                      {
+                        return patch[k]
+                               / (neutral ? (*photo.decoded.facts
+                                                  .as_shot_neutral)[k]
+                                          : 1);
+                      };
+                    _close (legacy (30, 30, c), expected_channel (c));
+                    double xyz = 0, expected_xyz = 0;
+                    for (int k = 0; k < 3; ++k)
+                      {
+                        xyz += working_profile (space).to_xyz[k * 3 + c]
+                               * rgb (30, 30, k);
+                        expected_xyz
+                            += working_profile (DT_COLORSPACE_LIN_REC709)
+                                   .to_xyz[k * 3 + c]
+                               * expected_channel (k);
+                      }
+                    _close (xyz, expected_xyz);
+                  }
+              }
+          }
 
         // adding the operation by hand works on any of them
         const instance added{ instance_id{ 9 }, channelmixerrgb_settings{} };

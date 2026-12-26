@@ -99,7 +99,7 @@ private:
     input_facts facts{};
     facts.decoder = image_decoder::tiff;
     facts.full = facts.active = frame;
-    facts.working = DT_COLORSPACE_LIN_REC709;
+    facts.working = default_working;
     return { id, facts, rgb };
   }
 };

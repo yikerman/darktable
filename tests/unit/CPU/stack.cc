@@ -83,11 +83,11 @@ main ()
 
   const auto mixed = _request (input.source, true);
   const auto result = evaluate_photo (mixed, input);
-  const auto lab = cases::rgb_to_lab (image.pixels, DT_COLORSPACE_LIN_REC709);
+  const auto lab = cases::rgb_to_lab (image.pixels, input.facts.working);
   const auto direct = cases::lab_to_rgb (
       apply (ops::colorize_settings{}, lab, backend::cpu, memory_budget (4096))
           .pixels,
-      DT_COLORSPACE_LIN_REC709);
+      input.facts.working);
   for (int i = 0; i < 15; ++i)
     if (!matches (_read (result.pixels, i), _read (direct, i)))
       return 4;

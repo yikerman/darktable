@@ -68,18 +68,18 @@ struct profile_choice
 };
 
 inline constexpr profile_choice profiles[]{
-  { DT_COLORSPACE_SRGB, "sRGB" },
-  { DT_COLORSPACE_LIN_REC709, N_ ("linear Rec. 709") },
-  { DT_COLORSPACE_LIN_REC2020, N_ ("linear Rec. 2020") },
-  { DT_COLORSPACE_DISPLAY_P3, "Display P3" },
-  { DT_COLORSPACE_ADOBERGB, "Adobe RGB" },
+  { DT_COLORSPACE_SRGB, N_ ("sRGB (web-safe)") },
+  { DT_COLORSPACE_ADOBERGB, N_ ("Adobe RGB (compatible)") },
+  { DT_COLORSPACE_LIN_REC709, N_ ("linear Rec709 RGB") },
+  { DT_COLORSPACE_REC709, N_ ("Rec709 RGB") },
+  { DT_COLORSPACE_LIN_REC2020, N_ ("linear Rec2020 RGB") },
+  { DT_COLORSPACE_PQ_REC2020, N_ ("PQ Rec2020 RGB") },
+  { DT_COLORSPACE_HLG_REC2020, N_ ("HLG Rec2020 RGB") },
+  { DT_COLORSPACE_PQ_P3, N_ ("PQ P3 RGB") },
+  { DT_COLORSPACE_HLG_P3, N_ ("HLG P3 RGB") },
+  { DT_COLORSPACE_DISPLAY_P3, N_ ("Display P3 RGB") },
+  { DT_COLORSPACE_SRGB_TRC_REC2020, N_ ("Rec2020 RGB (sRGB transfer)") },
   { DT_COLORSPACE_PROPHOTO_RGB, N_ ("linear ProPhoto RGB") },
-  { DT_COLORSPACE_REC709, "Rec. 709" },
-  { DT_COLORSPACE_SRGB_TRC_REC2020, "Rec. 2020 (sRGB)" },
-  { DT_COLORSPACE_PQ_REC2020, "Rec. 2020 PQ" },
-  { DT_COLORSPACE_PQ_P3, "P3 PQ" },
-  { DT_COLORSPACE_HLG_REC2020, "Rec. 2020 HLG" },
-  { DT_COLORSPACE_HLG_P3, "P3 HLG" },
   { DT_COLORSPACE_FILE, N_ ("ICC file") },
   { DT_COLORSPACE_NONE, N_ ("image output") }
 };

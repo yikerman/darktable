@@ -49,6 +49,8 @@ inline edit
 sample_edit (operation_fields first, operation_fields second)
 {
   edit image{};
+  image.working = DT_COLORSPACE_LIN_REC709;
+  image.output.bpc = 0;
   image.source = sample_original ().id ();
   image.stack = { { instance_id{ 4 }, sample_values (std::move (first)), true,
                     mask_id{ 2 }, .5f },

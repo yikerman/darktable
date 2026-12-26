@@ -15,12 +15,24 @@
 
 namespace dt
 {
+input_color
+initial_color (const input_traits &input)
+{
+  // store the fallback explicitly. older matrixless edits with no
+  // assignment treat the sensor samples as already in the working space
+  return input.color == sensor_color::unknown
+                 && assignable (DT_COLORSPACE_LIN_REC709, input)
+             ? input_color{ DT_COLORSPACE_LIN_REC709 }
+             : input_color{};
+}
+
 valid_edit
 initial_edit (const decoded_image &image)
 {
   edit value{};
   value.source = image.source;
   value.input = image.facts.traits ();
+  value.color = initial_color (value.input);
   if (value.input.kind == input_kind::rgb)
     value.working = image.facts.working;
   const auto all = operations ();

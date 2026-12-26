@@ -63,6 +63,20 @@ _steps (prepared_stage &stage, const stage_inputs &needed,
     }
 }
 
+sensor_levels
+camera_levels (const valid_edit &image, operation_frame original)
+{
+  const auto operations = image.operations ();
+  const auto rgb
+      = std::ranges::find_if (operations, [] (const bound_operation &op)
+                                { return op.spec->gives == picture::rgb; });
+  prepared_stage stage{ { {}, image->stack[rgb - operations.begin ()].id },
+                        image,
+                        original };
+  _steps (stage, {}, {}, { color_model::rgb, channel_role::alpha });
+  return stage.steps.back ().saturation;
+}
+
 // which step computes, reads and releases each mask and measurement
 static void
 _dependencies (prepared_stage &stage, const stage_inputs &needed,

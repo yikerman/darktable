@@ -71,6 +71,15 @@ linear_profile (const pinned_asset &profile)
          && _linear_rgb (icc.get ());
 }
 
+bool
+profile_has_intents (const pinned_asset &profile)
+{
+  const auto icc = _open (profile);
+  const auto model = cmsGetColorSpace (icc.get ());
+  return model == cmsSigCmykData
+         || (model == cmsSigRgbData && !_matrix_rgb (icc.get ()));
+}
+
 static bound_target
 _bind (dt_color_target_t t, std::optional<pinned_asset> profile, bool proof)
 {

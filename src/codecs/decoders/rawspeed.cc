@@ -476,5 +476,21 @@ _read ([[maybe_unused]] const decode_context &ctx)
 }
 }
 
+bool
+canonical_camera (input_facts &facts)
+{
+#ifdef DT_RAWSPEED
+  if (const auto *model = _cameras ().getCamera (facts.make, facts.model))
+    {
+      facts.make = model->canonical_make;
+      facts.model = model->canonical_model;
+      return true;
+    }
+#else
+  (void)facts;
+#endif
+  return false;
+}
+
 extern const decoder rawspeed_decoder{ _matches, _read };
 }

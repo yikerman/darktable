@@ -87,6 +87,7 @@ main ()
   const mask_id shared{ 5 };
   auto doc = document_session::open (store, a);
   edit initial = *doc.editor.current ();
+  initial.working = DT_COLORSPACE_LIN_REC709;
   initial.output.type = DT_COLORSPACE_LIN_REC709;
   initial.stack = { { first, exposure_settings{ 1 }, true, shared },
                     { second, exposure_settings{ -1 }, true, shared },

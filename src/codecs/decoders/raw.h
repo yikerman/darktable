@@ -60,5 +60,6 @@ validate_mosaic (const input_facts &facts)
     throw std::invalid_argument ("not a Bayer mosaic");
 }
 
+bool canonical_camera (input_facts &facts);
 decoded_image decode_libraw (const decode_context &ctx, input_facts facts);
 }

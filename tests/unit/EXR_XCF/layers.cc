@@ -270,6 +270,7 @@ main ()
   cases::write_chart (original);
   const auto bytes = pinned_source::read (original).value ();
   edit image{};
+  image.working = DT_COLORSPACE_LIN_REC709;
   image.source = bytes.id ();
   image.stack
       = { { instance_id{ 1 }, exposure_settings{}, true, mask_id{ 2 } } };

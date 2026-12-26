@@ -8,8 +8,8 @@
 #include "ui/panels/color_boundary.hpp"
 #include "catalog/edit_style.h"
 #include "codecs/input.h"
-#include "ops/rawprepare/settings.h"
 #include "runtime/camera_profile.h"
+#include "runtime/photo.h"
 #include "ui/bauhaus/controls.h"
 #include "ui/gtk_ffi.hpp"
 #include "ui/gui/preferences_dialogs.hpp"
@@ -150,10 +150,10 @@ _run (const std::shared_ptr<T> &panel, auto act)
 GtkWidget *
 _choose (GtkBox *box, const char *label,
          const std::vector<bauhaus::option> &options, int selected,
-         std::function<void (int)> changed)
+         std::function<void (int)> changed, int reset)
 {
-  auto *chooser
-      = bauhaus::chooser (label, options, selected, std::move (changed));
+  auto *chooser = bauhaus::chooser (label, options, selected,
+                                    std::move (changed), reset);
   gtk_widget_set_sensitive (chooser, options.size () > 1);
   gtk_widget_set_hexpand (chooser, true);
   gtk_box_append (box, chooser);
@@ -172,6 +172,8 @@ _compact (auto *control)
 const char *
 _name (dt_colorspaces_color_profile_type_t type)
 {
+  if (type == DT_COLORSPACE_SRGB)
+    return _ ("sRGB");
   const auto found = std::ranges::find (files::profiles, type,
                                         &files::profile_choice::type);
   return found == std::end (files::profiles) ? _ ("none") : _ (found->name);
@@ -181,7 +183,9 @@ const char *
 _original_name (const input_facts &facts)
 {
   if (facts.mosaic ())
-    return facts.xyz_to_camera ? _ ("camera matrix") : _ ("none");
+    return !facts.xyz_to_camera ? _ ("none")
+           : facts.dng          ? _ ("embedded matrix")
+                                : _ ("standard color matrix");
   return facts.embedded_profile                ? _ ("embedded ICC profile")
          : facts.encoding == DT_COLORSPACE_LAB ? _ ("Lab")
                                                : _name (facts.encoding);
@@ -194,13 +198,22 @@ _takes_file (const input_facts &facts)
          && assignable (DT_COLORSPACE_FILE, facts.traits ());
 }
 
+bool
+_has_look (const input_facts &facts)
+{
+  return facts.dng && facts.dng->profile
+         && std::ranges::any_of (
+             facts.dng->profile->lights, [] (const auto &light)
+               { return light.forward || !light.map.empty (); });
+}
+
 // only what this original can use, without a second name for its own colors
 std::vector<bauhaus::option>
-_profiles (const input_facts &facts)
+_profiles (const input_facts &facts, int selected)
 {
   std::vector<bauhaus::option> list{ { DT_COLORSPACE_NONE,
                                        _original_name (facts) } };
-  if (facts.dng && facts.dng->profile
+  if (_has_look (facts)
       && assignable (DT_COLORSPACE_DNG_LOOK, facts.traits ()))
     {
       const bool forward = std::ranges::any_of (
@@ -210,12 +223,27 @@ _profiles (const input_facts &facts)
           { DT_COLORSPACE_DNG_LOOK,
             forward ? _ ("DNG forward matrix") : _ ("DNG embedded look") });
     }
+  else if (selected == DT_COLORSPACE_DNG_LOOK)
+    list.push_back (
+        { DT_COLORSPACE_DNG_LOOK, _ ("DNG calibration (legacy)") });
+  if (facts.dng && facts.dng->standard)
+    list.push_back (
+        { DT_COLORSPACE_STANDARD_MATRIX, _ ("standard color matrix") });
+  for (const auto &[type, name] :
+       { bauhaus::option{ DT_COLORSPACE_ENHANCED_MATRIX,
+                          _ ("enhanced color matrix") },
+         bauhaus::option{ DT_COLORSPACE_VENDOR_MATRIX,
+                          _ ("vendor color matrix") },
+         bauhaus::option{ DT_COLORSPACE_ALTERNATE_MATRIX,
+                          _ ("alternate color matrix") } })
+    if (facts.matrices.contains (dt_colorspaces_color_profile_type_t (type)))
+      list.push_back ({ type, name });
   if (facts.mosaic () || facts.samples == color_model::rgb)
     for (const auto &[type, name] : files::profiles)
       if (type != DT_COLORSPACE_NONE && type != DT_COLORSPACE_FILE
           && (type != facts.encoding || facts.embedded_profile)
           && assignable (type, facts.traits ()))
-        list.push_back ({ type, _ (name) });
+        list.push_back ({ type, _name (type) });
   if (_takes_file (facts))
     list.push_back ({ DT_COLORSPACE_FILE, facts.mosaic ()
                                               ? _ ("ICC or DCP file")
@@ -242,6 +270,8 @@ struct input_panel : panel
   selected () const
   {
     const auto type = shown.profile;
+    if (type == DT_COLORSPACE_STANDARD_MATRIX && !facts ().dng)
+      return DT_COLORSPACE_NONE;
     return type == facts ().encoding && !facts ().embedded_profile
                ? DT_COLORSPACE_NONE
                : type;
@@ -381,8 +411,10 @@ _input (const color_document &document)
 {
   const auto p = std::make_shared<input_panel> (document);
   p->shown = p->now ().color;
-  p->profile = _choose (p->box, _ ("input profile"), _profiles (p->facts ()),
-                        p->selected (), p->sends (p, &input_panel::assign));
+  p->profile = _choose (p->box, _ ("input profile"),
+                        _profiles (p->facts (), p->selected ()),
+                        p->selected (), p->sends (p, &input_panel::assign),
+                        initial_color (p->now ().input).profile);
   p->path = files::path (p->box, _ ("file"), file_choice::open, {});
   _compact (p->path);
   gtk::on (p->path, "changed", _run (p, &panel::cancel));
@@ -393,14 +425,16 @@ _input (const color_document &document)
       spaces.push_back ({ type, _ (name) });
   p->working
       = _choose (p->box, _ ("working profile"), spaces, p->now ().working,
-                 p->sends (p, &input_panel::convert));
+                 p->sends (p, &input_panel::convert), default_working);
   p->gamut = _choose (
       p->box, _ ("gamut clipping"),
       { { int (color_gamut::unlimited), _ ("off") },
-        { int (color_gamut::rec709), _name (DT_COLORSPACE_SRGB) },
+        { int (color_gamut::srgb), _name (DT_COLORSPACE_SRGB) },
         { int (color_gamut::adobe_rgb), _name (DT_COLORSPACE_ADOBERGB) },
-        { int (color_gamut::rec2020), _ ("Rec. 2020") } },
-      int (p->shown.gamut), p->sends (p, &input_panel::confine));
+        { int (color_gamut::rec709), _name (DT_COLORSPACE_LIN_REC709) },
+        { int (color_gamut::rec2020), _name (DT_COLORSPACE_LIN_REC2020) } },
+      int (p->shown.gamut), p->sends (p, &input_panel::confine),
+      int (color_gamut::unlimited));
   gtk_box_append (p->box, GTK_WIDGET (p->problem));
   p->restore ();
   return { GTK_WIDGET (p->box), [p] { p->unbind (); },
@@ -409,15 +443,13 @@ _input (const color_document &document)
 
 struct output_panel : panel
 {
-  std::optional<output_color> shown{};
-  std::optional<output_color> file{}; // the last one, to come back to it
-  files::profile_fields fields;
+  std::optional<output_color> shown{}, file{};
+  GtkWidget *profile = nullptr, *intent = nullptr, *peak = nullptr,
+            *pq = nullptr;
+  GtkEntry *path = nullptr;
+  GtkCheckButton *bpc = nullptr;
 
-  explicit output_panel (const color_document &d)
-      : panel (d), fields (box, edit{}.output, false, _ ("export profile"),
-                           _ ("output intent"))
-  {
-  }
+  using panel::panel;
 
   output_color
   current () const
@@ -426,22 +458,49 @@ struct output_panel : panel
   }
 
   void
-  show ()
+  visibility (bool external, bool intents, bool linear, bool hdr) const
   {
-    cancel ();
-    shown = current ();
-    auto target = shown->target;
-    // an assigned ICC profile already belongs to the document, even when
-    // its old path is no longer readable
-    if (shown->profile)
-      {
-        if (!file || file->profile != shown->profile)
-          describe (fields.icc, *shown->profile);
-        file = shown;
-        target.type = DT_COLORSPACE_FILE;
-      }
-    target.filename[0] = 0;
-    fields.set (target);
+    gtk_widget_set_visible (gtk_widget_get_parent (GTK_WIDGET (path)),
+                            external);
+    gtk_widget_set_visible (intent, intents);
+    gtk_widget_set_visible (
+        GTK_WIDGET (bpc),
+        intents && now ().output.intent == DT_INTENT_RELATIVE_COLORIMETRIC);
+    gtk_widget_set_visible (peak, linear);
+    gtk_widget_set_visible (pq, hdr);
+  }
+
+  void
+  restore ()
+  {
+    display (
+        [&]
+          {
+            cancel ();
+            shown = current ();
+            const auto &target = shown->target;
+            gtk_editable_set_text (GTK_EDITABLE (path), "");
+            std::optional<pinned_asset> icc;
+            if (shown->profile)
+              {
+                if (!file || file->profile != shown->profile)
+                  describe (path, *shown->profile);
+                file = shown;
+                icc = document.image->document.resources.assets.at (
+                    *shown->profile);
+              }
+            const bool hdr
+                = dt_colorspaces_hdr_transfer (target.type) == DT_HDR_PQ;
+            bauhaus::set_choice (profile, shown->profile ? DT_COLORSPACE_FILE
+                                                         : target.type);
+            bauhaus::set_choice (intent, target.intent);
+            gtk_check_button_set_active (bpc, target.bpc);
+            const auto effective = bind_target (target, icc);
+            visibility (icc.has_value (), icc && profile_has_intents (*icc),
+                        effective.linear_rgb, hdr);
+            if (effective.linear_rgb || hdr)
+              bauhaus::set_value (hdr ? pq : peak, effective.settings.peak);
+          });
   }
 
   void
@@ -455,63 +514,69 @@ struct output_panel : panel
   }
 
   void
-  restore ()
-  {
-    display ([&] { show (); });
-  }
-
-  void
   open ()
   {
     load (
-        fields.icc,
+        path,
         [this] (const pinned_asset &asset)
           {
-            auto target = fields.settings ();
+            auto target = now ().output;
+            target.type = DT_COLORSPACE_FILE;
             target.filename[0] = 0;
             document.change ({ .output = output_color{ target, asset.id () } },
                              { { asset.id (), asset } });
+            restore ();
           },
         [this] { restore (); });
   }
 
   void
-  send ()
+  send (output_color next)
   {
     attempt (
         [&]
           {
-            output_color next{ fields.settings () };
-            next.target.filename[0] = 0;
-            if (next.target.type == DT_COLORSPACE_FILE)
-              {
-                if (!file)
-                  {
-                    report ("");
-                    gtk_widget_grab_focus (GTK_WIDGET (fields.icc));
-                    return;
-                  }
-                next.profile = file->profile;
-                next.target.type = file->target.type;
-                g_strlcpy (next.target.filename, file->target.filename,
-                           sizeof next.target.filename);
-              }
-            // GTK can notify again after restore() rolled back a change
-            if (next == current ())
-              return;
             report ("");
+            cancel ();
+            if (next.target.type == DT_COLORSPACE_FILE && !next.profile)
+              {
+                visibility (true, false, false, false);
+                report (_ ("output profile not found"));
+                gtk_widget_grab_focus (GTK_WIDGET (path));
+                return;
+              }
             document.change ({ .output = next });
-            if (next != current ())
-              restore ();
+            restore ();
           },
         [&] { restore (); });
   }
 
   void
-  choose ()
+  choose (int type)
   {
-    cancel ();
-    send ();
+    auto next = current ();
+    next.target.type = dt_colorspaces_color_profile_type_t (type);
+    next.profile.reset ();
+    next.target.filename[0] = 0;
+    if (type == DT_COLORSPACE_FILE && file)
+      {
+        next.profile = file->profile;
+        next.target.type = file->target.type;
+        g_strlcpy (next.target.filename, file->target.filename,
+                   sizeof next.target.filename);
+      }
+    send (next);
+  }
+
+  void
+  compensate ()
+  {
+    if (attached && !showing)
+      {
+        auto next = current ();
+        next.target.bpc = files::read (bpc);
+        send (next);
+      }
   }
 };
 
@@ -519,18 +584,67 @@ color_controls
 _output (const color_document &document)
 {
   const auto p = std::make_shared<output_panel> (document);
-  _compact (p->fields.type);
-  _compact (p->fields.icc);
-  _compact (p->fields.peak);
-  gtk_box_reorder_child_after (p->box, _compact (p->fields.intent), nullptr);
-  const auto send = _run (p, &output_panel::send);
-  gtk::on (p->fields.type, "notify::selected",
-           _run (p, &output_panel::choose));
-  gtk::on (p->fields.intent, "notify::selected", send);
-  gtk::on (p->fields.bpc, "toggled", send);
-  gtk::on (p->fields.peak, "value-changed", send);
-  gtk::on (p->fields.icc, "changed", _run (p, &panel::cancel));
-  gtk::on (p->fields.icc, "activate", _run (p, &output_panel::open));
+  std::vector<bauhaus::option> profiles;
+  for (const auto &[type, name] : files::profiles)
+    if (type != DT_COLORSPACE_NONE)
+      profiles.push_back ({ type, _ (name) });
+  const auto weak = std::weak_ptr (p);
+  p->profile = _choose (
+      p->box, _ ("output profile"), profiles, edit{}.output.type,
+      [weak] (int type)
+        {
+          if (auto self = weak.lock (); self && self->attached)
+            self->choose (type);
+        },
+      edit{}.output.type);
+  p->path = files::path (p->box, _ ("ICC file"), file_choice::open, {});
+  _compact (p->path);
+  gtk::on (p->path, "changed", _run (p, &panel::cancel));
+  gtk::on (p->path, "activate", _run (p, &output_panel::open));
+  p->intent = _choose (
+      p->box, _ ("output intent"),
+      { { DT_INTENT_PERCEPTUAL, _ ("perceptual") },
+        { DT_INTENT_RELATIVE_COLORIMETRIC, _ ("relative colorimetric") },
+        { DT_INTENT_SATURATION, C_ ("rendering intent", "saturation") },
+        { DT_INTENT_ABSOLUTE_COLORIMETRIC, _ ("absolute colorimetric") } },
+      edit{}.output.intent,
+      [weak] (int value)
+        {
+          if (auto self = weak.lock (); self && self->attached)
+            {
+              auto next = self->current ();
+              next.target.intent = dt_iop_color_intent_t (value);
+              self->send (next);
+            }
+        },
+      edit{}.output.intent);
+  p->bpc = files::toggle (p->box, _ ("black point compensation"), true);
+  gtk::on (p->bpc, "toggled", _run (p, &output_panel::compensate));
+  const auto slider = [&] (double minimum, double reset)
+    {
+      auto *control = bauhaus::slider (
+          _ ("target peak"),
+          { .min = minimum,
+            .max = DT_HDR_PQ_PEAK_NITS,
+            .reset = reset,
+            .suffix = _ (" nits"),
+            .logarithmic = true },
+          reset,
+          [weak] (drag_phase phase, double value)
+            {
+              if (auto self = weak.lock ();
+                  self && self->attached && phase == drag_phase::end)
+                {
+                  auto next = self->current ();
+                  next.target.peak = float (value);
+                  self->send (next);
+                }
+            });
+      gtk_box_append (p->box, control);
+      return control;
+    };
+  p->peak = slider (DT_HDR_REFERENCE_WHITE_NITS, DT_HDR_REFERENCE_WHITE_NITS);
+  p->pq = slider (DT_HDR_REFERENCE_WHITE_NITS + 1, DT_HDR_DEFAULT_PEAK_NITS);
   gtk_box_append (p->box, GTK_WIDGET (p->problem));
   p->restore ();
   return { GTK_WIDGET (p->box), [p] { p->unbind (); },
@@ -564,19 +678,19 @@ color_document::change (color_change colors,
             _ ("the profile does not fit this photograph"));
       if (facts.mosaic () && input->profile != DT_COLORSPACE_NONE)
         {
-          if (input->profile == DT_COLORSPACE_DNG_LOOK
-              && !(facts.dng && facts.dng->profile))
+          if (!matches (**next, *original)
+              || (input->profile == DT_COLORSPACE_DNG_LOOK
+                  && !_has_look (facts)
+                  && document.editor.current ()->color.profile
+                         != DT_COLORSPACE_DNG_LOOK))
             throw std::invalid_argument (_ ("this photograph has no profile"));
           // a profile can be valid on its own and still fail to balance this
           // sensor
-          const auto &settings = next->operations ()
-                                     .front ()
-                                     .settings.as<rawprepare_settings> ();
           const auto &assets = input->icc && profiles.contains (*input->icc)
                                    ? profiles
                                    : document.resources.assets;
           camera_profile (facts, *input, assets, (*next)->working,
-                          sensor_gains (settings, facts));
+                          camera_levels (*next, original_frame (*original)));
         }
       else if (input->icc)
         check_input_profile (profile (*input->icc), facts);
@@ -586,7 +700,7 @@ color_document::change (color_change colors,
       const auto icc = output->profile
                            ? std::optional (profile (*output->profile))
                            : std::nullopt;
-      output->target = bind_target (output->target, icc).settings;
+      output->target.peak = bind_target (output->target, icc).settings.peak;
     }
   for (const auto &[id, asset] : profiles)
     document.own (asset);
@@ -595,15 +709,19 @@ color_document::change (color_change colors,
     throw std::invalid_argument (_ ("finish the current change first"));
 }
 
-const color_panel input_colors{ input_color_panel,
-                                N_ ("input color profile"),
-                                _input,
-                                { .input = input_color{},
-                                  .working = edit{}.working } };
-const color_panel output_colors{ output_color_panel,
-                                 N_ ("output color profile"),
-                                 _output,
-                                 { .output = output_color{ edit{}.output } } };
+const color_panel input_colors{
+  input_color_panel, N_ ("input color profile"), _input,
+  [] (const input_traits &input)
+    {
+      return color_change{ .input = initial_color (input),
+                           .working = default_working };
+    }
+};
+const color_panel output_colors{
+  output_color_panel, N_ ("output color profile"), _output,
+  [] (const input_traits &)
+    { return color_change{ .output = output_color{ edit{}.output } }; }
+};
 
 const color_panel *
 changed_colors (const edit &before, const edit &after)

@@ -75,6 +75,7 @@ main ()
     const auto version = import_source (store, events, path);
     auto doc = document_session::open (store, version);
     auto image = *doc.editor.current ();
+    image.working = DT_COLORSPACE_LIN_REC709;
     const instance_id id{ 7 };
     image.stack = { { id, defaults ("monochrome") },
                     { instance_id{ 8 }, crop_settings{ .2f, 0, .8f, 1 } } };

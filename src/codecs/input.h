@@ -35,7 +35,7 @@ std::string profile_name (const pinned_asset &profile);
 // own color until demosaic
 struct decode_color
 {
-  dt_colorspaces_color_profile_type_t working = DT_COLORSPACE_LIN_REC709;
+  dt_colorspaces_color_profile_type_t working = default_working;
   assigned_profile assigned{};
 
   decode_color () = default;

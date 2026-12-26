@@ -142,6 +142,7 @@ main ()
   {
     auto doc = document_session::open (store, photo);
     auto initial = *doc.editor.current ();
+    initial.working = DT_COLORSPACE_LIN_REC709;
     initial.stack = { { retouch, defaults ("retouch") },
                       { light, exposure_settings{ 1 } } };
     doc.editor.apply (cases::valid (initial));
