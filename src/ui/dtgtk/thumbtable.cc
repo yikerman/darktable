@@ -36,12 +36,15 @@ struct thumb_table::state
     GtkPicture *picture;
     std::optional<job<thumbnail_result>> result;
     int edge;
+    bool pressed = false;
   };
 
   browse_session &session;
   work_queue &queue;
   loader load;
   activate open;
+  browse_mode mode;
+  gtk::source single;
   std::function<void ()> selected{};
   gtk::owned<GtkWidget> scroller;
   GtkGridView *grid;
@@ -58,9 +61,9 @@ struct thumb_table::state
   std::map<GtkListItem *, gtk::connections> item_links;
 
   state (browse_session &session, work_queue &queue, loader load,
-         activate open)
+         activate open, browse_mode mode)
       : session (session), queue (queue), load (std::move (load)),
-        open (std::move (open))
+        open (std::move (open)), mode (mode)
   {
     model = gtk_string_list_new (nullptr);
     auto *factory = gtk_signal_list_item_factory_new ();
@@ -115,12 +118,11 @@ struct thumb_table::state
                 show (*anchor);
                 return true;
               }
-            if (key == GDK_KEY_space && anchor)
+            if (key == GDK_KEY_space && anchor
+                && this->mode != browse_mode::editing)
               {
-                this->session.select ({ this->session.generation (), *anchor },
-                                      selection_mode::toggle);
-                mark ();
-                notify ();
+                select ({ this->session.generation (), *anchor },
+                        selection_mode::toggle);
                 return true;
               }
             return false;
@@ -141,6 +143,43 @@ struct thumb_table::state
     gtk_grid_view_set_factory (grid, nullptr);
     gtk_scrolled_window_set_child (GTK_SCROLLED_WINDOW (scroller.get ()),
                                    nullptr);
+  }
+
+  bool
+  select (browse_cell cell, selection_mode how)
+  {
+    if (!session.select (cell, how, mode))
+      return false;
+    mark ();
+    notify ();
+    return true;
+  }
+
+  void
+  release (GtkListItem *item, GtkGestureClick *gesture, int presses, double x,
+           double y)
+  {
+    const auto it = bound.find (item);
+    if (it == bound.end () || !std::exchange (it->second.pressed, false)
+        || !gtk_widget_contains (gtk_list_item_get_child (item), x, y))
+      return;
+    const auto cell = it->second.cell;
+    const auto mods = gtk_event_controller_get_current_event_state (
+                          GTK_EVENT_CONTROLLER (gesture))
+                      & gtk_accelerator_get_default_mod_mask ();
+    if (mods == GDK_CONTROL_MASK)
+      select (cell, selection_mode::toggle);
+    else if (mods == GDK_SHIFT_MASK)
+      select (cell, selection_mode::extend);
+    else if (presses == 1 && !single)
+      {
+        // a double click must preserve the rest of the selection
+        int delay;
+        g_object_get (gtk_widget_get_settings (scroller.get ()),
+                      "gtk-double-click-time", &delay, nullptr);
+        single = gtk::after (delay, [this, cell]
+                               { select (cell, selection_mode::replace); });
+      }
   }
 
   void
@@ -170,23 +209,48 @@ struct thumb_table::state
             if (it == bound.end ())
               return;
             const auto cell = it->second.cell;
-            const auto mods = gtk_event_controller_get_current_event_state (
-                GTK_EVENT_CONTROLLER (gesture));
-            const auto mode = mods & GDK_SHIFT_MASK ? selection_mode::extend
-                              : mods & GDK_CONTROL_MASK
-                                  ? selection_mode::toggle
-                                  : selection_mode::replace;
-            if (!this->session.select (cell, mode))
-              return;
-            mark ();
-            notify ();
-            if (presses == (strip ? 1 : 2))
+            if (mode == browse_mode::editing)
               {
-                // it can drop this table
-                const auto show = this->open;
-                show (cell.id);
+                it->second.pressed = true;
+                if (presses != 2)
+                  return;
+                single = {};
+                if (!session.activate (cell))
+                  return;
+                mark ();
+                notify ();
               }
+            else
+              {
+                const auto mods
+                    = gtk_event_controller_get_current_event_state (
+                        GTK_EVENT_CONTROLLER (gesture));
+                const auto how = mods & GDK_SHIFT_MASK ? selection_mode::extend
+                                 : mods & GDK_CONTROL_MASK
+                                     ? selection_mode::toggle
+                                     : selection_mode::replace;
+                if (!select (cell, how) || presses != (strip ? 1 : 2))
+                  return;
+              }
+            // it can drop this table
+            const auto show = this->open;
+            show (cell.id);
           }));
+    if (mode == browse_mode::editing)
+      {
+        events.push_back (gtk::connect (click, "cancel",
+                                        [this, item]
+                                          {
+                                            if (auto it = bound.find (item);
+                                                it != bound.end ())
+                                              it->second.pressed = false;
+                                          }));
+        events.push_back (
+            gtk::connect (click, "released",
+                          [this, item] (GtkGestureClick *gesture, int presses,
+                                        double x, double y)
+                            { release (item, gesture, presses, x, y); }));
+      }
     gtk_widget_add_controller (box, GTK_EVENT_CONTROLLER (click));
 
     auto *motion = gtk_event_controller_motion_new ();
@@ -356,6 +420,8 @@ struct thumb_table::state
   void
   refresh ()
   {
+    if (session.generation () != page.generation)
+      single = {};
     // GTK may keep the old list items until its next layout. invalidate
     // their tickets immediately when the collection changes.
     for (auto &[item, t] : bound)
@@ -398,7 +464,7 @@ struct thumb_table::state
   bool
   step (int delta)
   {
-    if (!session.step (delta))
+    if (!session.step (delta, mode))
       return false;
     if (culling)
       refresh ();
@@ -414,9 +480,9 @@ struct thumb_table::state
 };
 
 thumb_table::thumb_table (browse_session &session, work_queue &queue,
-                          loader load, activate open)
+                          loader load, activate open, browse_mode mode)
     : data (std::make_unique<state> (session, queue, std::move (load),
-                                     std::move (open)))
+                                     std::move (open), mode))
 {
 }
 

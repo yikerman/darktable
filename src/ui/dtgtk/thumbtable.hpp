@@ -20,7 +20,7 @@ public:
                                                  std::stop_token)>;
   using activate = std::function<void (version_id)>;
   thumb_table (browse_session &session, work_queue &queue, loader load,
-               activate open);
+               activate open, browse_mode mode = browse_mode::collection);
   ~thumb_table ();
   thumb_table (const thumb_table &) = delete;
 

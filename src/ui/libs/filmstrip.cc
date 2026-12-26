@@ -5,6 +5,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "ui/gui/desktop/input.h"
 #include "ui/gui/view_router.hpp"
 
 #include <algorithm>
@@ -21,10 +22,27 @@ _filmstrip (desk &d)
     gtk::source resize;
     gtk::connections links;
     explicit filmstrip (desk &d)
-        : table (d.browse (), d.workers (), d.thumbnails (),
-                 [&d] (version_id id) { d.open (id); })
+        : table (
+              d.browse (), d.workers (), d.thumbnails (),
+              [&d] (version_id id) { d.open (id); },
+              d.editor () ? browse_mode::editing : browse_mode::collection)
     {
+      // the grid consumes space before it can reach the window
+      if (d.editor ())
+        bind_input (table.widget (),
+                    { .key =
+                          [&d] (guint key, GdkModifierType mods)
+                        {
+                          const auto action
+                              = d.actions ().match ({ key, mods }, d.view ());
+                          return action
+                                 && (action->name == "next"
+                                     || action->name == "previous")
+                                 && d.run (action->name);
+                        },
+                      .capture = true });
     }
+    ~filmstrip () { unbind_input (table.widget ()); }
   };
   auto state = std::make_shared<filmstrip> (d);
   auto *strip = &state->table;

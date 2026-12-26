@@ -18,6 +18,11 @@ enum class browse_sort
   imported,
   rating
 };
+enum class browse_mode
+{
+  collection,
+  editing
+};
 enum class selection_mode
 {
   replace,
@@ -111,7 +116,8 @@ public:
   std::optional<std::size_t> position (version_id id) const;
   std::string filename (version_id id) const;
   bool focus (browse_cell cell);
-  bool step (int delta);
+  bool step (int delta, browse_mode mode = browse_mode::collection);
+  bool activate (browse_cell cell);
   bool hover (std::optional<browse_cell> cell);
   std::optional<version_id>
   hovering () const
@@ -119,8 +125,8 @@ public:
     return hovered;
   }
   bool expand (browse_cell cell, bool expanded);
-  bool select (browse_cell cell,
-               selection_mode mode = selection_mode::replace);
+  bool select (browse_cell cell, selection_mode mode = selection_mode::replace,
+               browse_mode context = browse_mode::collection);
   const std::set<version_id> &
   selection () const
   {

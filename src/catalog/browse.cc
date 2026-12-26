@@ -185,14 +185,33 @@ browse_session::focus (browse_cell cell)
 }
 
 bool
-browse_session::step (int delta)
+browse_session::step (int delta, browse_mode mode)
 {
   if (!active)
     return false;
-  const auto next = static_cast<std::int64_t> (positions.at (*active)) + delta;
+  auto next = static_cast<std::int64_t> (positions.at (*active)) + delta;
   if (next < 0 || std::size_t (next) >= size ())
+    {
+      if (mode == browse_mode::collection)
+        return false;
+      next = delta < 0 ? size () - 1 : 0;
+    }
+  const browse_cell cell{ serial, ordered[visible[next]].id };
+  if (mode == browse_mode::editing && selected.size () == 1
+      && selected.contains (*active))
+    return activate (cell);
+  return focus (cell);
+}
+
+bool
+browse_session::activate (browse_cell cell)
+{
+  if (!current (cell))
     return false;
-  active = ordered[visible[next]].id;
+  selected.insert (cell.id);
+  if (*active != cell.id)
+    selected.erase (*active);
+  active = pivot = cell.id;
   if (notify)
     notify ();
   return true;
@@ -224,18 +243,20 @@ browse_session::expand (browse_cell cell, bool open)
 }
 
 bool
-browse_session::select (browse_cell cell, selection_mode mode)
+browse_session::select (browse_cell cell, selection_mode mode,
+                        browse_mode context)
 {
-  if (!focus (cell))
+  if (!current (cell))
     return false;
-  if (mode != selection_mode::extend || !pivot)
-    pivot = cell.id;
+  const bool editing = context == browse_mode::editing;
   if (mode == selection_mode::toggle)
     {
       if (!selected.erase (cell.id))
         selected.insert (cell.id);
+      pivot = cell.id;
     }
-  else
+  else if (mode == selection_mode::extend && pivot
+           && (!editing || !selected.empty ()))
     {
       selected.clear ();
       const auto [first, last]
@@ -243,6 +264,15 @@ browse_session::select (browse_cell cell, selection_mode mode)
       for (auto i = first; i <= last; ++i)
         selected.insert (ordered[visible[i]].id);
     }
+  else
+    {
+      selected = { cell.id };
+      if (editing && mode == selection_mode::replace)
+        selected.insert (*active);
+      pivot = cell.id;
+    }
+  if (!editing)
+    active = cell.id;
   if (notify)
     notify ();
   return true;
