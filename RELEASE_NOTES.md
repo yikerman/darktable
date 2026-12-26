@@ -125,6 +125,9 @@ changes (where available).
 - Fixed Shift-click selecting an extra photo after Ctrl-click removed
   the starting photo from the selection.
 
+- Fixed catalog backup cleanup that could remove unrelated files
+  with names resembling temporary copies.
+
 - Fixed a blank darkroom when the filmstrip temporarily used the memory
   needed to open a RAW file.
 
