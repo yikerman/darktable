@@ -122,6 +122,9 @@ changes (where available).
 
 ## Bug Fixes
 
+- Fixed Shift-click selecting an extra photo after Ctrl-click removed
+  the starting photo from the selection.
+
 - Fixed a blank darkroom when the filmstrip temporarily used the memory
   needed to open a RAW file.
 
