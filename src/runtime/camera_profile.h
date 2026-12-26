@@ -29,6 +29,7 @@ struct camera_profile
     linear to_prophoto, to_working;
     std::shared_ptr<Halide::Runtime::Buffer<float>> map;
     bool encoded;
+    bool hdr = false;
   };
   // a cmsHTRANSFORM. it runs on the host
   using tables = std::shared_ptr<void>;

@@ -56,6 +56,25 @@ public:
   }
 };
 
+// DNG 1.7.1 p. 95. extend by odd symmetry for colors outside ProPhoto,
+// where applying the positive-domain formula directly has a pole at -1
+Expr
+_hdr_encode (Expr x)
+{
+  return x * (1.f / 256.f + (255.f / 256.f) / (1.f + abs (x)));
+}
+
+Expr
+_hdr_decode (Expr x)
+{
+  // rationalize the inverse near zero. f(x) f(256/x) = 1 lets the
+  // square root use the same bounded argument above and below one
+  const Expr v = abs (x), t = min (v, 1.f) / max (v, 1.f);
+  const Expr a = 8.f * (1.f - t);
+  const Expr factor = 16.f * (sqrt (a * a + t) + a);
+  return x * select (v <= 1.f, 256.f / factor, factor);
+}
+
 // the hue and saturation map of a DNG profile (DNG 1.7.1, chapter 6)
 class DngLook : public Generator<DngLook>
 {
@@ -63,7 +82,7 @@ public:
   Input<Buffer<float, 3>> input{ "input" };
   // three corrections, by saturation, hue and value
   Input<Buffer<float, 4>> map{ "map" };
-  Input<int> encoded{ "encoded" };
+  Input<int> encoded{ "encoded" }, hdr{ "hdr" };
   // the map works in linear ProPhoto RGB
   Input<float[9]> to{ "to" }, from{ "from" };
   Output<Buffer<float, 3>> output{ "output" };
@@ -108,7 +127,7 @@ public:
     const Expr bright = brightness (rgb);
     dt::RGB inside;
     for (int k = 0; k < 3; k++)
-      inside[k] = rgb[k] / bright;
+      inside[k] = select (hdr != 0, _hdr_encode (rgb[k]), rgb[k] / bright);
     dt::RGB hsv = dt::rgb_to_hsv (inside);
     hsv[2] = select (encoded != 0, dt::encode_srgb (hsv[2]), hsv[2]);
     const dt::RGB correction = lookup (hsv);
@@ -122,7 +141,8 @@ public:
     // without light there is no hue, see rgb_to_hsv()
     const Expr dark = max (rgb[0], rgb[1], rgb[2]) <= 1e-6f;
     for (int k = 0; k < 3; k++)
-      mapped[k] = select (dark, rgb[k], mapped[k] * bright);
+      mapped[k] = select (dark, rgb[k], hdr != 0, _hdr_decode (mapped[k]),
+                          mapped[k] * bright);
     const dt::RGB result = dt::transform (from, mapped);
     output (x, y, c)
         = mux (c, { result[0], result[1], result[2], input (x, y, 3) });

@@ -297,6 +297,7 @@ struct calibration_tags
   std::array<unsigned, 3> light{ 17, 21, 0 };
   std::array<std::vector<std::uint8_t>, 3> data{};
   std::optional<hue_sat> third{};
+  std::vector<std::uint8_t> range{};
 };
 
 // the same as a file of its own
@@ -389,6 +390,7 @@ dcp_file (const dng_tags &tags, bool little = true,
     block (52533 + i, extra.data[i]);
   if (extra.third)
     floats (52537, extra.third->entries);
+  block (52551, extra.range);
   put (file, std::uint32_t (entries.size ()), 2);
   auto offset = std::uint32_t (file.size () + 12 * entries.size () + 4);
   std::vector<std::uint8_t> values;

@@ -105,7 +105,8 @@ constexpr std::uint16_t illuminants[]{ 50778, 50779, 52529 },
     hue_sat_maps[]{ 50938, 50939, 52537 };
 constexpr std::uint16_t analog_balance = 50727, map_dimensions = 50937,
                         map_encoding = 51107, profile_name = 50936,
-                        camera_signature = 50931, profile_signature = 50932;
+                        dynamic_range = 52551, camera_signature = 50931,
+                        profile_signature = 50932;
 
 // DNG 1.7.1 pp. 84-85. Rational values inside UNDEFINED tags retain
 // the byte order of the original file
@@ -225,6 +226,22 @@ _illuminant (const directory &tags, std::size_t index)
     }
 }
 
+// DNG 1.7.1 pp. 94-95. the last field is a hint, never a clip level
+bool
+_hdr (const directory &tags)
+{
+  if (!tags.find (dynamic_range))
+    return false;
+  const auto bytes = tags.data (dynamic_range);
+  if (bytes.size () != 8 || Exiv2::getUShort (bytes.data (), tags.order) != 1)
+    throw std::invalid_argument ("unsupported DNG profile range");
+  const auto range = Exiv2::getUShort (bytes.data () + 2, tags.order);
+  const auto hint = Exiv2::getFloat (bytes.data () + 4, tags.order);
+  if (range > 1 || !std::isfinite (hint) || (!range && hint > 1))
+    throw std::invalid_argument ("invalid DNG profile range");
+  return range == 1;
+}
+
 void
 _read_maps (const directory &tags, dng_profile &profile)
 {
@@ -309,6 +326,7 @@ _read (const directory &tags)
       profile.lights.resize (1);
       profile.lights.front ().temperature = d65_temperature;
     }
+  profile.hdr = _hdr (tags);
   _read_maps (tags, profile);
   if (tags.find (illuminants[2]))
     {

@@ -18,6 +18,7 @@
 
 #include <bit>
 #include <cmath>
+#include <limits>
 
 using namespace dt;
 using namespace dt::cases;
@@ -77,7 +78,7 @@ table (float value, int planes = 2, bool encoded = false)
 }
 
 dng_tags
-chart ()
+profile_tags ()
 {
   dng_tags tags;
   tags.color_a = tags.color_d65 = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
@@ -103,7 +104,7 @@ bind (const bytes &data, input_facts facts)
 void
 whites (bool little)
 {
-  const auto tags = chart ();
+  const auto tags = profile_tags ();
   for (std::size_t slot = 0; slot < 3; ++slot)
     {
       calibration_tags extra;
@@ -164,8 +165,158 @@ whites (bool little)
     check (refuses ([&] { read (bad); }));
 }
 
+bytes
+range (bool little, unsigned mode, float hint, unsigned version = 1)
+{
+  block out{ little };
+  out.put (version, 2);
+  out.put (mode, 2);
+  out.put (std::bit_cast<std::uint32_t> (hint));
+  return out.data;
+}
+
+void
+range_tags (bool little)
+{
+  const auto read = [&] (bytes data)
+    {
+      calibration_tags extra;
+      extra.range = std::move (data);
+      return read_dcp (dcp_file (profile_tags (), little, extra)).hdr;
+    };
+  check (!read ({}));
+  check (!read (range (little, 0, 1)));
+  check (read (range (little, 1, 0)));
+  check (read (range (little, 1, -1)));
+  auto truncated = range (little, 1, 4);
+  truncated.pop_back ();
+  for (const auto &bad :
+       { truncated, range (little, 0, 4), range (little, 2, 0),
+         range (little, 1, 16, 2),
+         range (little, 1, std::numeric_limits<float>::infinity ()) })
+    check (refuses ([&] { read (bad); }));
+}
+
+image_buffer
+apply (camera_profile profile, backend device, const image_buffer &input)
+{
+  // isolate the map from the camera and working-space matrices
+  auto &look = std::get<camera_profile::look> (profile.colors);
+  look.to_prophoto = look.to_working = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+  const auto result = run_device (
+      device, memory_budget (SIZE_MAX), {}, [&] (device_chain &chain)
+        { return apply_profile (chain, input, profile); });
+  check (result.stats.target == device && !result.stats.retry_code);
+  return result.pixels;
+}
+
+// direct double-precision equations from DNG 1.7.1, p. 95
+double
+compress (double x)
+{
+  return x * (256 + x) / (256 * (1 + x));
+}
+
+double
+expand (double x)
+{
+  return 16 * (8 * x - 8 + std::sqrt (64 * x * x - 127 * x + 64));
+}
+
+void
+ranges (bool little, backend device)
+{
+  constexpr std::array<float, 9> levels{ 0,  1.e-5f, .25f, 1,    4,
+                                         16, 32,     256,  1.e9f };
+  auto image
+      = image_buffer::allocate ({ 0, 0, int (levels.size ()), 1 },
+                                { color_model::rgb, channel_role::alpha });
+  // the middle channel distinguishes component encoding from encoding V alone
+  for (int x = 0; x < int (levels.size ()); ++x)
+    {
+      const float high = levels[x];
+      image (x, 0, 0) = high;
+      image (x, 0, 1) = high / 2;
+      image (x, 0, 2) = 0;
+      image (x, 0, 3) = .625f;
+    }
+  auto tags = profile_tags ();
+  for (bool hdr : { true, false })
+    for (bool srgb : { false, true })
+      for (int planes : { 1, 2 })
+        {
+          tags.map = table (.5f, planes, srgb);
+          calibration_tags extra;
+          extra.range = range (little, hdr, 1);
+          const auto result = apply (bind (dcp_file (tags, little, extra), {}),
+                                     device, image);
+          for (int x = 0; x < int (levels.size ()); ++x)
+            {
+              const auto high = double (levels[x]);
+              const bool compressed = hdr && planes > 1;
+              const auto bright = compressed ? 1. : std::max (1., high);
+              const double v = compressed ? compress (high) : high / bright;
+              double corrected = .5 * v;
+              if (planes > 1 && srgb)
+                {
+                  const double encoded
+                      = v <= .0031308 ? 12.92 * v
+                                      : 1.055 * std::pow (v, 1 / 2.4) - .055;
+                  const double half = encoded / 2;
+                  corrected = half <= .04045
+                                  ? half / 12.92
+                                  : std::pow ((half + .055) / 1.055, 2.4);
+                }
+              for (int c = 0; c < 3; ++c)
+                {
+                  const double before = image (x, 0, c);
+                  const double inside
+                      = compressed ? compress (before) : before / bright;
+                  const double scaled = v > 0 ? corrected * inside / v : 0;
+                  close (result (x, 0, c),
+                         compressed ? expand (scaled) : scaled * bright,
+                         high < 1.e-4 ? 1.e-9 : 5.e-5);
+                }
+              check (result (x, 0, 3) == .625f);
+            }
+        }
+  // only the lookup coordinate saturates beyond the last value plane
+  calibration_tags extra;
+  extra.range = range (little, 1, 16);
+  tags.map = table (1);
+  tags.map->entries[11] = .5f;
+  auto result
+      = apply (bind (dcp_file (tags, little, extra), {}), device, image);
+  for (int x = 0; x < int (levels.size ()); ++x)
+    {
+      const double v = compress (levels[x]);
+      close (result (x, 0, 0), expand (v * (1 - .5 * std::min (1., v))),
+             4.e-5);
+    }
+
+  constexpr std::array<rgba, 5> outside{ { { 1, -1, 0, .75f },
+                                           { 4, -4, 0, .25f },
+                                           { -1, -.1f, -2, 0 },
+                                           { 1.e-7f, -.5f, 0, 1 },
+                                           { -1, 0, -1, .5f } } };
+  auto mixed = image_buffer::allocate ({ 0, 0, int (outside.size ()), 1 },
+                                       image.format ());
+  for (int x = 0; x < int (outside.size ()); ++x)
+    std::ranges::copy (outside[x], &mixed (x, 0, 0));
+  tags.map = table (1);
+  result = apply (bind (dcp_file (tags, little, extra), {}), device, mixed);
+  for (int x = 0; x < int (outside.size ()); ++x)
+    for (int c = 0; c < 4; ++c)
+      close (result (x, 0, c), outside[x][c], 1.e-5);
+  tags.map = table (.5f);
+  result = apply (bind (dcp_file (tags, little, extra), {}), device, mixed);
+  close (result (0, 0, 0), expand (compress (1) * .5), 1.e-5);
+  close (result (0, 0, 1), -expand (compress (1) * .5), 1.e-5);
+}
+
 decoded_image
-embedded (const std::filesystem::path &path, const bytes &light)
+embedded (const std::filesystem::path &path, const bytes &light,
+          const bytes &dynamic = {})
 {
   write_sensor (
       path, { input_kind::bayer, 32, true }, sensor_signal,
@@ -173,26 +324,44 @@ embedded (const std::filesystem::path &path, const bytes &light)
         {
           static const TIFFFieldInfo fields[]{
             { 52533, TIFF_VARIABLE2, TIFF_VARIABLE2, TIFF_UNDEFINED,
-              FIELD_CUSTOM, 1, 1, const_cast<char *> ("IlluminantData1") }
+              FIELD_CUSTOM, 1, 1, const_cast<char *> ("IlluminantData1") },
+            { 52551, TIFF_VARIABLE2, TIFF_VARIABLE2, TIFF_UNDEFINED,
+              FIELD_CUSTOM, 1, 1, const_cast<char *> ("ProfileDynamicRange") }
           };
           TIFFMergeFieldInfo (t, fields, std::size (fields));
-          auto tags = chart ();
+          auto tags = profile_tags ();
           tags.white_xy = { .3457f, .3585f };
           write_dng_profile (t, tags, {});
           check (TIFFSetField (t, TIFFTAG_CALIBRATIONILLUMINANT1, 255));
           check (TIFFSetField (t, 52533, std::uint32_t (light.size ()),
                                light.data ()));
+          if (!dynamic.empty ())
+            check (TIFFSetField (t, 52551, std::uint32_t (dynamic.size ()),
+                                 dynamic.data ()));
         });
   return decode_source (pinned_source::read (path).value ());
 }
 
 }
 int
-main ()
+main (int argc, char **argv)
 {
   const profile env;
+  const auto target = argc == 1 ? backend::cpu
+                      : std::string_view (argv[1]) == "vulkan"
+                          ? backend::vulkan
+                          : backend::opencl;
   for (bool little : { true, false })
-    whites (little);
+    {
+      if (argc == 1)
+        {
+          whites (little);
+          range_tags (little);
+        }
+      ranges (little, target);
+    }
+  if (argc > 1)
+    return 0;
   const auto file = env.output / "custom.dng";
   const auto photo = embedded (file, xy (true));
   check (photo.facts.dng && photo.facts.dng->profile);
@@ -202,4 +371,45 @@ main ()
   const auto saved = encode_edit (valid (image));
   check (*decode_edit (saved) == image && matches (image, photo));
   check (refuses ([&] { embedded (file, xy (true, 0, 0)); }));
+  check (refuses ([&] { embedded (file, xy (true), range (true, 2, 0)); }));
+  const auto hdr = embedded (file, xy (true), range (true, 1, 4));
+  check (hdr.facts.dng->profile->hdr);
+  const camera_profile model (hdr.facts, { DT_COLORSPACE_DNG_LOOK }, {},
+                              DT_COLORSPACE_LIN_REC2020, { 1, 1, 1, 1 });
+  auto input = image_buffer::allocate (
+      { 0, 0, 1, 1 }, { color_model::rgb, channel_role::alpha });
+  input (0, 0, 0) = input (0, 0, 3) = 1;
+  input (0, 0, 1) = input (0, 0, 2) = 0;
+  const auto output = apply (model, target, input);
+  close (output (0, 0, 0), .33448822751319085, 1.e-5);
+  auto choice = *initial_edit (hdr);
+  choice.color.profile = DT_COLORSPACE_DNG_LOOK;
+  revision_resources available;
+  available.originals.emplace (hdr.source,
+                               pinned_source::read (file).value ());
+  const auto root = decode_edit (encode_edit (valid (choice)));
+  const auto pixels
+      = evaluate_photo (
+            capture_request (root, available, { photo_bounds (*root, hdr) }),
+            hdr)
+            .pixels;
+  check (std::isfinite (pixels (30, 30, 0)) && pixels (30, 30, 3) == 1);
+
+  // the same profile as an owned asset and as calibration inside the image
+  calibration_tags extra;
+  extra.light[0] = 255;
+  extra.data[0] = xy (true);
+  extra.range = range (true, 1, 4);
+  const pinned_asset asset (dcp_file (profile_tags (), true, extra));
+  check_input_profile (asset, hdr.facts);
+  available.assets.emplace (asset.id (), asset);
+  choice.color = { DT_COLORSPACE_FILE, asset.id () };
+  const auto external = decode_edit (encode_edit (valid (choice)));
+  const auto rendered
+      = evaluate_photo (capture_request (external, available,
+                                         { photo_bounds (*external, hdr) }),
+                        hdr)
+            .pixels;
+  for (int c = 0; c < 4; ++c)
+    close (rendered (30, 30, c), pixels (30, 30, c), 1.e-5);
 }

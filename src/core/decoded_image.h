@@ -94,6 +94,7 @@ struct dng_profile
   std::vector<light> lights;
   int hues = 0, saturations = 0, values = 0; // divisions of each map
   bool encoded = false; // whether a map reads and scales values as sRGB codes
+  bool hdr = false;     // ProfileDynamicRange, independent of the display
   std::string name{}, signature{};
   bool operator== (const dng_profile &) const = default;
 };

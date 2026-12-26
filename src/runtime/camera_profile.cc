@@ -264,7 +264,7 @@ _bind_dng (camera_profile &result, const dng_profile &profile,
     _columns (
         _scaled (product (matrix_of (prophoto.from_xyz), to_pcs), level)),
     _columns (_scaled (product (lit, matrix_of (prophoto.to_xyz)), 1 / level)),
-    _table (profile, map), profile.encoded
+    _table (profile, map), profile.encoded, profile.hdr && profile.values > 1
   };
 }
 
@@ -359,9 +359,9 @@ apply_profile (device_chain &chain, const image_buffer &sensor,
       const auto &a = look.to_prophoto, &b = look.to_working;
       return invoke_image (chain, sensor.bounds (), sensor.format (),
                            sensor.grid (), kernels::dng_look, sensor, look.map,
-                           int (look.encoded), a[0], a[1], a[2], a[3], a[4],
-                           a[5], a[6], a[7], a[8], b[0], b[1], b[2], b[3],
-                           b[4], b[5], b[6], b[7], b[8]);
+                           int (look.encoded), int (look.hdr), a[0], a[1],
+                           a[2], a[3], a[4], a[5], a[6], a[7], a[8], b[0],
+                           b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8]);
     }
 
   const auto inside

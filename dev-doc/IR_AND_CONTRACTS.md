@@ -108,8 +108,10 @@ A sensor with three colors can have a profile in place of its camera matrix: a l
 or the profile that its DNG carries (`DT_COLORSPACE_DNG_LOOK`). `check_input_profile()` says whether a file fits before
 an edit refers to it, and `camera_profile` prepares it once for a render.
 
-- A table ends where the brightest channel is one. Above it, k times the light gives k times the result, so bright light
-  keeps its color. A map of a DNG profile neither clips the value nor a saturation outside of ProPhoto RGB.
+- For ICC tables and SDR DNG maps, the table ends where the brightest channel is one. Above it, k times the light
+  gives k times the result. An HDR DNG map with more than one value plane compresses each ProPhoto component
+  before the HSV lookup and expands it afterward (DNG 1.7.1, pp. 94-95, 103). This extends to negative components
+  by odd symmetry. Only the lookup coordinates are bounded. A one-plane map ignores both transfer functions.
 - A DNG profile renders the scene as if its light was D50. `camera_profile` puts the light of the scene back, with the
   cones of `channelmixerrgb`, so that both together give what the specification says and the light is adapted once.
 - Without a choice, the matrix is that of the calibration nearest to D65. It is what the gains of `rawprepare` follow.
