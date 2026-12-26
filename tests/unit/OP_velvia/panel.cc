@@ -33,9 +33,7 @@ main ()
   auto *bias = gtk_widget_get_next_sibling (strength);
   gtk_spin_button_set_value (bauhaus::entry (strength), 60);
   gtk_spin_button_spin (bauhaus::entry (bias), GTK_SPIN_STEP_BACKWARD, .01);
-  auto *reset
-      = gtk_widget_get_last_child (gtk_widget_get_first_child (strength));
-  g_signal_emit_by_name (reset, "clicked");
+  bauhaus::reset (strength);
   const auto root = doc.editor.current ();
   const auto &values = root->stack[0].params;
   if (values.get ("strength") != 25 || values.get ("bias") != .99f

@@ -6,6 +6,7 @@
 */
 
 #include "ui/bauhaus/controls.h"
+#include "ui/bauhaus/calculator.h"
 #include "ui/dtgtk/paint.hpp"
 #include "ui/gtk_ffi.hpp"
 
@@ -22,7 +23,30 @@ namespace
 {
 constexpr double margin = 7;
 
-struct control
+static int
+_click_time (GtkWidget *widget)
+{
+  int delay;
+  g_object_get (gtk_widget_get_settings (widget), "gtk-double-click-time",
+                &delay, nullptr);
+  return delay;
+}
+
+static void
+_reset (GtkWidget *widget, GdkModifierType mods)
+{
+  if (mods == GDK_CONTROL_MASK)
+    if (auto *action = gtk::attached<std::function<bool ()>> (widget);
+        action && *action)
+      {
+        auto apply = *action;
+        if (apply ())
+          return;
+      }
+  reset (widget);
+}
+
+struct control : std::enable_shared_from_this<control>
 {
   limits bounds;
   std::vector<double> reset, values, initial;
@@ -33,6 +57,12 @@ struct control
   std::size_t selected = 0;
   double start_x = 0;
   bool syncing = false;
+  bool moved = false, relative = false, editing = false, hue = false;
+  double minimum, maximum, anchor;
+  GtkPopover *popup;
+  GtkLabel *title, *value;
+  GtkWidget *canvas;
+  gtk::source click;
 
   std::pair<double, double>
   track_limits () const
@@ -40,8 +70,7 @@ struct control
     // numeric entry can extend the track, but a drag must keep its
     // original coordinate system until release, including on refresh
     const auto &v = initial.empty () ? values : initial;
-    return { std::min (bounds.soft_min, v.front ()),
-             std::max (bounds.soft_max, v.back ()) };
+    return { std::min (minimum, v.front ()), std::max (maximum, v.back ()) };
   }
 
   double
@@ -67,13 +96,21 @@ struct control
     const double hi
         = selected + 1 < values.size () ? values[selected + 1] : bounds.max;
     syncing = true;
-    gtk_spin_button_set_range (spin, lo, hi);
-    gtk_spin_button_set_value (spin, values[selected]);
+    if (!editing)
+      {
+        gtk_spin_button_set_range (spin, lo, hi);
+        gtk_spin_button_set_value (spin, values[selected]);
+      }
+    else
+      gtk_widget_queue_draw (canvas);
+    const auto display = format (values[selected]);
+    gtk_label_set_text (value, display.c_str ());
     syncing = false;
     gtk_accessible_update_property (
         GTK_ACCESSIBLE (track), GTK_ACCESSIBLE_PROPERTY_VALUE_MIN, lo,
         GTK_ACCESSIBLE_PROPERTY_VALUE_MAX, hi,
-        GTK_ACCESSIBLE_PROPERTY_VALUE_NOW, values[selected], -1);
+        GTK_ACCESSIBLE_PROPERTY_VALUE_NOW, values[selected],
+        GTK_ACCESSIBLE_PROPERTY_VALUE_TEXT, display.c_str (), -1);
     gtk_widget_queue_draw (track);
   }
 
@@ -113,6 +150,7 @@ struct control
       return;
     if (phase == drag_phase::cancel)
       values.swap (initial);
+    click = {};
     initial.clear ();
     refresh ();
     notify (phase);
@@ -140,14 +178,107 @@ struct control
   }
 
   void
-  drag (drag_phase phase, pointer_sample sample)
+  detach ()
+  {
+    if (editing)
+      close (false);
+    else
+      finish (click ? drag_phase::end : drag_phase::cancel);
+  }
+
+  double
+  quantize (double x) const
+  {
+    const auto base = std::pow (10., bounds.digits);
+    return std::round (x * base) / base;
+  }
+
+  void
+  zoom (double delta)
+  {
+    const auto [lo, hi] = track_limits ();
+    auto v = values[selected];
+    if (delta == 0)
+      {
+        const bool full = lo == bounds.min && hi == bounds.max;
+        minimum = full ? bounds.soft_min : bounds.min;
+        maximum = full ? bounds.soft_max : bounds.max;
+      }
+    else
+      {
+        const double scale = std::exp2 (delta / 2);
+        const auto a = v + scale * (lo - v), b = v + scale * (hi - v);
+        if (a < bounds.min || b > bounds.max || b - a < 10 * resolution ())
+          return;
+        minimum = a;
+        maximum = b;
+      }
+    if (editing)
+      anchor = fraction (v);
+    refresh ();
+  }
+
+  double
+  resolution () const
+  {
+    return std::pow (10., -double (bounds.digits));
+  }
+
+  double
+  step () const
+  {
+    if (!bounds.automatic_step)
+      return bounds.step;
+    const auto [lo, hi] = track_limits ();
+    const double order = std::log10 (
+        std::min (hi - lo, std::max (std::abs (lo), std::abs (hi))) / 100.);
+    const auto power = std::floor (order + .1);
+    return std::pow (10., power) * (order - power > .5 ? 5 : 1);
+  }
+
+  void
+  adjust (double steps, GdkModifierType mods)
+  {
+    if (!steps)
+      return;
+    const auto [lo, hi] = track_limits ();
+    const bool shift = mods & GDK_SHIFT_MASK, ctrl = mods & GDK_CONTROL_MASK;
+    const auto delta = steps * step () * (shift ? 10. : ctrl ? .1 : 1.);
+    auto x = quantize (
+        values[selected]
+        + std::copysign (std::max (std::abs (delta), resolution ()), steps));
+    if (circle () && (x < lo || x > hi))
+      x += x < lo ? 360 : -360;
+    else if (!(shift && ctrl))
+      x = std::clamp (x, lo, hi);
+    if (initial.empty ())
+      commit (adjusted (x));
+    else
+      update (adjusted (x));
+  }
+
+  void
+  complete_click ()
+  {
+    if (click)
+      finish (drag_phase::end);
+  }
+
+  void
+  drag (drag_phase phase, pointer_sample sample, bool header)
   {
     const double width
         = std::max (1., gtk_widget_get_width (track) - 2 * margin);
     if (phase == drag_phase::begin)
       {
+        complete_click ();
         gtk_widget_grab_focus (track);
         start_x = sample.x;
+        moved = false;
+        relative = sample.modifiers
+                   || (header
+                       && sample.y < gtk_widget_get_height (GTK_WIDGET (title))
+                                         * .5);
         const auto distance = [&] (double v)
           { return std::abs (margin + fraction (v) * width - start_x); };
         selected = std::ranges::min_element (values, {}, distance)
@@ -155,64 +286,123 @@ struct control
         refresh ();
         begin ();
       }
-    if (initial.empty ())
+    if (initial.empty () || editing)
       return;
-    if (phase != drag_phase::cancel)
+    if (phase == drag_phase::cancel)
+      return finish (phase);
+    const auto [lo, hi] = track_limits ();
+    if (sample.x != start_x)
+      moved = true;
+    if (sample.modifiers && !relative)
       {
-        const auto [lo, hi] = track_limits ();
-        const double span = hi - lo;
-        const double x = sample.modifiers & GDK_CONTROL_MASK
-                             ? initial[selected]
-                                   + (sample.x - start_x) * span / (width * 10)
-                             : lo + (sample.x - margin) * span / width;
-        const double scale = std::pow (10., bounds.digits);
-        update (
-            adjusted (std::clamp (std::round (x * scale) / scale, lo, hi)));
+        relative = true;
+        start_x = sample.x;
       }
-    if (phase == drag_phase::end || phase == drag_phase::cancel)
-      finish (phase);
+    if (relative)
+      {
+        const double unit = width * step () / (hi - lo);
+        const auto steps = std::floor ((sample.x - start_x) / unit);
+        start_x += steps * unit;
+        adjust (steps, sample.modifiers);
+      }
+    else
+      update (adjusted (std::clamp (
+          quantize (lo + (sample.x - margin) * (hi - lo) / width), lo, hi)));
+    if (phase != drag_phase::end || initial.empty ())
+      return;
+    if (moved || sample.source != GDK_SOURCE_MOUSE)
+      return finish (phase);
+    // the first press previews immediately. only release it to undo
+    // history after GTK can no longer recognize a double click
+    click = gtk::after (_click_time (track),
+                        [weak = weak_from_this ()]
+                          {
+                            if (auto self = weak.lock ())
+                              self->finish (drag_phase::end);
+                          });
+  }
+
+  void
+  restore ()
+  {
+    minimum = bounds.soft_min;
+    maximum = bounds.soft_max;
+    if (reset == values)
+      refresh ();
+    else
+      commit (reset);
   }
 
   bool
   key (guint key, GdkModifierType mods)
   {
-    if (!initial.empty ())
+    if (click && key == GDK_KEY_Escape)
+      {
+        finish (drag_phase::cancel);
+        return true;
+      }
+    complete_click ();
+    if (!initial.empty () && !editing)
       return false;
-    double step = bounds.step;
-    if (mods & GDK_CONTROL_MASK)
-      step /= 10;
-    if (mods & GDK_SHIFT_MASK)
-      step *= 10;
     switch (key)
       {
       case GDK_KEY_Right:
+      case GDK_KEY_KP_Right:
+      case GDK_KEY_KP_Up:
       case GDK_KEY_Up:
-        commit (adjusted (values[selected] + step));
+        adjust (1, mods);
         break;
       case GDK_KEY_Left:
+      case GDK_KEY_KP_Left:
+      case GDK_KEY_KP_Down:
       case GDK_KEY_Down:
-        commit (adjusted (values[selected] - step));
+        adjust (-1, mods);
         break;
       case GDK_KEY_Home:
-        commit (adjusted (bounds.min));
-        break;
       case GDK_KEY_End:
-        commit (adjusted (bounds.max));
+        if (editing)
+          update (adjusted (key == GDK_KEY_Home ? track_limits ().first
+                                                : track_limits ().second));
+        else
+          commit (adjusted (key == GDK_KEY_Home ? bounds.min : bounds.max));
         break;
       case GDK_KEY_Page_Up:
-        selected = (selected + 1) % values.size ();
-        refresh ();
-        break;
       case GDK_KEY_Page_Down:
-        selected = (selected + values.size () - 1) % values.size ();
-        refresh ();
+        if (editing)
+          adjust (key == GDK_KEY_Page_Up ? 1 : -1, mods);
+        else
+          {
+            selected = (selected
+                        + (key == GDK_KEY_Page_Up ? 1 : values.size () - 1))
+                       % values.size ();
+            refresh ();
+          }
         break;
       case GDK_KEY_BackSpace:
-        commit (reset);
+        if (editing)
+          return false;
+        restore ();
+        break;
+      case GDK_KEY_Escape:
+        if (!editing)
+          return false;
+        close (false);
         break;
       case GDK_KEY_Return:
       case GDK_KEY_KP_Enter:
-        gtk_widget_grab_focus (GTK_WIDGET (spin));
+        if (!editing)
+          open ();
+        else
+          {
+            const char *text = gtk_editable_get_text (GTK_EDITABLE (spin));
+            if (*text)
+              {
+                const auto x = calculate (values[selected], text);
+                if (std::isfinite (x))
+                  update (adjusted (quantize (x)));
+              }
+            close (true);
+          }
         break;
       default:
         return false;
@@ -220,56 +410,290 @@ struct control
     return true;
   }
 
-  void
-  paint (const paint_context &ctx) const
+  std::string
+  format (double x) const
   {
-    auto *cr = ctx.cr;
-    const double width = std::max (1., ctx.width - 2 * margin);
-    const double y = ctx.height / 2.;
-    if (gradient.empty ())
+    return std::format (
+        "{}{:.{}f}{}",
+        bounds.min < 0 && bounds.max > 0 && !std::signbit (x) ? "+" : "", x,
+        bounds.digits, bounds.suffix);
+  }
+
+  bool
+  circle () const
+  {
+    const auto [lo, hi] = track_limits ();
+    return (hue || bounds.suffix == "°") && hi - lo == 360;
+  }
+
+  void
+  open ()
+  {
+    complete_click ();
+    if (!initial.empty ())
+      return;
+    gtk_widget_grab_focus (track);
+    anchor = fraction (values[selected]);
+    editing = true;
+    begin ();
+    if (!editing)
+      return;
+    const int width = gtk_widget_get_width (track);
+    gtk_widget_set_size_request (canvas, width, width);
+    const GdkRectangle point{ width / 2, 0, 1, 1 };
+    gtk_popover_set_pointing_to (popup, &point);
+    gtk_popover_popup (popup);
+    gtk_widget_grab_focus (GTK_WIDGET (spin));
+    gtk_editable_set_text (GTK_EDITABLE (spin), "");
+  }
+
+  void
+  close (bool accept)
+  {
+    if (!std::exchange (editing, false))
+      return;
+    syncing = true;
+    gtk_popover_popdown (popup);
+    if (gtk_widget_get_mapped (track))
+      gtk_widget_grab_focus (track);
+    syncing = false;
+    finish (accept ? drag_phase::end : drag_phase::cancel);
+  }
+
+  void
+  preview (pointer_sample p)
+  {
+    if (!editing)
+      return;
+    const double width
+        = std::max (1, gtk_widget_get_width (canvas) - 2 * int (margin));
+    const double height = gtk_widget_get_height (canvas);
+    const double x = (p.x - margin) / width;
+    double position;
+    if (circle ())
       {
-        auto color = ctx.color;
-        color.alpha *= .28f;
-        gdk_cairo_set_source_rgba (cr, &color);
+        const double a = .5 - x, b = .5 - p.y / height;
+        if (std::hypot (a, b) < .25)
+          return;
+        position = .5 - std::atan2 (a, b) / (2 * G_PI);
       }
     else
       {
-        auto *ramp
-            = cairo_pattern_create_linear (margin, y, width + margin, y);
+        const double y
+            = std::clamp ((p.y - header_height ())
+                              / std::max (1., height - header_height ()),
+                          0., 1.);
+        const auto [lo, hi] = track_limits ();
+        const auto scale = 5 * resolution () / (hi - lo);
+        // inverse of the quadratic blend of full and magnified scales
+        position = anchor
+                   + (x - std::lerp (anchor, .5, y * y))
+                         / std::lerp (1., .5 / scale, y * y);
+      }
+    const auto [lo, hi] = track_limits ();
+    update (adjusted (
+        std::clamp (quantize (std::lerp (lo, hi, position)), lo, hi)));
+  }
+
+  double
+  header_height () const
+  {
+    return gtk_widget_get_height (GTK_WIDGET (title))
+           + gtk_widget_get_height (track);
+  }
+
+  void
+  marker_path (cairo_t *cr, double r) const
+  {
+    const auto *shape = gtk::attached<marker> (gtk_widget_get_root (track));
+    switch (shape ? *shape : marker::triangle)
+      {
+      case marker::circle:
+        cairo_arc (cr, 0, 0, r, 0, 2 * G_PI);
+        break;
+      case marker::diamond:
+        cairo_move_to (cr, 0, -r);
+        cairo_line_to (cr, r, 0);
+        cairo_line_to (cr, 0, r);
+        cairo_line_to (cr, -r, 0);
+        break;
+      case marker::bar:
+        cairo_rectangle (cr, -.2 * r, -r, .4 * r, 2 * r);
+        break;
+      case marker::triangle:
+        cairo_move_to (cr, 0, -r);
+        cairo_line_to (cr, .866 * r, .5 * r);
+        cairo_line_to (cr, -.866 * r, .5 * r);
+        break;
+      }
+    cairo_close_path (cr);
+  }
+
+  void
+  paint (const paint_context &ctx, bool precision = false) const
+  {
+    auto *cr = ctx.cr;
+    const double width = std::max (1., ctx.width - 2 * margin);
+    const double y
+        = precision ? header_height () - gtk_widget_get_height (track) / 2.
+                    : ctx.height / 2.;
+    const auto [lo, hi] = track_limits ();
+    cairo_save (cr);
+    cairo_translate (cr, margin, 0);
+    if (gradient.empty ())
+      cairo_set_source_rgba (cr, 0, 0, 0, .29);
+    else
+      {
+        auto *ramp = cairo_pattern_create_linear (
+            width * (bounds.min - lo) / (hi - lo), y,
+            width * (bounds.max - lo) / (hi - lo), y);
         for (const auto &[pos, c] : gradient)
           cairo_pattern_add_color_stop_rgba (ramp, pos, c.red, c.green, c.blue,
-                                             c.alpha);
+                                             c.alpha * .4);
         cairo_set_source (cr, ramp);
         cairo_pattern_destroy (ramp);
       }
-    cairo_rectangle (cr, margin, y - 3, width, 6);
+    cairo_rectangle (cr, 0, y - 2.25, width, 4.5);
     cairo_fill (cr);
-
-    gdk_cairo_set_source_rgba (cr, &ctx.color);
-    if (gradient.empty ())
+    cairo_set_source_rgba (cr, 1, 1, 1, .25);
+    cairo_rectangle (cr, 0, y - 2.25, width * fraction (bounds.soft_min), 4.5);
+    cairo_rectangle (cr, width * fraction (bounds.soft_max), y - 2.25,
+                     width * (1 - fraction (bounds.soft_max)), 4.5);
+    cairo_fill (cr);
+    if (gradient.empty () || values.size () > 1)
       {
-        const auto a = values.size () > 1 ? values.front () : reset.front ();
-        cairo_rectangle (cr, margin + width * fraction (a), y - 1,
+        const auto a = values.size () > 1 ? values.front () : 0.;
+        cairo_set_source_rgba (cr, 1, 1, 1, .6);
+        cairo_rectangle (cr, width * fraction (a), y - 2.25,
                          width * (fraction (values.back ()) - fraction (a)),
-                         2);
+                         4.5);
         cairo_fill (cr);
       }
-    for (std::size_t i = 0; i < values.size (); ++i)
+    if (gtk_widget_is_sensitive (track))
+      for (std::size_t i = 0; i < values.size (); ++i)
+        {
+          cairo_save (cr);
+          cairo_translate (cr, width * fraction (values[i]), y);
+          marker_path (cr, i == selected ? 6 : 4);
+          cairo_set_source_rgba (cr, 0, 0, 0, .4);
+          cairo_set_line_width (cr, 2);
+          cairo_stroke_preserve (cr);
+          gdk_cairo_set_source_rgba (cr, &ctx.color);
+          if (gradient.empty ())
+            cairo_fill (cr);
+          else
+            {
+              cairo_set_line_width (cr, 1.5);
+              cairo_stroke (cr);
+            }
+          cairo_restore (cr);
+        }
+    cairo_restore (cr);
+  }
+
+  void
+  loupe (const paint_context &ctx) const
+  {
+    if (!editing)
+      return;
+    const auto [lo, hi] = track_limits ();
+    const double width = ctx.width - 2 * margin;
+    const double height = ctx.height;
+    const double ht = header_height ();
+    auto *cr = ctx.cr;
+    auto text
+        = [&] (const std::string &s, double y, bool right, double limit = 0.)
       {
-        cairo_arc (cr, margin + fraction (values[i]) * width, y,
-                   i == selected ? 5 : 3, 0, 2 * G_PI);
-        cairo_fill_preserve (cr);
+        gtk::owned<PangoLayout> layout (
+            gtk_widget_create_pango_layout (track, s.c_str ()));
+        if (limit > 0)
+          {
+            pango_layout_set_width (layout.get (), int (limit * PANGO_SCALE));
+            pango_layout_set_ellipsize (layout.get (), PANGO_ELLIPSIZE_END);
+          }
+        int w;
+        pango_layout_get_pixel_size (layout.get (), &w, nullptr);
+        cairo_move_to (cr, margin + (right ? width - w : 0), y);
+        pango_cairo_show_layout (cr, layout.get ());
+        return w;
+      };
+    if (circle ())
+      {
         cairo_save (cr);
-        cairo_set_source_rgba (cr, 0, 0, 0, .5);
-        cairo_set_line_width (cr, 1);
-        cairo_stroke (cr);
+        const auto radius = width * .49;
+        cairo_translate (cr, ctx.width * .5, height * .5);
+        auto hue_color = [cr] (double turn)
+          {
+            float r, g, b;
+            gtk_hsv_to_rgb (turn, 1, 1, &r, &g, &b);
+            cairo_set_source_rgba (cr, r, g, b, .4);
+          };
+        constexpr double angle = 2 * G_PI / 72;
+        for (int i = 0; i < 72; ++i)
+          {
+            hue_color ((i + .5) / 72);
+            cairo_move_to (cr, 0, 0);
+            cairo_arc (cr, 0, 0, radius, G_PI_2 + i * angle,
+                       G_PI_2 + (i + 1) * angle);
+            cairo_fill (cr);
+          }
+        cairo_set_source_rgb (cr, 0, 0, 0);
+        cairo_arc (cr, 0, 0, radius * .75, 0, 2 * G_PI);
+        cairo_fill (cr);
+        hue_color (fraction (values[selected]));
+        cairo_arc (cr, 0, 0, radius * .5, 0, 2 * G_PI);
+        cairo_fill (cr);
+        cairo_rotate (cr, fraction (values[selected]) * 2 * G_PI);
+        cairo_translate (cr, 0, radius);
+        marker_path (cr, 10);
+        gdk_cairo_set_source_rgba (cr, &ctx.color);
+        cairo_fill (cr);
         cairo_restore (cr);
       }
-    if (gtk_widget_has_visible_focus (track))
+    else
       {
-        cairo_rectangle (cr, 1, 1, ctx.width - 2, ctx.height - 2);
-        cairo_stroke (cr);
+        const auto scale = 5 * resolution () / (hi - lo);
+        const auto line = [&] (double pos)
+          {
+            cairo_move_to (cr, margin + width * pos, ht * .7);
+            const auto end = .5 * (1 + (pos - anchor) / scale);
+            for (int j = 0; j <= 64; ++j)
+              {
+                const double t = j / 64.;
+                const auto x = std::lerp (pos, end, t * t);
+                cairo_line_to (cr, margin + width * x,
+                               std::lerp (ht, height, t));
+                if (x < 0 || x > 1)
+                  break;
+              }
+            cairo_stroke (cr);
+          };
+        cairo_save (cr);
+        cairo_rectangle (cr, margin, ht, width, height - ht);
+        cairo_clip (cr);
+        cairo_set_line_width (cr, .5);
+        // fainter guidelines fall below a single alpha level
+        const double center = std::round (anchor / scale);
+        for (int k = -255; k <= 255; ++k)
+          {
+            const auto pos = (center + k) * scale;
+            if (pos < 0 || pos >= 1)
+              continue;
+            cairo_set_source_rgba (
+                cr, ctx.color.red, ctx.color.green, ctx.color.blue,
+                scale / std::max (scale, std::abs (pos - anchor)));
+            line (pos);
+          }
+        cairo_restore (cr);
+        cairo_set_line_width (cr, 2);
+        line (fraction (values[selected]));
+        paint (ctx, true);
+        text (format (lo), ht, false);
+        text (format (hi), ht, true);
       }
+    const auto space = width - 6 - text (format (values[selected]), 0, true);
+    if (space > 0)
+      text (gtk_label_get_text (title), 0, false, space);
   }
 };
 
@@ -307,7 +731,7 @@ struct choices
 {
   std::vector<int> ids;
   std::function<void (int)> changed;
-  guint selected;
+  guint selected, reset;
 
   guint
   index (int id) const
@@ -318,6 +742,55 @@ struct choices
     return it - ids.begin ();
   }
 };
+
+static gtk::owned<GtkListItemFactory>
+_factory (const char *label, bool popup)
+{
+  gtk::owned<GtkListItemFactory> factory (gtk_signal_list_item_factory_new ());
+  gtk::on (
+      factory.get (), "setup",
+      [caption = std::string (label)] (GtkListItemFactory *, GtkListItem *item)
+        {
+          auto *row = GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6));
+          auto *title = gtk_label_new (caption.c_str ());
+          gtk_label_set_xalign (GTK_LABEL (title), 0);
+          gtk_label_set_ellipsize (GTK_LABEL (title), PANGO_ELLIPSIZE_END);
+          gtk_widget_set_hexpand (title, true);
+          gtk_box_append (row, title);
+          auto *value = gtk_label_new (nullptr);
+          gtk_label_set_ellipsize (GTK_LABEL (value), PANGO_ELLIPSIZE_END);
+          gtk_label_set_xalign (GTK_LABEL (value), 1);
+          gtk_widget_set_hexpand (value, true);
+          gtk_box_append (row, value);
+          gtk_list_item_set_child (item, GTK_WIDGET (row));
+        });
+  gtk::on (factory.get (), "bind",
+           [popup] (GtkListItemFactory *, GtkListItem *item)
+             {
+               auto *row = gtk_list_item_get_child (item);
+               const auto *text = gtk_string_object_get_string (
+                   GTK_STRING_OBJECT (gtk_list_item_get_item (item)));
+               auto *title = GTK_LABEL (gtk_widget_get_first_child (row));
+               gtk_widget_set_visible (
+                   GTK_WIDGET (title),
+                   (!popup || !gtk_list_item_get_position (item))
+                       && std::string_view (text)
+                              != gtk_label_get_text (title));
+               gtk_label_set_text (GTK_LABEL (gtk_widget_get_last_child (row)),
+                                   text);
+             });
+  return factory;
+}
+
+static GtkWidget *
+_child (GtkWidget *drop, GType type)
+{
+  for (auto *child = gtk_widget_get_first_child (drop); child;
+       child = gtk_widget_get_next_sibling (child))
+    if (G_TYPE_CHECK_INSTANCE_TYPE (child, type))
+      return child;
+  g_assert_not_reached ();
+}
 
 static void
 _chosen (GtkDropDown *drop)
@@ -355,92 +828,131 @@ range (const char *label, limits bounds, std::vector<double> reset,
   gtk_widget_add_css_class (box, "bauhaus-slider");
   gtk::attach<owner> (box, state);
 
-  auto *header = GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 4));
-  auto *title = GTK_LABEL (gtk_label_new (label));
-  gtk_label_set_xalign (title, 0);
-  gtk_label_set_ellipsize (title, PANGO_ELLIPSIZE_END);
-  gtk_widget_set_hexpand (GTK_WIDGET (title), true);
-  gtk_box_append (header, GTK_WIDGET (title));
-  state->spin = GTK_SPIN_BUTTON (
-      gtk_spin_button_new_with_range (bounds.min, bounds.max, bounds.step));
-  gtk_spin_button_set_digits (state->spin, bounds.digits);
-  gtk_spin_button_set_update_policy (state->spin, GTK_UPDATE_IF_VALID);
-  gtk_accessible_update_property (GTK_ACCESSIBLE (state->spin),
-                                  GTK_ACCESSIBLE_PROPERTY_LABEL, label, -1);
-  gtk_box_append (header, GTK_WIDGET (state->spin));
-  auto *button
-      = icon_button (_ ("reset"),
-                     [] (const paint_context &ctx)
-                       {
-                         cairo_t *cr = ctx.cr;
-                         cairo_set_line_width (cr, 1.6);
-                         cairo_arc_negative (cr, 8, 8, 5, 0, -1.7 * G_PI);
-                         cairo_stroke (cr);
-                         cairo_move_to (cr, 14, 8);
-                         cairo_line_to (cr, 13, 13);
-                         cairo_line_to (cr, 8, 12);
-                         cairo_stroke (cr);
-                       });
-  gtk_widget_add_css_class (button, "flat");
-  gtk_box_append (header, button);
-  gtk_box_append (GTK_BOX (box), GTK_WIDGET (header));
-
-  // GTK tab traversal enters a box's children but skips the box itself
+  state->minimum = bounds.soft_min;
+  state->maximum = bounds.soft_max;
+  auto *header = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 4);
+  state->title = GTK_LABEL (gtk_label_new (label));
+  gtk_label_set_xalign (state->title, 0);
+  gtk_label_set_ellipsize (state->title, PANGO_ELLIPSIZE_END);
+  gtk_widget_set_hexpand (GTK_WIDGET (state->title), true);
+  state->value = GTK_LABEL (gtk_label_new (nullptr));
+  gtk_widget_set_margin_start (header, int (margin));
+  gtk_widget_set_margin_end (header, int (margin));
+  gtk_box_append (GTK_BOX (header), GTK_WIDGET (state->title));
+  gtk_box_append (GTK_BOX (header), GTK_WIDGET (state->value));
+  gtk_box_append (GTK_BOX (box), header);
   state->track = drawing_area (
-      label, 32, 20, [state] (const paint_context &ctx)
+      label, 32, 14, [state] (const paint_context &ctx)
         { state->paint (ctx); }, GTK_ACCESSIBLE_ROLE_SLIDER);
   gtk_widget_add_css_class (state->track, "bauhaus-track");
   gtk_widget_set_focusable (state->track, true);
   gtk_widget_set_hexpand (state->track, true);
   gtk::on (state->track, "state-flags-changed", _state_changed);
   gtk_box_append (GTK_BOX (box), state->track);
+
+  state->popup = GTK_POPOVER (gtk_popover_new ());
+  gtk_popover_set_has_arrow (state->popup, false);
+  gtk_widget_add_css_class (GTK_WIDGET (state->popup), "bauhaus-precision");
+  auto *overlay = GTK_OVERLAY (gtk_overlay_new ());
+  state->canvas
+      = drawing_area (nullptr, 0, 0, [state] (const paint_context &ctx)
+                        { state->loupe (ctx); });
+  gtk_overlay_set_child (overlay, state->canvas);
+  state->spin = GTK_SPIN_BUTTON (
+      gtk_spin_button_new_with_range (bounds.min, bounds.max, bounds.step));
+  gtk_spin_button_set_digits (state->spin, bounds.digits);
+  gtk_spin_button_set_numeric (state->spin, false);
+  gtk_spin_button_set_update_policy (state->spin, GTK_UPDATE_IF_VALID);
+  gtk_accessible_update_property (GTK_ACCESSIBLE (state->spin),
+                                  GTK_ACCESSIBLE_PROPERTY_LABEL, label, -1);
+  auto *spin = GTK_WIDGET (state->spin);
+  gtk_widget_set_valign (spin, GTK_ALIGN_CENTER);
+  gtk_widget_set_can_target (spin, false);
+  gtk_editable_set_alignment (GTK_EDITABLE (spin), 1);
+  gtk_editable_set_width_chars (GTK_EDITABLE (spin), 1);
+  gtk_text_set_max_length (
+      GTK_TEXT (gtk_editable_get_delegate (GTK_EDITABLE (spin))), 128);
+  gtk_overlay_add_overlay (overlay, spin);
+  gtk_popover_set_child (state->popup, GTK_WIDGET (overlay));
+  gtk_box_append (GTK_BOX (box), GTK_WIDGET (state->popup));
   state->refresh ();
 
-  // the panel can close inside the final update, after GTK has ended its drag
-  gtk::on (box, "unmap", [] (GtkWidget *self)
-             { _control (self)->finish (drag_phase::cancel); });
-
-  // a child can outlive the box, which owns the state
-  auto *keys = gtk_event_controller_key_new ();
-  gtk::on (keys, "key-pressed",
-           [weak = std::weak_ptr (state)] (GtkEventControllerKey *, guint key)
+  gtk::on (box, "unmap", [] (GtkWidget *self) { _control (self)->detach (); });
+  gtk::on (state->track, "notify::has-focus",
+           [state]
              {
-               const auto s = weak.lock ();
-               if (!s || key != GDK_KEY_Escape)
-                 return false;
-               s->refresh ();
-               gtk_widget_grab_focus (s->track);
-               return true;
+               if (!gtk_widget_has_focus (state->track))
+                 state->complete_click ();
              });
-  gtk_widget_add_controller (GTK_WIDGET (state->spin), keys);
+  gtk::on (state->popup, "closed", [state] { state->close (false); });
+  gtk::on (state->spin, "output",
+           [weak = std::weak_ptr (state)]
+             {
+               auto s = weak.lock ();
+               return s && s->editing;
+             });
   gtk::on (state->spin, "value-changed",
            [weak = std::weak_ptr (state)] (GtkSpinButton *spin)
              {
-               if (const auto s = weak.lock (); s && !s->syncing)
+               if (const auto s = weak.lock ();
+                   s && !s->syncing && !s->editing)
                  s->commit (s->adjusted (gtk_spin_button_get_value (spin)));
              });
-  gtk::on (button, "clicked",
-           [weak = std::weak_ptr (state)]
-             {
-               if (const auto s = weak.lock ())
-                 s->commit (s->reset);
-             });
-  bind_input (state->track,
-              { .drag = [state] (drag_phase phase, pointer_sample point)
-                  { state->drag (phase, point); },
-                .secondary = [state] (pointer_sample)
-                  { gtk_widget_grab_focus (GTK_WIDGET (state->spin)); },
-                .scroll =
-                    [state] (pointer_sample p, double dx, double dy)
-                  {
-                    const double delta = dy ? -dy : dx;
-                    return delta
-                           && state->key (delta > 0 ? GDK_KEY_Up
-                                                    : GDK_KEY_Down,
-                                          p.modifiers);
-                  },
-                .key = [state] (guint key, GdkModifierType mods)
-                  { return state->key (key, mods); } });
+  bind_input (GTK_WIDGET (state->popup),
+              { .key = [state] (guint key, GdkModifierType mods)
+                  { return state->key (key, mods); },
+                .capture = true });
+  bind_input (
+      state->canvas,
+      { .drag =
+            [state] (drag_phase phase, pointer_sample sample)
+          {
+            if (phase != drag_phase::cancel)
+              state->preview (sample);
+            if (phase == drag_phase::end || phase == drag_phase::cancel)
+              state->close (phase == drag_phase::end);
+          },
+        .motion = [state] (pointer_sample sample) { state->preview (sample); },
+        .secondary = [state] (pointer_sample) { state->close (false); },
+        .scroll =
+            [state] (pointer_sample, double, double dy)
+          {
+            if (dy)
+              state->zoom (dy);
+            return true;
+          },
+        .middle = [state] (pointer_sample) { state->zoom (0); },
+        .discrete = true,
+        .motion_on_enter = false });
+  for (auto *part : { header, state->track })
+    bind_input (
+        part,
+        { .drag = [state, upper = part == header] (drag_phase phase,
+                                                   pointer_sample point)
+            { state->drag (phase, point, upper); },
+          .secondary = [state] (pointer_sample) { state->open (); },
+          .scroll =
+              [state] (pointer_sample p, double dx, double dy)
+            {
+              gtk_widget_grab_focus (state->track);
+              state->complete_click ();
+              state->adjust (std::abs (dx) > std::abs (dy) ? dx : -dy,
+                             p.modifiers);
+              return true;
+            },
+          .key = [state] (guint key, GdkModifierType mods)
+            { return state->key (key, mods); },
+          .double_click =
+              [box, state] (pointer_sample p)
+            {
+              const auto hold = gtk::hold (box);
+              const auto binding = state->changed;
+              state->finish (drag_phase::cancel);
+              if (state->changed == binding && gtk_widget_get_mapped (box))
+                _reset (box, p.modifiers);
+            },
+          .middle = [state] (pointer_sample) { state->zoom (0); },
+          .discrete = true });
   return box;
 }
 
@@ -484,7 +996,8 @@ set_range_change (GtkWidget *widget, range_change changed)
   if (state->initial.empty ())
     state->refresh ();
   else
-    state->finish (drag_phase::cancel);
+    state->detach ();
+  gtk::detach<std::function<bool ()>> (widget);
   state->changed = std::make_shared<const range_change> (std::move (changed));
 }
 
@@ -502,14 +1015,64 @@ set_gradient (GtkWidget *widget, std::vector<stop> gradient)
   gtk_widget_queue_draw (state->track);
 }
 
+void
+set_hue_gradient (GtkWidget *widget)
+{
+  _control (widget)->hue = true;
+  set_gradient (widget, { { 0, { 1, 0, 0, 1 } },
+                          { 1. / 6, { 1, 1, 0, 1 } },
+                          { 2. / 6, { 0, 1, 0, 1 } },
+                          { .5, { 0, 1, 1, 1 } },
+                          { 4. / 6, { 0, 0, 1, 1 } },
+                          { 5. / 6, { 1, 0, 1, 1 } },
+                          { 1, { 1, 0, 0, 1 } } });
+}
+
+void
+set_marker (GtkWindow *window, marker shape)
+{
+  gtk::attach<marker> (window, shape);
+  auto invalidate = [] (this auto &self, GtkWidget *widget) -> void
+    {
+      if (auto *s = gtk::attached<owner> (widget))
+        {
+          gtk_widget_queue_draw ((*s)->track);
+          if ((*s)->editing)
+            gtk_widget_queue_draw ((*s)->canvas);
+        }
+      else
+        for (auto *child = gtk_widget_get_first_child (widget); child;
+             child = gtk_widget_get_next_sibling (child))
+          self (child);
+    };
+  invalidate (GTK_WIDGET (window));
+}
+
+void
+set_preset (GtkWidget *widget, std::function<bool ()> apply)
+{
+  gtk::attach<std::function<bool ()>> (widget, std::move (apply));
+}
+
+void
+reset (GtkWidget *widget)
+{
+  if (GTK_IS_DROP_DOWN (widget))
+    gtk_drop_down_set_selected (GTK_DROP_DOWN (widget),
+                                gtk::attached<choices> (widget)->reset);
+  else
+    _control (widget)->restore ();
+}
+
 GtkWidget *
 chooser (const char *label, const std::vector<option> &options, int selected,
-         std::function<void (int)> changed)
+         std::function<void (int)> changed, std::optional<int> reset)
 {
   choices state;
   for (const auto &item : options)
     state.ids.push_back (item.id);
   state.selected = state.index (selected);
+  state.reset = state.index (reset.value_or (selected));
   state.changed = std::move (changed);
   auto *strings = gtk_string_list_new (nullptr);
   for (const auto &item : options)
@@ -521,6 +1084,157 @@ chooser (const char *label, const std::vector<option> &options, int selected,
   gtk_drop_down_set_selected (GTK_DROP_DOWN (drop), state.selected);
   gtk::on (drop, "notify::selected", _chosen);
   gtk::attach<choices> (drop, std::move (state));
+  auto *dropdown = GTK_DROP_DOWN (drop);
+  gtk_drop_down_set_enable_search (dropdown, options.size () > 8);
+  gtk_drop_down_set_search_match_mode (dropdown,
+                                       GTK_STRING_FILTER_MATCH_MODE_SUBSTRING);
+  gtk_drop_down_set_list_factory (dropdown, _factory (label, true).get ());
+  gtk_drop_down_set_factory (dropdown, _factory (label, false).get ());
+  auto move = [drop, dropdown] (int steps)
+    {
+      auto *focus = gtk_root_get_focus (gtk_widget_get_root (drop));
+      const char *query
+          = GTK_IS_EDITABLE (focus) && gtk_widget_is_ancestor (focus, drop)
+                ? gtk_editable_get_text (GTK_EDITABLE (focus))
+                : "";
+      g_autofree char *match = g_utf8_casefold (query, -1);
+      auto *model = gtk_drop_down_get_model (dropdown);
+      const int n = int (g_list_model_get_n_items (model));
+      int index = int (gtk_drop_down_get_selected (dropdown));
+      const int direction = steps > 0 ? 1 : -1;
+      for (int i = index + direction; steps && i >= 0 && i < n; i += direction)
+        {
+          if (*match)
+            {
+              g_autofree char *name = g_utf8_casefold (
+                  gtk_string_list_get_string (GTK_STRING_LIST (model), i), -1);
+              if (!std::string_view (name).contains (match))
+                continue;
+            }
+          index = i;
+          steps -= direction;
+        }
+      gtk_drop_down_set_selected (dropdown, index);
+      return true;
+    };
+  auto navigate = [move] (guint key, GdkModifierType mods)
+    {
+      if (mods)
+        return false;
+      switch (key)
+        {
+        case GDK_KEY_Left:
+        case GDK_KEY_Up:
+          return move (-1);
+        case GDK_KEY_Right:
+        case GDK_KEY_Down:
+          return move (1);
+        default:
+          return false;
+        }
+    };
+  // GtkDropDown documents the button and popover as its CSS children
+  auto *button = _child (drop, GTK_TYPE_BUTTON);
+  auto *menu = _child (drop, GTK_TYPE_POPOVER);
+  auto *popup = GTK_POPOVER (menu);
+  gtk_widget_set_focus_on_click (button, false);
+  gtk_popover_set_has_arrow (popup, false);
+  // a second press at the opening position belongs to the control.
+  // a quick press on another row must reach the native list
+  struct opening
+  {
+    gint64 until = 0;
+    int distance = 0;
+    double x = 0, y = 0;
+  };
+  auto &click = gtk::attach<opening> (menu);
+  gtk::on (menu, "closed", [&click] { click = {}; });
+  bind_input (
+      menu,
+      { .scroll = [move] (pointer_sample, double dx, double dy)
+          { return move (int (std::abs (dx) > std::abs (dy) ? dx : dy)); },
+        .key =
+            [popup, navigate] (guint key, GdkModifierType mods)
+          {
+            if (key == GDK_KEY_Escape)
+              {
+                gtk_popover_popdown (popup);
+                return true;
+              }
+            return navigate (key, mods);
+          },
+        .capture = true,
+        .discrete = true,
+        .press =
+            [weak = gtk::weak (drop), popup, &click] (pointer_sample p)
+          {
+            if (g_get_monotonic_time () > click.until || !weak)
+              return false;
+            auto *from = gtk_widget_get_native (weak.get ());
+            auto *to = GTK_NATIVE (popup);
+            double x = click.x, y = click.y, dx, dy;
+            if (!gdk_surface_translate_coordinates (
+                    gtk_native_get_surface (from), gtk_native_get_surface (to),
+                    &x, &y))
+              return false;
+            gtk_native_get_surface_transform (to, &dx, &dy);
+            if (std::abs (x - (p.x + dx)) > click.distance
+                || std::abs (y - (p.y + dy)) > click.distance)
+              return false;
+            auto target = gtk::hold (weak.get ());
+            gtk_popover_popdown (popup);
+            _reset (target.get (), p.modifiers);
+            return true;
+          } });
+  auto show = [drop, button, popup, &click] (const pointer_sample *point)
+    {
+      gtk_widget_grab_focus (drop);
+      gtk_popover_set_offset (popup, 0, -gtk_widget_get_height (drop));
+      click = {};
+      if (point)
+        {
+          auto *from = gtk_widget_get_native (drop);
+          const graphene_point_t local{ float (point->x), float (point->y) };
+          graphene_point_t origin;
+          if (gtk_widget_compute_point (button, GTK_WIDGET (from), &local,
+                                        &origin))
+            {
+              gtk_native_get_surface_transform (from, &click.x, &click.y);
+              click.x += origin.x;
+              click.y += origin.y;
+              click.until
+                  = g_get_monotonic_time () + _click_time (drop) * 1000;
+              g_object_get (gtk_widget_get_settings (drop),
+                            "gtk-double-click-distance", &click.distance,
+                            nullptr);
+            }
+        }
+      gtk_popover_popup (popup);
+    };
+  bind_input (button,
+              { .drag =
+                    [show] (drag_phase phase, pointer_sample p)
+                  {
+                    if (phase == drag_phase::begin)
+                      show (&p);
+                  },
+                .secondary = [show] (pointer_sample) { show (nullptr); },
+                .scroll =
+                    [move, drop] (pointer_sample, double dx, double dy)
+                  {
+                    gtk_widget_grab_focus (drop);
+                    return move (
+                        int (std::abs (dx) > std::abs (dy) ? dx : dy));
+                  },
+                .key = navigate,
+                .double_click =
+                    [drop, popup] (pointer_sample p)
+                  {
+                    gtk_popover_popdown (popup);
+                    _reset (drop, p.modifiers);
+                  },
+                .capture = true,
+                .discrete = true });
   return drop;
 }
 

@@ -104,29 +104,83 @@ button:disabled, entry:disabled, spinbutton:disabled, .bauhaus-slider:disabled,
 }
 
 .bauhaus-slider {
-  padding: var(--dt-space) .22em;
+  padding: .15em 0;
 }
 
 spinbutton, .bauhaus-slider label {
   font-feature-settings: "tnum";
 }
 
-.bauhaus-slider spinbutton {
-  padding: 0;
+.bauhaus-chooser > button {
+  background: transparent;
+  border: none;
+  min-height: 1.5em;
+  padding: .1em 7px;
 }
 
-.bauhaus-slider spinbutton > text {
-  padding: 0 .3em;
+.bauhaus-chooser > button:hover, .bauhaus-chooser > button:checked {
+  background: var(--dt-hover);
+}
+
+.bauhaus-chooser listview {
+  background: transparent;
+}
+
+.bauhaus-chooser listview > row {
+  color: var(--dt-muted);
+  background: transparent;
+  padding: .1em .7em;
+  min-height: 1.35em;
+  box-shadow: none;
+}
+
+.bauhaus-chooser listview > row:selected,
+.bauhaus-chooser listview > row:hover {
+  color: var(--dt-text);
+}
+
+.bauhaus-chooser popover > contents, .bauhaus-precision > contents {
+  padding: .25em .5em;
+  box-shadow: none;
+  border: none;
+  border-radius: 0;
+  background: var(--dt-panel);
+}
+
+.bauhaus-precision spinbutton, .bauhaus-precision spinbutton:focus-within,
+.bauhaus-precision spinbutton > text {
+  background: transparent;
+  padding: 0;
+  border: none;
+  outline: none;
+  box-shadow: none;
+  font-weight: 300;
+}
+
+.bauhaus-precision spinbutton {
+  font-size: 3em;
+}
+
+.bauhaus-precision spinbutton > button {
+  min-height: 0;
+  min-width: 0;
+  opacity: 0;
+  padding: 0;
+  font-size: 1px;
+  -gtk-icon-size: 1px;
 }
 
 .bauhaus-track {
   color: var(--dt-text);
-  border-radius: .2em;
 }
 
 .bauhaus-track:hover, .bauhaus-track:focus-visible {
   color: var(--dt-accent);
-  background: var(--dt-field);
+}
+
+.bauhaus-track:focus-visible {
+  outline: 1px solid var(--dt-accent);
+  outline-offset: -1px;
 }
 
 .bauhaus-track:disabled {

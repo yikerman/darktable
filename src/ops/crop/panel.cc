@@ -458,13 +458,13 @@ struct controls : std::enable_shared_from_this<controls>
   void
   unbind ()
   {
+    for (auto *margin : margins)
+      if (margin)
+        bauhaus::set_change (margin, {});
     finish (true);
     if (claim)
       claim.reset ();
     attached = false;
-    for (auto *margin : margins)
-      if (margin)
-        bauhaus::set_change (margin, {});
   }
 };
 
@@ -593,9 +593,6 @@ _tools (const std::shared_ptr<controls> &s)
   std::vector<bauhaus::option> kinds{ { -1, _ ("none") } };
   for (const auto *name : guide_names ())
     kinds.push_back ({ int (kinds.size ()) - 1, _ (name) });
-  auto *title = gtk_label_new (_ ("guide lines"));
-  gtk_label_set_xalign (GTK_LABEL (title), 0);
-  gtk_box_append (GTK_BOX (s->box), title);
   gtk_box_append (
       GTK_BOX (s->box),
       bauhaus::chooser (_ ("guide lines"), kinds, -1,

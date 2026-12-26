@@ -152,17 +152,11 @@ _choose (GtkBox *box, const char *label,
          const std::vector<bauhaus::option> &options, int selected,
          std::function<void (int)> changed)
 {
-  auto *row = GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 8));
-  auto *title = gtk_label_new (label);
-  gtk_label_set_xalign (GTK_LABEL (title), 0);
-  gtk_label_set_wrap (GTK_LABEL (title), true);
-  gtk_box_append (row, title);
   auto *chooser
       = bauhaus::chooser (label, options, selected, std::move (changed));
   gtk_widget_set_sensitive (chooser, options.size () > 1);
   gtk_widget_set_hexpand (chooser, true);
-  gtk_box_append (row, chooser);
-  gtk_box_append (box, GTK_WIDGET (row));
+  gtk_box_append (box, chooser);
   return chooser;
 }
 

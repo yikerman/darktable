@@ -101,9 +101,7 @@ main ()
   if (values () != mask || gtk_drop_down_get_selected (presets) != 0)
     return 8;
   actions.send (editor.id (), undo{});
-  auto *reset
-      = gtk_widget_get_last_child (gtk_widget_get_first_child (panel.primary));
-  g_signal_emit_by_name (reset, "clicked");
+  bauhaus::reset (panel.primary);
   if (values ().get ("radius") != 10)
     return 9;
   actions.send (editor.id (), undo{});

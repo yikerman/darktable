@@ -51,9 +51,7 @@ main ()
         GTK_ACCESSIBLE_PROPERTY_LABEL, label);
     gtk_spin_button_set_value (bauhaus::entry (sharpness), 17.25);
     gtk_spin_button_set_value (bauhaus::entry (contrast), 82.75);
-    auto *reset
-        = gtk_widget_get_last_child (gtk_widget_get_first_child (sharpness));
-    g_signal_emit_by_name (reset, "clicked");
+    bauhaus::reset (sharpness);
     if (read ().get ("sharpness") != 50 || read ().get ("contrast") != 82.75f)
       return 3;
     if (actions.send (editor.id (), undo{}) != action_result::changed

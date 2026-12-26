@@ -68,9 +68,7 @@ main ()
   if (read ().get ("threshold") != 73.25f || editor.dragging ())
     return 3;
   gtk_spin_button_set_value (bauhaus::entry (size), 37);
-  auto *reset
-      = gtk_widget_get_last_child (gtk_widget_get_first_child (threshold));
-  g_signal_emit_by_name (reset, "clicked");
+  bauhaus::reset (threshold);
   if (read ().get ("threshold") != 90 || read ().get ("size") != 37)
     return 4;
   actions.send (editor.id (), undo{});

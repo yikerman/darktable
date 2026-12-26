@@ -411,13 +411,13 @@ struct checker : std::enable_shared_from_this<checker>
   void
   unbind ()
   {
+    for (auto *slider : sliders)
+      bauhaus::set_change (slider, {});
     attached = false;
     cancel_dialog (load);
     finish (true);
     unbind_input (grid);
     links.clear ();
-    for (auto *slider : sliders)
-      bauhaus::set_change (slider, {});
   }
 };
 }

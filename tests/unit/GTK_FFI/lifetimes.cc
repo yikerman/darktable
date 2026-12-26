@@ -7,6 +7,7 @@
 
 #include "tests/unit/DESK/steps.h"
 #include "tests/unit/INPUT/fixtures.h"
+#include "tests/unit/support/gtk_x11.h"
 #include "tests/unit/support/profile.h"
 #include "ui/bauhaus/controls.h"
 #include "ui/gui/desktop/dialogs.h"
@@ -273,23 +274,10 @@ _failures (GtkApplication *app, const profile &paths)
 }
 }
 
-// a menu and the window below share a frame clock, and GDK on X11 complains
-// when both draw in one frame
-static GLogWriterOutput
-_write (GLogLevelFlags level, const GLogField *fields, gsize n, gpointer data)
-{
-  for (gsize i = 0; i < n; ++i)
-    if (!std::strcmp (fields[i].key, "MESSAGE")
-        && std::strstr (static_cast<const char *> (fields[i].value),
-                        "gdk_frame_timings_submitted"))
-      return G_LOG_WRITER_HANDLED;
-  return g_log_writer_default (level, fields, n, data);
-}
-
 int
 main (int argc, char **argv)
 {
-  g_log_set_writer_func (_write, nullptr, nullptr);
+  g_log_set_writer_func (dt::cases::popup_log, nullptr, nullptr);
   profile paths;
   g_set_application_name ("darktable");
   auto *app = gtk_application_new ("org.darktable.test.lifetimes",

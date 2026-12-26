@@ -112,9 +112,7 @@ main ()
                  != *editor.current ())
         return 8;
     }
-  auto *reset
-      = gtk_widget_get_last_child (gtk_widget_get_first_child (balance));
-  g_signal_emit_by_name (reset, "clicked");
+  bauhaus::reset (balance);
   if (values ().get ("balance") != 50)
     return 9;
   actions.send (editor.id (), undo{});

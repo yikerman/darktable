@@ -9,6 +9,7 @@
 
 #include "ui/gui/desktop/input.h"
 
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -19,7 +20,18 @@ struct limits
   double min = 0, max = 0, step = 0, reset = 0;
   unsigned digits = 0;
   double soft_min = min, soft_max = max;
+  std::string suffix{};
+  bool automatic_step = false;
 };
+
+enum class marker
+{
+  triangle,
+  circle,
+  diamond,
+  bar
+};
+void set_marker (GtkWindow *window, marker shape);
 
 struct stop
 {
@@ -46,8 +58,13 @@ void set_range (GtkWidget *range, std::vector<double> values);
 void set_change (GtkWidget *slider, change changed);
 void set_range_change (GtkWidget *range, range_change changed);
 void set_gradient (GtkWidget *control, std::vector<stop> gradient);
+void set_hue_gradient (GtkWidget *slider);
 GtkWidget *track (GtkWidget *control);
 GtkSpinButton *entry (GtkWidget *control);
+
+// return false if there is no matching automatic preset for this field
+void set_preset (GtkWidget *control, std::function<bool ()> apply);
+void reset (GtkWidget *control);
 
 struct option
 {
@@ -56,6 +73,7 @@ struct option
 };
 
 GtkWidget *chooser (const char *label, const std::vector<option> &options,
-                    int selected, std::function<void (int)> changed);
+                    int selected, std::function<void (int)> changed,
+                    std::optional<int> reset = {});
 void set_choice (GtkWidget *chooser, int selected);
 }

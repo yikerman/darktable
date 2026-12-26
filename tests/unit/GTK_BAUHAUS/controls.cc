@@ -6,6 +6,7 @@
 */
 
 #include "ui/bauhaus/controls.h"
+#include "tests/unit/support/gtk_x11.h"
 
 #include <cmath>
 #include <cstdint>
@@ -87,6 +88,7 @@ int
 main ()
 {
   gtk_init ();
+  g_log_set_writer_func (dt::cases::popup_log, nullptr, nullptr);
   auto *window = GTK_WINDOW (gtk_window_new ());
   gtk_window_set_decorated (window, false);
   gtk_window_set_title (window, "dt-bauhaus");
@@ -144,6 +146,13 @@ main ()
     return 3;
 
   const int center = gtk_widget_get_width (track (band)) / 2;
+  const auto sample = [&] { return _pixel (track (field), center + 4); };
+  set_marker (window, marker::circle);
+  const auto circle = sample ();
+  set_marker (window, marker::bar);
+  if (sample () == circle || commits)
+    return 23;
+  set_marker (window, marker::triangle);
   const auto first = _pixel (track (band), center);
   set_range (band, { .2, .8 });
   if (!result.empty () || first == _pixel (track (band), center))
@@ -166,7 +175,7 @@ main ()
       GTK_ACCESSIBLE (track (field)), GTK_ACCESSIBLE_PROPERTY_VALUE_NOW, -.25);
   if (gtk_spin_button_get_value (entry (field)) != -.25 || commits != 2)
     return 6;
-  _send ("key ctrl+a 3");
+  _send ("key Return ctrl+a 3");
   _wait (
       [&]
         {
@@ -280,7 +289,32 @@ main ()
   if (gtk_spin_button_get_value (spin) != 30)
     return 22;
   g_object_unref (stylus);
+  gtk_widget_grab_focus (track (soft));
+  _send ("key Return");
+  _wait ([&] { return gtk_widget_get_mapped (GTK_WIDGET (spin)); });
+  _send ("key Left");
+  gtk_test_widget_wait_for_draw (GTK_WIDGET (spin));
   gtk_box_remove (box, soft);
+
+  graphene_rect_t bounds;
+  if (!gtk_widget_compute_bounds (drop, GTK_WIDGET (window), &bounds))
+    return 24;
+  const int scale = gtk_widget_get_scale_factor (drop);
+  _send ("search --onlyvisible --name ^dt-bauhaus$ mousemove --window %1 "
+         + std::to_string (
+             int ((bounds.origin.x + bounds.size.width * .5) * scale))
+         + " "
+         + std::to_string (
+             int ((bounds.origin.y + bounds.size.height * .5) * scale))
+         + " mousedown 1");
+  _wait (
+      [&]
+        {
+          auto *focus = gtk_root_get_focus (GTK_ROOT (window));
+          return focus && gtk_widget_get_ancestor (focus, GTK_TYPE_POPOVER);
+        });
+  gtk_box_remove (box, drop);
+  _send ("mouseup 1");
 
   auto token = std::make_shared<int> ();
   std::weak_ptr<int> alive = token;

@@ -123,16 +123,16 @@ struct fields
   void
   unbind ()
   {
+    for (const auto &[spec, widget] : widgets)
+      if (spec->choices.empty ()
+          && !std::holds_alternative<bool> (spec->initial))
+        bauhaus::set_change (widget, {});
     attached = false;
     pending.reset ();
     for (auto &tint : tints)
       tint.links.clear ();
     if (const auto ending = std::exchange (active, {}))
       context.actions.send (context.editor.id (), end_drag{ *ending, true });
-    for (const auto &[spec, widget] : widgets)
-      if (spec->choices.empty ()
-          && !std::holds_alternative<bool> (spec->initial))
-        bauhaus::set_change (widget, {});
   }
 };
 
@@ -221,13 +221,7 @@ add_tint_picker (const panel_content &panel, const char *hue,
   auto &owner = _fields (panel);
   auto *h = field_control (panel, hue);
   auto *s = field_control (panel, saturation);
-  bauhaus::set_gradient (h, { { 0, { 1, 0, 0, 1 } },
-                              { 1. / 6, { 1, 1, 0, 1 } },
-                              { 2. / 6, { 0, 1, 0, 1 } },
-                              { .5, { 0, 1, 1, 1 } },
-                              { 4. / 6, { 0, 0, 1, 1 } },
-                              { 5. / 6, { 1, 0, 1, 1 } },
-                              { 1, { 1, 0, 0, 1 } } });
+  bauhaus::set_hue_gradient (h);
   auto *button = gtk_button_new_with_label (label);
   gtk_widget_set_sensitive (button, bool (owner.context.pick));
   GtkColorDialogButton *swatch = nullptr;
@@ -291,9 +285,6 @@ field_panel (const panel_context &context, instance_id id, bool quick)
               options.push_back ({ int (options.size ()), _ (name) });
           const auto current = flag ? int (params.get<bool> (field.key))
                                     : params.get<std::int32_t> (field.key);
-          auto *label = gtk_label_new (_ (field.label));
-          gtk_label_set_xalign (GTK_LABEL (label), 0);
-          gtk_box_append (GTK_BOX (box), label);
           widget = bauhaus::chooser (
               _ (field.label), options, current,
               [owner, key = field.key, flag] (int value)
@@ -301,7 +292,9 @@ field_panel (const panel_context &context, instance_id id, bool quick)
                   owner->replace (key,
                                   flag ? field_value (bool (value))
                                        : field_value (std::int32_t (value)));
-                });
+                },
+              flag ? int (std::get<bool> (field.initial))
+                   : std::get<std::int32_t> (field.initial));
         }
       else
         {

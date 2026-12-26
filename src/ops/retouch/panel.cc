@@ -1018,14 +1018,14 @@ retoucher::build (GtkWidget *root)
 void
 retoucher::unbind ()
 {
+  for (auto *w : { opacity, radius, brightness })
+    bauhaus::set_change (w, {});
+  bauhaus::set_range_change (range, {});
   // a drag still ends on the canvas before the panel lets go
   claim.reset ();
   finish (true);
   attached = false;
   unbind_input (bar);
-  for (auto *w : { opacity, radius, brightness })
-    bauhaus::set_change (w, {});
-  bauhaus::set_range_change (range, {});
 }
 }
 

@@ -47,11 +47,11 @@ main ()
     auto *green = gtk_widget_get_next_sibling (red);
     auto *blue = gtk_widget_get_next_sibling (green);
     auto *entry = bauhaus::entry (red);
-    gtk_test_widget_wait_for_draw (GTK_WIDGET (entry));
+    gtk_test_widget_wait_for_draw (bauhaus::track (red));
     gtk_test_accessible_assert_property (GTK_ACCESSIBLE (bauhaus::track (red)),
                                          GTK_ACCESSIBLE_PROPERTY_LABEL, "red");
     if (gtk_spin_button_get_digits (entry) != 4
-        || !gtk_widget_grab_focus (GTK_WIDGET (entry)))
+        || !gtk_widget_grab_focus (bauhaus::track (red)))
       return 3;
     gtk_editable_set_text (GTK_EDITABLE (entry), "0.2875");
     gtk_spin_button_update (entry);
@@ -61,9 +61,7 @@ main ()
     gtk_spin_button_set_value (bauhaus::entry (blue), .0011);
     gtk_spin_button_set_value (bauhaus::entry (green), .0425);
     const auto changed = editor.current ();
-    auto *reset
-        = gtk_widget_get_last_child (gtk_widget_get_first_child (green));
-    g_signal_emit_by_name (reset, "clicked");
+    bauhaus::reset (green);
     const auto p = read ();
     if (p.get ("green") != .005f || p.get ("red") != .2875f
         || p.get ("blue") != .0011f || p.get ("radius") != 42.25f)

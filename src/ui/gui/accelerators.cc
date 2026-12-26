@@ -26,9 +26,11 @@ _field (exposure_field field)
   switch (field)
     {
     case exposure_field::ev:
-      return { _ ("exposure"), { -18, 18, .1, 0, 3 } };
+      return { _ ("exposure"),
+               { -18, 18, .05, 0, 3, -3, 4, _ (" EV"), true } };
     case exposure_field::black:
-      return { _ ("black level correction"), { -1, 1, .0001, 0, 5 } };
+      return { _ ("black level correction"),
+               { -1, 1, .001, 0, 4, -.1, .1, {}, true } };
     case exposure_field::percentile:
       return { _ ("percentile"), { 0, 100, .1, 50, 2 } };
     case exposure_field::target:

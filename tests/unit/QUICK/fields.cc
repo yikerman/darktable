@@ -42,21 +42,22 @@ main ()
       if (full == control || gtk_widget_get_parent (control) != quick)
         return 1;
       auto expected = original;
-      cases::set (expected.stack[i].params, &exposure_settings::ev, .1f);
+      cases::set (expected.stack[i].params, &exposure_settings::ev, .05f);
       for (auto *widget :
            { full, control, static_cast<GtkWidget *> (nullptr) })
         {
           changes = 0;
           if (widget)
             gtk_spin_button_spin (bauhaus::entry (widget),
-                                  GTK_SPIN_STEP_FORWARD, .1);
+                                  GTK_SPIN_STEP_FORWARD, .05);
           else if (!activate_shortcut (keys, GDK_KEY_e, GDK_CONTROL_MASK,
                                        editor, actions))
             return 2;
           if (*editor.current () != expected || changes != 1)
             return 3;
           for (auto *w : { full, control })
-            if (std::abs (gtk_spin_button_get_value (bauhaus::entry (w)) - .1f)
+            if (std::abs (gtk_spin_button_get_value (bauhaus::entry (w))
+                          - .05f)
                 > 1e-6)
               return 4;
           if (actions.send (editor.id (), undo{}) != action_result::changed

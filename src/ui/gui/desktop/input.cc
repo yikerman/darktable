@@ -112,9 +112,18 @@ _cancel (GtkGesture *gesture, const owner &state)
 
 static void
 _motion (GtkEventControllerMotion *controller, double x, double y,
-         const owner &state)
+         const owner &state, bool enter)
 {
   state->cursor = _sample (GTK_EVENT_CONTROLLER (controller), x, y);
+  // a popover mapping under a stationary pointer can synthesize motion
+  // with GDK_CURRENT_TIME, including on a later popup without another enter
+  if (!state->handlers.motion_on_enter)
+    {
+      auto *event = gtk_event_controller_get_current_event (
+          GTK_EVENT_CONTROLLER (controller));
+      if (enter || !event || gdk_event_get_time (event) == GDK_CURRENT_TIME)
+        return;
+    }
   if (!state->active && state->handlers.motion)
     state->handlers.motion (state->cursor);
 }
@@ -127,17 +136,29 @@ _leave (const owner &state)
 }
 
 static void
-_secondary (GtkGestureClick *gesture, double x, double y, const owner &state)
+_button (GtkGestureClick *gesture, double x, double y, const owner &state)
 {
   gtk_gesture_set_state (GTK_GESTURE (gesture), GTK_EVENT_SEQUENCE_CLAIMED);
-  state->handlers.secondary (_sample (GTK_EVENT_CONTROLLER (gesture), x, y));
+  auto &handler = gtk_gesture_single_get_button (GTK_GESTURE_SINGLE (gesture))
+                          == GDK_BUTTON_MIDDLE
+                      ? state->handlers.middle
+                      : state->handlers.secondary;
+  handler (_sample (GTK_EVENT_CONTROLLER (gesture), x, y));
 }
 
 static void
 _primary (GtkGestureClick *gesture, int count, double x, double y,
           const owner &state)
 {
-  state->second_press = count == 2;
+  if (state->handlers.press
+      && state->handlers.press (
+          _sample (GTK_EVENT_CONTROLLER (gesture), x, y)))
+    {
+      gtk_gesture_set_state (GTK_GESTURE (gesture),
+                             GTK_EVENT_SEQUENCE_CLAIMED);
+      return;
+    }
+  state->second_press = state->handlers.double_click && count == 2;
   if (!state->second_press || state->active)
     return;
   gtk_gesture_set_state (GTK_GESTURE (gesture), GTK_EVENT_SEQUENCE_CLAIMED);
@@ -165,7 +186,8 @@ _key (GtkEventControllerKey *keys, guint key, GdkModifierType mods,
   // let the text widget finish preedit and handle its own editing shortcuts
   auto *root = gtk_widget_get_root (widget);
   auto *focus = root ? gtk_root_get_focus (root) : nullptr;
-  if (GTK_IS_EDITABLE (focus) || GTK_IS_TEXT_VIEW (focus))
+  if (!state->handlers.capture
+      && (GTK_IS_EDITABLE (focus) || GTK_IS_TEXT_VIEW (focus)))
     return false;
 
   if (key == GDK_KEY_Escape && state->active)
@@ -219,6 +241,9 @@ bind_input (GtkWidget *widget, input_handlers handlers)
   const auto add = [&] (auto *object)
     {
       auto *controller = GTK_EVENT_CONTROLLER (object);
+      if (state->handlers.capture)
+        gtk_event_controller_set_propagation_phase (controller,
+                                                    GTK_PHASE_CAPTURE);
       state->controllers.push_back (controller);
       gtk_widget_add_controller (widget, controller);
     };
@@ -249,7 +274,7 @@ bind_input (GtkWidget *widget, input_handlers handlers)
         }
       link (widget, "unmap", [widget] { _binding (widget)->cancel (); });
     }
-  if (state->handlers.double_click)
+  if (state->handlers.double_click || state->handlers.press)
     {
       // group at the same propagation phase so claiming a drag cannot reset
       // the click count. GTK delivers to the last controller first
@@ -267,26 +292,33 @@ bind_input (GtkWidget *widget, input_handlers handlers)
       auto *motion = gtk_event_controller_motion_new ();
       for (const char *signal : { "motion", "enter" })
         link (motion, signal,
-              [widget] (GtkEventControllerMotion *from, double x, double y)
-                { _motion (from, x, y, _binding (widget)); });
+              [widget, enter = std::string_view (signal) == "enter"] (
+                  GtkEventControllerMotion *from, double x, double y)
+                { _motion (from, x, y, _binding (widget), enter); });
       if (state->handlers.leave)
         link (motion, "leave", [widget] { _leave (_binding (widget)); });
       add (motion);
     }
-  if (state->handlers.secondary)
+  for (const auto button : { GDK_BUTTON_SECONDARY, GDK_BUTTON_MIDDLE })
     {
+      if (!(button == GDK_BUTTON_MIDDLE ? state->handlers.middle
+                                        : state->handlers.secondary))
+        continue;
       auto *gesture = gtk_gesture_click_new ();
-      gtk_gesture_single_set_button (GTK_GESTURE_SINGLE (gesture),
-                                     GDK_BUTTON_SECONDARY);
+      gtk_gesture_single_set_button (GTK_GESTURE_SINGLE (gesture), button);
       link (gesture, "pressed",
             [widget] (GtkGestureClick *from, int, double x, double y)
-              { _secondary (from, x, y, _binding (widget)); });
+              { _button (from, x, y, _binding (widget)); });
       add (gesture);
     }
   if (state->handlers.scroll)
     {
-      auto *scroll = gtk_event_controller_scroll_new (
-          GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES);
+      auto *scroll
+          = gtk_event_controller_scroll_new (GtkEventControllerScrollFlags (
+              GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES
+              | (state->handlers.discrete
+                     ? GTK_EVENT_CONTROLLER_SCROLL_DISCRETE
+                     : 0)));
       link (scroll, "scroll",
             [widget] (GtkEventControllerScroll *from, double dx, double dy)
               { return _scroll (from, dx, dy, _binding (widget)); });

@@ -120,21 +120,22 @@ main ()
         GTK_ACCESSIBLE (choice), GTK_ACCESSIBLE_PROPERTY_LABEL, "patch");
     if (!gtk_widget_grab_focus (GTK_WIDGET (choice)))
       return 2;
-    const auto pointer = [&] (int col, int line, const char *sequence)
+    const auto send_at
+        = [&] (GtkWidget *widget, double u, double v, const char *sequence)
       {
         graphene_rect_t bounds;
-        if (!gtk_widget_compute_bounds (grid, GTK_WIDGET (window), &bounds))
-          g_error ("missing patch grid");
-        const auto scale = gtk_widget_get_scale_factor (grid);
-        const int x
-            = scale * (bounds.origin.x + (col + .5) * bounds.size.width / 6);
-        const int y
-            = scale * (bounds.origin.y + (line + .5) * bounds.size.height / 4);
+        if (!gtk_widget_compute_bounds (widget, GTK_WIDGET (window), &bounds))
+          g_error ("missing control");
+        const auto scale = gtk_widget_get_scale_factor (widget);
+        const int x = scale * (bounds.origin.x + u * bounds.size.width);
+        const int y = scale * (bounds.origin.y + v * bounds.size.height);
         _send ("search --onlyvisible --name ^dt-colorchecker$ mousemove "
                "--window %1 "
                + std::to_string (x) + " " + std::to_string (y) + " "
                + sequence);
       };
+    const auto pointer = [&] (int col, int line, const char *sequence)
+      { send_at (grid, (col + .5) / 6, (line + .5) / 4, sequence); };
     pointer (1, 0, "click 1");
     _wait ([&] { return gtk_drop_down_get_selected (choice) == 1; });
     if (editor.current () != original)
@@ -236,7 +237,7 @@ main ()
       std::ofstream output (file);
       chart::write_csv (output, fitted);
     }
-    g_signal_emit_by_name (load, "clicked");
+    send_at (load, .5, .5, "click 1");
     _wait ([] { return _chooser (); });
     auto *dialog = _chooser ();
     gtk_test_widget_wait_for_draw (GTK_WIDGET (dialog));
@@ -273,7 +274,7 @@ main ()
     if (editor.current () != loaded)
       return 24;
     g_signal_emit_by_name (pick, "clicked");
-    g_signal_emit_by_name (load, "clicked");
+    send_at (load, .5, .5, "click 1");
     _wait ([] { return _chooser (); });
     g_object_ref (offset);
   }

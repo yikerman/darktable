@@ -38,6 +38,11 @@ struct input_handlers
   std::function<bool (pointer_sample, double, double)> scroll{};
   std::function<bool (guint, GdkModifierType)> key{};
   std::function<void (pointer_sample)> double_click{};
+  std::function<void (pointer_sample)> middle{};
+  bool capture = false;
+  bool discrete = false;
+  bool motion_on_enter = true;
+  std::function<bool (pointer_sample)> press{};
 };
 
 // one binding per widget. callbacks capture their action target by value.

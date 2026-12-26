@@ -26,6 +26,7 @@ template <class T> class typed_panel
     std::optional<gesture> drag{};
     std::vector<std::function<void (const T &)>> refresh{};
     bool attached = true;
+    std::vector<GtkWidget *> sliders{};
 
     std::optional<T>
     current () const
@@ -88,9 +89,6 @@ public:
   choose (const char *label, V T::*field,
           const std::vector<bauhaus::option> &options)
   {
-    auto *title = gtk_label_new (label);
-    gtk_label_set_xalign (GTK_LABEL (title), 0);
-    gtk_box_append (box, title);
     auto *w = bauhaus::chooser (
         label, options, int (present (owner->current ()).*field),
         [weak = std::weak_ptr (owner), field] (int value)
@@ -128,6 +126,7 @@ public:
                                p.*field = V (value);
                            });
           });
+    owner->sliders.push_back (w);
     owner->refresh.emplace_back ([field, w] (const T &p)
                                    { bauhaus::set_value (w, p.*field); });
     return append (w);
@@ -144,6 +143,8 @@ public:
     return { GTK_WIDGET (box),
              [s = owner]
                {
+                 for (auto *w : s->sliders)
+                   bauhaus::set_change (w, {});
                  s->attached = false;
                  s->finish (true);
                },

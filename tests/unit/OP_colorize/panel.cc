@@ -97,8 +97,7 @@ main ()
   if (*document_session::open (store, version).editor.current () != *after)
     return 8;
 
-  auto *reset = gtk_widget_get_last_child (gtk_widget_get_first_child (hue));
-  g_signal_emit_by_name (reset, "clicked");
+  bauhaus::reset (hue);
   if (values ().get ("hue") != 0 || values ().get ("source_mix") != 87)
     return 9;
   g_signal_emit_by_name (button, "clicked");
