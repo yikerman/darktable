@@ -1,0 +1,1 @@
+dt_operation(colorcontrast KERNELS colorcontrast)
