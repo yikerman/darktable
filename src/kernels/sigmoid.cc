@@ -41,7 +41,13 @@ struct Curve
     // normalize at middle gray before exponentiation. raising both terms
     // first can overflow or underflow even when the ratio is near one.
     const Expr density = fog + max (value, 0.f);
-    const Expr inverse = pow ((fog + .1845f) / density, film_power);
+    // the power of a dark sample without fog exceeds a float, and Halide's
+    // approximation then gives white. where it would come near, the curve is
+    // below 1e-6 anyway
+    const Expr least = (fog + .1845f)
+                       * exp ((log (max (relation, 1.f)) - 80.f) / film_power);
+    const Expr inverse
+        = pow ((fog + .1845f) / max (density, least), film_power);
     return select (density == 0.f, 0.f,
                    white
                        * pow (1.f / (1.f + relation * inverse), paper_power));
@@ -70,12 +76,14 @@ public:
     for (int i = 0; i < 3; i++)
       scaled[i] = select (luma > 1e-9f, (mapped / luma) * rgb[i], mapped);
 
-    const Expr low = min (scaled[0], min (scaled[1], scaled[2]));
-    const Expr high = max (scaled[0], max (scaled[1], scaled[2]));
+    // the mean lies between them, also for a gray whose channels are rounded
+    const Expr low = min (mapped, scaled[0], scaled[1], scaled[2]);
+    const Expr high = max (mapped, scaled[0], scaled[1], scaled[2]);
     constexpr float eps = 1e-6f;
-    const Expr border = min ((white - mapped) / (high - mapped + eps),
-                             (black - mapped) / (low - mapped - eps));
-    const Expr chroma = (mapped - low) / (mapped + eps);
+    const Expr border = max (min ((white - mapped) / (high - mapped + eps),
+                                  (black - mapped) / (low - mapped - eps)),
+                             0.f);
+    const Expr chroma = min ((mapped - low) / (mapped + eps), 1.f);
     const Expr adjustment = 1.f / (chroma * border + eps);
     const Expr h = 2.f * chroma / (1.f - chroma * chroma + eps) * adjustment;
     const Expr factor = h / (1.f + sqrt (h * h + 1.f)) * border;
