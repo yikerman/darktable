@@ -6,66 +6,171 @@
 */
 
 #include "session/edit_switch.h"
+#include "runtime/photo.h"
 
 namespace dt
 {
 bound_image::bound_image (catalog_store &store, version_id version,
                           edit_events &events, exposure_facts facts)
-    : document (document_session::open (store, version)),
-      actions (document.editor, events, facts)
+    : bound_image (read_document (store, version), events, facts)
 {
 }
 
-std::optional<image_request>
-edit_switch::request (catalog_store &store, version_id version)
+bound_image::bound_image (document_data data, edit_events &events,
+                          exposure_facts facts)
+    : document (std::move (data)), actions (document.editor, events, facts)
 {
-  const image_request token{ version, ++sequence };
+}
+
+edit_switch::edit_switch (catalog_store &store, edit_events &events,
+                          work_queue &workers, std::function<void ()> wake)
+    : path (store.file ()), events (events), workers (workers),
+      wake (std::move (wake))
+{
+}
+
+edit_switch::~edit_switch () { cancel (); }
+
+void
+edit_switch::cancel ()
+{
   pending.reset ();
-  if (auto old = bound)
-    {
-      if (auto drag = old->document.editor.dragging ())
-        old->actions.send (drag->session, end_drag{ *drag, true });
-      // cancellation and publication can themselves trigger navigation
-      if (sequence != token.sequence || !old->document.save (store, events))
-        return {};
-    }
-  if (sequence != token.sequence)
+  if (loading)
+    loading->cancel ();
+  loading.reset ();
+}
+
+void
+edit_switch::cancel_drag ()
+{
+  if (bound)
+    if (auto drag = bound->document.editor.dragging ())
+      bound->actions.send (drag->session, end_drag{ *drag, true });
+}
+
+void
+edit_switch::request (version_id version)
+{
+  const bool back
+      = pending && bound && version == bound->document.version ().id;
+  cancel ();
+  if (!back)
+    pending = version;
+  cancel_drag ();
+  save ();
+  wake ();
+}
+
+bool
+edit_switch::durable () const
+{
+  // undo can restore the previous head while its replacement is being written
+  return !saving ()
+         && (!bound
+             || (!bound->document.unsaved ()
+                 && !bound->document.editor.dragging ()));
+}
+
+void
+edit_switch::save ()
+{
+  if (saving () || !bound || !bound->document.unsaved ())
+    return;
+  auto snapshot = bound->document.capture_save ();
+  auto stored = writer.submit (
+      [path = path, snapshot] (std::stop_token)
+        {
+          for (int attempt = 1;; ++attempt)
+            try
+              {
+                auto store = catalog_store::existing (path);
+                return save_apart (store, snapshot);
+              }
+            catch (const catalog_error &error)
+              {
+                if (!error.busy () || attempt == 3)
+                  throw;
+              }
+        },
+      wake);
+  committing.emplace (std::move (snapshot), present (std::move (stored)));
+}
+
+std::optional<save_outcome>
+edit_switch::poll_save ()
+{
+  auto done = take_finished (committing, &saving_edit::result);
+  if (!done)
     return {};
-  pending = token;
-  return token;
+  const auto stored = done->result.get ();
+  auto &document = bound->document;
+  const auto old = done->snapshot.expected.id;
+  if (!stored)
+    {
+      document.abandon ();
+      events.publish (catalog_change{ { old } });
+      return save_outcome::removed;
+    }
+  // a same-version reload may have raced a completed edit
+  if (loading && pending == old)
+    {
+      loading->cancel ();
+      loading.reset ();
+    }
+  const auto before = document.editor.accepted ();
+  invariant (document.acknowledge (done->snapshot, *stored, events));
+  // a save observer may edit in turn, but cannot keep a leave pending forever
+  if (document.editor.accepted () == before || !document.unsaved ())
+    replies = 0;
+  else if (++replies == 3)
+    {
+      replies = 0;
+      return save_outcome::repeated;
+    }
+  return old == stored->id ? save_outcome::saved : save_outcome::branched;
 }
 
-bool
-edit_switch::complete (image_request token, std::shared_ptr<bound_image> ready)
+std::optional<decoded_image>
+edit_switch::poll_open ()
 {
-  if (pending != token)
-    return false;
-  pending.reset ();
-  if (!ready || ready->document.version ().id != token.version)
-    return false;
-  // never discard changes made while the requested image was loading
-  if (bound
-      && (bound->document.dirty () || bound->document.editor.dragging ()))
-    return false;
-  bound = std::move (ready);
-  return true;
-}
-
-bool
-edit_switch::open (catalog_store &store, version_id version)
-{
-  const auto token = request (store, version);
-  if (!token)
-    return false;
-  try
+  if (!pending)
+    return {};
+  if (!durable ())
     {
-      return complete (*token,
-                       std::make_shared<bound_image> (store, version, events));
+      save ();
+      return {};
     }
-  catch (...)
+  if (auto ready = take_finished (loading))
     {
-      complete (*token, {});
-      throw;
+      auto opened = ready->get ();
+      pending.reset ();
+      bound = std::make_shared<bound_image> (
+          std::move (opened.data), events,
+          camera_exposure (opened.source.facts));
+      bound->actions.gesture_ended = wake;
+      return std::move (opened.source);
     }
+  if (!loading)
+    {
+      loading = workers.submit (
+          [path = path, version = *pending] (std::stop_token stop)
+            {
+              check_canceled (stop);
+              auto store = catalog_store::read_only (path);
+              auto data = read_document (store, version);
+              check_canceled (stop);
+              if (!data.resources.originals.at (data.version.source))
+                throw unavailable_original{};
+              auto source = decode_original (*data.root, data.resources);
+              check_canceled (stop);
+              if (!data.version.head)
+                data.root = initial_edit (source);
+              return opened_image{ std::move (data), std::move (source) };
+            },
+          wake);
+      if (!loading)
+        throw std::runtime_error ("image queue closed");
+    }
+  return {};
 }
 }

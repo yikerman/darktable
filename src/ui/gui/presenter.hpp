@@ -129,6 +129,8 @@ GtkWidget *image_canvas (const char *label, std::shared_ptr<render_view> view,
 void bind_canvas (GtkWidget *canvas, std::shared_ptr<render_view> view,
                   std::shared_ptr<const decoded_image> original = {},
                   std::function<void ()> refresh = {});
+// detach input and its coordinate map. only the last texture may stay
+void unbind_canvas (GtkWidget *canvas, bool retain = false);
 bool present_canvas (GtkWidget *canvas);
 std::optional<canvas_transform> canvas_mapping (GtkWidget *canvas);
 void pan_canvas (GtkWidget *canvas, double dx, double dy);

@@ -105,7 +105,9 @@ _within_bound (GtkApplication *app, const std::filesystem::path &catalog,
   check (d.run ("redo"));
 
   // leaving does not wait for the timer, and does not ask
-  check (d.show ("lighttable") && _stored (other, id) == 2.5f);
+  check (d.show ("lighttable"));
+  wait ([&] { return !d.editor (); });
+  check (_stored (other, id) == 2.5f);
 }
 
 static void
@@ -191,7 +193,7 @@ _failing (GtkApplication *app, const std::filesystem::path &catalog,
 
     run ("DROP TRIGGER broken");
     click (GTK_WIDGET (d.window ()), "try again");
-    check (d.messages ().conditions ().empty () && !shown ());
+    wait ([&] { return d.messages ().conditions ().empty () && !shown (); });
     catalog_store store (catalog);
     check (_stored (store, id) == 3.25f);
 
@@ -272,6 +274,7 @@ _conflict (GtkApplication *app, const std::filesystem::path &catalog,
   check (posted (d, "the edit changed elsewhere"));
   _set (d, .75f);
   check (d.show ("lighttable"));
+  wait ([&] { return !d.editor (); });
   check (_stored (d.store (), id) == -2 && _stored (d.store (), mine) == .75f);
 }
 
@@ -322,6 +325,7 @@ _superseded (GtkApplication *app, const cases::profile &paths, version_id id)
       {
         _set (d, ev);
         check (d.editor ()->save ());
+        wait ([&] { return !d.busy (); });
         heads.push_back (*find_version (d.store (), id)->head);
       }
     // an export queued from the middle one is delivered after later saves
@@ -339,6 +343,7 @@ _superseded (GtkApplication *app, const cases::profile &paths, version_id id)
           });
     _set (d, 4);
     check (d.editor ()->save ());
+    wait ([&] { return !d.busy (); });
     const auto results = run_batch (
         batch, {},
         [&] (const batch_item &, const file_result &, std::stop_token stop)

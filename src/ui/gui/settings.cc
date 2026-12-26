@@ -214,17 +214,15 @@ settings_store::override (std::string_view assignment)
       std::string (assignment.substr (equals + 1)));
 }
 
-void
-settings_store::save ()
+static void
+_write (const std::filesystem::path &path, const auto &values,
+        const auto &changed, bool unreadable)
 {
   if (changed.empty ())
     return;
-  if (!failure.empty ())
-    {
-      // never overwrite a file that could not be understood
-      std::filesystem::rename (path, path.string () + ".unreadable");
-      failure.clear ();
-    }
+  // never overwrite a file that could not be understood
+  if (unreadable)
+    std::filesystem::rename (path, path.string () + ".unreadable");
   const auto file = _read (path);
   for (const auto &id : changed)
     g_key_file_set_string (file.get (), id.first.c_str (), id.second.c_str (),
@@ -238,6 +236,29 @@ settings_store::save ()
   if (!g_file_set_contents_full (path.c_str (), data, length, flags, 0600,
                                  &error))
     _throw (error);
+}
+
+void
+settings_store::save ()
+{
+  if (changed.empty ())
+    return;
+  _write (path, values, changed, !failure.empty ());
   changed.clear ();
+  failure.clear ();
+}
+
+std::function<void ()>
+settings_store::final_save ()
+{
+  auto state = capture ();
+  const bool unreadable = !failure.empty ();
+  if (!changed.empty ())
+    {
+      changed.clear ();
+      failure.clear ();
+    }
+  return [path = path, state, unreadable]
+    { _write (path, state->values, state->changed, unreadable); };
 }
 }

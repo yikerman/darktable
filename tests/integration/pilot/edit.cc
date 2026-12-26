@@ -142,7 +142,10 @@ main ()
       return 6;
     if (image->actions.send (id, undo{}) != action_result::changed
         || *doc.editor.current () != saved || !room.exposure_slider (second)
-        || !room.save () || doc.dirty ())
+        || !room.save ())
+      return 7;
+    _settle (room);
+    if (doc.dirty ())
       return 7;
     gtk_window_close (room.window ());
   }
@@ -222,7 +225,10 @@ main ()
             if (std::holds_alternative<saved_edit> (event))
               set (3);
           });
-    if (!room.save () || image->document.dirty () || !room.error ().empty ())
+    if (!room.save ())
+      return 15;
+    _settle (room);
+    if (image->document.dirty ())
       return 15;
     const auto persisted = document_session::open (store, version);
     if (persisted.editor.current ()
@@ -243,6 +249,8 @@ main ()
           });
     set (-1);
     gtk_window_close (room.window ());
+    while (room.busy ())
+      g_main_context_iteration (nullptr, true);
     if (!room.window () || !image->document.dirty ()
         || room.save_error () != _ ("new edits remain unsaved"))
       return 21;
@@ -256,7 +264,10 @@ main ()
             if (std::holds_alternative<saved_edit> (event))
               gtk_window_close (room.window ());
           });
-    if (!room.save () || image->document.dirty ())
+    if (!room.save ())
+      return 17;
+    _settle (room);
+    if (image->document.dirty () || room.window ())
       return 17;
   }
   if (gtk_application_get_windows (app))

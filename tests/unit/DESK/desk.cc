@@ -194,6 +194,7 @@ _registrations (GtkApplication *app, const cases::profile &paths)
             { return panel_instance{ gtk_label_new ("late") }; } });
     check (d.panels ().widget ("late"));
     check (d.show ("lighttable"));
+    wait ([&] { return !d.editor (); });
     check (d.panels ().widget ("late"));
     added.reset ();
     check (d.show ("darkroom") && !d.panels ().widget ("late"));
@@ -442,8 +443,15 @@ _chooser (GtkApplication *app, const cases::profile &paths)
   g_file_set_contents (broken.c_str (), "no group = 1\n", -1, nullptr);
   settings_store odd (broken);
   check (!odd.problem ().empty () && odd.get (probe_level) == 3);
-  odd.set (probe_level, 5);
   odd.save ();
+  check (!odd.problem ().empty ());
+  odd.set (probe_level, 5);
+  const auto finish = odd.final_save ();
+  finish ();
+  odd.set_text ("second", "catalog", "next");
+  odd.save ();
+  check (
+      !settings_store (broken.string () + ".unreadable").problem ().empty ());
   check (std::filesystem::exists (broken.string () + ".unreadable")
          && settings_store (broken).get (probe_level) == 5);
   g_file_set_contents (broken.c_str (),

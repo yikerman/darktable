@@ -78,6 +78,8 @@ public:
 
   // write what changed here. another process can have saved the rest
   void save ();
+  // the final write can outlive this store
+  std::function<void ()> final_save ();
   const std::filesystem::path &
   file () const
   {

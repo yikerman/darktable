@@ -30,9 +30,19 @@ std::optional<version_info> commit_save (catalog_store &store,
 std::optional<version_info> save_apart (catalog_store &store,
                                         const save_snapshot &saved);
 
+struct document_data
+{
+  version_info version;
+  valid_edit root;
+  revision_resources resources;
+};
+
+document_data read_document (catalog_store &store, version_id id);
+
 class document_session
 {
 public:
+  explicit document_session (document_data data);
   static document_session open (catalog_store &store, version_id id);
   const version_info &
   version () const
@@ -61,8 +71,6 @@ public:
   revision_resources resources;
 
 private:
-  document_session (version_info version, const valid_edit &initial,
-                    revision_resources resources);
   version_info binding;
   std::optional<valid_edit> durable; // what the catalog holds
 };

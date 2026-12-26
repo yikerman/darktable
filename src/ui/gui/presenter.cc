@@ -48,7 +48,8 @@ struct canvas_state
 {
   std::shared_ptr<render_view> view;
   std::shared_ptr<const view_frame> displayed;
-  gtk::owned<GdkTexture> texture{};
+  gtk::owned<GdkTexture> texture{}, retained{};
+  graphene_rect_t retained_area{};
   std::shared_ptr<const decoded_image> original{};
   std::function<void ()> refresh;
   canvas_claim *owner = nullptr;
@@ -204,10 +205,16 @@ namespace
 static void
 _snapshot (GtkWidget *widget, GtkSnapshot *snapshot)
 {
+  auto &state = _state (widget);
+  if (state.retained)
+    {
+      gtk_snapshot_append_texture (snapshot, state.retained.get (),
+                                   &state.retained_area);
+      return;
+    }
   const auto map = canvas_mapping (widget);
   if (!map)
     return;
-  auto &state = _state (widget);
   graphene_rect_t rect;
   graphene_rect_init (&rect, map->origin.x, map->origin.y,
                       map->bounds.width * map->scale,
@@ -448,6 +455,7 @@ present_canvas (GtkWidget *canvas)
       || !state.view->current (current->id))
     return false;
   state.texture.reset (frame_texture (*current->frame));
+  state.retained.reset ();
   state.displayed = std::move (current);
   gtk_widget_queue_draw (canvas);
   return true;
@@ -508,19 +516,35 @@ _hover (GtkWidget *canvas, std::optional<pointer_sample> point)
 }
 
 void
+unbind_canvas (GtkWidget *canvas, bool retain)
+{
+  auto &state = _state (canvas);
+  state.refresh = {};
+  if (state.owner)
+    state.owner->end ();
+  unbind_input (canvas);
+  if (!retain)
+    state.retained.reset ();
+  else if (const auto map = canvas_mapping (canvas))
+    {
+      state.retained = std::move (state.texture);
+      graphene_rect_init (&state.retained_area, map->origin.x, map->origin.y,
+                          map->bounds.width * map->scale,
+                          map->bounds.height * map->scale);
+    }
+  state.hide ();
+  state.original.reset ();
+  gtk_widget_queue_draw (canvas);
+}
+
+void
 bind_canvas (GtkWidget *canvas, std::shared_ptr<render_view> view,
              std::shared_ptr<const decoded_image> original,
              std::function<void ()> refresh)
 {
   auto &state = _state (canvas);
-  if (state.view)
-    {
-      state.refresh = {};
-      if (state.owner)
-        state.owner->end ();
-      unbind_input (canvas);
-      state.hide ();
-    }
+  if (state.view && !state.retained)
+    unbind_canvas (canvas);
   state.original = std::move (original);
   state.refresh = std::move (refresh);
   state.view = std::move (view);

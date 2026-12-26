@@ -28,12 +28,13 @@ struct editor_host
   std::function<void (const std::string &)> report{};
   // why the last save failed, empty once it is resolved
   std::function<void (const std::string &)> unsaved{};
-  std::function<void ()>
-      changed{}; // another photograph is bound, or another version of it
+  std::function<void (std::optional<version_id>)> changed{};
+  std::function<void ()> sync_focus{};
   std::function<void (panel_page)> reveal{};
   module_hooks modules{};
   std::function<void ()> display_changed{};
   std::function<bool (guint, GdkModifierType)> shortcut{};
+  std::function<void ()> unavailable{};
 };
 
 // the application owns catalog, events and workers. completed edits are saved
@@ -55,10 +56,27 @@ public:
   ~darkroom ();
   darkroom (const darkroom &) = delete;
 
-  // keep the old session bound until decoding succeeds on a worker
-  [[nodiscard]] bool open (version_id version);
-  // now, and wait for it. false leaves the reason in save_error()
+  [[nodiscard]] bool open (version_id version,
+                           const std::string &filename = {},
+                           bool loading_screen = true);
+  std::optional<version_id>
+  requested () const
+  {
+    if (const auto version = images.requested ())
+      return version;
+    if (shown && !shown->presented)
+      return shown->edit->document.version ().id;
+    return {};
+  }
+  // request a save now. leave waits asynchronously for all completed edits
   [[nodiscard]] bool save ();
+  void leave (std::function<void (std::string)> done);
+  void resume_saving ();
+  bool
+  leaving () const
+  {
+    return bool (depart);
+  }
   const std::string &
   save_error () const
   {
@@ -79,7 +97,7 @@ public:
   std::shared_ptr<bound_image>
   current () const
   {
-    return shown ? shown->edit : nullptr;
+    return !requested () && shown ? shown->edit : nullptr;
   }
   GtkWindow *window (bool secondary = false) const;
   GtkWidget *canvas (bool secondary = false) const;
@@ -126,6 +144,7 @@ private:
   {
     std::shared_ptr<bound_image> edit;
     decoded_originals originals;
+    bool presented = false;
 
     photograph (std::shared_ptr<bound_image> edit, decoded_image source)
         : edit (std::move (edit)),
@@ -152,27 +171,13 @@ private:
     decoded_originals::original input{}; // of the last request
     bool waiting = false;                // for another one
   };
-  struct loading
-  {
-    image_request token;
-    std::shared_ptr<bound_image> image;
-    job<decoded_image> result;
-  };
-
-  struct saving
-  {
-    std::shared_ptr<bound_image> image;
-    save_snapshot snapshot;
-    job<std::optional<version_info>> result;
-  };
 
   catalog_store &store;
   edit_events &events;
   work_queue &workers;
-  // rendering and exports can occupy every other worker
-  work_queue saver{ 1 };
   editor_host host;
   std::shared_ptr<render_dispatch> execution;
+  gtk::wakeup progress{ [this] { poll (); } };
   edit_switch images;
   bool owned;
   screen primary, second;
@@ -208,14 +213,16 @@ private:
   std::vector<panel_definition> definitions;
   std::unique_ptr<panel_stack> modules;
   std::unique_ptr<mask_editor> masks;
-  std::optional<loading> pending;
+  GtkLabel *loading;
+  std::string filename;
+  int attempts = 0;
+  gtk::source retry;
+  std::function<void (std::string)> depart;
+  bool deciding = false;
   bool second_assessment = false;
   std::shared_ptr<photograph> shown; // null before the first one
   edit_events::subscription listener;
   std::string message, failure;
-  std::optional<saving> committing;
-  // a decoded, rendered or saved result is there
-  gtk::wakeup progress{ [this] { poll (); } };
   gtk::source save_timer;
   gtk::connections links;
   std::int64_t last_id = 0;
@@ -224,9 +231,11 @@ private:
   void arrange ();
   void plan_save ();
   void begin_save ();
-  void finish_save (saving done);
-  void saved (const save_snapshot &snapshot,
-              const std::optional<version_info> &stored);
+  void restore (std::optional<version_id> failed = {});
+  void finish_controls ();
+  void rendering_failed (screen &s, const std::string &reason);
+  void show_loading (const std::string &text);
+  void load_failed (const std::string &reason);
   void save_failed (std::string reason);
   void refresh_readings ();
   void select_scope ();

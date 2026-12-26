@@ -6,7 +6,6 @@
 */
 
 #include "ui/views/darkroom.hpp"
-#include "codecs/input.h"
 #include "runtime/photo.h"
 #include "ui/dtgtk/paint.hpp"
 #include "ui/gui/workspace.hpp"
@@ -50,7 +49,7 @@ darkroom::darkroom (editor_host place, catalog_store &store,
                     std::shared_ptr<render_dispatch> engine)
     : store (store), events (events), workers (workers),
       host (std::move (place)), execution (std::move (engine)),
-      images (events), owned (false),
+      images (store, events, workers, progress.remote ()), owned (false),
       primary{ host.window, nullptr, {}, _profile (DT_COLORSPACE_LIN_REC709) },
       second{ nullptr, nullptr, {}, primary.monitor },
       center (gtk::hold (GTK_OVERLAY (gtk_overlay_new ()))),
@@ -88,6 +87,20 @@ darkroom::darkroom (editor_host place, catalog_store &store,
   gtk_widget_set_can_target (proof_label, false);
   gtk_widget_set_visible (proof_label, false);
   gtk_overlay_add_overlay (center.get (), proof_label);
+  loading = GTK_LABEL (gtk_label_new (nullptr));
+  gtk_label_set_ellipsize (loading, PANGO_ELLIPSIZE_MIDDLE);
+  gtk_label_set_justify (loading, GTK_JUSTIFY_CENTER);
+  gtk_label_set_yalign (loading, .88f);
+  g_autoptr (PangoAttrList) attrs = pango_attr_list_new ();
+  pango_attr_list_insert (attrs, pango_attr_weight_new (PANGO_WEIGHT_BOLD));
+  pango_attr_list_insert (attrs,
+                          pango_attr_size_new_absolute (14 * PANGO_SCALE));
+  pango_attr_list_insert (attrs,
+                          pango_attr_foreground_new (65535, 65535, 65535));
+  gtk_label_set_attributes (loading, attrs);
+  gtk_widget_set_can_target (GTK_WIDGET (loading), false);
+  gtk_widget_set_visible (GTK_WIDGET (loading), false);
+  gtk_overlay_add_overlay (center.get (), GTK_WIDGET (loading));
   gtk_widget_set_vexpand (widget (), true);
   definitions.assign (editor_panels ().begin (), editor_panels ().end ());
   const char *items[]{ _ ("scopes off"), _ ("color picker"), _ ("histogram"),
@@ -230,14 +243,26 @@ darkroom::arrange ()
                               return this->key (key, modifiers);
                             return true;
                           } });
-  links.push_back (gtk::connect (window, "close-request",
-                                 [this]
-                                   {
-                                     if (!save ())
-                                       return true;
-                                     disconnect ();
-                                     return false;
-                                   }));
+  links.push_back (
+      gtk::connect (window, "close-request",
+                    [this]
+                      {
+                        finish_controls ();
+                        if (images.durable () && !events.publishing ())
+                          {
+                            disconnect ();
+                            return false;
+                          }
+                        depart = [this] (const std::string &reason)
+                          {
+                            if (reason.empty ())
+                              gtk_window_close (this->window ());
+                            else
+                              resume_saving ();
+                          };
+                        progress ();
+                        return true;
+                      }));
   gtk_window_present (window);
 }
 
@@ -255,15 +280,14 @@ darkroom::disconnect ()
   sampling.reset ();
   clear_sample ();
   save_timer = {};
-  if (pending)
-    pending->result.cancel ();
-  pending.reset ();
+  retry = {};
+  images.cancel ();
   masks.reset ();
   modules.reset ();
-  if (primary.view)
-    primary.view->hide ();
-  if (second.view)
-    second.view->hide ();
+  for (auto *s : { &primary, &second })
+    if (s->canvas)
+      unbind_canvas (s->canvas.get ());
+  shown.reset ();
   primary.display.reset ();
   second.display.reset ();
   if (second.window)
@@ -307,95 +331,22 @@ darkroom::history (bool forward)
                                  : edit_command{ undo{} });
 }
 
-// a backup or another window can hold the catalog for longer than one attempt
-// waits. that is not a failure yet
-static std::optional<version_info>
-_commit (catalog_store &store, const save_snapshot &snapshot)
-{
-  for (int attempt = 1;; ++attempt)
-    try
-      {
-        return save_apart (store, snapshot);
-      }
-    catch (const catalog_error &error)
-      {
-        if (!error.busy () || attempt == 3)
-          throw;
-      }
-}
-
 void
 darkroom::plan_save ()
 {
   // the first change sets the time. later ones must not postpone it
-  if (!save_timer)
+  if (!deciding && !save_timer)
     save_timer = gtk::after (save_bound, [this] { begin_save (); });
 }
 
 void
 darkroom::begin_save ()
 {
-  const auto image = current ();
-  if (!image || committing)
-    return;
-  const auto &document = image->document;
-  if (!document.unsaved ())
-    {
-      save_failed ({});
-      if (document.editor.dragging ())
-        plan_save ();
-      return;
-    }
-  const auto snapshot = document.capture_save ();
-  auto stored = saver.submit (
-      [file = store.file (), snapshot] (std::stop_token)
-        {
-          auto store = catalog_store::existing (file);
-          return _commit (store, snapshot);
-        },
-      progress.remote ());
-  if (stored)
-    committing.emplace (image, snapshot, std::move (*stored));
-}
-
-void
-darkroom::finish_save (saving done)
-{
-  try
-    {
-      saved (done.snapshot, done.result.get ());
-    }
-  catch (const std::exception &error)
-    {
-      save_failed (error.what ());
-      plan_save ();
-      return;
-    }
-  const auto &document = done.image->document;
-  if (document.unsaved () || document.editor.dragging ())
+  images.save ();
+  if (images.durable ())
+    save_failed ({});
+  else if (!images.saving ())
     plan_save ();
-}
-
-void
-darkroom::saved (const save_snapshot &snapshot,
-                 const std::optional<version_info> &stored)
-{
-  save_failed ({});
-  const auto image = current ();
-  if (!stored)
-    {
-      image->document.abandon ();
-      report (_ ("this version was removed - its last changes are not kept"));
-      events.publish (catalog_change{ { snapshot.expected.id } });
-      return;
-    }
-  if (!image->document.acknowledge (snapshot, *stored, events)
-      || stored->id == snapshot.expected.id)
-    return;
-  report (
-      _ ("the edit changed elsewhere - this one is kept as a new version"));
-  if (host.changed)
-    host.changed ();
 }
 
 void
@@ -410,87 +361,129 @@ darkroom::save_failed (std::string reason)
     report (failure);
 }
 
-bool
-darkroom::save ()
+void
+darkroom::finish_controls ()
 {
-  const auto image = current ();
-  if (!image)
-    return true;
-  auto &document = image->document;
-  if (auto drag = document.editor.dragging ())
-    image->actions.send (drag->session, end_drag{ *drag, true });
-  if (auto last = std::exchange (committing, {}))
-    finish_save (std::move (*last));
-  try
+  // a released click is pending until GTK rules out a double click
+  if (shown && shown->edit->document.editor.dragging ())
     {
-      // an observer of the save can edit in turn, which has to end somewhere
-      for (int round = 0; document.dirty () && !document.editor.dragging ();
-           ++round)
-        {
-          if (round == 3)
-            throw std::runtime_error (_ ("new edits remain unsaved"));
-          const auto snapshot = document.capture_save ();
-          saved (snapshot, _commit (store, snapshot));
-        }
+      masks.reset ();
+      modules.reset ();
+      images.cancel_drag ();
     }
-  catch (const std::exception &error)
-    {
-      save_failed (error.what ());
-    }
-  if (!document.dirty ())
-    save_failed ({});
-  return !document.dirty () && !document.editor.dragging ();
 }
 
 bool
-darkroom::open (version_id version)
+darkroom::save ()
 {
-  if (pending)
-    pending->result.cancel ();
-  pending.reset ();
-  try
+  if (deciding)
+    return false;
+  begin_save ();
+  return images.saving () || images.durable ();
+}
+
+void
+darkroom::resume_saving ()
+{
+  deciding = false;
+  if (current () && !modules)
+    bind_panels ();
+  plan_save ();
+}
+
+void
+darkroom::leave (std::function<void (std::string)> done)
+{
+  depart = std::move (done);
+  deciding = false;
+  retry = {};
+  // a save observer can ask to leave while the session is publishing
+  if (events.publishing ())
+    return progress ();
+  finish_controls ();
+  if (images.requested ())
     {
-      report ({});
-      if (!save ())
-        throw std::runtime_error (
-            failure.empty () ? _ ("cannot leave the current edit") : failure);
-      auto token = images.request (store, version);
-      if (!token)
-        throw std::runtime_error (_ ("cannot leave the current edit"));
-      auto next = std::make_shared<bound_image> (store, version, events);
-      const auto &document = next->document;
-      const auto &file
-          = document.resources.originals.at (document.version ().source);
-      if (!file)
-        throw std::invalid_argument (_ ("original is offline"));
-      auto load = workers.submit (
-          [root = document.editor.current (),
-           resources = document.resources] (std::stop_token stop)
-            {
-              check_canceled (stop);
-              return decode_original (*root, resources);
-            },
-          progress.remote ());
-      if (!load)
-        throw std::runtime_error (_ ("image queue closed"));
-      pending.emplace (*token, std::move (next), std::move (*load));
+      const auto target = images.requested ();
+      images.cancel ();
+      restore (target);
+    }
+  begin_save ();
+  if (images.durable ())
+    return std::exchange (depart, {}) ({});
+}
+
+void
+darkroom::show_loading (const std::string &text)
+{
+  gtk_label_set_text (loading, text.c_str ());
+  gtk_widget_set_visible (GTK_WIDGET (loading), !text.empty ());
+}
+
+bool
+darkroom::open (version_id version, const std::string &name,
+                bool loading_screen)
+{
+  if (depart || deciding)
+    return false;
+  report ({});
+  retry = {};
+  attempts = 0;
+  finish_controls ();
+  images.request (version);
+  if (!images.requested ())
+    {
+      restore ();
       return true;
     }
-  catch (const std::exception &error)
+  filename = name;
+  g_autofree char *text
+      = g_strdup_printf (_ ("loading `%s' ..."), name.c_str ());
+  show_loading (loading_screen ? text : name);
+  if (!loading_screen && host.report)
+    host.report (name);
+  gtk_widget_set_visible (proof_label, false);
+  sampling.reset ();
+  clear_sample ();
+  suggestion.reset ();
+  gtk_widget_set_visible (apply_sample, false);
+  gtk_label_set_text (sample, "");
+  masks.reset ();
+  modules.reset ();
+  for (auto *s : { &primary, &second })
+    if (s->canvas)
+      unbind_canvas (s->canvas.get (), s == &primary && !loading_screen);
+  gtk_widget_queue_draw (scope);
+  return true;
+}
+
+void
+darkroom::restore (std::optional<version_id> failed)
+{
+  if (shown)
     {
-      if (auto token = images.requested ())
-        images.complete (*token, {});
-      report (error.what ());
-      return false;
+      second.reference.reset ();
+      bind (primary);
+      if (shown->presented)
+        {
+          show_loading ({});
+          bind_panels ();
+        }
+      if (second.window)
+        bind (second);
     }
+  else
+    show_loading ({});
+  if (host.changed && current ())
+    host.changed (failed);
 }
 
 void
 darkroom::bind (screen &s)
 {
   const auto &image = shown->edit;
-  s.view = std::make_shared<render_view> (image->document.editor.id (),
-                                          view_id{ &s == &second ? 2u : 1u });
+  if (!s.view)
+    s.view = std::make_shared<render_view> (
+        image->document.editor.id (), view_id{ &s == &second ? 2u : 1u });
   if (&s == &primary)
     sampling.reset ();
   const auto &original = shown->originals.first ();
@@ -520,7 +513,7 @@ darkroom::bind (screen &s)
 void
 darkroom::add_exposure ()
 {
-  if (!shown || last_id == std::numeric_limits<std::int64_t>::max ())
+  if (!current () || last_id == std::numeric_limits<std::int64_t>::max ())
     return;
   const auto &image = shown->edit;
   const auto root = image->document.editor.current ();
@@ -550,7 +543,7 @@ void
 darkroom::set_panels (std::span<const panel_definition> next)
 {
   definitions.assign (next.begin (), next.end ());
-  if (shown)
+  if (current ())
     bind_panels ();
 }
 
@@ -652,7 +645,7 @@ darkroom::show_reference (std::optional<edit_session::snapshot> reference)
                                                   ? _ ("snapshot")
                                                   : _ ("second preview"));
   gtk_window_present (second.window.get ());
-  if (shown)
+  if (shown && !images.requested ())
     {
       if (!second.canvas)
         bind (second);
@@ -766,7 +759,7 @@ darkroom::select_scope ()
   gtk_label_set_text (sample,
                       selected == 1 ? _ ("click the image to sample") : "");
   gtk_widget_set_visible (apply_sample, false);
-  if (!shown)
+  if (!shown || images.requested ())
     return;
   if (selected == 1)
     take_canvas ();
@@ -894,7 +887,7 @@ darkroom::refresh_readings ()
 void
 darkroom::request (screen &s)
 {
-  if (!shown || !s.window
+  if (!shown || images.requested () || !s.window
       || !gtk_widget_get_visible (GTK_WIDGET (s.window.get ())))
     return;
   try
@@ -946,14 +939,25 @@ darkroom::request (screen &s)
     {
       s.view->hide ();
       s.view->show ();
-      report (error.what ());
+      rendering_failed (s, error.what ());
     }
+}
+
+void
+darkroom::rendering_failed (screen &s, const std::string &reason)
+{
+  if (&s == &primary && shown && !shown->presented)
+    {
+      unbind_canvas (s.canvas.get ());
+      show_loading ({});
+    }
+  report (reason);
 }
 
 void
 darkroom::decode_missing ()
 {
-  if (!shown)
+  if (!shown || images.requested ())
     return;
   std::vector<edit_session::snapshot> roots;
   const auto &doc = shown->edit->document;
@@ -966,9 +970,30 @@ darkroom::decode_missing ()
 bool
 darkroom::busy () const
 {
-  return pending || (shown && shown->originals.busy ())
+  return images.requested () || images.saving () || depart
+         || (shown && shown->originals.busy ())
          || (primary.view && primary.view->busy ())
          || (second.view && second.view->busy ());
+}
+
+void
+darkroom::load_failed (const std::string &reason)
+{
+  show_loading (reason);
+  if (++attempts == 1)
+    report (reason);
+  if (host.unavailable && attempts <= 8)
+    retry = gtk::after (1000, progress.remote ());
+  else
+    {
+      images.cancel ();
+      if (host.unavailable)
+        {
+          auto leave = host.unavailable;
+          return leave ();
+        }
+      restore ();
+    }
 }
 
 void
@@ -976,45 +1001,85 @@ darkroom::poll ()
 {
   if (!primary.window)
     return;
-  if (auto done = take_finished (committing, &saving::result))
-    finish_save (std::move (*done));
-  // a gesture on the photograph still shown ends first
-  const bool dragging = shown && shown->edit->document.editor.dragging ();
-  if (auto ready
-      = dragging ? std::nullopt : take_finished (pending, &loading::result))
+  try
     {
+      const auto previous
+          = shown ? std::optional (shown->edit->document.version ().id)
+                  : std::nullopt;
+      if (const auto outcome = images.poll_save ())
+        {
+          if (*outcome == save_outcome::repeated)
+            throw std::runtime_error (_ ("new edits remain unsaved"));
+          save_failed ({});
+          if (*outcome == save_outcome::removed)
+            report (_ (
+                "this version was removed - its last changes are not kept"));
+          if (*outcome == save_outcome::branched)
+            {
+              report (_ ("the edit changed elsewhere - this one is kept as a "
+                         "new version"));
+              if (!images.requested () && host.changed)
+                host.changed (previous);
+            }
+          if (!images.durable ())
+            begin_save ();
+        }
+    }
+  catch (const std::exception &error)
+    {
+      save_failed (error.what ());
+      if (const auto failed = images.requested ())
+        {
+          images.cancel ();
+          restore (failed);
+        }
+      if (depart)
+        {
+          deciding = true;
+          save_timer = {};
+          return std::exchange (depart, {}) (failure);
+        }
+      plan_save ();
+    }
+  if (depart && !images.saving ())
+    return leave (std::move (depart));
+  if (images.requested () && host.sync_focus)
+    host.sync_focus ();
+  if (images.requested ())
+    {
+      if (retry)
+        return;
+      std::optional<decoded_image> source;
       try
         {
-          auto decoded = ready->result.get ();
-          if (!ready->image->document.version ().head)
-            ready->image->document.editor.initialize (initial_edit (decoded));
-          // old controls can cancel their gestures while being detached
-          const auto previous = shown;
-          ready->image->actions.set_exposure_facts (
-              camera_exposure (decoded.facts));
-          (void)save ();
-          if (!images.complete (ready->token, ready->image))
-            throw std::runtime_error (
-                _ ("edit changed while opening the image"));
-          ready->image->actions.gesture_ended = progress.remote ();
-          shown = std::make_shared<photograph> (ready->image,
-                                                std::move (decoded));
-          masks.reset ();
-          bind (primary);
-          bind_panels ();
-          second.reference.reset ();
-          if (second.window)
-            bind (second);
-          if (host.changed)
-            host.changed ();
+          source = images.poll_open ();
+        }
+      catch (const unavailable_original &)
+        {
+          g_autofree char *text = g_strdup_printf (
+              _ ("file `%s' is not available, switching to lighttable now.\n\n"
+                 "if stored on an external drive, ensure that the drive is "
+                 "connected and files\n"
+                 "can be accessed in the same locations as when you imported "
+                 "this image"),
+              filename.c_str ());
+          return load_failed (text);
         }
       catch (const std::exception &error)
         {
-          images.complete (ready->token, {});
-          report (error.what ());
-          if (host.changed)
-            host.changed ();
+          g_autofree char *text = g_strdup_printf (
+              _ ("darktable could not load `%s', switching to lighttable now"),
+              filename.c_str ());
+          return load_failed (std::string (text) + "\n" + error.what ());
         }
+      if (!source)
+        return;
+      report ({});
+      primary.view.reset ();
+      second.view.reset ();
+      shown = std::make_shared<photograph> (images.current (),
+                                            std::move (*source));
+      restore ();
     }
 
   bool arrived = false;
@@ -1054,12 +1119,22 @@ darkroom::poll ()
               {
                 present_canvas (s->canvas.get ());
                 if (s == &primary)
-                  refresh_readings ();
+                  {
+                    show_loading ({});
+                    if (!shown->presented)
+                      {
+                        shown->presented = true;
+                        bind_panels ();
+                        if (host.changed)
+                          host.changed ({});
+                      }
+                    refresh_readings ();
+                  }
               }
           }
         catch (const std::exception &error)
           {
-            report (error.what ());
+            rendering_failed (*s, error.what ());
           }
       }
 }

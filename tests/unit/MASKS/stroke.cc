@@ -172,6 +172,7 @@ main ()
     g_signal_emit_by_name (pen, "up", p.x, p.y);
     if (editor.current () != first || !room.save ())
       return 13;
+    _wait ([&] { return !room.busy (); });
     if (*document_session::open (store, a).editor.current () != *first)
       return 14;
     if (!room.open (a))

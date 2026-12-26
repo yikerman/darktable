@@ -76,6 +76,7 @@ _edit (desk &d, version_id target, version_id other)
   check (edited != before && d.run ("undo")
          && image->document.editor.current () == before);
   check (d.run ("redo") && d.editor ()->save ());
+  wait ([&] { return !d.busy (); });
   check (find_version (db, other)->head == previous);
   const auto saved = find_version (db, target)->head;
   check (saved && *load_revision (db, *saved).root == *edited);

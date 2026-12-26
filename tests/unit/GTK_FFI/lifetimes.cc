@@ -138,7 +138,8 @@ _switches (GtkApplication *app, const profile &paths)
   d.run ("add_exposure");
   wait ([&] { return _idle (d); });
   const auto id = _document (d).editor.current ()->stack.back ().id;
-  auto *slider = d.editor ()->exposure_slider (id);
+  const auto previous = d.editor ()->current ();
+  const auto slider = gtk::hold (d.editor ()->exposure_slider (id));
   {
     // decoding waits, and a new choice replaces it
     const gate blocked (d);
@@ -146,12 +147,12 @@ _switches (GtkApplication *app, const profile &paths)
       {
         check (d.open (rows[1 + i % 2].id));
         run_for (.01);
-        check (_document (d).version ().id == rows[0].id && d.busy ());
+        check (!d.editor ()->current () && d.busy ());
       }
-    // the old photograph can still be edited, and is saved before it goes
-    auto *track = bauhaus::track (slider);
-    auto &actions = d.editor ()->current ()->actions;
-    const auto session = _document (d).editor.id ();
+    // an outstanding command on the original session still has to be saved
+    auto *track = bauhaus::track (slider.get ());
+    auto &actions = previous->actions;
+    const auto session = previous->document.editor.id ();
     const auto drag = actions.begin (session, id);
     check (drag && track);
     actions.send (session,
@@ -159,10 +160,14 @@ _switches (GtkApplication *app, const profile &paths)
     blocked.open ();
     // the gesture ends first. nothing but its end can wake the darkroom
     run_for (.4);
-    check (_document (d).version ().id == rows[0].id
-           && _document (d).editor.dragging ());
+    check (!d.editor ()->current () && previous->document.editor.dragging ());
     actions.send (session, end_drag{ *drag });
-    wait ([&] { return _document (d).version ().id == rows[2].id; });
+    wait (
+        [&]
+          {
+            return d.editor ()->current ()
+                   && _document (d).version ().id == rows[2].id;
+          });
   }
   wait ([&] { return _idle (d); });
   check (
@@ -240,7 +245,7 @@ _closing (GtkApplication *app, const profile &paths)
           if (window)
             {
               gtk_window_close (d.window ());
-              check (!d.window () && !d.editor ());
+              wait ([&] { return !d.window () && !d.editor (); });
               run_for (.1);
             }
         }

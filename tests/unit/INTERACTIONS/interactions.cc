@@ -230,6 +230,7 @@ _files (desk &d, const cases::profile &paths)
         check (decoded.rgb () (0, 0, c) == reference.rgb () (0, 0, c));
     }
   check (d.show ("lighttable"));
+  wait ([&] { return !d.editor (); });
   auto doc = document_session::open (d.store (), page.cell (0).id);
   auto image = *doc.editor.current ();
   image.output = device.settings;
@@ -379,7 +380,8 @@ _keys (desk &d)
   wait (
       [&]
         {
-          return room.current ()->document.version ().id == page.cell (1).id
+          return room.current ()
+                 && room.current ()->document.version ().id == page.cell (1).id
                  && !d.busy ();
         });
   check (d.run ("add_exposure"));
@@ -404,7 +406,8 @@ _keys (desk &d)
   wait (
       [&]
         {
-          return room.current ()->document.version ().id == page.cell (0).id
+          return room.current ()
+                 && room.current ()->document.version ().id == page.cell (0).id
                  && !d.busy ();
         });
 }

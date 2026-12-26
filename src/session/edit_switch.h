@@ -7,50 +7,88 @@
 
 #pragma once
 
+#include "core/decoded_image.h"
+#include "core/work_queue.h"
 #include "session/edit_action.h"
 #include "session/session_store.h"
 
 namespace dt
 {
-struct image_request
-{
-  version_id version;
-  std::uint64_t sequence;
-  bool operator== (const image_request &) const = default;
-};
-
 struct bound_image
 {
   bound_image (catalog_store &store, version_id version, edit_events &events,
                exposure_facts facts = {});
+  bound_image (document_data data, edit_events &events, exposure_facts facts);
   document_session document;
   edit_actions actions;
 };
 
+struct unavailable_original : std::runtime_error
+{
+  unavailable_original () : std::runtime_error ("original is offline") {}
+};
+
+enum class save_outcome
+{
+  saved,
+  branched,
+  removed,
+  repeated
+};
+
+// on the editor thread. only poll_open can replace the owner of an edit
 class edit_switch
 {
 public:
-  explicit edit_switch (edit_events &events) : events (events) {}
+  edit_switch (catalog_store &store, edit_events &events, work_queue &workers,
+               std::function<void ()> wake);
+  ~edit_switch ();
 
   std::shared_ptr<bound_image>
   current () const
   {
     return bound;
   }
-  std::optional<image_request>
+  std::optional<version_id>
   requested () const
   {
     return pending;
   }
-  std::optional<image_request> request (catalog_store &store,
-                                        version_id version);
-  bool complete (image_request token, std::shared_ptr<bound_image> ready);
-  bool open (catalog_store &store, version_id version);
+  void request (version_id version);
+  void cancel ();
+  void cancel_drag ();
+  std::optional<decoded_image> poll_open ();
+
+  void save ();
+  std::optional<save_outcome> poll_save ();
+  bool
+  saving () const
+  {
+    return committing.has_value ();
+  }
+  bool durable () const;
 
 private:
+  struct saving_edit
+  {
+    save_snapshot snapshot;
+    job<std::optional<version_info>> result;
+  };
+  struct opened_image
+  {
+    document_data data;
+    decoded_image source;
+  };
+  std::filesystem::path path;
   edit_events &events;
-  std::uint64_t sequence = 0;
-  std::optional<image_request> pending;
+  work_queue &workers;
+  std::function<void ()> wake;
+  // a render or export can occupy every shared worker
+  work_queue writer{ 1 };
+  std::optional<saving_edit> committing;
+  int replies = 0;
+  std::optional<version_id> pending;
+  std::optional<job<opened_image>> loading;
   std::shared_ptr<bound_image> bound;
 };
 }

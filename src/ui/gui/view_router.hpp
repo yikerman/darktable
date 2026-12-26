@@ -223,6 +223,7 @@ public:
 private:
   void mount (view_instance next, const view_spec &spec);
   void unmount ();
+  void finish_leave (const std::string &reason, std::function<void ()> then);
   void finish ();
   void let_go (); // of the window
   void close_options ();

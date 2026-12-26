@@ -8,7 +8,7 @@ add_library(dt_action STATIC edit_action.cc)
 target_link_libraries(dt_action PUBLIC dt_order dt_operation_settings dt_session dt_events)
 
 add_library(dt_switch STATIC edit_switch.cc)
-target_link_libraries(dt_switch PUBLIC dt_document dt_action)
+target_link_libraries(dt_switch PUBLIC dt_document dt_action dt_queue PRIVATE dt_cpu)
 
 add_library(dt_views STATIC render_view.cc)
 target_link_libraries(dt_views PUBLIC dt_request dt_queue dt_events)

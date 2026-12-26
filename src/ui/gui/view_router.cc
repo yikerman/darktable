@@ -302,14 +302,18 @@ desk::finish ()
   services.clear ();
   remember_sizes ();
   unmount ();
-  try
-    {
-      settings ().save ();
-    }
-  catch (const std::exception &error)
-    {
-      g_printerr ("darktable: %s\n", error.what ());
-    }
+  (void)queue.submit (
+      [write = settings ().final_save ()] (std::stop_token)
+        {
+          try
+            {
+              write ();
+            }
+          catch (const std::exception &error)
+            {
+              g_printerr ("darktable: %s\n", error.what ());
+            }
+        });
 }
 
 static const char *
@@ -426,17 +430,29 @@ desk::hide_all (bool hidden)
 void
 desk::leave (std::function<void ()> then)
 {
-  const auto reason = shown.leave ? shown.leave () : std::string ();
+  if (shown.editor)
+    return shown.editor->leave (
+        [this, then = std::move (then)] (const std::string &reason)
+          { finish_leave (reason, then); });
+  finish_leave (shown.leave ? shown.leave () : std::string (),
+                std::move (then));
+}
+
+void
+desk::finish_leave (const std::string &reason, std::function<void ()> then)
+{
   if (reason.empty ())
-    {
-      then ();
-      return;
-    }
+    return then ();
   ask (GTK_WIDGET (host.get ()),
        (reason + "\n\n" + _ ("the last changes are not in the catalog"))
            .c_str (),
        { { _ ("leave without saving"), then },
-         { _ ("try again"), [this, then] { leave (then); } } });
+         { _ ("try again"), [this, then] { leave (then); } } },
+       [this]
+         {
+           if (shown.editor)
+             shown.editor->resume_saving ();
+         });
 }
 
 bool
@@ -461,7 +477,7 @@ desk::show (std::string_view name)
               report (error.what (), severity::warning);
             }
         });
-  return current == name;
+  return current == name || (shown.editor && shown.editor->leaving ());
 }
 
 void

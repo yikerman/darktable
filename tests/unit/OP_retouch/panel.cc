@@ -447,6 +447,7 @@ main ()
     actions.send (editor.id (), delete_instance{ trim });
     _check (*editor.current () == *edited);
     _check (room.save ());
+    _wait ([&] { return !room.busy (); });
   }
   _check (*document_session::open (store, photo).editor.current () != edit{});
   {

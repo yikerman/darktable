@@ -12,16 +12,21 @@
 
 namespace dt
 {
-document_session::document_session (version_info version,
-                                    const valid_edit &initial,
-                                    revision_resources resources)
-    : editor (initial), resources (std::move (resources)), binding (version),
-      durable (version.head ? std::optional (initial) : std::nullopt)
+document_session::document_session (document_data data)
+    : editor (data.root), resources (std::move (data.resources)),
+      binding (data.version),
+      durable (binding.head ? std::optional (data.root) : std::nullopt)
 {
 }
 
 document_session
 document_session::open (catalog_store &store, version_id id)
+{
+  return document_session (read_document (store, id));
+}
+
+document_data
+read_document (catalog_store &store, version_id id)
 {
   auto version = find_version (store, id);
   if (!version)
@@ -29,8 +34,7 @@ document_session::open (catalog_store &store, version_id id)
   if (version->head)
     {
       auto loaded = load_revision (store, *version->head);
-      return document_session (*version, loaded.root,
-                               std::move (loaded.resources));
+      return { *version, loaded.root, std::move (loaded.resources) };
     }
 
   edit initial{};
@@ -41,8 +45,8 @@ document_session::open (catalog_store &store, version_id id)
     resources.originals.emplace (initial.source, found->source);
   else
     resources.originals.emplace (initial.source, std::nullopt);
-  return document_session (*version, present (validate_order (initial)),
-                           std::move (resources));
+  return { *version, present (validate_order (initial)),
+           std::move (resources) };
 }
 
 bool

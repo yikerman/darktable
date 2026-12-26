@@ -365,6 +365,9 @@ _profile_options (desk &d)
   return GTK_WIDGET (body);
 }
 
+const setting<bool> loading_screen{ "darkroom/ui", "loading_screen",
+                                    N_ ("show loading screen between images"),
+                                    true };
 const setting<bool> last_visible{ "second_window", "last_visible",
                                   N_ ("second preview window") };
 const setting<bool> assessment{
@@ -393,10 +396,9 @@ _second_options (desk &d)
 }
 
 // binds the editor to the current photograph of the desk, in both directions
-struct editing
+struct editing : std::enable_shared_from_this<editing>
 {
   desk &owner;
-  std::optional<version_id> wanted; // asked for, not yet bound
   std::optional<version_id> bound;
   std::unique_ptr<darkroom> room;
 
@@ -413,11 +415,21 @@ struct editing
                 if (!reason.empty ())
                   state = { std::string (_ ("the edit is not saved")) + " - "
                                 + reason,
-                            _ ("try again"), [this] { (void)room->save (); } };
+                            _ ("try again"), [weak = weak_from_this ()]
+                              {
+                                if (const auto view = weak.lock ())
+                                  (void)view->room->save ();
+                              } };
                 owner.messages ().set_condition (_ ("saving"),
                                                  std::move (state));
               },
-            .changed = [this] { follow (); },
+            .changed = [this] (auto previous) { follow (previous); },
+            .sync_focus =
+                [this]
+              {
+                if (owner.browse ().anchor ())
+                  update ();
+              },
             .reveal = [&d] (panel_page page)
               { d.panels ().reveal (page_names[unsigned (page)]); },
             .modules = d.modules (),
@@ -431,7 +443,8 @@ struct editing
                 d.changed ();
               },
             .shortcut = [&d] (guint key, GdkModifierType modifiers)
-              { return d.shortcut (key, modifiers); } },
+              { return d.shortcut (key, modifiers); },
+            .unavailable = [&d] { d.show ("lighttable"); } },
         d.store (), d.events (), d.workers (), d.engine ());
     room->set_monitor (d.monitor ());
     room->assess_second (d.settings ().get (assessment));
@@ -441,6 +454,8 @@ struct editing
         state && state->enabled)
       state->apply (*room);
   }
+
+  ~editing () { owner.messages ().set_condition (_ ("saving"), {}); }
 
   void
   focus (version_id id)
@@ -452,7 +467,7 @@ struct editing
 
   // the editor has settled on a photograph, or failed to open one
   void
-  follow ()
+  follow (std::optional<version_id> replace)
   {
     if (!room)
       return;
@@ -460,8 +475,7 @@ struct editing
     const auto previous = bound;
     bound
         = image ? std::optional (image->document.version ().id) : std::nullopt;
-    wanted.reset ();
-    if (bound)
+    if (bound && replace && owner.browse ().anchor () == replace)
       focus (*bound);
     if (auto *tiles = owner.table (); tiles && previous && previous != bound)
       tiles->reload (*previous);
@@ -477,24 +491,11 @@ struct editing
         owner.show ("lighttable");
         return;
       }
-    if (next == (wanted ? wanted : bound))
+    const auto pending = room->requested ();
+    if (room->leaving () || next == (pending ? pending : bound))
       return;
-    wanted = next;
-    // the photograph shown stays if it cannot be left, or the next one opened
-    if (room->open (*next))
-      return;
-    wanted.reset ();
-    if (bound)
-      focus (*bound);
-  }
-
-  std::string
-  leave ()
-  {
-    if (room->save ())
-      return {};
-    return room->save_error ().empty () ? _ ("new edits remain unsaved")
-                                        : room->save_error ();
+    (void)room->open (*next, owner.browse ().filename (*next),
+                      owner.settings ().get (loading_screen));
   }
 };
 
@@ -507,12 +508,11 @@ _build (desk &d)
   auto *e = view.get ();
   return { .widget = e->room->widget (),
            .owner = view,
-           .leave = [e] { return e->leave (); },
            .update = [e] { e->update (); },
            .display = [e] { e->room->set_monitor (e->owner.monitor ()); },
            .key = [e] (guint key, GdkModifierType modifiers)
              { return e->room->key (key, modifiers); },
-           .busy = [e] { return e->wanted || e->room->busy (); },
+           .busy = [e] { return e->room->busy (); },
            .editor = e->room.get () };
 }
 
@@ -623,7 +623,8 @@ extern const part darkroom{
         { { GDK_KEY_BackSpace } },
         {},
         0,
-        [] (const action_call &c) { return c.host.table () != nullptr; } } }
+        [] (const action_call &c) { return c.host.table () != nullptr; } } },
+  .settings = { { "darkroom", N_ ("darkroom"), { &loading_screen } } }
 };
 extern const part operations{ .start = _operations };
 extern const part colors{
