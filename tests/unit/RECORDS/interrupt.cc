@@ -13,6 +13,8 @@
 #include <algorithm>
 #include <csignal>
 #include <fstream>
+#include <optional>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
@@ -22,9 +24,10 @@ using namespace std::chrono_literals;
 using cases::check;
 namespace fs = std::filesystem;
 
-// true if the action was still running when it was killed
+// an omitted delay interrupts a real write to the copy or rollback
+// journal, even if all the timed trials miss under load
 static bool
-_kill (auto action, std::chrono::microseconds delay)
+_kill (auto action, std::optional<std::chrono::microseconds> delay = {})
 {
   const auto child = fork ();
   check (child >= 0); // kill(-1) would reach every process of the user
@@ -32,6 +35,14 @@ _kill (auto action, std::chrono::microseconds delay)
     {
       try
         {
+          if (!delay)
+            {
+              constexpr rlimit limit{ 256 * 1024, 256 * 1024 };
+              check (std::signal (SIGXFSZ,
+                                  [] (int) { kill (getpid (), SIGKILL); })
+                         != SIG_ERR
+                     && setrlimit (RLIMIT_FSIZE, &limit) == 0);
+            }
           action ();
         }
       catch (...)
@@ -40,12 +51,20 @@ _kill (auto action, std::chrono::microseconds delay)
         }
       _exit (0);
     }
-  std::this_thread::sleep_for (delay);
-  kill (child, SIGKILL);
+  if (delay)
+    {
+      std::this_thread::sleep_for (*delay);
+      kill (child, SIGKILL);
+    }
   int status;
-  check (waitpid (child, &status, 0) == child
-         && (WIFSIGNALED (status) || WEXITSTATUS (status) == 0));
-  return WIFSIGNALED (status);
+  check (waitpid (child, &status, 0) == child);
+  if (WIFSIGNALED (status))
+    {
+      check (WTERMSIG (status) == SIGKILL);
+      return true;
+    }
+  check (delay && WIFEXITED (status) && WEXITSTATUS (status) == 0);
+  return false;
 }
 
 static auto
@@ -187,10 +206,12 @@ _backups (const cases::profile &paths)
             });
     };
   int interrupted = 0;
-  for (int i = 1; i <= 12; ++i)
+  for (int i = 0; i <= 12; ++i)
     {
       std::this_thread::sleep_for (1000ms);
-      interrupted += _kill (action, whole * i / 12);
+      interrupted += i ? _kill (action, whole * i / 12) : _kill (action);
+      if (!i)
+        check (partial () > 0);
       const auto present = files ();
       check (present.size () >= 2);
       for (const auto &backup : present)
@@ -261,13 +282,13 @@ _collection (const cases::profile &paths, version_id id)
   const auto whole = _duration (action);
   check (count () == 1);
   int interrupted = 0;
-  for (int i = 1; i <= 8; ++i)
+  for (int i = 0; i <= 8; ++i)
     {
       make ();
       const auto all = count ();
-      interrupted += _kill (action, whole * i / 9);
+      interrupted += i ? _kill (action, whole * i / 9) : _kill (action);
       const auto now = count ();
-      check (now == all || now == 1);
+      check (now == all || (i && now == 1));
       action ();
       check (count () == 1);
     }
