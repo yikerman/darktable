@@ -98,7 +98,9 @@ _vary (dice &d, input_color &color, const input_traits &original)
 void
 _vary (dice &d, instance &item)
 {
-  auto &[id, params, enabled, coverage, opacity, mode, name, blend_ev] = item;
+  auto &[id, params, enabled, coverage, opacity, mode, name, blend_ev,
+         blend_enabled, locked] = item;
+  blend_enabled = d.one_in (2);
   // any_edit() chose the others already
   name = _name (d);
 }
@@ -113,10 +115,11 @@ _vary (dice &d, mask &part)
   if (d.one_in (6))
     value = _asset (d);
   if (auto *group = std::get_if<mask_group> (&value))
-    for (auto &member : *group)
+    for (auto &member : group->members)
       {
-        auto &[child, combine, on, strength, inverse] = member;
+        auto &[child, combine, on, strength, inverse, edge] = member;
         on = d.one_in (2);
+        edge.brightness = d.number (-1, 1);
       }
 }
 
@@ -168,7 +171,7 @@ _validation (const trial &t, const valid_edit &image)
     {
       if (const auto *group
           = std::get_if<mask_group> (&image->masks.at (id).value))
-        for (const auto &member : *group)
+        for (const auto &member : group->members)
           t.check (before.contains (member.child));
       t.check (before.insert (id).second);
     }
@@ -178,9 +181,12 @@ _validation (const trial &t, const valid_edit &image)
 void
 _saved (trial &t, const valid_edit &image)
 {
-  const auto bytes = encode_edit (image);
+  auto writable = *image;
+  for (auto &item : writable.stack)
+    item.mask_locked = t.d.one_in (2);
+  const auto bytes = encode_edit (checked (validate_order (writable)));
   const auto read = decode_edit (bytes);
-  t.check (*read == *image && encode_edit (read) == bytes);
+  t.check (*read == writable && encode_edit (read) == bytes);
 
   // damaged bytes are refused, or they are the saved form of another edit
   for (int i = 0; i < 20; ++i)
@@ -231,7 +237,7 @@ _renamed (const edit_fragment &parts)
     {
       part.producer = instances.at (part.producer);
       if (auto *group = std::get_if<mask_group> (&part.value))
-        for (auto &member : *group)
+        for (auto &member : group->members)
           member.child = masks.at (member.child);
       result.masks.emplace (masks.at (id), std::move (part));
     }

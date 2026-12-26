@@ -35,7 +35,7 @@ _group (const edit &image, std::size_t base, revision_id layer,
   if (producer.coverage != consumer.coverage || consumer.enabled)
     return false;
   const auto &group = image.masks.at (producer.coverage.value ());
-  const auto &children = std::get<mask_group> (group.value);
+  const auto &children = std::get<mask_group> (group.value).members;
   if (group.producer != producer.id || children.size () != 2)
     return false;
   const auto &file = image.masks.at (children[0].child),

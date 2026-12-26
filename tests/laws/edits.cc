@@ -309,11 +309,15 @@ describe (const edit &image)
         text += std::format ("threshold {} {} {}", int (t->from),
                              int (t->component), t->minimum);
       else if (const auto *p = std::get_if<parametric> (&part.value))
-        text += std::format ("parametric {} {} {} {} {} {}", int (p->from),
-                             int (p->component), p->limits[0], p->limits[1],
-                             p->limits[2], p->limits[3]);
+        {
+          text += std::format ("parametric {}", int (p->component));
+          for (const auto &band : p->bands)
+            text += std::format (" ({}, {}, {} {} {} {})", band.enabled,
+                                 band.invert, band.limits[0], band.limits[1],
+                                 band.limits[2], band.limits[3]);
+        }
       else if (const auto *group = std::get_if<mask_group> (&part.value))
-        for (const auto &m : *group)
+        for (const auto &m : group->members)
           text += std::format ("({} op {}{}{} {}) ", m.child.value,
                                int (m.combine), m.enabled ? "" : " off",
                                m.invert ? " inverted" : "", m.opacity);

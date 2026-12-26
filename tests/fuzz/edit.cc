@@ -5,14 +5,14 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
-// saved edits, fragments, settings and colors: refused, or read and written
-// the same
-
 #include "ir/edit_codec.h"
 #include "tests/fuzz/fuzz.hpp"
 
+#include <algorithm>
 #include <optional>
 #include <stdexcept>
+#include <string_view>
+#include <type_traits>
 
 using namespace dt;
 
@@ -28,9 +28,24 @@ _same (std::span<const std::uint8_t> bytes, auto decode, auto encode)
     {
       return;
     }
-  // the operations here have only one version
   const auto again = encode (*value);
-  require (std::ranges::equal (again, bytes));
+  if (std::ranges::equal (again, bytes))
+    return;
+
+  // only an older encoding may change on save, and only once
+  const auto version = [] (std::span<const std::uint8_t> data)
+    {
+      const auto tag
+          = std::ranges::search (data, std::string_view ("version"));
+      const auto offset = tag.end () - data.begin () + 1;
+      require (offset + sizeof (edit_encoding) <= data.size ());
+      return data.subspan (offset, sizeof (edit_encoding));
+    };
+  require (!std::ranges::equal (version (bytes), version (again)));
+  const auto upgraded = decode (again);
+  if constexpr (std::is_same_v<decltype (upgraded), const valid_edit>)
+    require (*upgraded == **value);
+  require (encode (upgraded) == again);
 }
 
 void

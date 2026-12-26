@@ -56,30 +56,40 @@ struct footprint
             const auto &part = stage.image->masks.at (id);
             if (!part.enabled)
               continue;
-            const auto &r = part.refine;
-            const int side = std::max (frame.width, frame.height);
-            auto &radius = mask_radius[i];
-            if (r.feather > 0)
+            const auto refine = [&] (const refinement &r)
               {
-                radius = std::min<std::int64_t> (
-                    side, radius
-                              + 2LL
-                                    * feather_radius (
-                                        r.feather, step.frame.scale, frame));
-                // guided_filter.h materializes 13 moment planes, their
-                // transposes and the coefficient means
-                mask_scratch = std::max (mask_scratch, 64 * sizeof (float));
-              }
-            if (r.details != 0)
-              {
-                radius = std::min<std::int64_t> (side, radius + 6LL);
-                mask_scratch = std::max (mask_scratch, 4 * sizeof (float));
-              }
-            if (r.blur > 0)
-              {
-                whole = true;
-                mask_scratch = std::max (mask_scratch, 10 * sizeof (float));
-              }
+                const int side = std::max (frame.width, frame.height);
+                auto &radius = mask_radius[i];
+                if (r.feather > 0)
+                  {
+                    radius = std::min<std::int64_t> (
+                        side,
+                        radius
+                            + 2LL
+                                  * feather_radius (r.feather,
+                                                    step.frame.scale, frame));
+                    // guided_filter.h materializes 13 moment planes, their
+                    // transposes and the coefficient means
+                    mask_scratch
+                        = std::max (mask_scratch, 64 * sizeof (float));
+                  }
+                if (r.details != 0)
+                  {
+                    radius = std::min<std::int64_t> (side, radius + 6LL);
+                    mask_scratch = std::max (mask_scratch, 4 * sizeof (float));
+                  }
+                if (r.blur > 0)
+                  {
+                    whole = true;
+                    mask_scratch
+                        = std::max (mask_scratch, 10 * sizeof (float));
+                  }
+              };
+            refine (part.refine);
+            if (auto *group = std::get_if<mask_group> (&part.value))
+              for (const auto &member : group->members)
+                if (member.enabled)
+                  refine (member.refine);
             if (auto *s = std::get_if<stroke> (&part.value))
               mask_tables += 5 * sizeof (float) * stroke_vertices (*s, frame);
             if (auto *band = std::get_if<parametric> (&part.value))

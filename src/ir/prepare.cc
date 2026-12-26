@@ -101,9 +101,12 @@ _dependencies (prepared_stage &stage, const stage_inputs &needed,
       step.candidate |= part.reads (guide::candidate);
       stage.detail |= part.refine.details != 0;
       if (auto *group = std::get_if<mask_group> (&part.value))
-        for (const auto &member : *group)
+        for (const auto &member : group->members)
           if (member.enabled)
-            last.at (member.child) = std::max (last.at (member.child), i);
+            {
+              stage.detail |= member.refine.details != 0;
+              last.at (member.child) = std::max (last.at (member.child), i);
+            }
     }
   if (root)
     for (std::size_t i = 0; i < options.measurements.size (); ++i)
@@ -113,7 +116,7 @@ _dependencies (prepared_stage &stage, const stage_inputs &needed,
   for (auto &step : stage.steps)
     {
       const auto id = image.stack[step.index].coverage;
-      if (step.apply && id)
+      if (step.apply && image.stack[step.index].blend_enabled && id)
         last.at (*id) = std::max (last.at (*id), step.index);
     }
   for (auto [id, i] : last)

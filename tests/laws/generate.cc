@@ -102,12 +102,18 @@ any_mask (dice &d, instance_id producer, std::span<const mask_id> others)
       break;
     case 2:
       {
-        parametric band{ side (), d.upto (mask_channel::lab_hue) };
-        for (auto &limit : band.limits)
-          limit = d.number (-.1, 1.1);
-        if (!d.wild)
-          std::ranges::sort (band.limits);
-        m.value = band;
+        parametric range{};
+        range.component = d.upto (mask_channel::lab_hue);
+        for (auto &band : range.bands)
+          {
+            band.enabled = d.one_in (2);
+            band.invert = d.one_in (2);
+            for (auto &limit : band.limits)
+              limit = d.number (-.1, 1.1);
+            if (!d.wild)
+              std::ranges::sort (band.limits);
+          }
+        m.value = range;
         break;
       }
     case 3:
@@ -116,10 +122,13 @@ any_mask (dice &d, instance_id producer, std::span<const mask_id> others)
     default:
       {
         mask_group group;
+        group.combine
+            = dt_masks_combine_t (d.from (1, DT_MASKS_COMBINE_SCREEN));
         for (int n = d.from (0, 4); n; --n)
-          group.push_back ({ others[d.below (int (others.size ()))],
-                             d.upto (DT_MASKS_COMBINE_SCREEN), !d.one_in (5),
-                             d.number (0, 1), d.one_in (3) });
+          group.members.push_back ({ others[d.below (int (others.size ()))],
+                                     d.upto (DT_MASKS_COMBINE_SCREEN),
+                                     !d.one_in (5), d.number (0, 1),
+                                     d.one_in (3) });
         m.value = std::move (group);
       }
     }

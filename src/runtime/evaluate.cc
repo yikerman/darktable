@@ -211,7 +211,7 @@ struct stage_run
       result = current; // what a mask of a bypassed one can compare
     cover (step, result ? &*result : nullptr);
     if (step.apply && !step.replaces ())
-      current = context.view
+      current = context.view || !item.blend_enabled
                         || (!item.coverage && item.opacity == 1
                             && item.mode == DEVELOP_BLEND_NORMAL2)
                     ? *result

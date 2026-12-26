@@ -331,7 +331,7 @@ struct garbage
         break;
       case 1:
         part.value
-            = parametric{ guide (below (3)),
+            = parametric{ guide (below (2)),
                           mask_channel (below (20)),
                           { number (), number (), number (), number () } };
         break;
@@ -405,7 +405,7 @@ _total ()
         {
           if (const auto *group
               = std::get_if<mask_group> (&image.masks.at (id).value))
-            for (const auto &member : *group)
+            for (const auto &member : group->members)
               _check (before.contains (member.child));
           _check (before.insert (id).second);
         }
@@ -468,8 +468,9 @@ _limits ()
   fits (many,
         [] (edit &e, std::size_t n)
           {
-            e.masks.at (both).value
-                = mask_group (n, { outline, DT_MASKS_COMBINE_MAXIMUM });
+            mask_group group;
+            group.members.assign (n, { outline, DT_MASKS_COMBINE_MAXIMUM });
+            e.masks.at (both).value = std::move (group);
           });
   fits (many,
         [] (edit &e, std::size_t n)

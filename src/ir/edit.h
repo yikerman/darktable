@@ -16,6 +16,7 @@
 #include "ir/masks/shape.h"
 
 #include <algorithm>
+#include <initializer_list>
 #include <map>
 #include <optional>
 #include <string>
@@ -49,10 +50,18 @@ struct mask_member
   bool enabled = true;
   float opacity = 1;
   bool invert = false;
+  refinement refine{};
   bool operator== (const mask_member &) const = default;
 };
 
-using mask_group = std::vector<mask_member>;
+struct mask_group
+{
+  std::vector<mask_member> members;
+  // the operator for new members, even when the group is empty
+  dt_masks_combine_t combine = DT_MASKS_COMBINE_MAXIMUM;
+  mask_group (std::initializer_list<mask_member> init = {}) : members (init) {}
+  bool operator== (const mask_group &) const = default;
+};
 
 struct mask
 {
@@ -73,10 +82,18 @@ struct mask
       return false;
     if (refine.feather > 0 && refine.from == side)
       return true;
+    if (const auto *group = std::get_if<mask_group> (&value))
+      return std::ranges::any_of (group->members,
+                                  [side] (const mask_member &member)
+                                    {
+                                      return member.enabled
+                                             && member.refine.feather > 0
+                                             && member.refine.from == side;
+                                    });
     if (const auto *t = std::get_if<threshold> (&value))
       return t->from == side;
     if (const auto *p = std::get_if<parametric> (&value))
-      return p->from == side;
+      return p->bands[std::size_t (side)].enabled;
     return false;
   }
   bool operator== (const mask &) const = default;
@@ -116,6 +133,8 @@ struct instance
   dt_develop_blend_mode_t mode = DEVELOP_BLEND_NORMAL2;
   std::string name{};
   float blend_ev = 0;
+  bool blend_enabled = true;
+  bool mask_locked = false;
   bool operator== (const instance &) const = default;
 };
 

@@ -140,7 +140,7 @@ make_cache_key (const render_request &request, const decoded_image &original,
               // a disabled producer can supply a candidate without its blend
               auto &op = part.stack.emplace_back (item.id, item.params,
                                                   item.enabled);
-              if (item.enabled)
+              if (item.enabled && item.blend_enabled)
                 {
                   op.coverage = item.coverage;
                   op.opacity = item.opacity;

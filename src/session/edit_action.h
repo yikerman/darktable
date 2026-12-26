@@ -43,8 +43,9 @@ struct set_masks
   instance_id target;
   std::optional<mask_id> coverage;
   std::map<mask_id, mask> changes{};
-  std::optional<mask_id> remove{};
+  std::set<mask_id> remove{};
   std::optional<gesture> drag{};
+  bool blend_enabled = true;
 };
 struct set_blend
 {
@@ -52,6 +53,12 @@ struct set_blend
   float opacity;
   dt_develop_blend_mode_t mode;
   float gain_ev = 0;
+  std::optional<gesture> drag{};
+};
+struct set_mask_lock
+{
+  instance_id target;
+  bool locked;
 };
 struct set_enabled
 {
@@ -99,7 +106,7 @@ using edit_command
     = std::variant<set_exposure, end_drag, set_enabled, add_instance,
                    add_default, delete_instance, reorder, duplicate_group,
                    undo, redo, replace_settings, select_revision, set_masks,
-                   set_blend, set_colors>;
+                   set_blend, set_mask_lock, set_colors>;
 
 enum class action_result
 {

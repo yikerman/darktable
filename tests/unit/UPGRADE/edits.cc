@@ -84,6 +84,15 @@ main (int argc, char **argv)
         }
     }
 
+  auto legacy = cases::read_bytes (fs::path (DT_FIXTURES) / "encoding-4"
+                                   / "photo.edit");
+  const auto side
+      = std::ranges::search (legacy, std::string_view ("parametric")).end ()
+        + 1;
+  *side = 2;
+  if (!_explained (legacy, "invalid"))
+    return 9;
+
   const auto bytes = cases::read_bytes (
       fs::path (DT_FIXTURES) / ("encoding-" + std::to_string (edit_encoding))
       / "operations.edit");

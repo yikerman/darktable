@@ -83,19 +83,39 @@ edit_actions::apply (const edit_command &command)
   if (const auto *change = std::get_if<set_masks> (&command))
     {
       auto *item = find (change->target);
-      if (!item || !allows (change->drag, change->target)
-          || (change->remove && !next.masks.erase (*change->remove)))
+      if (!item || item->mask_locked || !allows (change->drag, change->target))
         return edit_result::rejected;
+      std::optional<std::set<mask_id>> linked;
       for (const auto &[id, part] : change->changes)
         {
           const auto existing = next.masks.find (id);
-          if (part.producer
-              != (existing == next.masks.end () ? change->target
-                                                : existing->second.producer))
+          if (part.producer != change->target)
+            {
+              // the lock is local to a module. another user of a linked
+              // shape can edit its geometry, never the owner's settings
+              if (!item->coverage || existing == next.masks.end ()
+                  || !drawing (part)
+                  || part.value.index () != existing->second.value.index ())
+                return edit_result::rejected;
+              if (!linked)
+                linked = mask_closure (session.current ()->masks,
+                                       { *item->coverage });
+              auto prior = existing->second;
+              prior.value = part.value;
+              prior.name = part.name;
+              if (!linked->contains (id) || prior != part)
+                return edit_result::rejected;
+            }
+          else if (existing != next.masks.end ()
+                   && existing->second.producer != change->target)
             return edit_result::rejected;
           next.masks.insert_or_assign (id, part);
         }
+      for (const auto id : change->remove)
+        if (!next.masks.erase (id))
+          return edit_result::rejected;
       item->coverage = change->coverage;
+      item->blend_enabled = change->blend_enabled;
       return store (std::move (next), change->drag);
     }
   if (const auto *change = std::get_if<replace_settings> (&command))
@@ -121,19 +141,29 @@ edit_actions::apply (const edit_command &command)
       item->params = *value;
       return store (std::move (next), set->drag);
     }
+  if (const auto *change = std::get_if<set_blend> (&command))
+    {
+      auto *item = find (change->target);
+      if (!item || !allows (change->drag, change->target))
+        return edit_result::rejected;
+      item->opacity = change->opacity;
+      item->mode = change->mode;
+      item->blend_ev = change->gain_ev;
+      if (!item->mask_locked)
+        item->blend_enabled = true;
+      return store (std::move (next), change->drag);
+    }
   if (session.dragging ())
     return edit_result::rejected;
 
   if (const auto *set = std::get_if<set_colors> (&command))
     return store (with_colors (std::move (next), set->change), {});
-  if (const auto *change = std::get_if<set_blend> (&command))
+  if (const auto *lock = std::get_if<set_mask_lock> (&command))
     {
-      auto *item = find (change->target);
+      auto *item = find (lock->target);
       if (!item)
         return edit_result::rejected;
-      item->opacity = change->opacity;
-      item->mode = change->mode;
-      item->blend_ev = change->gain_ev;
+      item->mask_locked = lock->locked;
       return store (std::move (next), {});
     }
   if (const auto *change = std::get_if<set_enabled> (&command))

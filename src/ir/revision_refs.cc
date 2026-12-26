@@ -103,7 +103,7 @@ struct resolver
       if (item->enabled || !render)
         {
           needed.candidates.insert (item->id);
-          if (item->coverage)
+          if (item->coverage && item->blend_enabled)
             masks.push_back (*item->coverage);
         }
 
@@ -125,7 +125,7 @@ struct resolver
         if (render && !part.enabled)
           continue;
         if (const auto *group = std::get_if<mask_group> (&part.value))
-          for (const auto &member : *group)
+          for (const auto &member : group->members)
             if (member.enabled || !render)
               masks.push_back (member.child);
         if (const auto *p = std::get_if<asset_id> (&part.value))

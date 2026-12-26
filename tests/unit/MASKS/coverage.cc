@@ -161,9 +161,16 @@ main (int argc, char **argv)
   _close (red (15, 26), .5f);
   _close (red (27, 26), 1);
   _close (red (35, 26), .5f);
-  band.from = guide::candidate;
+  band.bands[1] = { { .5f, .5f, 1, 1 }, true };
+  _close (plane ({ creator, band }) (15, 26), 0);
+  _close (plane ({ creator, band }) (35, 26), .5f);
+  band.bands[1].invert = true;
+  _close (plane ({ creator, band }) (15, 26), .5f);
+  _close (plane ({ creator, band }) (35, 26), 0);
+  band.bands[1] = band.bands[0];
+  band.bands[0].enabled = false;
   _close (plane ({ creator, band }) (27, 26), 0);
-  band.limits = { 0, 0, 1, 1 };
+  band.bands[1].limits = { 0, 0, 1, 1 };
   _close (plane ({ creator, band }) (7, 26), 1);
   for (const auto c :
        { mask_channel::gray, mask_channel::saturation, mask_channel::jz,
@@ -243,7 +250,7 @@ main (int argc, char **argv)
                   { mask_id{ 8 }, { creator, band } } };
   auto &root = image.masks.at (group);
   std::get<mask_group> (root.value)
-      .push_back ({ object, DT_MASKS_COMBINE_SCREEN, false });
+      .members.push_back ({ object, DT_MASKS_COMBINE_SCREEN, false });
   root.name = "subject";
   root.refine = { .from = guide::candidate, .feather = 1 };
   _check (*decode_edit (encode_edit (cases::valid (image))) == image);
@@ -272,7 +279,7 @@ main (int argc, char **argv)
   auto policy = encode_raster (oval);
   resources.assets.emplace (policy.id (), policy);
   image.masks.at (object).value = policy.id ();
-  std::get<mask_group> (root.value).back ().enabled = true;
+  std::get<mask_group> (root.value).members.back ().enabled = true;
   compare (false);
   root.enabled = false;
   _check (capture ()->closure.resources.assets.empty ());

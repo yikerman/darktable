@@ -114,9 +114,13 @@ _break (dice &d, edit &image)
       break;
     case 9:
       if (auto *m = part ())
-        m->value = mask_group (
-            _long (d).size (),
-            { { d.below (8) }, dt_masks_combine_t (d.below (8)) });
+        {
+          mask_group group;
+          group.members.assign (
+              _long (d).size (),
+              { { d.below (8) }, dt_masks_combine_t (d.below (8)) });
+          m->value = std::move (group);
+        }
       break;
     case 10:
       if (auto *m = part ())

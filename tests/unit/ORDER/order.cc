@@ -140,7 +140,7 @@ main ()
                          { shared, DT_MASKS_COMBINE_DIFFERENCE } }
       || image.masks.at (mask_id{ 11 }).producer != instance_id{ 80 }
       || std::get<mask_group> (image.masks.at (mask_id{ 12 }).value)
-                 .front ()
+                 .members.front ()
                  .child
              != mask_id{ 11 })
     return 15;

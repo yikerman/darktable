@@ -15,7 +15,7 @@ namespace dt
 // covers everything except the fields of registered operations, which carry
 // their own version. increase it when the layout changes and read each older
 // layout by testing io.encoding. encoding 1 did not store any version
-inline constexpr std::uint32_t edit_encoding = 4;
+inline constexpr std::uint32_t edit_encoding = 5;
 // before it, the sensor was balanced for the light of the scene, and blending
 // had other spaces
 inline constexpr std::uint32_t oldest_encoding = 4;

@@ -10,8 +10,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <deque>
 #include <limits>
 #include <ranges>
+#include <set>
 #include <utility>
 
 namespace dt
@@ -79,29 +81,39 @@ _valid (guide side)
 }
 
 bool
+_valid (const refinement &r)
+{
+  return _valid (r.from) && r.feather >= 0 && r.feather <= 1000 && r.blur >= 0
+         && r.blur <= 1000 && _unit (std::abs (r.contrast))
+         && _unit (std::abs (r.brightness)) && _unit (std::abs (r.details));
+}
+
+bool
 _valid (const mask &m)
 {
-  const auto &r = m.refine;
-  if (!_unit (m.opacity) || !_valid (r.from)
-      || !(r.feather >= 0 && r.feather <= 1000 && r.blur >= 0
-           && r.blur <= 1000)
-      || !_unit (std::abs (r.contrast)) || !_unit (std::abs (r.brightness))
-      || !_unit (std::abs (r.details)) || !_plain (m.name, 1024))
+  if (!_unit (m.opacity) || !_valid (m.refine) || !_plain (m.name, 1024))
     return false;
   if (const auto shape = drawing (m))
     return valid_shape (*shape);
   if (auto *p = std::get_if<parametric> (&m.value))
-    return _valid (p->from) && p->component >= mask_channel::gray
+    return p->component >= mask_channel::gray
            && p->component <= mask_channel::lab_hue
-           && std::ranges::all_of (p->limits, _finite)
-           && std::ranges::is_sorted (p->limits);
-  if (auto *group = std::get_if<mask_group> (&m.value))
-    return group->size () <= max_items
            && std::ranges::all_of (
-               *group,
+               p->bands,
+               [] (const mask_band &band)
+                 {
+                   return std::ranges::all_of (band.limits, _finite)
+                          && std::ranges::is_sorted (band.limits);
+                 });
+  if (auto *group = std::get_if<mask_group> (&m.value))
+    return group->combine >= DT_MASKS_COMBINE_MAXIMUM
+           && group->combine <= DT_MASKS_COMBINE_SCREEN
+           && group->members.size () <= max_items
+           && std::ranges::all_of (
+               group->members,
                [] (const mask_member &child)
                  {
-                   return _unit (child.opacity)
+                   return _unit (child.opacity) && _valid (child.refine)
                           && child.combine >= DT_MASKS_COMBINE_REPLACE
                           && child.combine <= DT_MASKS_COMBINE_SCREEN;
                  });
@@ -252,7 +264,7 @@ struct checker
           return error;
     for (const auto &[id, part] : masks)
       if (const auto *group = std::get_if<mask_group> (&part.value))
-        for (const auto &member : *group)
+        for (const auto &member : group->members)
           {
             if (auto error = reference (member.child, part.producer))
               return error;
@@ -268,7 +280,7 @@ struct checker
     for (std::size_t i = 0; i < ready.size (); ++i)
       if (const auto *group
           = std::get_if<mask_group> (&masks.at (ready[i]).value))
-        for (const auto &member : *group)
+        for (const auto &member : group->members)
           if (--users.at (member.child) == 0)
             ready.push_back (member.child);
     if (ready.size () != users.size ())
@@ -355,6 +367,22 @@ detach (const valid_edit &image)
   return validate_fragment (
       { { image->stack.begin () + sensor, image->stack.end () },
         image->masks });
+}
+
+std::set<mask_id>
+mask_closure (const std::map<mask_id, mask> &forms, std::vector<mask_id> roots)
+{
+  std::set<mask_id> result;
+  while (!roots.empty ())
+    {
+      const auto id = roots.back ();
+      roots.pop_back ();
+      if (result.insert (id).second)
+        if (const auto *group = std::get_if<mask_group> (&forms.at (id).value))
+          for (const auto &member : group->members)
+            roots.push_back (member.child);
+    }
+  return result;
 }
 
 edit_change
@@ -475,13 +503,14 @@ _copy (edit image, const std::vector<instance> &copies,
       auto &part = it->second;
       renew (*instances, part.producer);
       if (auto *group = std::get_if<mask_group> (&part.value))
-        for (auto &member : *group)
+        for (auto &member : group->members)
           renew (*masks, member.child);
     }
   std::vector<instance> added;
   for (auto item : copies)
     {
       const bool replaces = taken.contains (item.id);
+      item.mask_locked = false;
       renew (*instances, item.id);
       if (item.coverage)
         renew (*masks, *item.coverage);
@@ -489,8 +518,17 @@ _copy (edit image, const std::vector<instance> &copies,
           layer && !layer->revision && layer->through)
         renew (*instances, *layer->through);
       if (replaces)
-        *std::ranges::find (image.stack, item.id, &instance::id)
-            = std::move (item);
+        {
+          auto &target
+              = *std::ranges::find (image.stack, item.id, &instance::id);
+          if (target.mask_locked)
+            {
+              item.coverage = target.coverage;
+              item.blend_enabled = target.blend_enabled;
+              item.mask_locked = true;
+            }
+          target = std::move (item);
+        }
       else
         added.push_back (std::move (item));
     }
@@ -502,49 +540,110 @@ _copy (edit image, const std::vector<instance> &copies,
 // the instances that do for the whole picture what an edit should do once, by
 // their operation
 static std::map<std::string, std::vector<instance_id>>
-_unique (const std::vector<instance> &stack)
+_unique (const std::vector<instance> &stack, const std::set<instance_id> &skip)
 {
   std::map<std::string, std::vector<instance_id>> found;
   for (const auto &item : stack)
-    if (item.enabled && !item.coverage)
+    if (item.enabled && !item.coverage && !skip.contains (item.id))
       if (const auto op = bind_operation (item.params); op && op->unique ())
         found[item.params.name].push_back (item.id);
   return found;
 }
 
-edit_change
-append_fragment (edit image, const valid_fragment &added)
+static edit_change
+_merge (edit image, const valid_fragment &added, bool replace)
 {
   std::int64_t last = 0;
   for (const auto &item : image.stack)
     last = std::max (last, item.id.value);
-  const auto mask
+  const auto last_mask
       = image.masks.empty () ? 0 : image.masks.rbegin ()->first.value;
   constexpr auto end = std::numeric_limits<std::int64_t>::max ();
-  if (last == end || mask == end)
+  if (last == end || last_mask == end)
     return std::unexpected (edit_error{ edit_problem::identities });
   std::map<instance_id, instance_id> taken;
-  auto present = _unique (image.stack);
-  for (const auto &[name, next] : _unique (added->stack))
+  // keep producers in place when a locked mask depends on them
+  std::set<instance_id> retain;
+  std::vector<mask_id> locked;
+  for (const auto &item : image.stack)
+    if (item.mask_locked && item.coverage)
+      locked.push_back (*item.coverage);
+  if (replace)
+    for (const auto id : mask_closure (image.masks, std::move (locked)))
+      retain.insert (image.masks.at (id).producer);
+
+  std::map<std::pair<std::string, std::string>, std::deque<const instance *>>
+      destinations;
+  for (const auto &item : image.stack)
+    if (item.mask_locked || retain.contains (item.id))
+      destinations[{ item.params.name, item.name }].push_back (&item);
+  std::set<instance_id> replaced, matched;
+  std::set<std::string> operations;
+  std::vector<mask_id> roots;
+  bool omit = false;
+  for (const auto &item : added->stack)
+    {
+      operations.insert (item.params.name);
+      auto &match = destinations[{ item.params.name, item.name }];
+      if (!match.empty ())
+        {
+          const auto &target = *match.front ();
+          match.pop_front ();
+          taken.emplace (item.id, target.id);
+          replaced.insert (target.id);
+          matched.insert (item.id);
+          if (target.mask_locked)
+            {
+              omit = true;
+              continue;
+            }
+        }
+      if (item.coverage)
+        roots.push_back (*item.coverage);
+    }
+  if (replace)
+    {
+      std::set<instance_id> removed;
+      std::erase_if (image.stack,
+                     [&] (const instance &item)
+                       {
+                         if (item.mask_locked || retain.contains (item.id)
+                             || !operations.contains (item.params.name))
+                           return false;
+                         removed.insert (item.id);
+                         return true;
+                       });
+      std::erase_if (image.masks, [&] (const auto &part)
+                       { return removed.contains (part.second.producer); });
+    }
+  auto present = _unique (image.stack, replaced);
+  for (const auto &[name, next] : _unique (added->stack, matched))
     for (const auto &[from, to] : std::views::zip (next, present[name]))
       taken.emplace (from, to);
   const auto position = image.stack.size ();
-  return _copy (std::move (image), added->stack, added->masks, position,
-                instance_id{ last + 1 }, mask_id{ mask + 1 }, taken);
+  const auto copy = [&] (const auto &forms)
+    {
+      return _copy (std::move (image), added->stack, forms, position,
+                    instance_id{ last + 1 }, mask_id{ last_mask + 1 }, taken);
+    };
+  if (!omit)
+    return copy (added->masks);
+  std::map<mask_id, mask> kept;
+  for (const auto id : mask_closure (added->masks, std::move (roots)))
+    kept.emplace (id, added->masks.at (id));
+  return copy (kept);
+}
+
+edit_change
+append_fragment (edit image, const valid_fragment &added)
+{
+  return _merge (std::move (image), added, false);
 }
 
 edit_change
 replace_operations (edit image, const valid_fragment &added)
 {
-  std::erase_if (image.stack,
-                 [&] (const instance &item)
-                   {
-                     return std::ranges::contains (
-                         added->stack, item.params.name,
-                         [] (const instance &other) -> const std::string &
-                           { return other.params.name; });
-                   });
-  return append_fragment (std::move (image), added);
+  return _merge (std::move (image), added, true);
 }
 
 edit_change

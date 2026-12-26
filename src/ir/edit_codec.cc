@@ -326,14 +326,8 @@ _operation (reader &io, operation_values &values)
 
 template <typename IO>
 void
-_mask (IO &io, auto &part)
+_refinement (IO &io, auto &r)
 {
-  _number (io, part.producer.value);
-  _number (io, part.opacity);
-  _flag (io, part.invert);
-  _flag (io, part.enabled);
-  _text (io, part.name, 1024);
-  auto &r = part.refine;
   _enum (io, r.from, 1);
   _number (io, r.feather);
   _number (io, r.blur);
@@ -341,6 +335,18 @@ _mask (IO &io, auto &part)
   _number (io, r.brightness);
   _number (io, r.details);
   _flag (io, r.feather_first);
+}
+
+template <typename IO>
+void
+_mask (IO &io, auto &part)
+{
+  _number (io, part.producer.value);
+  _number (io, part.opacity);
+  _flag (io, part.invert);
+  _flag (io, part.enabled);
+  _text (io, part.name, 1024);
+  _refinement (io, part.refine);
   if (auto constant = _choice<float> (io, part.value, "constant"))
     _number (io, *constant);
   else if (auto t = _choice<threshold> (io, part.value, "threshold"))
@@ -353,23 +359,43 @@ _mask (IO &io, auto &part)
     io.bytes (id->bytes.data (), id->bytes.size ());
   else if (auto band = _choice<parametric> (io, part.value, "parametric"))
     {
-      _enum (io, band->from, 1);
+      if constexpr (std::is_same_v<IO, reader>)
+        if (io.encoding == 4)
+          {
+            guide from{};
+            _enum (io, from, 1);
+            _enum (io, band->component, std::uint32_t (mask_channel::lab_hue));
+            auto &side = band->bands[std::size_t (from)];
+            side.enabled = true;
+            for (auto &v : side.limits)
+              _number (io, v);
+            return;
+          }
       _enum (io, band->component, std::uint32_t (mask_channel::lab_hue));
-      for (auto &v : band->limits)
-        _number (io, v);
+      for (auto &side : band->bands)
+        {
+          _flag (io, side.enabled);
+          _flag (io, side.invert);
+          for (auto &v : side.limits)
+            _number (io, v);
+        }
     }
   else if (auto group = _choice<mask_group> (io, part.value, "group"))
     {
-      const auto n = _count (io, group->size ());
+      if (io.encoding >= 5)
+        _enum (io, group->combine, DT_MASKS_COMBINE_SCREEN);
+      const auto n = _count (io, group->members.size ());
       if constexpr (std::is_same_v<IO, reader>)
-        group->resize (n);
-      for (auto &member : *group)
+        group->members.resize (n);
+      for (auto &member : group->members)
         {
           _number (io, member.child.value);
           _enum (io, member.combine, DT_MASKS_COMBINE_SCREEN);
           _flag (io, member.enabled);
           _number (io, member.opacity);
           _flag (io, member.invert);
+          if (io.encoding >= 5)
+            _refinement (io, member.refine);
         }
     }
   else
@@ -408,6 +434,11 @@ _parts (IO &io, auto &image)
       _enum (io, item.mode, UINT32_MAX);
       _number (io, item.blend_ev);
       _text (io, item.name, 4096);
+      if (io.encoding >= 5)
+        {
+          _flag (io, item.blend_enabled);
+          _flag (io, item.mask_locked);
+        }
     }
 
   const auto masks = _count (io, image.masks.size ());

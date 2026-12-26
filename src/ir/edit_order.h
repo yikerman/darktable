@@ -11,6 +11,7 @@
 
 #include <expected>
 #include <memory>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -147,6 +148,10 @@ validate_fragment (edit_fragment parts);
 // of the sensor into rgb. fails if something refers to these
 [[nodiscard]] std::expected<valid_fragment, edit_error>
 detach (const valid_edit &image);
+
+// follow all stored links, including disabled members and inactive forms
+std::set<mask_id> mask_closure (const std::map<mask_id, mask> &forms,
+                                std::vector<mask_id> roots);
 
 // every change gives a valid edit or the reason why there is none
 using edit_change = std::expected<valid_edit, edit_error>;

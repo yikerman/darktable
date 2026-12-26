@@ -8,6 +8,7 @@
 #pragma once
 
 #include "core/coords.hpp"
+#include "ir/masks/channel.h"
 
 #include <array>
 #include <optional>
@@ -21,30 +22,27 @@ enum class guide
   input,
   candidate
 };
-enum class mask_channel
+
+struct mask_band
 {
-  gray,
-  red,
-  green,
-  blue,
-  hue,
-  saturation,
-  lightness,
-  jz,
-  cz,
-  hz,
-  lab_l,
-  lab_a,
-  lab_b,
-  chroma,
-  lab_hue
+  std::array<float, 4> limits{ 0, 0, 1, 1 };
+  bool enabled = false;
+  bool invert = false;
+  bool operator== (const mask_band &) const = default;
 };
 
 struct parametric
 {
-  guide from = guide::input;
   mask_channel component = mask_channel::gray;
-  std::array<float, 4> limits{ 0, .25f, .75f, 1 };
+  std::array<mask_band, 2> bands{}; // input, candidate
+
+  parametric () = default;
+  parametric (guide from, mask_channel component,
+              std::array<float, 4> limits = { 0, .25f, .75f, 1 })
+      : component (component)
+  {
+    bands.at (std::size_t (from)) = { limits, true };
+  }
   bool operator== (const parametric &) const = default;
 };
 

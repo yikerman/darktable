@@ -196,7 +196,7 @@ mask_editor::mask_editor (GtkBox *page, GtkWidget *canvas,
               auto coverage = entry->coverage;
               if (coverage == id)
                 coverage.reset ();
-              send (set_masks{ *user, coverage, {}, id });
+              send (set_masks{ *user, coverage, {}, { *id } });
             });
   auto *params = _section (root.get (), _ ("parametric mask"));
   source = _choice (params, _ ("sample"), { _ ("input"), _ ("candidate") });
@@ -390,10 +390,11 @@ mask_editor::refresh (std::optional<mask_id> focus)
       gtk_drop_down_set_selected (guide, unsigned (r.from));
       if (p)
         {
-          gtk_drop_down_set_selected (source, unsigned (p->from));
+          const unsigned side = !p->bands[0].enabled && p->bands[1].enabled;
+          gtk_drop_down_set_selected (source, side);
           gtk_drop_down_set_selected (channel, unsigned (p->component));
           for (int i = 0; i < 4; ++i)
-            gtk_spin_button_set_value (limits[i], p->limits[i]);
+            gtk_spin_button_set_value (limits[i], p->bands[side].limits[i]);
         }
     }
   updating = false;
@@ -463,10 +464,11 @@ mask_editor::apply ()
                   bool (gtk_check_button_get_active (first)) };
   if (auto *p = std::get_if<parametric> (&part.value))
     {
-      p->from = dt::guide (gtk_drop_down_get_selected (source));
+      auto &side = p->bands[gtk_drop_down_get_selected (source)];
+      side.enabled = true;
       p->component = mask_channel (gtk_drop_down_get_selected (channel));
       for (int i = 0; i < 4; ++i)
-        p->limits[i] = _value (limits[i]);
+        side.limits[i] = _value (limits[i]);
     }
   if (send (set_masks{
           *target, entry->coverage, { { *id, std::move (part) } } }))
@@ -482,7 +484,8 @@ mask_editor::add_band ()
   parametric band{ dt::guide (gtk_drop_down_get_selected (source)),
                    mask_channel (gtk_drop_down_get_selected (channel)) };
   for (int i = 0; i < 4; ++i)
-    band.limits[i] = _value (limits[i]);
+    band.bands[gtk_drop_down_get_selected (source)].limits[i]
+        = _value (limits[i]);
   const mask_id child{ ++last_id }, parent{ ++last_id };
   send (compose (*id, child, parent, mask{ *id, band }));
 }
