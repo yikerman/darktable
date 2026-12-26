@@ -102,11 +102,13 @@ _panels (desk &d)
   click (root, "import");
   check (gtk_revealer_get_reveal_child (body)
          && !gtk_revealer_get_reveal_child (other));
-  auto *cmd = panels.widget ("import");
-  check (gtk_widget_grab_focus (cmd));
+  auto *cmd = button (panels.widget ("import"), "add to library...");
+  check (cmd && gtk_widget_grab_focus (cmd)
+         && gtk_window_get_focus (d.window ()) == cmd);
   check (d.run ("panels/right"));
-  check (!gtk_widget_get_mapped (cmd)
-         && gtk_window_get_focus (d.window ()) != cmd);
+  auto *focus = gtk_window_get_focus (d.window ());
+  check (!gtk_widget_get_mapped (cmd) && focus
+         && gtk_widget_is_ancestor (d.table ()->widget (), focus));
   check (d.run ("panels/right"));
   auto tall = panels.add ({ .name = "tall",
                             .label = "tall",

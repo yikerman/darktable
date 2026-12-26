@@ -11,6 +11,7 @@
 #include "ui/gui/preferences.hpp"
 #include "ui/views/darkroom.hpp"
 
+#include <format>
 #include <glib/gi18n.h>
 
 namespace dt
@@ -87,11 +88,40 @@ _outcome (const batch_outcome &outcome)
   return text;
 }
 
+static batch_outcome
+_deliver (photo_export item, const photo_batch &batch, bool beside_original,
+          std::stop_token stop)
+{
+  const auto path = item.output.path;
+  if (beside_original && !stop.stop_requested ())
+    std::filesystem::create_directory (path.parent_path ());
+  for (unsigned number = 0;; ++number)
+    {
+      if (stop.stop_requested ())
+        return { item.version, path };
+      if (number)
+        item.output.path = path.parent_path ()
+                           / std::format ("{}_{:02}{}", path.stem ().string (),
+                                          number, path.extension ().string ());
+      if (beside_original && std::filesystem::exists (item.output.path))
+        continue;
+      auto result
+          = run_batch (
+                photo_batch{ { item }, batch.delivery, batch.execution }, stop)
+                .front ();
+      // publication can lose the name to a concurrent export
+      if (!beside_original || !result.file
+          || result.file->status != file_status::skipped)
+        return result;
+    }
+}
+
 static void
 _export (desk &owner, const browse_targets &targets,
          const std::shared_ptr<bound_image> &live,
          const export_settings &settings)
 {
+  const bool beside_original = settings.output.path.empty ();
   photo_batch batch{ {}, settings.delivery, owner.engine () };
   original_bindings originals;
   std::set<std::filesystem::path> paths;
@@ -101,11 +131,21 @@ _export (desk &owner, const browse_targets &targets,
       const auto item = read_item (store, id);
       auto output
           = file_destination (settings, item, owner.browse ().filename (id));
-      if (!paths.emplace (output.path).second)
+      if (beside_original)
+        {
+          const auto locations = source_locations (store, item.version.source);
+          if (locations.empty () || locations.front ().offline)
+            throw std::invalid_argument (
+                _ ("choose an export folder for an original without a primary "
+                   "location"));
+          output.path = locations.front ().path.parent_path ()
+                        / "darktable_exported" / output.path;
+        }
+      else if (!paths.emplace (output.path).second)
         throw std::invalid_argument (
             _ ("duplicate filenames - include {version} in the name"));
-      if (live)
-        batch.items.push_back ({ id, live->document.editor.current (),
+      if (live && id == live->document.version ().id)
+        batch.items.push_back ({ id, live->document.editor.accepted (),
                                  live->document.resources,
                                  std::move (output) });
       else
@@ -123,18 +163,25 @@ _export (desk &owner, const browse_targets &targets,
     planned.push_back ({ item.version, item.output.path });
   owner.jobs ().start (
       _ ("export photographs"),
-      [batch = std::move (batch)] (std::stop_token stop,
-                                   job_progress &progress)
+      [batch = std::move (batch), beside_original] (std::stop_token stop,
+                                                    job_progress &progress)
         {
           std::vector<batch_outcome> done;
           for (const auto &item : batch.items)
             {
               progress (done.size (), batch.items.size ());
-              done.push_back (
-                  run_batch (
-                      photo_batch{ { item }, batch.delivery, batch.execution },
-                      stop)
-                      .front ());
+              try
+                {
+                  done.push_back (
+                      _deliver (item, batch, beside_original, stop));
+                }
+              catch (const std::filesystem::filesystem_error &error)
+                {
+                  done.push_back ({ item.version, item.output.path,
+                                    file_result{ file_status::failed,
+                                                 {},
+                                                 error.what () } });
+                }
             }
           return done;
         },
@@ -165,21 +212,60 @@ _export (desk &owner, const browse_targets &targets,
 }
 
 static panel_instance
-_files_button (desk &owner, const char *name, const char *label)
+_files_buttons (desk &owner, const char *name, const char *label,
+                const char *other, const char *second)
 {
-  auto *button = gtk_button_new_with_label (label);
-  return { .widget = button,
-           .owner = std::make_shared<gtk::connection> (gtk::connect (
-               button, "clicked", [&owner, name] { owner.run (name); })),
-           .update = [&owner, name, button]
+  auto *row = GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 3));
+  auto links = std::make_shared<gtk::connections> ();
+  const auto append = [&] (const char *action, const char *text)
+    {
+      auto *button = gtk_button_new_with_label (text);
+      gtk_widget_set_hexpand (button, true);
+      gtk_box_append (row, button);
+      links->push_back (gtk::connect (button, "clicked", [&owner, action]
+                                        { owner.run (action); }));
+    };
+  append (name, label);
+  append (other, second);
+  return { .widget = GTK_WIDGET (row),
+           .owner = links,
+           .update = [&owner, name, row]
              {
                auto action = owner.actions ().find (name);
                gtk_widget_set_sensitive (
-                   button,
+                   GTK_WIDGET (row),
                    action
                        && (!action->enabled
                            || action->enabled ({ owner, owner.targets () })));
              } };
+}
+
+static panel_instance
+_export_panel (desk &d)
+{
+  return _files_buttons (d, "export/options", _ ("export settings..."),
+                         "export", _ ("export"));
+}
+
+static action_spec
+_import_action (bool copy)
+{
+  return {
+    copy ? "import/copy" : "import",
+    copy ? N_ ("copy & import...") : N_ ("add to library..."),
+    [copy] (const action_call &c)
+      {
+        show_import (
+            c.host.window (), import_defaults (c.host.settings ()), copy,
+            [&d = c.host] (local_files files, const import_options &settings)
+              { import_files (d, std::move (files), settings); });
+      },
+    { "lighttable" },
+    copy ? std::vector<accelerator>{ { GDK_KEY_i,
+                                       GdkModifierType (GDK_CONTROL_MASK
+                                                        | GDK_SHIFT_MASK) } }
+         : std::vector<accelerator>{}
+  };
 }
 
 namespace parts
@@ -191,25 +277,15 @@ extern const part import{
         .views = { "lighttable" },
         .side = panel_side::left,
         .position = 0,
-        .build = [] (desk &d)
-          { return _files_button (d, "import", _ ("add to library...")); },
+        .build =
+            [] (desk &d)
+          {
+            return _files_buttons (d, "import", _ ("add to library..."),
+                                   "import/copy", _ ("copy & import..."));
+          },
         .expanded = false,
         .help = "module-reference/utility-modules/lighttable/import/" } },
-  .actions
-  = { { "import",
-        N_ ("import"),
-        [] (const action_call &c)
-          {
-            show_import (c.host.window (),
-                         import_defaults (c.host.settings ()),
-                         [&d = c.host] (local_files files,
-                                        const import_options &settings)
-                           { import_files (d, std::move (files), settings); });
-          },
-        { "lighttable" },
-        { { GDK_KEY_o, GDK_CONTROL_MASK } },
-        {},
-        10 } }
+  .actions = { _import_action (false), _import_action (true) }
 };
 }
 
@@ -217,8 +293,12 @@ namespace
 {
 struct exporter
 {
-  export_settings last{}; // offered again
-  action_list::handle action;
+  export_settings last{ .output = { .path = {},
+                                    .format = export_format::jpeg,
+                                    .discard_alpha = true },
+                        .delivery = { .depth = precision::u8 },
+                        .pattern = "{name}" };
+  action_list::handle action, options;
 };
 }
 
@@ -230,8 +310,7 @@ extern const part file_export{
                 .views = { "lighttable" },
                 .side = panel_side::right,
                 .position = 100,
-                .build = [] (desk &d)
-                  { return _files_button (d, "export", _ ("export")); },
+                .build = _export_panel,
                 .expanded = false,
                 .help = "module-reference/utility-modules/shared/export/" },
               { .name = "darkroom_export",
@@ -239,8 +318,7 @@ extern const part file_export{
                 .views = { "darkroom" },
                 .side = panel_side::left,
                 .position = 100,
-                .build = [] (desk &d)
-                  { return _files_button (d, "export", _ ("export")); },
+                .build = _export_panel,
                 .expanded = false,
                 .help = "module-reference/utility-modules/shared/export/" } },
   .start = [] (desk &d) -> std::shared_ptr<void>
@@ -249,6 +327,22 @@ extern const part file_export{
       state->action = d.actions ().add (
           { "export",
             N_ ("export"),
+            [s = state.get ()] (const action_call &c)
+              {
+                _export (c.host, c.photos,
+                         c.host.editor () ? c.host.editor ()->current ()
+                                          : nullptr,
+                         s->last);
+              },
+            { "lighttable", "darkroom" },
+            { { GDK_KEY_e, GDK_CONTROL_MASK } },
+            {},
+            20,
+            [] (const action_call &c)
+              { return !c.photos.versions.empty (); } });
+      state->options = d.actions ().add (
+          { "export/options",
+            N_ ("export settings"),
             [s = state.get ()] (const action_call &c)
               {
                 const auto live = c.host.editor ()
@@ -262,8 +356,8 @@ extern const part file_export{
                                  s->last = std::move (settings);
                                });
               },
+            { "lighttable", "darkroom" },
             {},
-            { { GDK_KEY_e, GDK_CONTROL_MASK } },
             {},
             20,
             [] (const action_call &c)

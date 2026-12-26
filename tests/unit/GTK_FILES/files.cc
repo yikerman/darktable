@@ -222,7 +222,7 @@ _workflow (GtkApplication *app, const cases::profile &paths)
                      && gtk_widget_is_sensitive (panel);
             },
           "enabled export");
-      _click (panel, "export");
+      _click (panel, "export settings...");
       _wait ([] { return _window ("export photographs"); },
              "export photographs");
       return _window ("export photographs");
@@ -254,8 +254,7 @@ _workflow (GtkApplication *app, const cases::profile &paths)
   _select (dialog, "precision", "32-bit float");
   _click (GTK_WIDGET (dialog), "cancel");
   wait ();
-  const auto delivered
-      = paths.output / ("chart-" + std::to_string (id.value) + ".tif");
+  const auto delivered = paths.output / "chart.tif";
   if (!fs::is_regular_file (delivered))
     return 10;
   {

@@ -12,27 +12,29 @@
 namespace dt
 {
 void
-show_import (GtkWindow *parent, const import_options &defaults,
+show_import (GtkWindow *parent, const import_options &defaults, bool copy,
              std::function<void (local_files, import_options)> submit)
 {
   using namespace files;
-  form dialog (parent, _ ("import photographs"));
+  form dialog (parent, copy ? _ ("copy & import") : _ ("import photographs"));
   auto *options = section (dialog.body, _ ("source"));
   auto *recursive
       = toggle (options, _ ("include subfolders"), defaults.recursive);
   auto *ignore = toggle (options, _ ("ignore JPEG files in folders"),
                          defaults.ignore_jpeg);
-  auto *copy = path (options, _ ("copy to folder"), file_choice::folder, {});
-  gtk_entry_set_placeholder_text (copy, _ ("leave blank to import in place"));
+  auto *destination
+      = copy ? path (options, _ ("copy to folder"), file_choice::folder, {})
+             : nullptr;
   auto *metadata = section (dialog.body, _ ("metadata for new originals"));
   metadata_inputs fields (metadata, defaults.metadata);
 
   const auto choose = [=] (file_choice type)
     {
       import_options settings{ defaults.output, fields.get (),
-                               read (recursive), read (ignore), read (copy) };
-      if (!settings.copy_to.empty ())
+                               read (recursive), read (ignore) };
+      if (destination)
         {
+          settings.copy_to = read (destination);
           std::error_code error;
           if (!std::filesystem::is_directory (settings.copy_to, error))
             {
