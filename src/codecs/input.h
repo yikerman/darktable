@@ -51,4 +51,9 @@ decoded_image decode_source (const pinned_source &source,
                              decode_quality quality = decode_quality::full,
                              const decode_color &color = {},
                              const decode_admission &admit = {});
+
+// a camera preview belongs to the original even after a crop or rotation
+std::optional<decoded_image>
+embedded_preview (const pinned_source &source, const input_facts &original,
+                  const decode_admission &admit = {});
 }

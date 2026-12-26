@@ -162,6 +162,8 @@ _metadata (const Exiv2::ExifData &tags, input_facts &f)
     throw std::invalid_argument ("invalid camera exposure");
 }
 
+#endif
+
 decoded_image
 _preview (const decode_context &ctx, const Exiv2::Image &file,
           const input_facts &camera)
@@ -202,7 +204,6 @@ _preview (const decode_context &ctx, const Exiv2::Image &file,
     }
   return result;
 }
-#endif
 
 #if defined(DT_RAWSPEED) || defined(DT_LIBRAW)
 // both libraries round fractional black levels, which can span the whole range
@@ -474,6 +475,31 @@ _read ([[maybe_unused]] const decode_context &ctx)
   throw std::invalid_argument ("camera decoders disabled");
 #endif
 }
+}
+
+std::optional<decoded_image>
+embedded_preview (const pinned_source &source, const input_facts &original,
+                  const decode_admission &admit)
+{
+  try
+    {
+      if (original.mosaic ())
+        return decode_source (source, decode_quality::camera_preview, {},
+                              admit);
+      const auto bytes = source.bytes ();
+      auto file = Exiv2::ImageFactory::open (bytes.data (), bytes.size ());
+      file->readMetadata ();
+      return _preview ({ source, decode_quality::camera_preview, {}, admit },
+                       *file, original);
+    }
+  catch (const Exiv2::Error &)
+    {
+      return {};
+    }
+  catch (const std::invalid_argument &)
+    {
+      return {};
+    }
 }
 
 bool

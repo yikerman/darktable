@@ -55,23 +55,10 @@ static std::vector<focus_region>
 _regions (const decoded_image &input, const pinned_source &source,
           const edit &root, const render_options &options)
 {
-  std::vector<focus_region> regions;
-  if (!input.facts.mosaic ())
-    regions = detect_focus (input.rgb (), false);
-  else
-    {
-      try
-        {
-          const auto preview
-              = decode_source (source, decode_quality::camera_preview);
-          regions = detect_focus (preview.rgb (), false);
-        }
-      catch (const std::invalid_argument &)
-        {
-          // a missing embedded preview must not hide the photograph
-          return {};
-        }
-    }
+  const auto preview = embedded_preview (source, input.facts);
+  if (!preview)
+    return {};
+  auto regions = detect_focus (preview->rgb (), false);
   if (regions.empty () || root.stack.empty ())
     return regions;
   const edit_projection project (root, root.stack.front ().id,

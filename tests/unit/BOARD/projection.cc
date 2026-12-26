@@ -15,25 +15,35 @@
 #include "tests/unit/support/profile.h"
 
 #include <cmath>
+#include <cstdio>
+#include <exiv2/exiv2.hpp>
+#include <jpeglib.h>
 
 using namespace dt;
 
 static void
 _subject (const std::filesystem::path &path)
 {
-  auto file = cases::create_tiff (path);
-  auto *t = file.get ();
-  TIFFSetField (t, TIFFTAG_IMAGEWIDTH, 256);
-  TIFFSetField (t, TIFFTAG_IMAGELENGTH, 160);
-  TIFFSetField (t, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_RGB);
-  TIFFSetField (t, TIFFTAG_SAMPLEFORMAT, SAMPLEFORMAT_IEEEFP);
-  TIFFSetField (t, TIFFTAG_BITSPERSAMPLE, 32);
-  TIFFSetField (t, TIFFTAG_SAMPLESPERPIXEL, 3);
-  TIFFSetField (t, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
+  const auto close = [] (FILE *stream) { std::fclose (stream); };
+  std::unique_ptr<FILE, decltype (close)> file (
+      std::fopen (path.c_str (), "wb"), close);
+  if (!file)
+    throw std::runtime_error ("cannot write subject");
+  jpeg_compress_struct output{};
+  jpeg_error_mgr errors;
+  output.err = jpeg_std_error (&errors);
+  jpeg_create_compress (&output);
+  jpeg_stdio_dest (&output, file.get ());
+  output.image_width = 256;
+  output.image_height = 160;
+  output.input_components = 3;
+  output.in_color_space = JCS_RGB;
+  jpeg_set_defaults (&output);
+  jpeg_set_quality (&output, 100, true);
+  jpeg_start_compress (&output, true);
   for (int y = 0; y < 160; ++y)
     {
-      std::array<float, 256 * 3> line;
-      line.fill (.5f);
+      std::array<JSAMPLE, 256 * 3> line;
       // the blur averages opposite phases. A soft envelope avoids a second
       // sharp subject at the edge of the patch
       for (int x = 0; x < 256; ++x)
@@ -41,20 +51,31 @@ _subject (const std::filesystem::path &path)
           const auto strength = std::exp (
               -(std::pow (x - 192, 2) + std::pow (y - 80, 2)) / 200.);
           for (int c = 0; c < 3; ++c)
-            line[3 * x + c] += (x % 4 < 2 ? .42f : -.42f) * strength;
+            line[3 * x + c]
+                = std::round (128 + (x % 4 < 2 ? 105 : -105) * strength);
         }
-      if (TIFFWriteScanline (t, line.data (), y) < 0)
-        throw std::runtime_error ("cannot write subject");
+      auto *scan = line.data ();
+      jpeg_write_scanlines (&output, &scan, 1);
     }
+  jpeg_finish_compress (&output);
+  jpeg_destroy_compress (&output);
 }
 
 int
 main ()
 {
   cases::profile paths;
-  const auto subject = paths.home / "subject.tif",
+  const auto subject = paths.home / "subject.jpg",
              raw = paths.home / "camera.dng";
-  _subject (subject);
+  const auto plain = paths.home / "plain.jpg";
+  _subject (plain);
+  std::filesystem::copy_file (plain, subject);
+  {
+    auto photo = Exiv2::ImageFactory::open (subject.string ());
+    photo->readMetadata ();
+    Exiv2::ExifThumb (photo->exifData ()).setJpegThumbnail (plain.string ());
+    photo->writeMetadata ();
+  }
   cases::write_bayer (raw, true);
   const auto bare = paths.home / "bare.dng";
   cases::write_bayer (bare);
@@ -62,7 +83,7 @@ main ()
   edit_events events;
   import_photos (store, events,
                  std::array{ prepare_import (subject), prepare_import (raw),
-                             prepare_import (bare) });
+                             prepare_import (bare), prepare_import (plain) });
   browse_session b;
   b.refresh (store);
   const auto monitor = bind_target (
@@ -102,4 +123,8 @@ main ()
       store, b.page (0, 3), 2, thumbnail_kind::edited, 256, monitor, true);
   if (!render_thumbnail (missing).regions.empty ())
     return 6;
+  const auto without = capture_thumbnail (
+      store, b.page (0, 4), 3, thumbnail_kind::edited, 256, monitor, true);
+  if (!render_thumbnail (without).regions.empty ())
+    return 7;
 }
