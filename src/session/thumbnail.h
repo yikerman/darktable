@@ -11,6 +11,7 @@
 #include "catalog/revision.h"
 #include "core/work_queue.h"
 #include "runtime/dispatch.h"
+#include "runtime/focus.h"
 #include "runtime/frame_output.h"
 
 namespace dt
@@ -31,6 +32,7 @@ struct thumbnail_request
   bound_target monitor;
   std::optional<valid_edit> root; // null for the default edit
   revision_resources resources;
+  bool detect = false;
 };
 
 using thumbnail_ticket = std::shared_ptr<const thumbnail_request>;
@@ -38,12 +40,13 @@ struct thumbnail_result
 {
   thumbnail_ticket ticket;
   render_frame frame;
+  std::vector<focus_region> regions{};
 };
 
 thumbnail_ticket capture_thumbnail (catalog_store &store,
                                     const browse_page &page, std::size_t index,
                                     thumbnail_kind kind, int extent,
-                                    bound_target monitor);
+                                    bound_target monitor, bool detect = false);
 thumbnail_result
 render_thumbnail (thumbnail_ticket ticket, std::stop_token stop = {},
                   std::shared_ptr<render_dispatch> execution = {});

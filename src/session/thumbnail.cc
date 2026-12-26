@@ -19,7 +19,7 @@ namespace dt
 thumbnail_ticket
 capture_thumbnail (catalog_store &store, const browse_page &page,
                    std::size_t index, thumbnail_kind kind, int extent,
-                   bound_target monitor)
+                   bound_target monitor, bool detect)
 {
   if (extent <= 0 || monitor.model != color_model::rgb)
     throw std::invalid_argument ("invalid thumbnail target");
@@ -29,6 +29,7 @@ capture_thumbnail (catalog_store &store, const browse_page &page,
     throw std::invalid_argument ("stale thumbnail row");
   thumbnail_request request{ page.cell (index),   *version, kind, extent,
                              std::move (monitor), {},       {} };
+  request.detect = detect;
   if (row.head && kind == thumbnail_kind::edited)
     {
       auto revision = load_revision (store, *row.head);
@@ -46,6 +47,53 @@ capture_thumbnail (catalog_store &store, const browse_page &page,
   if (!sources.contains (row.source) || !sources.at (row.source))
     throw std::invalid_argument ("missing thumbnail original");
   return std::make_shared<const thumbnail_request> (std::move (request));
+}
+
+// camera focus belongs to the scene before edits. A blur or sharpen
+// changes the displayed peaking but must not move the detected subject
+static std::vector<focus_region>
+_regions (const decoded_image &input, const pinned_source &source,
+          const edit &root, const render_options &options)
+{
+  std::vector<focus_region> regions;
+  if (!input.facts.mosaic ())
+    regions = detect_focus (input.rgb (), false);
+  else
+    {
+      try
+        {
+          const auto preview
+              = decode_source (source, decode_quality::camera_preview);
+          regions = detect_focus (preview.rgb (), false);
+        }
+      catch (const std::invalid_argument &)
+        {
+          // a missing embedded preview must not hide the photograph
+          return {};
+        }
+    }
+  if (regions.empty () || root.stack.empty ())
+    return regions;
+  const edit_projection project (root, root.stack.front ().id,
+                                 photo_frame (input), options);
+  const auto bounds = options.region;
+  const auto map = [&] (double x, double y)
+    {
+      const auto p = project.forward (mask_point{ float (x), float (y) });
+      return pixel_point{ (p.x + .5 - bounds.x) / bounds.width,
+                          (p.y + .5 - bounds.y) / bounds.height };
+    };
+  for (auto &region : regions)
+    {
+      const auto p = map (region.x, region.y);
+      const auto u = map (region.x + region.rx, region.y);
+      const auto v = map (region.x, region.y + region.ry);
+      region.x = p.x;
+      region.y = p.y;
+      region.rx = std::hypot (u.x - p.x, v.x - p.x);
+      region.ry = std::hypot (u.y - p.y, v.y - p.y);
+    }
+  return regions;
 }
 
 thumbnail_result
@@ -91,7 +139,15 @@ render_thumbnail (thumbnail_ticket ticket, std::stop_token stop,
                                     {} }
                  : execution->render (request, decoded, stop);
   check_canceled (stop);
-  return { std::move (ticket), make_frame (*request, image) };
+  auto frame = make_frame (*request, image);
+  std::vector<focus_region> regions;
+  if (ticket->detect)
+    {
+      check_canceled (stop);
+      regions = _regions (decoded, source, *root, options);
+      check_canceled (stop);
+    }
+  return { std::move (ticket), std::move (frame), std::move (regions) };
 }
 
 bool

@@ -1,0 +1,3 @@
+add_library(dt_focus STATIC focus.cc)
+target_link_libraries(dt_focus PUBLIC dt_buffer PRIVATE dt_hl_focus_luma_cpu dt_hl_focus_detail_cpu
+  dt_hl_toneequal_guided_cpu dt_hl_focus_peak_cpu dt_hl_focus_clusters_cpu)
