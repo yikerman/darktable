@@ -44,6 +44,7 @@ struct saved_region
   region value;
 };
 
+region decode_region (std::string name, shape kind, std::string_view vertices);
 bool contains (const region &area, point p);
 
 using photographs = std::map<version_id, observation>;

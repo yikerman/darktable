@@ -15,7 +15,7 @@ target_link_libraries(dt_photo_groups PUBLIC dt_facts)
 add_library(dt_regions STATIC map_regions.cc map_locations.cc)
 target_link_libraries(dt_regions PUBLIC dt_facts dt_geo PRIVATE dt_queue)
 
-add_library(dt_browse STATIC browse.cc)
+add_library(dt_browse STATIC browse.cc collection_query.cc)
 target_link_libraries(dt_browse PUBLIC dt_regions)
 
 add_library(dt_revision STATIC revision.cc)

@@ -336,7 +336,7 @@ catalog_write::commit ()
 }
 
 statement::statement (catalog_store &store, catalog_write *tx, const char *sql,
-                      std::initializer_list<value> args)
+                      std::span<const value> args)
 try : writer (tx)
   {
     if (tx)

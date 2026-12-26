@@ -103,14 +103,18 @@ main ()
       || !page.rows[1].rejected)
     return 12;
   browse.refresh (store, { .sort = browse_sort::rating, .descending = true });
-  if (browse.page (0, 2).rows.at (0).id != d || browse.anchor () != d)
+  const auto rated = browse.page (0, 5);
+  if (rated.rows.size () != 5 || rated.cell (0).id != d
+      || rated.cell (1).id != e || rated.cell (2).id != c
+      || rated.cell (3).id != b || rated.cell (4).id != a
+      || browse.anchor () != d)
     return 13;
   browse.clear_selection ();
   if (!browse.focus (browse.page (4, 1).cell (0)) || browse.anchor () != a)
     return 14;
   remove_version (store, events, a);
   browse.refresh (store);
-  if (browse.anchor () != c)
+  if (browse.anchor () != b)
     return 15;
 
   const auto duplicate = duplicate_version (store, events, d);

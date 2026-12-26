@@ -6,8 +6,6 @@
 */
 
 #include "catalog/browse.h"
-#include "catalog/catalog_schema/sql.h"
-#include "catalog/map_regions.h"
 
 #include <algorithm>
 #include <atomic>
@@ -18,64 +16,48 @@ namespace dt
 void
 browse_session::refresh (catalog_store &store, browse_query next)
 {
-  if (next.minimum_rating < 0 || next.minimum_rating > 5
-      || (next.label && (*next.label < 0 || *next.label > 4)))
-    throw std::invalid_argument ("invalid collection filter");
-
-  std::string sql
-      = "SELECT id,source,head,rating,rejected,"
-        " (SELECT path FROM locations WHERE source=v.source ORDER "
-        "BY offline,path LIMIT 1),"
-        "(SELECT sum(1 << label) FROM version_labels WHERE version=v.id),"
-        "photo_group,(SELECT leader FROM photo_groups WHERE id=v.photo_group)"
-        " FROM versions v"
-        " WHERE removed=0 AND (?1=0 OR rejected=0) AND rating>=?2"
-        " AND (?3='' OR EXISTS(SELECT 1 FROM version_tags JOIN "
-        "tags ON tag=tags.id"
-        " WHERE version=v.id AND name=?3))"
-        " AND (?4=-1 OR EXISTS(SELECT 1 FROM version_labels WHERE "
-        "version=v.id AND label=?4))"
-        " AND (?5=0 OR id IN (SELECT value FROM json_each(?6)))"
-        " ORDER BY ";
-  if (next.sort == browse_sort::rating)
-    sql += next.descending ? "rating DESC," : "rating,";
-  if (next.sort == browse_sort::custom)
-    sql += next.descending ? "sequence DESC," : "sequence,";
-  sql += next.descending ? "id DESC" : "id";
-
-  std::string within = "[";
-  if (next.region)
-    for (const auto id : geo::photos_within (store, next.region))
-      within += (within.size () > 1 ? "," : "") + std::to_string (id.value);
-  statement result (store, sql.c_str (), int (next.hide_rejected),
-                    next.minimum_rating, next.tag, next.label.value_or (-1),
-                    next.region, within + "]");
-  std::vector<browse_row> rows;
-  while (result.step ())
-    {
-      browse_row row{ { result.integer (0) },
-                      {},
-                      {},
-                      int (result.integer (3)),
-                      bool (result.integer (4)) };
-      std::ranges::copy (result.blob (1), row.source.bytes.begin ());
-      if (!result.is_null (2))
-        row.head = revision_id{ result.integer (2) };
-      row.path = result.text (5);
-      row.filename = row.path.filename ();
-      for (int i = 0; i < 5; ++i)
-        if (result.integer (6) & (1 << i))
-          row.labels.insert (i);
-      row.group = result.integer (7);
-      row.leader = { result.integer (8) };
-      rows.push_back (std::move (row));
-    }
-  project (std::move (rows), next.group_sources);
-  query = std::move (next);
+  auto rows = collect (store, next, reader);
+  accept (std::move (next), std::move (rows));
 }
 
 void
-browse_session::project (std::vector<browse_row> rows, bool grouped)
+browse_session::accept (browse_query next, std::vector<browse_row> rows,
+                        std::optional<version_id> anchor)
+{
+  if (serial && next != query)
+    {
+      std::erase_if (recent, [&] (const visit &v)
+                       { return v.query == query || v.query == next; });
+      recent.insert (recent.begin (), { query, active });
+      if (recent.size () > 10)
+        recent.pop_back ();
+    }
+  query = std::move (next);
+  project (std::move (rows), query.group_sources, anchor);
+}
+
+void
+browse_session::restore_history (std::vector<visit> visits)
+{
+  recent = std::move (visits);
+}
+
+bool
+browse_session::back (catalog_store &store, std::size_t index)
+{
+  if (index >= recent.size ())
+    return false;
+  const auto entry = recent[index];
+  auto rows = collect (store, entry.query, reader);
+  recent.erase (recent.begin (), recent.begin () + index + 1);
+  query = entry.query;
+  project (std::move (rows), query.group_sources, entry.anchor);
+  return true;
+}
+
+void
+browse_session::project (std::vector<browse_row> rows, bool grouped,
+                         std::optional<version_id> anchor)
 {
   std::vector<std::size_t> display;
   std::map<version_id, std::size_t> index;
@@ -134,6 +116,8 @@ browse_session::project (std::vector<browse_row> rows, bool grouped)
                                            : std::optional (ordered[*back].id);
         }
     }
+  if (anchor && index.contains (*anchor))
+    active = anchor;
   if (!display.empty ())
     active = rows[display[active ? index.at (*active) : 0]].id;
 

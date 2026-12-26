@@ -24,19 +24,27 @@ namespace dt
 class statement
 {
   using bytes = std::span<const std::uint8_t>;
+
+public:
   using value = std::variant<std::nullptr_t, std::int64_t, double,
                              std::string_view, bytes>;
 
-public:
+  statement (catalog_store &store, const char *sql,
+             std::span<const value> args)
+      : statement (store, nullptr, sql, args)
+  {
+  }
+
   template <class... Args>
   statement (catalog_store &store, const char *sql, const Args &...args)
-      : statement (store, nullptr, sql, { args... })
+      : statement (store, static_cast<catalog_write *> (nullptr), sql,
+                   std::initializer_list<value>{ args... })
   {
   }
 
   template <class... Args>
   statement (catalog_write &tx, const char *sql, const Args &...args)
-      : statement (tx.store, &tx, sql, { args... })
+      : statement (tx.store, &tx, sql, std::initializer_list<value>{ args... })
   {
   }
 
@@ -63,7 +71,7 @@ public:
 
 private:
   statement (catalog_store &store, catalog_write *writer, const char *sql,
-             std::initializer_list<value> args);
+             std::span<const value> args);
   std::unique_ptr<sqlite3_stmt, decltype (&sqlite3_finalize)> stmt{
     nullptr, sqlite3_finalize
   };

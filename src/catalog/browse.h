@@ -7,18 +7,12 @@
 
 #pragma once
 
-#include "catalog/catalog_facts.h"
+#include "catalog/collection_query.h"
 
 #include <functional>
 
 namespace dt
 {
-enum class browse_sort
-{
-  imported,
-  rating,
-  custom
-};
 enum class browse_mode
 {
   collection,
@@ -29,34 +23,6 @@ enum class selection_mode
   replace,
   toggle,
   extend
-};
-
-struct browse_query
-{
-  bool hide_rejected = false;
-  int minimum_rating = 0;
-  std::string tag{};
-  std::optional<int> label{};
-  std::int64_t region = 0; // a saved map region, 0 for any place
-  browse_sort sort = browse_sort::imported;
-  bool descending = false;
-  bool group_sources = false;
-};
-
-struct browse_row
-{
-  version_id id;
-  source_id source;
-  std::optional<revision_id> head;
-  int rating;
-  bool rejected;
-  std::size_t group_size = 1;
-  bool expanded = false;
-  std::string filename{};
-  std::filesystem::path path{};
-  std::set<int> labels{};
-  std::int64_t group{};
-  version_id leader{};
 };
 
 struct browse_cell
@@ -89,7 +55,26 @@ struct browse_targets
 class browse_session
 {
 public:
+  void
+  use_edits (edit_reader read)
+  {
+    reader = read;
+  }
   void refresh (catalog_store &store, browse_query query);
+  void accept (browse_query next, std::vector<browse_row> rows,
+               std::optional<version_id> anchor = {});
+  bool back (catalog_store &store, std::size_t index = 0);
+  struct visit
+  {
+    browse_query query;
+    std::optional<version_id> anchor;
+  };
+  std::span<const visit>
+  history () const
+  {
+    return recent;
+  }
+  void restore_history (std::vector<visit> visits);
   void
   refresh (catalog_store &store)
   {
@@ -138,7 +123,6 @@ public:
     return selected;
   }
   void clear_selection ();
-  // a saved edit changes neither membership nor order
   void revise (version_id id, revision_id head);
   // one observer of the collection, selection and anchor, but not of hovering
   void
@@ -156,10 +140,13 @@ public:
                          bool use_hover = true) const;
 
 private:
-  void project (std::vector<browse_row> rows, bool grouped);
   browse_targets targets (std::optional<version_id> single,
                           bool include_group) const;
+  void project (std::vector<browse_row> rows, bool grouped,
+                std::optional<version_id> anchor = {});
 
+  edit_reader reader = nullptr;
+  std::vector<visit> recent;
   browse_query query;
   std::uint64_t serial = 0;
   std::vector<browse_row> ordered;

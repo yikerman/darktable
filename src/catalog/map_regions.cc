@@ -85,18 +85,8 @@ _regions (auto &db)
   std::vector<saved_region> result;
   while (rows.step ())
     {
-      region area{ rows.text (1), shape (rows.integer (2)), {} };
-      const auto text = rows.text (3);
-      std::string_view s (text);
-      while (!s.empty ())
-        {
-          const auto n = s.find (' ');
-          area.vertices.push_back (parse_point (s.substr (0, n)));
-          if (n == s.npos)
-            break;
-          s.remove_prefix (n + 1);
-        }
-      _vertices (area);
+      auto area = decode_region (rows.text (1), shape (rows.integer (2)),
+                                 rows.text (3));
       result.push_back ({ rows.integer (0), std::move (area) });
     }
   return result;
@@ -121,6 +111,23 @@ _check_name (const std::string &name)
       || name.back () == '|' || name.find ("||") != name.npos)
     throw std::invalid_argument ("invalid location name");
 }
+}
+
+region
+decode_region (std::string name, shape kind, std::string_view s)
+{
+  region area{ std::move (name), kind, {} };
+
+  while (!s.empty ())
+    {
+      const auto n = s.find (' ');
+      area.vertices.push_back (parse_point (s.substr (0, n)));
+      if (n == s.npos)
+        break;
+      s.remove_prefix (n + 1);
+    }
+  _vertices (area);
+  return area;
 }
 
 photographs
