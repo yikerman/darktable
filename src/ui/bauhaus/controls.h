@@ -21,6 +21,7 @@ struct limits
   unsigned digits = 0;
   double soft_min = min, soft_max = max;
   std::string suffix{};
+  bool logarithmic = false;
 
   // zero step follows the displayed range, including after zooming
   double increment (double lo, double hi) const;

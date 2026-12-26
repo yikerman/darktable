@@ -79,7 +79,17 @@ struct control : std::enable_shared_from_this<control>
   fraction (double value) const
   {
     const auto [lo, hi] = track_limits ();
-    return std::clamp ((value - lo) / (hi - lo), 0., 1.);
+    const auto x = std::clamp ((value - lo) / (hi - lo), 0., 1.);
+    return bounds.logarithmic ? std::log10 (999 * x + 1) / 3 : x;
+  }
+
+  double
+  at (double position) const
+  {
+    const auto [lo, hi] = track_limits ();
+    const auto x = std::clamp (position, 0., 1.);
+    const auto v = bounds.logarithmic ? (std::pow (1000., x) - 1) / 999 : x;
+    return std::clamp (bounds.quantize (std::lerp (lo, hi, v)), lo, hi);
   }
 
   void
@@ -288,9 +298,7 @@ struct control : std::enable_shared_from_this<control>
         adjust (steps, sample.modifiers);
       }
     else
-      update (adjusted (std::clamp (
-          bounds.quantize (lo + (sample.x - margin) * (hi - lo) / width), lo,
-          hi)));
+      update (adjusted (at ((sample.x - margin) / width)));
     if (phase != drag_phase::end || initial.empty ())
       return;
     if (moved || sample.source != GDK_SOURCE_MOUSE)
@@ -478,9 +486,7 @@ struct control : std::enable_shared_from_this<control>
                    + (x - std::lerp (anchor, .5, y * y))
                          / std::lerp (1., .5 / scale, y * y);
       }
-    const auto [lo, hi] = track_limits ();
-    update (adjusted (
-        std::clamp (bounds.quantize (std::lerp (lo, hi, position)), lo, hi)));
+    update (adjusted (at (position)));
   }
 
   double
@@ -818,10 +824,9 @@ limits::stepped (double value, double steps, double lo, double hi,
   if (!steps)
     return value;
   const bool shift = mods & GDK_SHIFT_MASK, ctrl = mods & GDK_CONTROL_MASK;
-  const auto delta = steps * increment (lo, hi)
-                     * (shift  ? 10.
-                        : ctrl ? .1
-                               : 1.);
+  const auto distance = steps * (shift ? 10. : ctrl ? .1 : 1.);
+  const auto delta = logarithmic ? value * (std::pow (.97, -distance) - 1)
+                                 : distance * increment (lo, hi);
   auto x
       = quantize (value
                   + std::copysign (std::max (std::abs (delta),

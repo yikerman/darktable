@@ -316,6 +316,29 @@ main ()
   gtk_box_remove (box, drop);
   _send ("mouseup 1");
 
+  auto *peak = slider (
+      "peak", { .min = 203, .max = 10000, .reset = 203, .logarithmic = true },
+      203, {});
+  gtk_box_append (box, peak);
+  gtk_test_widget_wait_for_draw (track (peak));
+  auto *peak_pen = _stylus (track (peak));
+  const double peak_center = gtk_widget_get_width (track (peak)) / 2.;
+  g_signal_emit_by_name (peak_pen, "down", peak_center, 9.);
+  g_signal_emit_by_name (peak_pen, "up", peak_center, 9.);
+  g_object_unref (peak_pen);
+  // halfway along the three-decade scale
+  if (gtk_spin_button_get_value (entry (peak))
+      != std::round (203 + 9797 * (std::sqrt (1000.) - 1) / 999))
+    return 25;
+  gtk_widget_grab_focus (track (peak));
+  _send ("key Return");
+  _wait ([&] { return gtk_widget_get_mapped (GTK_WIDGET (entry (peak))); });
+  _send ("key 4 0 6 Return");
+  _wait ([&] { return gtk_spin_button_get_value (entry (peak)) == 406; });
+  _send ("key Right");
+  _wait ([&] { return gtk_spin_button_get_value (entry (peak)) == 419; });
+  gtk_box_remove (box, peak);
+
   auto token = std::make_shared<int> ();
   std::weak_ptr<int> alive = token;
   set_change (field, [token, &phases] (drag_phase phase, double)
