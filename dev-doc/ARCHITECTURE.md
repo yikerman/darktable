@@ -153,6 +153,24 @@ device needs twice the memory of the host. If the budget has less, the CPU does 
 - A test that writes files starts with `dt::cases::profile` from `tests/unit/support/profile.h`.
 - Expected values come from the mathematics or an independent source, never from the output of the code under test.
 
+**Laws.** `tests/laws/` checks what holds for every operation and every edit, over generated settings and pictures.
+A new operation is covered without any code. Where a law cannot hold as it stands, `tests/unit/OP_NAME/laws.cc`
+states the largest difference or the exception, and why (`tests/laws/op_laws.hpp`). A statement that nothing needs fails
+as well. A failure prints the command that repeats it. For more cases:
+
+```sh
+build/dev/bin/test_LAWS_OPS crop --cases 5000 --seed 100   # one operation, also with opencl or vulkan
+build/dev/bin/test_LAWS_EVALUATE --cases 5000              # whole edits, also with opencl or vulkan
+```
+
+**Fuzzing.** `tests/fuzz/` has a target for each reader of data from outside. They exist in a build with Clang and the
+address sanitizer, such as the preset `asan`, where `ctest` runs each for a few seconds. To run one for longer:
+
+```sh
+ctest --preset asan -R FUZZ_SEEDS && cd build/asan && mkdir -p fuzz/edit
+bin/fuzz_edit -max_total_time=3600 -timeout=20 fuzz/edit fuzz/seeds/edit
+```
+
 **Anything else**, such as a new library, is declared in a `NAME.cmake` beside its source, which the
 `CMakeLists.txt` of the layer includes. Name sources there relative to the layer. For the desktop see
 [GTK_BOUNDARY.md](GTK_BOUNDARY.md).

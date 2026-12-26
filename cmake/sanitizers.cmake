@@ -16,6 +16,10 @@ function(_dt_instrument directory)
       list(APPEND kinds undefined float-cast-overflow)
     endif()
     list(JOIN kinds "," kinds)
+    # the fuzz targets in tests/fuzz see which code an input reaches
+    if(DT_SANITIZE STREQUAL "address" AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+      target_compile_options(${target} PRIVATE -fsanitize=fuzzer-no-link)
+    endif()
     target_compile_options(${target} PRIVATE -fsanitize=${kinds} -fno-sanitize-recover=all
                            -fno-omit-frame-pointer -D_GLIBCXX_ASSERTIONS)
     target_link_options(${target} PRIVATE -fsanitize=${kinds})
