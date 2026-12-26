@@ -66,9 +66,8 @@ photo_frame (const decoded_image &original)
 {
   auto frame = original_frame (original);
   if (original.facts.mosaic ())
-    frame.bounds = tag<space::input> (
-        grid_map (original.facts.active, original.facts.exif_orientation)
-            .bounds ());
+    frame.bounds
+        = next (original.facts.sensor_geometry (original.facts.active).bounds);
   return frame;
 }
 

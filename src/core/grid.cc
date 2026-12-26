@@ -6,14 +6,45 @@
 */
 
 #include "core/grid.h"
+#include "core/decoded_image.h"
 
 #include <algorithm>
 #include <climits>
 #include <cmath>
+#include <numbers>
 #include <stdexcept>
 
 namespace dt
 {
+transform<space::input, space::output>
+input_facts::sensor_geometry (pixel_rect frame) const
+{
+  if (!fuji_rotation_pos)
+    return grid_map (frame, exif_orientation);
+
+  // iop/rotatepixels.c:209-238 keeps even dimensions inside the diamond,
+  // allowing for the two-pixel support of bicubic interpolation
+  const auto side
+      = [] (int span) { return (int (std::numbers::sqrt2 * span) - 2) & ~1; };
+  const int pivot = fuji_rotation_pos;
+  const pixel_rect upright{ 0, 0, side (pivot), side (frame.width - pivot) };
+  using change = transform<space::input, space::output>;
+  const change rotate{
+    tag<space::output> (upright),
+    [pivot] (point_in<space::input> p) -> point_in<space::output>
+      {
+        return { (p.x - p.y + pivot) / std::numbers::sqrt2,
+                 (p.x + p.y - pivot) / std::numbers::sqrt2 };
+      },
+    [pivot] (point_in<space::output> p) -> point_in<space::input>
+      {
+        return { (p.x + p.y) / std::numbers::sqrt2,
+                 pivot + (p.y - p.x) / std::numbers::sqrt2 };
+      }
+  };
+  return rotate | change (grid_map (upright, exif_orientation));
+}
+
 std::uint8_t
 bayer_pattern::at (int x, int y) const
 {

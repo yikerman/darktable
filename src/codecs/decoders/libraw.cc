@@ -6,6 +6,7 @@
 */
 
 #include "codecs/decoders/raw.h"
+#include "dt_hl_fuji_mosaic_cpu.h"
 
 #include <algorithm>
 #include <libraw/libraw.h>
@@ -69,10 +70,12 @@ _mosaic (const libraw_rawdata_t &raw, input_facts &f)
     f.fourth.emplace ();
   // LibRaw indexes the CFA and repeating black levels from the visible
   // origin. retain the distinct second-green black level before merging sites.
+  const int left = f.fuji_rotation_pos ? 0 : raw.sizes.left_margin;
+  const int top = f.fuji_rotation_pos ? 0 : raw.sizes.top_margin;
   for (int i = 0; i < 4; ++i)
     {
-      const auto x = (i ^ raw.sizes.left_margin) & 1;
-      const auto y = ((i >> 1) ^ raw.sizes.top_margin) & 1;
+      const auto x = (i ^ left) & 1;
+      const auto y = ((i >> 1) ^ top) & 1;
       const auto c = (info.filters >> (2 * (y * 2 + x))) & 3;
       f.cfa.sites[i] = c == 3 && !f.fourth ? 1 : c;
       f.black[i] = float (color.black) + black[c]
@@ -116,6 +119,13 @@ decode_libraw (const decode_context &ctx, input_facts f)
     f.active = { crop.cleft, crop.ctop, crop.cwidth, crop.cheight };
   const auto &color = raw.color;
   f.white = color.linear_max[0] > 0 ? color.linear_max[0] : color.maximum;
+  const int fuji_width = camera.is_fuji_rotated ();
+  if (fuji_width)
+    {
+      if (!raw.raw_image || fuji_width < 4)
+        throw std::invalid_argument ("invalid SuperCCD sensor");
+      f.fuji_rotation_pos = fuji_width - 1;
+    }
   _mosaic (raw, f);
 
   if (f.decoder != image_decoder::monochrome)
@@ -143,14 +153,37 @@ decode_libraw (const decode_context &ctx, input_facts f)
             }
     }
 
-  const auto bind = [&]<typename T> (T *start) -> decoded_image
+  const auto borrow = [&]<typename T> (T *start)
     {
-      auto plane = sample_buffer<T>::borrow (
+      return sample_buffer<T>::borrow (
           std::shared_ptr<T[]> (owner, start), bytes / sizeof (T),
           int (s.raw_pitch / sizeof (T)), f.full,
           { color_model::none, channel_role::sensor });
-      return { ctx.source.id (), std::move (f), std::move (plane) };
     };
-  return raw.float_image ? bind (raw.float_image) : bind (raw.raw_image);
+  if (raw.float_image)
+    {
+      auto plane = borrow (raw.float_image);
+      return { ctx.source.id (), std::move (f), std::move (plane) };
+    }
+
+  auto plane = borrow (raw.raw_image);
+  if (fuji_width)
+    {
+      // LibRaw reports sizes after raw2image, but unpack still has packed rows
+      const bool rows
+          = camera.get_internal_data_pointer ()->unpacker_data.fuji_layout;
+      const pixel_rect area{ s.left_margin, s.top_margin,
+                             rows ? fuji_width : 2 * fuji_width,
+                             (s.width - fuji_width) * (rows ? 2 : 1) };
+      const auto input = plane.crop (area);
+      f.full = f.active = { 0, 0, s.width, s.height };
+      if (ctx.admit)
+        ctx.admit (std::size_t (s.width) * s.height * sizeof (std::uint16_t));
+      plane = sample_buffer<std::uint16_t>::allocate (f.full, input.format ());
+      if (dt_hl_fuji_mosaic_cpu (input.raw (), rows, f.fuji_rotation_pos,
+                                 plane.raw ()))
+        throw std::runtime_error ("SuperCCD decoding failed");
+    }
+  return { ctx.source.id (), std::move (f), std::move (plane) };
 }
 }

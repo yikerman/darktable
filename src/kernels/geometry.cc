@@ -12,6 +12,28 @@ namespace
 {
 using namespace Halide;
 
+// inverse of LibRaw/src/preprocessing/raw2image.cpp:109-138
+class FujiMosaic : public Generator<FujiMosaic>
+{
+public:
+  Input<Buffer<uint16_t, 3>> input{ "input" };
+  Input<int> rows{ "rows" }, pivot{ "pivot" };
+  Output<Buffer<uint16_t, 3>> output{ "output" };
+
+  void
+  generate ()
+  {
+    Var x, y, c;
+    const Expr u = x - y + pivot, v = x + y - pivot;
+    const Func samples
+        = BoundaryConditions::constant_exterior (input, cast<uint16_t> (0));
+    output (x, y, c)
+        = samples (input.dim (0).min () + select (rows != 0, u / 2, u),
+                   input.dim (1).min () + select (rows != 0, v, v / 2), c);
+    dt::schedule_geometry (get_target (), input, output, x, y, c);
+  }
+};
+
 class Reorient : public Generator<Reorient>
 {
 public:
@@ -202,6 +224,7 @@ public:
 };
 }
 
+HALIDE_REGISTER_GENERATOR (FujiMosaic, dt_fuji_mosaic)
 HALIDE_REGISTER_GENERATOR (Reorient, dt_reorient)
 HALIDE_REGISTER_GENERATOR (Borders, dt_borders)
 HALIDE_REGISTER_GENERATOR (CopyWindow<float>, dt_copy_window)

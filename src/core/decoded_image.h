@@ -140,6 +140,12 @@ struct input_facts
   std::shared_ptr<const gain_map> post_gain{};
   std::optional<fourth_channel> fourth{};
 
+  // left vertex of the SuperCCD diamond in the Bayer lattice
+  int fuji_rotation_pos = 0;
+
+  transform<space::input, space::output>
+  sensor_geometry (pixel_rect frame) const;
+
   input_kind
   kind () const
   {

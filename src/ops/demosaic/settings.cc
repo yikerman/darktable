@@ -147,7 +147,7 @@ _reach (const demosaic_settings &p)
 static frame_change
 _geometry (const demosaic_settings &, const operation_frame &frame)
 {
-  return grid_map (frame.bounds, frame.facts->exif_orientation);
+  return frame.facts->sensor_geometry (frame.bounds);
 }
 
 static input_area
@@ -156,6 +156,9 @@ _needs (const demosaic_settings &p, const operation_frame &frame,
 {
   if (p.measures ())
     return frame.bounds;
+  if (frame.facts->fuji_rotation_pos)
+    return source_area (_geometry (p, frame), frame.bounds, window,
+                        _reach (p).radius + 2);
   return tag<space::input> (
       grid_map (frame.bounds, frame.facts->exif_orientation)
           .required (window, _reach (p).radius)

@@ -517,7 +517,7 @@ _camera (const std::filesystem::path &dir, backend device)
                          == reconstruction::vng4);
         }
       else
-        _check (f.kind () == input_kind::xtrans
+        _check (f.kind () == input_kind::xtrans && !f.fuji_rotation_pos
                 && photo.method ().as<demosaic_settings> ().method
                        == reconstruction::markesteijn);
       const auto pixels

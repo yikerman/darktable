@@ -282,7 +282,6 @@ _sensor (const decode_context &ctx, rawspeed::RawDecoder &decoder,
 
   decoder.interpolateBadPixels = false;
   decoder.applyStage1DngOpcodes = false;
-  decoder.fujiRotate = false;
   decoder.decodeRaw ();
   decoder.decodeMetaData (&_cameras ());
   auto raw = decoder.mRaw;
@@ -301,6 +300,7 @@ _sensor (const decode_context &ctx, rawspeed::RawDecoder &decoder,
     ctx.admit (std::size_t (raw->pitch) * full.y - reserved);
 
   const auto &m = raw->metadata;
+  f.fuji_rotation_pos = int (m.fujiRotationPos);
   if (!m.canonical_make.empty ())
     f.make = m.canonical_make;
   if (!m.canonical_model.empty ())
@@ -436,6 +436,10 @@ _read ([[maybe_unused]] const decode_context &ctx)
   if (!decoded.integer_mosaic ())
     _float_levels (file->exifData (), facts);
   validate_mosaic (facts);
+  if (facts.fuji_rotation_pos
+      && (facts.fuji_rotation_pos < 3
+          || facts.fuji_rotation_pos > facts.active.width - 3))
+    throw std::invalid_argument ("invalid SuperCCD dimensions");
   for (const auto &tag : file->exifData ())
     if (tag.tag () == 51022 && tag.typeId () == Exiv2::undefined)
       {

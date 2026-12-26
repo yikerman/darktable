@@ -26,6 +26,7 @@
 #include "kernels/demosaic_vng.h"
 #include "kernels/detail_mask.h"
 #include "kernels/dng_gain_map.h"
+#include "kernels/projective.h"
 #include "kernels/reorient.h"
 #include "kernels/scharr.h"
 #include "ops/demosaic/settings.h"
@@ -294,6 +295,19 @@ demosaic (device_chain &chain, const image_buffer &mosaic,
     }
   if (!p.passthrough () && !p.dual ())
     rgb = _smooth (chain, rgb, p.smooth);
+
+  if (facts.fuji_rotation_pos)
+    {
+      // the affine inverse includes EXIF, so only one sampling pass is needed
+      const auto map = facts.sensor_geometry (context.frame.bounds);
+      const auto o = map.reverse ({ 0, 0 }), x = map.reverse ({ 1, 0 }),
+                 y = map.reverse ({ 0, 1 });
+      return invoke_image (chain, context.window, rgb.format (), rgb.grid (),
+                           kernels::projective, rgb, float (x.x - o.x),
+                           float (y.x - o.x), float (o.x), float (x.y - o.y),
+                           float (y.y - o.y), float (o.y), 0.f, 0.f, 1.f, 0.f,
+                           0.f, 1.f, 2, 0);
+    }
 
   // turn the part of the computed area that the window shows
   const auto shown = grid_map (context.frame.bounds, facts.exif_orientation)
