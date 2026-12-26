@@ -182,7 +182,11 @@ main ()
   {
     darkroom room (app, store, events, queue, window);
     _check (room.open (photo));
-    const auto ready = [&] { return !room.busy () && room.error ().empty (); };
+    const auto ready = [&]
+      {
+        return !room.busy () && room.error ().empty ()
+               && canvas_mapping (room.canvas ()).has_value ();
+      };
     _wait (ready);
     auto *canvas = room.canvas ();
     auto &editor = room.current ()->document.editor;
@@ -374,7 +378,12 @@ main ()
   {
     darkroom room (app, store, events, queue);
     _check (room.open (photo));
-    _wait ([&] { return !room.busy () && room.error ().empty (); });
+    _wait (
+        [&]
+          {
+            return !room.busy () && room.error ().empty ()
+                   && canvas_mapping (room.canvas ()).has_value ();
+          });
     const widgets ui (room.panels ()->control (frame));
     const auto &values
         = room.current ()->document.editor.current ()->stack.at (1).params;
