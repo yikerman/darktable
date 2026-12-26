@@ -31,6 +31,18 @@ main ()
       || delivery.model != color_model::rgb)
     return 2;
 
+  const auto proof = bind_proof (target, before);
+  if (proof.settings.peak != 900 || proof.linear_rgb
+      || proof.device != device_kind::matrix_display
+      || proof.profile != before)
+    return 9;
+  cmsSetDeviceClass (device, cmsSigOutputClass);
+  if (!cmsSaveProfileToFile (device, file.c_str ()))
+    return 10;
+  const auto paper = bind_proof (target, pinned_asset::read (file));
+  if (paper.settings.peak != 203 || paper.device != device_kind::printer)
+    return 11;
+
   cmsSetHeaderRenderingIntent (device, INTENT_SATURATION);
   if (!cmsSaveProfileToFile (device, file.c_str ()))
     return 3;

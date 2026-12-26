@@ -131,6 +131,71 @@ _paths ()
       }
 }
 
+static void
+_proofs ()
+{
+  const auto pixels = _colors ();
+  edit document{};
+  document.working = DT_COLORSPACE_LIN_REC709;
+  const pinned_source source (std::array<std::uint8_t, 1>{ 1 });
+  document.source = source.id ();
+  revision_resources available;
+  available.originals.emplace (source.id (), source);
+  const auto monitor = _target (DT_COLORSPACE_LIN_REC709);
+  const auto frame = [&] (const bound_target &delivery,
+                          const bound_target &device, bool paper = false)
+    {
+      render_options options{ pixels.bounds () };
+      options.display = display_targets{ monitor, device, paper };
+      const auto request = capture_request (cases::valid (document), available,
+                                            options, delivery);
+      return make_frame (*request, { pixels, {} });
+    };
+  const auto file = [] (const pinned_asset &icc, float peak)
+    {
+      return bind_proof (
+          { DT_COLORSPACE_FILE, "", DT_INTENT_RELATIVE_COLORIMETRIC, 1, peak },
+          icc);
+    };
+  const auto linear = builtin_icc (DT_COLORSPACE_LIN_REC709);
+  const auto encoded = builtin_icc (DT_COLORSPACE_SRGB);
+  const auto sdr = _target (DT_COLORSPACE_FILE, encoded);
+  const auto hdr = _target (DT_COLORSPACE_FILE, linear);
+  for (const auto peak : { 203.f, 406.f })
+    for (const auto &device :
+         { bind_proof ({ DT_COLORSPACE_SRGB, "",
+                         DT_INTENT_RELATIVE_COLORIMETRIC, 1, peak }),
+           file (encoded, peak), file (linear, peak) })
+      for (const auto &delivery : { sdr, hdr, monitor })
+        {
+          const auto shown = frame (delivery, device);
+          check (shown.delivery == delivery && shown.display->proof == device);
+          const auto limit = delivery.linear_rgb ? peak / 203.f : 1.f;
+          for (int x = 0; x < 81; ++x)
+            for (int c = 0; c < 3; ++c)
+              close (shown.pixels (x, 8, c),
+                     std::clamp (pixels (x, 8, c), 0.f, limit), .0004);
+          check (shown.pixels (0, 8, 3) == .5f);
+        }
+  const auto printer = file (cases::press (true), 406);
+  check (printer.device == device_kind::printer
+         && printer.settings.peak == 203);
+  check (cases::refuses ([&] { file (cases::press (false), 406); }));
+  const auto relative = frame (monitor, printer);
+  // bounded RGB codes are sent to the press. channels beyond either
+  // endpoint have exactly the same codes as the endpoint
+  for (int c = 0; c < 3; ++c)
+    {
+      check (relative.pixels (49, 7, c) == relative.pixels (49, 8, c));
+      check (relative.pixels (49, 0, c) == relative.pixels (49, 1, c));
+    }
+  const auto paper = frame (monitor, printer, true);
+  check (relative.pixels (70, 7, 0) != paper.pixels (70, 7, 0));
+  check (paper.pixels (70, 7, 3) == .5f);
+  const auto same = frame (printer, printer, true);
+  close (same.pixels (70, 7, 0), paper.pixels (70, 7, 0), .0001);
+}
+
 struct saved_photo
 {
   catalog_store store;
@@ -329,6 +394,7 @@ main ()
 {
   const cases::profile paths;
   _paths ();
+  _proofs ();
   _deliveries (paths);
   _print (paths);
 }

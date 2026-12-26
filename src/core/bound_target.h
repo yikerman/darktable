@@ -12,12 +12,20 @@
 
 namespace dt
 {
+enum class device_kind
+{
+  matrix_display,
+  lut_display,
+  printer
+};
+
 struct bound_target
 {
   dt_color_target_t settings;
   std::optional<pinned_asset> profile;
   color_model model;
   bool linear_rgb = false;
+  device_kind device = device_kind::matrix_display;
 
   bool operator== (const bound_target &other) const;
 };
@@ -36,6 +44,9 @@ bool linear_profile (const pinned_asset &profile);
 // filename.
 bound_target bind_target (dt_color_target_t settings,
                           std::optional<pinned_asset> profile = {});
+// a display simulation uses the primaries independently of its transfer curve
+bound_target bind_proof (dt_color_target_t device,
+                         std::optional<pinned_asset> profile = {});
 bound_target bind_delivery (dt_color_target_t image,
                             std::optional<pinned_asset> profile,
                             const std::optional<bound_target> &replacement);

@@ -16,6 +16,7 @@
 #include "dt_hl_gamut_flags_cpu.h"
 #include "dt_hl_hdr_to_hdr_cpu.h"
 #include "dt_hl_ink_fraction_cpu.h"
+#include "dt_hl_pack_u16_cpu.h"
 #include "dt_hl_restore_alpha_cpu.h"
 
 #include <lcms2.h>
@@ -135,21 +136,83 @@ _encode (const image_buffer &input, profile_type encoding,
   return ink;
 }
 
+static void
+_linearize (cmsHPROFILE profile)
+{
+  std::unique_ptr<cmsToneCurve, decltype (&cmsFreeToneCurve)> identity (
+      cmsBuildGamma (nullptr, 1), cmsFreeToneCurve);
+  for (const auto tag :
+       { cmsSigRedTRCTag, cmsSigGreenTRCTag, cmsSigBlueTRCTag })
+    if (!identity || !cmsWriteTag (profile, tag, identity.get ()))
+      throw std::invalid_argument ("cannot linearize display profile");
+}
+
+static unsigned
+_format (const bound_target &target)
+{
+  return target.model == color_model::cmyk ? TYPE_CMYK_16 : TYPE_RGBA_16;
+}
+
+static sample_buffer<std::uint16_t>
+_separate (const image_buffer &input, cmsHPROFILE linear,
+           const bound_target &target, cmsHPROFILE profile)
+{
+  return icc::transform<std::uint16_t> (
+      input, target.model == color_model::cmyk ? _inks : input.format (),
+      linear, TYPE_RGBA_FLT, profile, _format (target), target.settings.intent,
+      target.settings.bpc);
+}
+
+// the device consumes bounded delivery codes, including already separated ink,
+// before a return to light (common/color_output.c:395-412,476-486)
+static sample_buffer<std::uint16_t>
+_to_device (const image_buffer &input, cmsHPROFILE linear,
+            const bound_target &delivery, const bound_target &target,
+            cmsHPROFILE device)
+{
+  const auto space = _linear (delivery);
+  const auto transfer = dt_colorspaces_hdr_transfer (delivery.settings.type);
+  const auto source = icc::open (transfer ? builtin_icc (space)
+                                          : output_icc (delivery).value ());
+  if (transfer && space == DT_COLORSPACE_DISPLAY_P3)
+    _linearize (source.get ());
+  const auto codes = [&]
+    {
+      if (space == DT_COLORSPACE_NONE)
+        return _separate (input, linear, delivery, source.get ());
+      const auto channels
+          = transfer ? input : _encode (input, space, delivery);
+      auto words = sample_buffer<std::uint16_t>::allocate (
+          input.bounds (), input.format (), input.grid ());
+      if (dt_hl_pack_u16_cpu (channels.raw (), 0, 0, 65535, words.raw ()))
+        throw std::runtime_error ("quantization failed");
+      return words;
+    }();
+  return icc::transform<std::uint16_t> (
+      codes, target.model == color_model::cmyk ? _inks : input.format (),
+      source.get (), _format (delivery), device, _format (target),
+      target.settings.intent, target.settings.bpc);
+}
+
 // a device has four ink channels or three RGB channels. the photographic
 // alpha is restored separately after the return through the profile.
 static image_buffer
 _proof (const image_buffer &input, const bound_target &target, bool paper,
-        bool simulated_display)
+        bool simulated_display, const bound_target *delivery = nullptr)
 {
   const auto device = icc::open (output_icc (target).value ());
   const auto linear = icc::open (linear_icc (DT_COLORSPACE_LIN_REC2020));
-  if (paper && cmsGetDeviceClass (device.get ()) != cmsSigOutputClass)
+  if (paper && target.device != device_kind::printer)
     throw std::invalid_argument (
         "paper simulation requires an output profile");
   const auto &t = target.settings;
-  if (target.linear_rgb
-      && cmsGetDeviceClass (device.get ()) != cmsSigOutputClass)
+  if (target.device == device_kind::matrix_display
+      && (target.linear_rgb || simulated_display))
     {
+      if (!target.linear_rgb)
+        {
+          _linearize (device.get ());
+        }
       auto light = icc::transform<float> (
           input, input.format (), linear.get (), TYPE_RGBA_FLT, device.get (),
           TYPE_RGBA_FLT, t.intent, t.bpc);
@@ -161,11 +224,11 @@ _proof (const image_buffer &input, const bound_target &target, bool paper,
           light, input.format (), device.get (), TYPE_RGBA_FLT, linear.get (),
           TYPE_RGBA_FLT, INTENT_RELATIVE_COLORIMETRIC, false);
     }
-  const bool inks = target.model == color_model::cmyk;
-  const auto format = inks ? TYPE_CMYK_16 : TYPE_RGBA_16;
-  auto sent = icc::transform<std::uint16_t> (
-      input, inks ? _inks : input.format (), linear.get (), TYPE_RGBA_FLT,
-      device.get (), format, t.intent, t.bpc);
+  const auto format = _format (target);
+  const auto sent
+      = delivery ? _to_device (input, linear.get (), *delivery, target,
+                               device.get ())
+                 : _separate (input, linear.get (), target, device.get ());
   auto seen = icc::transform<float> (sent, input.format (), device.get (),
                                      format, linear.get (), TYPE_RGBA_FLT,
                                      paper ? INTENT_ABSOLUTE_COLORIMETRIC
@@ -197,6 +260,9 @@ make_frame (const render_request &request, const evaluated_image &image)
       = display && display->proof && delivery.profile
         && display->proof->profile
         && display->proof->profile->id () == delivery.profile->id ();
+  const bool convert_device
+      = display && display->proof && !same_medium
+        && display->proof->device != device_kind::matrix_display;
   const auto linear = _linear (delivery);
   const auto transfer = dt_colorspaces_hdr_transfer (delivery.settings.type);
   if (linear != DT_COLORSPACE_NONE)
@@ -212,16 +278,27 @@ make_frame (const render_request &request, const evaluated_image &image)
       convert (delivery.model == color_model::cmyk || display
                    ? DT_COLORSPACE_LIN_REC2020
                    : encoding);
-      if (display)
-        pixels = _proof (pixels, delivery,
-                         display->paper && (!display->proof || same_medium),
-                         same_medium);
+      if (display && !convert_device)
+        {
+          // a shared medium needs just one separation. a linear image still
+          // has its full range until the simulated display limits it
+          const bool shared_light = same_medium && delivery.linear_rgb;
+          pixels = _proof (pixels, shared_light ? *display->proof : delivery,
+                           display->paper && (!display->proof || same_medium),
+                           shared_light);
+        }
     }
 
   std::optional<image_buffer> monitor_codes;
   if (display)
     {
-      if (const auto &proof = display->proof; proof && !same_medium)
+      if (convert_device)
+        {
+          pixels = _proof (pixels, *display->proof, display->paper, true,
+                           &delivery);
+          encoding = DT_COLORSPACE_LIN_REC2020;
+        }
+      else if (const auto &proof = display->proof; proof && !same_medium)
         {
           const auto device = _linear (*proof);
           if (device == DT_COLORSPACE_NONE)
