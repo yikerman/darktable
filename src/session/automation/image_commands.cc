@@ -344,9 +344,10 @@ _replace (context &c, const std::vector<version_info> &versions,
             // the delivery target is not part of the edit history
             fresh.output = p.root->output;
             fresh.output_profile = p.root->output_profile;
-            const auto change = style ? replace_operations (std::move (fresh),
-                                                            style->fragment)
-                                      : validate_order (std::move (fresh));
+            const auto change
+                = style ? overwrite_operations (std::move (fresh), p.root,
+                                                style->fragment)
+                        : validate_order (std::move (fresh));
             if (!change)
               {
                 refused.push_back (describe (

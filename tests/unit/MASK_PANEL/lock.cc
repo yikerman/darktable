@@ -86,6 +86,52 @@ main ()
         return 6;
     }
 
+  auto pair = image;
+  pair.stack[1].mask_locked = true;
+  pair.stack[1].opacity = .4f;
+  pair.stack[1].mode = DEVELOP_BLEND_MULTIPLY;
+  pair.stack[1].blend_ev = 2;
+  auto copies = incoming;
+  copies.stack.push_back ({ first, exposure_settings{ 3 } });
+  const auto matching
+      = checked (append_fragment (pair, cases::fragment (copies)));
+  if (find_instance (*matching, second)->params != exposure_settings{ 3 })
+    return 10;
+  pair.stack[1].name = "sky";
+  copies.stack.front ().name = "sky";
+  const auto named
+      = checked (append_fragment (pair, cases::fragment (copies)));
+  if (find_instance (*named, second)->params != exposure_settings{ 2 })
+    return 11;
+  pair.stack.back ().params = exposure_settings{ 1 };
+  edit other{};
+  other.stack.push_back ({ first, defaults ("velvia") });
+  const auto unrelated = cases::fragment (other);
+  const auto replaced = checked (replace_operations (pair, unrelated));
+  if (present (find_instance (*replaced, second)) != pair.stack.back ()
+      || replaced->masks != pair.masks)
+    return 12;
+
+  incoming.stack.front ().name = "sky";
+  const auto restored = checked (overwrite_operations (
+      edit{}, cases::valid (pair), cases::fragment (incoming)));
+  if (restored->stack.size () != 2 || restored->stack.front ().enabled
+      || restored->stack.back ().name != "sky"
+      || !restored->stack.back ().mask_locked
+      || restored->stack.back ().coverage != child
+      || restored->masks.size () != 1
+      || restored->masks.at (child).producer != restored->stack.front ().id)
+    return 13;
+  const auto omitted = checked (
+      overwrite_operations (edit{}, cases::valid (pair), unrelated));
+  if (omitted->stack.back ().opacity != 1
+      || omitted->stack.back ().params != exposure_settings{}
+      || omitted->stack.back ().mode != DEVELOP_BLEND_NORMAL2
+      || omitted->stack.back ().blend_ev != 0
+      || !omitted->stack.back ().mask_locked
+      || omitted->stack.back ().coverage != child)
+    return 14;
+
   if (actions.send (id, set_blend{ first, .45f, DEVELOP_BLEND_ADD }) != changed
       || actions.send (id, replace_settings{ first, exposure_settings{ 1 } })
              != changed

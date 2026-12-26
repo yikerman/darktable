@@ -386,6 +386,27 @@ catalog (workspace &w, std::int64_t a, std::int64_t b)
       "apply_style",
       { { "name", "lift" }, { "images", list{ b } }, { "overwrite", true } }));
   check (load_revision (w.store, w.head (b)).root->stack == applied);
+  {
+    auto session = document_session::open (w.store, version_id{ b });
+    auto prior = *session.editor.current ();
+    auto &item = prior.stack.back ();
+    item.mask_locked = true;
+    item.coverage = mask_id{ 17 };
+    item.opacity = .25f;
+    prior.masks.emplace (*item.coverage, mask{ item.id, .625f });
+    session.editor.apply (valid (prior));
+    check (session.save (w.store, w.events));
+    done (w.run ("apply_style", { { "name", "lift" },
+                                  { "images", list{ b } },
+                                  { "overwrite", true } }));
+    auto after = load_revision (w.store, w.head (b)).root;
+    check (
+        after->stack.back ().mask_locked && after->stack.back ().opacity == 1
+        && after->stack.back ().coverage == item.coverage
+        && std::get<float> (after->masks.at (*item.coverage).value) == .625f);
+    done (w.run ("reset_history", { { "images", list{ b } } }));
+    check (load_revision (w.store, w.head (b)).root->masks.empty ());
+  }
   done (w.run ("copy_style", { { "name", "lift" }, { "new_name", "raise" } }));
   done (w.run ("delete_style", { { "name", "lift" } }));
   check (style_names (w.store) == std::vector<std::string>{ "raise" });

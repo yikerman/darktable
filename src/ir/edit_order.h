@@ -181,6 +181,11 @@ insert_instance (edit image, instance item,
 [[nodiscard]] edit_change replace_operations (edit image,
                                               const valid_fragment &added);
 
+// a style that discards prior settings keeps the destination's locked masks
+[[nodiscard]] edit_change overwrite_operations (edit fresh,
+                                                const valid_edit &destination,
+                                                const valid_fragment &style);
+
 // copy [first, last] immediately after last. the caller reserves consecutive
 // fresh IDs across history branches, in stack order for instances and ID order
 // for their masks

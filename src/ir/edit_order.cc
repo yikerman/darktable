@@ -550,14 +550,43 @@ _unique (const std::vector<instance> &stack, const std::set<instance_id> &skip)
   return found;
 }
 
+// the nth unnamed instance matches the nth, counting unlocked ones too
+namespace
+{
+struct destinations
+{
+  std::map<std::pair<std::string, std::string>, std::deque<instance *>> slots;
+
+  explicit destinations (edit &image)
+  {
+    for (auto &item : image.stack)
+      slots[{ item.params.name, item.name }].push_back (&item);
+  }
+
+  instance *
+  take (const instance &item)
+  {
+    auto &matches = slots[{ item.params.name, item.name }];
+    if (matches.empty ())
+      return nullptr;
+    auto *target = matches.front ();
+    matches.pop_front ();
+    return target;
+  }
+};
+}
+
 static edit_change
-_merge (edit image, const valid_fragment &added, bool replace)
+_merge (edit image, const valid_fragment &added, bool replace,
+        std::int64_t reserved = 0)
 {
   std::int64_t last = 0;
   for (const auto &item : image.stack)
     last = std::max (last, item.id.value);
   const auto last_mask
-      = image.masks.empty () ? 0 : image.masks.rbegin ()->first.value;
+      = image.masks.empty ()
+            ? reserved
+            : std::max (reserved, image.masks.rbegin ()->first.value);
   constexpr auto end = std::numeric_limits<std::int64_t>::max ();
   if (last == end || last_mask == end)
     return std::unexpected (edit_error{ edit_problem::identities });
@@ -572,11 +601,7 @@ _merge (edit image, const valid_fragment &added, bool replace)
     for (const auto id : mask_closure (image.masks, std::move (locked)))
       retain.insert (image.masks.at (id).producer);
 
-  std::map<std::pair<std::string, std::string>, std::deque<const instance *>>
-      destinations;
-  for (const auto &item : image.stack)
-    if (item.mask_locked || retain.contains (item.id))
-      destinations[{ item.params.name, item.name }].push_back (&item);
+  destinations existing (image);
   std::set<instance_id> replaced, matched;
   std::set<std::string> operations;
   std::vector<mask_id> roots;
@@ -584,15 +609,13 @@ _merge (edit image, const valid_fragment &added, bool replace)
   for (const auto &item : added->stack)
     {
       operations.insert (item.params.name);
-      auto &match = destinations[{ item.params.name, item.name }];
-      if (!match.empty ())
+      if (const auto *target = existing.take (item);
+          target && (target->mask_locked || retain.contains (target->id)))
         {
-          const auto &target = *match.front ();
-          match.pop_front ();
-          taken.emplace (item.id, target.id);
-          replaced.insert (target.id);
+          taken.emplace (item.id, target->id);
+          replaced.insert (target->id);
           matched.insert (item.id);
-          if (target.mask_locked)
+          if (target->mask_locked)
             {
               omit = true;
               continue;
@@ -644,6 +667,86 @@ edit_change
 replace_operations (edit image, const valid_fragment &added)
 {
   return _merge (std::move (image), added, true);
+}
+
+edit_change
+overwrite_operations (edit fresh, const valid_edit &destination,
+                      const valid_fragment &style)
+{
+  const auto &before = *destination;
+  std::vector<mask_id> roots;
+  for (const auto &item : before.stack)
+    if (item.mask_locked && item.coverage)
+      roots.push_back (*item.coverage);
+  const auto kept = mask_closure (before.masks, std::move (roots));
+  const auto applied = _merge (
+      std::move (fresh), style, true,
+      kept.empty () ? 0 : std::max<std::int64_t> (0, kept.rbegin ()->value));
+  if (!applied || std::ranges::none_of (before.stack, &instance::mask_locked))
+    return applied;
+  edit next = **applied;
+  std::set<instance_id> producers;
+  for (const auto id : kept)
+    producers.insert (before.masks.at (id).producer);
+
+  // restore omitted producers before their first retained user. a
+  // contradictory order explicitly requested by the style fails validation
+  destinations slots (next);
+  std::int64_t last = 0;
+  for (const auto &item : next.stack)
+    last = std::max (last, item.id.value);
+  std::map<instance_id, instance_id> mapped;
+  std::map<instance_id, std::vector<instance>> insertions;
+  std::vector<instance> missing;
+  for (const auto &item : before.stack)
+    {
+      auto *dest = slots.take (item);
+      if (!item.mask_locked && !producers.contains (item.id))
+        continue;
+      if (!dest)
+        {
+          if (last == INT64_MAX)
+            return std::unexpected (edit_error{ edit_problem::identities });
+          missing.push_back ({ instance_id{ ++last },
+                               defaults (item.params.name),
+                               item.mask_locked && item.enabled });
+          dest = &missing.back ();
+          dest->name = item.name;
+        }
+      else if (!missing.empty ())
+        insertions.emplace (dest->id, std::exchange (missing, {}));
+      mapped.emplace (item.id, dest->id);
+      if (item.mask_locked)
+        {
+          dest->coverage = item.coverage;
+          dest->mask_locked = true;
+          dest->blend_enabled = item.blend_enabled;
+        }
+    }
+  auto stack = std::move (next.stack);
+  next.stack.clear ();
+  for (auto &item : stack)
+    {
+      if (auto it = insertions.find (item.id); it != insertions.end ())
+        next.stack.append_range (std::move (it->second)
+                                 | std::views::as_rvalue);
+      next.stack.push_back (std::move (item));
+    }
+  next.stack.append_range (std::move (missing) | std::views::as_rvalue);
+  for (const auto id : kept)
+    {
+      auto part = before.masks.at (id);
+      part.producer = mapped.at (part.producer);
+      next.masks.emplace (id, std::move (part));
+    }
+  std::vector<mask_id> used;
+  for (const auto &item : next.stack)
+    if (item.coverage)
+      used.push_back (*item.coverage);
+  const auto reachable = mask_closure (next.masks, std::move (used));
+  std::erase_if (next.masks, [&] (const auto &entry)
+                   { return !reachable.contains (entry.first); });
+  return validate_order (std::move (next));
 }
 
 edit_change
