@@ -95,14 +95,17 @@ main ()
   g_signal_emit_by_name (button, "clicked");
   if (!sample)
     return 4;
-  sample ({ .6f, .5f, .2f });
-  if (std::abs (values ().get ("hue") - .125f) > 1e-5f
-      || std::abs (values ().get ("saturation") - .5f) > 1e-5f
+  // linear Rec.709 converted to sRGB (.22091636, .46135613, .63425274)
+  sample ({ .04f, .18f, .36f });
+  if (std::abs (values ().get ("hue") - .56971586f) > 1e-5f
+      || std::abs (values ().get ("saturation") - .48333876f) > 1e-5f
       || values ().get ("lightness") != 40
       || values ().get ("source_mix") != 87
-      || std::abs (gtk_spin_button_get_value (bauhaus::entry (hue)) - 45)
+      || std::abs (gtk_spin_button_get_value (bauhaus::entry (hue))
+                   - 205.09771)
              > .001)
-    return 5;
+    g_error ("picked hue %g, saturation %g", values ().get ("hue"),
+             values ().get ("saturation"));
   const auto after = editor.current ();
   actions.send (editor.id (), undo{});
   sample ({ 1, 0, 0 });
@@ -113,6 +116,18 @@ main ()
     return 7;
   if (*document_session::open (store, version).editor.current () != *after)
     return 8;
+
+  auto *quick_picker = gtk_widget_get_last_child (quick.primary);
+  g_signal_emit_by_name (quick_picker, "clicked");
+  sample ({ .18f, .18f, .18f });
+  if (values ().get ("hue") != 0 || values ().get ("saturation") != 0)
+    return 12;
+  g_signal_emit_by_name (quick_picker, "clicked");
+  // preserve the hue of extended sRGB (-.1292, .4845292, 1.121871)
+  sample ({ -.01f, .2f, 1.3f });
+  if (std::abs (values ().get ("hue") - .58490616f) > 1e-5f
+      || values ().get ("saturation") != 1)
+    return 13;
 
   bauhaus::reset (hue);
   if (values ().get ("hue") != 0 || values ().get ("source_mix") != 87)

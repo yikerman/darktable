@@ -70,6 +70,12 @@ main ()
     return 2;
 
   const auto original = editor.current ();
+  const GdkRGBA midtone{ .04f, .18f, .36f, 1 };
+  gtk_color_dialog_button_set_rgba (swatch, &midtone);
+  if (std::abs (values ().get ("shadow_hue") - .59375f) > 1e-6f
+      || std::abs (values ().get ("shadow_saturation") - .8f) > 1e-6f)
+    return 15;
+  actions.send (editor.id (), undo{});
   const GdkRGBA green{ 0, .25f, 0, 1 };
   gtk_color_dialog_button_set_rgba (swatch, &green);
   if (std::abs (values ().get ("shadow_hue") - 1.f / 3) > 1e-6f

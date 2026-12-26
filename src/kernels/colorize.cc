@@ -38,15 +38,18 @@ class PickTint : public Generator<PickTint>
 {
 public:
   Input<float[3]> rgb{ "rgb" };
+  Input<int> srgb{ "srgb" };
   Output<Buffer<float, 1>> tint{ "tint" };
 
   void
   generate ()
   {
     Var c;
-    const auto hsl
-        = dt::rgb_to_hsl ({ clamp (rgb[0], 0.f, 1.f), clamp (rgb[1], 0.f, 1.f),
-                            clamp (rgb[2], 0.f, 1.f) });
+    dt::RGB color;
+    for (int i = 0; i < 3; ++i)
+      color[i] = select (srgb != 0, dt::encode_srgb (rgb[i]),
+                         clamp (rgb[i], 0.f, 1.f));
+    const auto hsl = dt::rgb_to_hsl (color);
     tint (c) = select (c == 0, hsl[0], clamp (hsl[1], 0.f, 1.f));
     tint.dim (0).set_bounds (0, 2);
   }

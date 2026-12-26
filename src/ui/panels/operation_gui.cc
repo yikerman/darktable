@@ -28,10 +28,11 @@ struct tint_picker
   const char *hue, *saturation;
   GtkWidget *slider;
   GtkColorDialogButton *swatch;
+  tint_transfer sample_transfer;
   GdkRGBA shown{};
   gtk::connections links{};
 
-  void apply (std::array<float, 3> rgb);
+  void apply (std::array<float, 3> rgb, tint_transfer transfer);
 
   void
   refresh (const operation_values &values)
@@ -143,11 +144,12 @@ _fields (const panel_content &panel)
 }
 
 void
-tint_picker::apply (std::array<float, 3> rgb)
+tint_picker::apply (std::array<float, 3> rgb, tint_transfer transfer)
 {
   float hs[2];
   Halide::Runtime::Buffer<float, 1> output (hs, 2);
-  if (dt_hl_colorize_pick_cpu (rgb[0], rgb[1], rgb[2], output))
+  if (dt_hl_colorize_pick_cpu (rgb[0], rgb[1], rgb[2],
+                               transfer == tint_transfer::srgb, output))
     return;
   const auto *now = owner.context.find<operation_values> (owner.id);
   if (!now)
@@ -181,7 +183,7 @@ _pick (tint_picker *p)
                  return;
                p->owner.pending.reset ();
                if (*ticket == p->owner.context.editor.current ())
-                 p->apply (rgb);
+                 p->apply (rgb, p->sample_transfer);
              });
 }
 
@@ -190,7 +192,7 @@ _choose (GtkColorDialogButton *button, tint_picker *p)
 {
   const auto *rgba = gtk_color_dialog_button_get_rgba (button);
   if (!gdk_rgba_equal (rgba, &p->shown))
-    p->apply ({ rgba->red, rgba->green, rgba->blue });
+    p->apply ({ rgba->red, rgba->green, rgba->blue }, tint_transfer::direct);
 }
 }
 
@@ -217,7 +219,7 @@ tint_color (float hue, float saturation)
 void
 add_tint_picker (const panel_content &panel, const char *hue,
                  const char *saturation, const char *label,
-                 const char *section)
+                 const char *section, tint_transfer transfer)
 {
   auto &owner = _fields (panel);
   auto *h = field_control (panel, hue);
@@ -249,7 +251,8 @@ add_tint_picker (const panel_content &panel, const char *hue,
       gtk_box_append (GTK_BOX (row), sliders);
       gtk_box_append (GTK_BOX (row), GTK_WIDGET (swatch));
     }
-  auto &picker = owner.tints.emplace_back (owner, hue, saturation, s, swatch);
+  auto &picker
+      = owner.tints.emplace_back (owner, hue, saturation, s, swatch, transfer);
   picker.refresh (present (owner.context.find<operation_values> (owner.id)));
   if (owner.context.pick)
     picker.links.push_back (

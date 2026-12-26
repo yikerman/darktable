@@ -15,7 +15,8 @@ panel_content
 colorize_panel (const panel_context &context, instance_id id)
 {
   auto panel = field_panel (context, id);
-  add_tint_picker (panel, "hue", "saturation", _ ("pick color from image"));
+  add_tint_picker (panel, "hue", "saturation", _ ("pick color from image"),
+                   nullptr, tint_transfer::srgb);
   return panel;
 }
 
@@ -23,7 +24,8 @@ panel_content
 colorize_quick (const panel_context &context, instance_id id)
 {
   auto panel = field_panel (context, id, true);
-  add_tint_picker (panel, "hue", "saturation", _ ("pick color from image"));
+  add_tint_picker (panel, "hue", "saturation", _ ("pick color from image"),
+                   nullptr, tint_transfer::srgb);
   return panel;
 }
 }

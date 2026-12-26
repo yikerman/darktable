@@ -18,7 +18,13 @@ panel_content field_panel (const panel_context &context, instance_id id,
 // these helpers operate on a bound field_panel
 GtkWidget *field_control (const panel_content &panel, const char *key);
 GdkRGBA tint_color (float hue, float saturation = 1);
+enum class tint_transfer
+{
+  direct,
+  srgb
+};
 void add_tint_picker (const panel_content &panel, const char *hue,
                       const char *saturation, const char *label,
-                      const char *section = nullptr);
+                      const char *section = nullptr,
+                      tint_transfer transfer = tint_transfer::direct);
 }
