@@ -87,7 +87,12 @@ main ()
   auto *host = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 0));
   auto *window = GTK_WINDOW (gtk_window_new ());
   gtk_window_set_title (window, "dt-colorchecker");
-  gtk_window_set_child (window, GTK_WIDGET (host));
+  auto *scroll = GTK_SCROLLED_WINDOW (gtk_scrolled_window_new ());
+  gtk_scrolled_window_set_policy (scroll, GTK_POLICY_NEVER,
+                                  GTK_POLICY_AUTOMATIC);
+  gtk_scrolled_window_set_child (scroll, GTK_WIDGET (host));
+  gtk_window_set_default_size (window, 320, 440);
+  gtk_window_set_child (window, GTK_WIDGET (scroll));
   sample_receiver callback;
   GtkWidget *offset;
   {
@@ -238,7 +243,7 @@ main ()
       chart::write_csv (output, fitted);
     }
     gtk_test_widget_wait_for_draw (load);
-    send_at (load, .5, .5, "click 1");
+    send_at (load, .5, .5, "click 1 mousemove 0 0");
     _wait ([] { return _chooser (); });
     auto *dialog = _chooser ();
     gtk_test_widget_wait_for_draw (GTK_WIDGET (dialog));
@@ -276,7 +281,7 @@ main ()
       return 24;
     g_signal_emit_by_name (pick, "clicked");
     gtk_test_widget_wait_for_draw (load);
-    send_at (load, .5, .5, "click 1");
+    send_at (load, .5, .5, "click 1 mousemove 0 0");
     _wait ([] { return _chooser (); });
     g_object_ref (offset);
   }
