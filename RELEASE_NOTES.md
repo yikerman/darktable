@@ -128,6 +128,9 @@ changes (where available).
 - Fixed a blank darkroom when the filmstrip temporarily used the memory
   needed to open a RAW file.
 
+- Fixed the colorize picker so the saturation saved from a sample
+  outside the sRGB gamut stays within the displayed 100% limit.
+
 - Fixed the brightness of DNG and DCP profiles whose hue and saturation
   tables have a single value plane. The sRGB encoding flag applies only
   to tables with multiple value planes.
