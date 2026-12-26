@@ -13,16 +13,17 @@ namespace dt::ops
 {
 image_buffer
 blurs (device_chain &chain, const image_buffer &input, const blurs_settings &p,
-       const operation_context &)
+       const operation_context &context)
 {
+  const int radius = p.reach (context.frame.scale);
   // the offsets and weights of nine samples
   auto taps = std::make_shared<Halide::Runtime::Buffer<float>> (27);
   int i = 0;
   for (int y = -1; y <= 1; ++y)
     for (int x = -1; x <= 1; ++x)
       {
-        (*taps) (i++) = x * p.radius;
-        (*taps) (i++) = y * p.radius;
+        (*taps) (i++) = x * radius;
+        (*taps) (i++) = y * radius;
         (*taps) (i++) = (x ? .25f : .5f) * (y ? .25f : .5f);
       }
   return invoke_image (chain, input.bounds (), input.format (), input.grid (),

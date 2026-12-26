@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <cmath>
 #include <cstdint>
 
 namespace dt::ops
@@ -14,7 +15,13 @@ namespace dt::ops
 struct blurs_settings
 {
   static constexpr auto name = "blurs";
-  std::int32_t radius = 1;
+  std::int32_t radius = 1; // samples at full resolution
+
+  int
+  reach (double scale) const
+  {
+    return int (std::lround (radius * scale));
+  }
   bool operator== (const blurs_settings &) const = default;
 };
 }

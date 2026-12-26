@@ -20,9 +20,9 @@ extern const operation_spec blurs_spec = operation_definition<blurs_settings>{
                 .max = 128,
                 .step = 1,
                 .digits = 0 } },
-  .needs
-  = [] (const blurs_settings &p, const operation_frame &frame,
-        output_area window) { return around (window, p.radius, frame); },
+  .needs = [] (const blurs_settings &p, const operation_frame &frame,
+               output_area window)
+    { return around (window, p.reach (frame.scale), frame); },
   .order = 28.5
 };
 }
