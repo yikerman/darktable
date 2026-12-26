@@ -55,8 +55,8 @@ mkdir -p build/try && env -u WAYLAND_DISPLAY -u DISPLAY GDK_BACKEND=x11 GSK_REND
 - Without asking: read anything, build, run the tests and `darktable-cli`, edit the files the task is about.
 - Ask before writing: a new dependency, a change of a public API or the database schema, a subsystem the task did
   not name, and what [CONTRIBUTING.md](CONTRIBUTING.md) calls substantial.
-- Finish at a staged change, with a drafted message if one was asked for. Committing, pushing and opening the pull
-  request are the human's steps.
+- Agents may commit completed, reviewed and verified changes locally. If the user asks for a staged change,
+  leave it staged. Push or open a pull request only with explicit authorization.
 - Stage only files the task touched, never `git add -A` over a tree you have not looked at. No build output, editor
   files or scratch notes.
 - Never reformat, rename or tidy what the task did not touch. Mention an unrelated bug, do not fix it.
