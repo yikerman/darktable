@@ -12,59 +12,64 @@
 
 namespace dt
 {
-// transpose each mean so both scans read adjacent columns together
+// the sum over a window of w samples, without a subtraction, so that a sample
+// outside of it leaves no trace. cut into blocks of w samples, a line has
+// every window in at most two of them: tail is what it holds of the first
+// block, and lead what it holds of the second. transpose each mean so both
+// scans read adjacent columns together
 inline Halide::Func
 box_columns (const Halide::Target &target, Halide::Func src,
              Halide::Expr first, Halide::Expr extent, Halide::Expr radius,
              const int channels, const bool next_scan)
 {
   using namespace Halide;
-  Var x, y, c, block, xi, bi;
+  Var x, y, c, part, xi, bi;
   const Expr last = first + extent - 1;
   radius = min (radius, extent - 1);
-
-  // keep the cost of seeding independent scans linear in the image size.
-  // balance their lengths to pad at most one extra row per block
-  const Expr blocks = max (1, extent / max (128, 2 * radius + 1));
-  const Expr span = (extent + blocks - 1) / blocks;
-  const Expr start = first + block * span;
+  const Expr w = 2 * radius + 1;
+  // independent scans over some blocks each, but no more than the line has
+  const Expr span = w * clamp (128 / w, 1, (extent + w - 1) / w);
+  const Expr start = first - radius + part * span;
   const auto sample = [&] (const Expr &row)
     {
       return select (row >= first && row <= last,
                      src (x, clamp (row, first, last), c), 0.f);
     };
 
-  Func initial, rolling, mean;
-  RDom window (-radius, 2 * radius + 1), r (0, span);
-  initial (x, c, block) = sum (sample (start + window));
-  rolling (x, y, c, block) = undef<float> ();
-  const Expr prev = rolling (x, max (r - 1, 0), c, block);
-  rolling (x, r, c, block) = select (r == 0, initial (x, c, block),
-                                     prev - sample (start + r - radius - 1)
-                                         + sample (start + r + radius));
-
+  // i is the first sample of a window. the second scan adds lead to tail and
+  // keeps it in one more row
+  Func sums, mean;
+  RDom r (0, span), s (0, 2, 0, span);
+  sums (x, y, c, part) = undef<float> ();
+  const Expr i = span - 1 - r;
+  sums (x, i, c, part)
+      = sample (start + i)
+        + select (i % w == w - 1, 0.f, sums (x, min (i + 1, span), c, part));
+  const Expr lead = sums (x, span, c, part);
+  sums (x, select (s.x == 0, span, s.y), c, part)
+      = select (s.x == 1, sums (x, s.y, c, part) + lead, s.y % w == 0, 0.f,
+                lead + sample (start + s.y + w - 1));
   const Expr count = min (last, y + radius) - max (first, y - radius) + 1;
-  const Expr i = y - first;
-  mean (y, x, c) = rolling (x, i % span, c, i / span) / count;
+  const Expr at = y - first;
+  mean (y, x, c) = sums (x, at % span, c, at / span) / count;
 
-  rolling.bound (c, 0, channels);
-  initial.bound (c, 0, channels).reorder (c, x, block).unroll (c);
+  sums.bound (c, 0, channels).bound (y, 0, span + 1);
+  sums.update (0).reorder (c, r, x, part).unroll (c);
+  sums.update (1).reorder (s.x, c, s.y, x, part).unroll (s.x).unroll (c);
   if (target.has_gpu_feature ())
     {
-      rolling.compute_root ();
-      rolling.update ()
-          .reorder (c, r, x, block)
-          .unroll (c)
-          .gpu_tile (x, block, xi, bi, 128, 1, TailStrategy::GuardWithIf);
-      initial.compute_at (rolling, xi);
+      sums.compute_root ();
+      for (int scan : { 0, 1 })
+        sums.update (scan).gpu_tile (x, part, xi, bi, 128, 1,
+                                     TailStrategy::GuardWithIf);
       // only the next scan needs a contiguous transpose. Let the final
-      // consumer read and normalize the running sum directly
+      // consumer read and normalize the sum directly
       if (next_scan)
         schedule_channels (target, mean, y, x, c, channels);
     }
   else
     {
-      // keep just one segment of a vector of columns in scratch
+      // keep just one part of a vector of columns in scratch
       const int lanes = target.natural_vector_size<float> ();
       Var yi;
       mean.compute_root ()
@@ -75,13 +80,13 @@ box_columns (const Halide::Target &target, Halide::Func src,
           .unroll (c)
           .vectorize (xi)
           .parallel (x);
-      rolling.compute_at (mean, y);
-      rolling.update ()
-          .reorder (c, x, r, block)
-          .unroll (c)
+      sums.compute_at (mean, y);
+      sums.update (0)
+          .reorder (c, x, r, part)
           .vectorize (x, lanes, TailStrategy::GuardWithIf);
-      initial.compute_at (mean, y).vectorize (x, lanes,
-                                              TailStrategy::GuardWithIf);
+      sums.update (1)
+          .reorder (s.x, c, x, s.y, part)
+          .vectorize (x, lanes, TailStrategy::GuardWithIf);
     }
   return mean;
 }

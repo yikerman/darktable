@@ -39,7 +39,7 @@ struct box_filter
     return around (window, BOX_ITERATIONS * radius (size, frame.scale), frame);
   }
 
-  // two transposed planes plus the rolling sums and their initial values
+  // two transposed planes plus the sums, which have up to twice their size
   static constexpr operation_memory memory{ 4 * sizeof (float) };
 };
 
