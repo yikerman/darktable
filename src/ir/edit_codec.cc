@@ -417,9 +417,9 @@ _parts (IO &io, auto &image)
         {
           mask_id id{};
           _number (io, id.value);
-          auto [it, added] = image.masks.try_emplace (id);
-          _require (added);
-          _mask (io, it->second);
+          // an edit has one saved form
+          _require (image.masks.empty () || image.masks.rbegin ()->first < id);
+          _mask (io, image.masks[id]);
         }
     }
   else
