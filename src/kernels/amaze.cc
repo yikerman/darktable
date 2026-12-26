@@ -422,7 +422,10 @@ public:
 
     const Expr north = hvwt (x, y - 1, i, j), south = hvwt (x, y + 1, i, j);
     const Expr east = hvwt (x + 1, y, i, j), west = hvwt (x - 1, y, i, j);
-    const Expr scale = 1.f / (north + 2.f - east - west + south);
+    // the weights are positive, but 2 - east - west plus the others can round
+    // to zero. strict_float keeps Halide from writing the sum that way
+    const Expr scale
+        = 1.f / strict_float (north + (1.f - east) + (1.f - west) + south);
     const Expr final_green = select (green, center, center + same);
     const auto channel = [&] (int k)
       {
