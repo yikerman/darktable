@@ -24,8 +24,8 @@ target_link_libraries(dt_bauhaus PUBLIC dt_input PRIVATE dt_paint)
 add_library(dt_canvas STATIC gui/presenter.cc masks/outline.cc)
 target_link_libraries(dt_canvas PUBLIC dt_grid dt_cpu dt_input dt_views dt_native)
 
-add_library(dt_thumbtable STATIC dtgtk/thumbtable.cc)
-target_link_libraries(dt_thumbtable PUBLIC dt_thumbnails dt_canvas)
+add_library(dt_thumbtable STATIC dtgtk/thumbtable.cc dtgtk/thumbnail_overlay.cc dtgtk/culling.cc)
+target_link_libraries(dt_thumbtable PUBLIC dt_thumbnails dt_canvas dt_focus dt_transfer)
 
 # editing
 add_library(dt_control STATIC panels/imageop_gui.cc)
@@ -113,8 +113,8 @@ dt_part(file_export)
 dt_part(lighttable SOURCES views/lighttable.cc LIBRARIES dt_thumbtable dt_transfer)
 # further parts of lighttable.cc
 dt_part(collection)
-dt_part(ratings)
-dt_part(culling)
+dt_part(ratings SOURCES libs/ratings.cc libs/colorlabels.cc)
+dt_part(culling SOURCES views/preview.cc)
 dt_part(filmstrip SOURCES libs/filmstrip.cc)
 
 dt_fragments()

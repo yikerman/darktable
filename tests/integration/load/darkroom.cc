@@ -19,6 +19,11 @@ main (int, char **argv)
   g_autoptr (GtkApplication) app = gtk_application_new (
       "org.darktable.test.raw", G_APPLICATION_NON_UNIQUE);
   check (g_application_register (G_APPLICATION (app), nullptr, nullptr));
+  // keep the virtual pointer off thumbnail tooltips during view changes
+  int status;
+  check (g_spawn_command_line_sync ("xdotool mousemove 618 208", nullptr,
+                                    nullptr, &status, nullptr)
+         && !status);
   desktop d (app, paths.database);
   for (const auto name : { "hlrecovery.arw", "mire1.cr2" })
     std::filesystem::copy_file (std::filesystem::path (argv[1]) / name,

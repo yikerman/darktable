@@ -9,6 +9,7 @@
 #include "catalog/library.h"
 #include "ui/gui/desktop/input.h"
 #include "ui/views/darkroom.hpp"
+#include "ui/views/preview.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -131,7 +132,9 @@ desk::desk (GtkApplication *app, options options)
                     if (name == "darkroom" && d.view () == "lighttable"
                         && browse.size ())
                       {
-                        const auto hover = browse.hovering ();
+                        const auto hover = d.settings ().get (prefer_hover)
+                                               ? browse.hovering ()
+                                               : std::nullopt;
                         const auto id = hover ? *hover
                                         : c.photos.versions.empty ()
                                             ? browse.page (0, 1).cell (0).id
@@ -196,6 +199,8 @@ desk::desk (GtkApplication *app, options options)
                   && !(edited
                        && edited->document.version ().id == saved->version))
                 tiles->reload (saved->version);
+              if (strip && shown.table)
+                strip->reload (saved->version);
             }
         });
   // reserve the grid's selection keys and workspace traversal before GTK
@@ -541,14 +546,36 @@ browse_targets
 desk::targets () const
 {
   const auto image = shown.editor ? shown.editor->current () : nullptr;
-  if (collection.hovering ())
+  const bool pointer = setup.settings.get (prefer_hover);
+  if (shown.table && shown.table->view ().comparing ())
+    {
+      const auto generation = collection.generation ();
+      if (pointer && collection.hovering ())
+        return collection.target ({ generation, *collection.hovering () });
+      if (shown.table->view ().layout == board_layout::preview
+          && !shown.table->rows ().empty ())
+        return collection.target (
+            { generation, shown.table->rows ().front ().id });
+      if (!pointer)
+        {
+          if (const auto id = shown.table->culling_selection ())
+            return collection.target ({ generation, *id });
+          return { generation, {} };
+        }
+      browse_targets current{ generation, {} };
+      for (const auto &row : shown.table->rows ())
+        current.versions.append_range (
+            collection.target ({ generation, row.id }).versions);
+      return current;
+    }
+  if (pointer && collection.hovering ())
     return collection.freeze ();
   if (image)
     return { collection.generation (), { image->document.version ().id } };
   if (shown.editor
       || (current == "lighttable" && collection.selection ().empty ()))
     return { collection.generation (), {} };
-  return collection.freeze ();
+  return collection.freeze (true, pointer);
 }
 
 bool
@@ -826,6 +853,8 @@ desk::changed ()
             return;
           if (auto *tiles = table ())
             tiles->mark ();
+          if (strip && shown.table)
+            strip->mark ();
           // the update can move to another view
           if (const auto update = shown.update)
             update ();
@@ -841,6 +870,8 @@ desk::filter (browse_query next)
   collection.refresh (database, std::move (next));
   if (auto *tiles = table ())
     tiles->refresh ();
+  if (strip && shown.table)
+    strip->refresh ();
 }
 
 void
@@ -850,16 +881,15 @@ desk::refresh_collection ()
 }
 
 thumb_table::loader
-desk::thumbnails () const
+desk::thumbnails (bool detect) const
 {
-  return
-      [path = setup.catalog, engine = execution, output = screen->output ()] (
-          const browse_page &row, int size, std::stop_token stop)
+  return [path = setup.catalog, engine = execution, output = screen->output (),
+          detect] (const browse_page &row, int size, std::stop_token stop)
     {
       auto store = catalog_store::read_only (path);
-      auto ticket
-          = capture_thumbnail (store, row, 0, thumbnail_kind::edited,
-                               std::ceil (size * output.scale), output.device);
+      auto ticket = capture_thumbnail (store, row, 0, thumbnail_kind::edited,
+                                       std::ceil (size * output.scale),
+                                       output.device, detect);
       return render_thumbnail (std::move (ticket), stop, engine);
     };
 }
@@ -868,7 +898,9 @@ void
 desk::refresh_display ()
 {
   if (auto *tiles = table ())
-    tiles->set_loader (thumbnails ());
+    tiles->set_loader (thumbnails (tiles->view ().detect));
+  if (strip && shown.table)
+    strip->set_loader (thumbnails ());
   if (shown.display)
     shown.display ();
 }

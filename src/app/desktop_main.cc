@@ -187,9 +187,6 @@ main (int argc, char **argv)
 
   auto *application = gtk_application_new ("org.darktable.darktable",
                                            G_APPLICATION_NON_UNIQUE);
-  const char *close_keys[] = { "<Control>w", nullptr };
-  gtk_application_set_accels_for_action (application, "window.close",
-                                         close_keys);
   dt::gtk::on (application, "activate",
                [&state] (GtkApplication *app) { _activate (app, &state); });
   const int status = g_application_run (G_APPLICATION (application), 1, argv);

@@ -92,6 +92,22 @@ _write (GLogLevelFlags level, const GLogField *fields, gsize count,
   return g_log_writer_default (level, fields, count, data);
 }
 
+static void
+_place (GtkWindow *window, const char *connector)
+{
+  auto *monitor = cases::monitor (connector);
+  gtk_window_fullscreen_on_monitor (window, monitor);
+  wait (
+      [&]
+        {
+          auto *surface = gtk_native_get_surface (GTK_NATIVE (window));
+          return gtk_window_is_fullscreen (window)
+                 && gdk_display_get_monitor_at_surface (
+                        gdk_display_get_default (), surface)
+                        == monitor;
+        });
+}
+
 int
 main ()
 {
@@ -147,20 +163,7 @@ main ()
                && target.profile->id () == pinned_asset (profile).id ();
       };
     const auto place = [&] (bool proof, const char *connector)
-      {
-        gtk_window_fullscreen_on_monitor (room.window (proof),
-                                          cases::monitor (connector));
-        wait (
-            [&]
-              {
-                auto *surface = gtk_native_get_surface (
-                    GTK_NATIVE (room.window (proof)));
-                return gdk_display_get_monitor_at_surface (
-                           gdk_display_get_default (), surface)
-                           == cases::monitor (connector)
-                       && gtk_window_is_fullscreen (room.window (proof));
-              });
-      };
+      { _place (room.window (proof), connector); };
     check (room.open (version));
     settle ();
     const auto srgb = bind_target (
@@ -359,8 +362,7 @@ main ()
         return picture ? gtk_picture_get_paintable (picture) : nullptr;
       };
     wait ([&] { return !library.busy () && paintable (); });
-    gtk_window_fullscreen_on_monitor (library.window (),
-                                      cases::monitor ("Virtual-1"));
+    _place (library.window (), "Virtual-1");
     const double scale = x11 ? 1 : 1.5;
     const auto density = [&]
       {
@@ -371,8 +373,14 @@ main ()
         return GDK_IS_TEXTURE (p) ? 1. : 1.5;
       };
     wait ([&] { return density () == scale; });
-    check (gdk_paintable_get_intrinsic_width (paintable ()) == 156
-           && gdk_paintable_get_intrinsic_height (paintable ()) == 104);
+    // round the source to device pixels before returning to logical units
+    const auto edge = gtk_widget_get_width (library.table ()->widget ()) / 5;
+    check (edge > 0 && library.table ()->edge () == edge);
+    check (std::abs (gdk_paintable_get_intrinsic_width (paintable ()) - edge)
+               <= 1
+           && std::abs (gdk_paintable_get_intrinsic_height (paintable ())
+                        - 2. * edge / 3)
+                  <= 1);
     if (x11)
       {
         g_autoptr (GdkPaintable) stale

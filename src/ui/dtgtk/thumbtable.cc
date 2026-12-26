@@ -7,7 +7,10 @@
 
 #include "ui/dtgtk/thumbtable.hpp"
 #include "ui/gtk_ffi.hpp"
+#include "ui/gui/desktop/input.h"
+#include "ui/gui/desktop/transfer.h"
 #include "ui/gui/presenter.hpp"
+#include <cmath>
 
 #include <algorithm>
 #include <glib/gi18n.h>
@@ -30,13 +33,32 @@ _logical (GdkTexture *texture, double density)
 
 struct thumb_table::state
 {
+  struct loaded
+  {
+    thumbnail_result photo;
+    thumbnail_details details;
+  };
   struct tile
   {
     browse_cell cell;
     GtkPicture *picture;
-    std::optional<job<thumbnail_result>> result;
+    std::optional<job<loaded>> result;
     int edge;
     bool pressed = false;
+    GtkWidget *overlay = nullptr;
+    thumbnail_overlay *marks = nullptr;
+    tile_view viewport{};
+    gtk::source timeout{};
+    std::string pressed_mark{};
+    bool inside = false;
+    int width = 0, height = 0;
+    double maximum = 1, full_edge = 0;
+    std::size_t index = 0;
+    void
+    redraw () const
+    {
+      gtk_widget_queue_draw (overlay);
+    }
   };
 
   browse_session &session;
@@ -48,49 +70,83 @@ struct thumb_table::state
   std::function<void ()> selected{};
   gtk::owned<GtkWidget> scroller;
   GtkGridView *grid;
+  gtk::owned<GtkGridView> retained_grid;
+  gtk::owned<GtkWidget> viewport
+      = gtk::hold (gtk_viewport_new (nullptr, nullptr));
+  GtkOverlay *comparison = GTK_OVERLAY (gtk_overlay_new ());
+  std::vector<GtkWidget *> slots;
+  std::vector<tile_placement> placement;
+  std::vector<double> aspects;
   GtkStringList *model;
   GtkEventController *keys;
   browse_page page{};
-  std::map<GtkListItem *, tile> bound;
-  std::size_t culling = 0;
-  bool strip = false;
+  std::map<GtkWidget *, tile> bound;
+  std::size_t culling = 0, strip_start = 0;
+  std::optional<version_id> chosen{};
+  controls actions{};
+  board_view view{};
+  thumbnail_options options{};
+  int width = 820, height = 684, columns = 5, row_height = 164;
+  bool strip = false, force_info = false;
   int strip_height = 0;
   gtk::wakeup done{ [this] { poll (); } };
   gtk::connections links;
   // GTK can keep a list item, or a widget in it, beyond the table
-  std::map<GtkListItem *, gtk::connections> item_links;
+  std::map<GtkWidget *, gtk::connections> item_links;
 
   state (browse_session &session, work_queue &queue, loader load,
          activate open, browse_mode mode)
       : session (session), queue (queue), load (std::move (load)),
         open (std::move (open)), mode (mode)
   {
+    gtk_viewport_set_child (GTK_VIEWPORT (viewport.get ()),
+                            GTK_WIDGET (comparison));
+    gtk_overlay_set_child (comparison, gtk_drawing_area_new ());
+    links.push_back (gtk::connect (
+        comparison, "get-child-position",
+        [this] (GtkOverlay *, GtkWidget *child, GdkRectangle *bounds)
+          {
+            const auto it = bound.find (child);
+            if (it == bound.end ())
+              return false;
+            const auto &p = placement[it->second.index];
+            *bounds = { p.x, p.y, p.width, p.height };
+            return true;
+          }));
     model = gtk_string_list_new (nullptr);
     auto *factory = gtk_signal_list_item_factory_new ();
-    links.push_back (gtk::connect (
-        factory, "setup",
-        [this] (GtkListItemFactory *, GtkListItem *item) { setup (item); }));
-    links.push_back (gtk::connect (
-        factory, "teardown", [this] (GtkListItemFactory *, GtkListItem *item)
-          { item_links.erase (item); }));
-    links.push_back (gtk::connect (
-        factory, "bind",
-        [this] (GtkListItemFactory *, GtkListItem *item) { bind (item); }));
     links.push_back (
-        gtk::connect (factory, "unbind",
+        gtk::connect (factory, "setup",
                       [this] (GtkListItemFactory *, GtkListItem *item)
                         {
-                          auto previous = bound.extract (item);
-                          if (previous.empty ())
-                            return;
-                          auto &t = previous.mapped ();
-                          if (t.result)
-                            t.result->cancel ();
-                          gtk_picture_set_paintable (t.picture, nullptr);
+                          gtk_list_item_set_child (item, setup ());
+                          gtk_list_item_set_activatable (item, false);
+                          gtk_list_item_set_selectable (item, false);
                         }));
+    links.push_back (gtk::connect (
+        factory, "teardown", [this] (GtkListItemFactory *, GtkListItem *item)
+          { item_links.erase (gtk_list_item_get_child (item)); }));
+    links.push_back (
+        gtk::connect (factory, "bind",
+                      [this] (GtkListItemFactory *, GtkListItem *item)
+                        {
+                          bind (gtk_list_item_get_child (item),
+                                gtk_list_item_get_position (item));
+                        }));
+    links.push_back (gtk::connect (
+        factory, "unbind",
+        [this] (GtkListItemFactory *, GtkListItem *item)
+          {
+            auto previous = bound.extract (gtk_list_item_get_child (item));
+            if (previous.empty ())
+              return;
+            auto &t = previous.mapped ();
+            clear (t);
+          }));
     grid = GTK_GRID_VIEW (gtk_grid_view_new (
         GTK_SELECTION_MODEL (gtk_no_selection_new (G_LIST_MODEL (model))),
         factory));
+    retained_grid = gtk::hold (grid);
     gtk_widget_add_css_class (GTK_WIDGET (grid), "thumbnails");
     gtk_grid_view_set_max_columns (grid, 12);
     scroller = gtk::hold (gtk_scrolled_window_new ());
@@ -128,21 +184,193 @@ struct thumb_table::state
             return false;
           }));
     gtk_widget_add_controller (scroller.get (), keys);
+    bind_input (GTK_WIDGET (grid),
+                { .capture = true,
+                  .press = [this] (pointer_sample point)
+                    {
+                      if (strip || view.layout != board_layout::grid)
+                        return false;
+                      for (auto *widget
+                           = gtk_widget_pick (GTK_WIDGET (grid), point.x,
+                                              point.y, GTK_PICK_DEFAULT);
+                           widget && widget != GTK_WIDGET (grid);
+                           widget = gtk_widget_get_parent (widget))
+                        if (bound.contains (widget))
+                          return false;
+                      this->session.clear_selection ();
+                      return true;
+                    } });
+
+    bind_input (
+        scroller.get (),
+        { .scroll =
+              [this] (pointer_sample point, double dx, double dy)
+            {
+              const bool solo = point.modifiers & GDK_SHIFT_MASK;
+              const double delta
+                  = std::abs (dx) > std::abs (dy) ? (solo ? dx : -dx) : dy;
+              if (!delta)
+                return false;
+              const int direction = delta < 0 ? -1 : 1;
+              if (strip)
+                return strip_height ? false : step (direction);
+              if (view.comparing ())
+                {
+                  if (point.modifiers & GDK_CONTROL_MASK)
+                    zoom (-.5 * direction, solo, point.x, point.y);
+                  else
+                    step (direction);
+                  return true;
+                }
+              if ((point.modifiers & GDK_CONTROL_MASK)
+                  || view.layout == board_layout::zoomable)
+                {
+                  if (actions.size)
+                    actions.size (direction);
+                  return true;
+                }
+              if (options.smooth)
+                return false;
+              adjust (0, row_height * direction);
+              return true;
+            },
+          .middle =
+              [this] (pointer_sample point)
+            {
+              if (view.comparing ())
+                zoom (0, point.modifiers & GDK_SHIFT_MASK, point.x, point.y);
+            },
+          .capture = true });
     refresh ();
   }
 
   ~state ()
   {
+    unbind_input (scroller.get ());
+    unbind_input (GTK_WIDGET (grid));
     links.clear ();
     item_links.clear ();
     for (auto &[item, t] : bound)
-      if (t.result)
-        t.result->cancel ();
+      clear (t);
     gtk_widget_remove_controller (scroller.get (), keys);
     gtk_grid_view_set_model (grid, nullptr);
     gtk_grid_view_set_factory (grid, nullptr);
     gtk_scrolled_window_set_child (GTK_SCROLLED_WINDOW (scroller.get ()),
                                    nullptr);
+  }
+
+  void
+  clear (tile &t)
+  {
+    if (t.result)
+      t.result->cancel ();
+    if (t.inside && session.hovering () == t.cell.id)
+      session.hover ({});
+    unbind_transfer (GTK_WIDGET (gtk_widget_get_parent (t.overlay)));
+    gtk_picture_set_paintable (t.picture, nullptr);
+    *t.marks = {};
+    t.redraw ();
+  }
+
+  void
+  adjust (double x, double y)
+  {
+    auto *window = GTK_SCROLLED_WINDOW (scroller.get ());
+    const auto add = [] (GtkAdjustment *a, double d)
+      { gtk_adjustment_set_value (a, gtk_adjustment_get_value (a) + d); };
+    add (gtk_scrolled_window_get_hadjustment (window), x);
+    add (gtk_scrolled_window_get_vadjustment (window), y);
+  }
+
+  void
+  pan (double dx, double dy, bool solo)
+  {
+    if (view.layout == board_layout::zoomable)
+      return adjust (-dx, -dy);
+    for (auto &[item, t] : bound)
+      if (!solo || t.cell.id == session.hovering ())
+        {
+          t.viewport.move (dx, dy, t.width, t.height);
+          gtk_widget_queue_allocate (item);
+        }
+  }
+
+  void
+  zoom (double change, bool solo, double x, double y)
+  {
+    double u = 0, v = 0;
+    bool enlarged = false;
+    for (const auto &[item, t] : bound)
+      if (t.cell.id == session.hovering ())
+        {
+          graphene_point_t start, at;
+          graphene_point_init (&start, x, y);
+          if (gtk_widget_compute_point (scroller.get (), t.overlay, &start,
+                                        &at))
+            {
+              u = at.x / std::max (1, t.width) - .5;
+              v = at.y / std::max (1, t.height) - .5;
+            }
+          enlarged = t.viewport.zoom > 1;
+        }
+    if (!change)
+      change = enlarged ? -1e6 : 1e6;
+    for (auto &[item, t] : bound)
+      if (!solo || t.cell.id == session.hovering ())
+        {
+          t.viewport.scale (change, u, v, t.width, t.height, t.maximum);
+          t.marks->scale
+              = t.viewport.zoom == 1 ? 0 : t.viewport.zoom / t.maximum;
+          gtk_widget_queue_allocate (item);
+          t.redraw ();
+          const int edge
+              = std::ceil (t.viewport.zoom * std::max (t.width, t.height));
+          if (edge > t.edge)
+            {
+              t.edge = edge;
+              render (t.index, t);
+            }
+        }
+  }
+
+  void
+  motion (GtkWidget *item, double x, double y, bool inside)
+  {
+    auto it = bound.find (item);
+    if (it == bound.end ())
+      return;
+    auto &t = it->second;
+    auto &marks = *t.marks;
+    const bool was_inside = std::exchange (t.inside, inside);
+    if (inside)
+      session.hover (t.cell);
+    else if (was_inside && session.hovering () == t.cell.id)
+      session.hover ({});
+    t.timeout = {};
+    if (force_info)
+      {
+        marks.options.mode = overlay_mode::block;
+        marks.visible = true;
+        t.redraw ();
+        return;
+      }
+    marks.options.mode = options.mode;
+    const auto mode = marks.options.mode;
+    marks.visible = mode != overlay_mode::none
+                    && (inside
+                        || (mode >= overlay_mode::always
+                            && mode != overlay_mode::block));
+    const auto action
+        = inside ? marks.hit (t.width, t.height, x, y) : std::string{};
+    marks.hover = inside && action.empty () ? "image" : action;
+    if (inside && mode == overlay_mode::block && options.timeout >= 0)
+      t.timeout = gtk::after (1000 * options.timeout,
+                              [&t]
+                                {
+                                  t.marks->visible = false;
+                                  t.redraw ();
+                                });
+    t.redraw ();
   }
 
   bool
@@ -156,21 +384,51 @@ struct thumb_table::state
   }
 
   void
-  release (GtkListItem *item, GtkGestureClick *gesture, int presses, double x,
+  release (GtkWidget *item, GtkGestureClick *gesture, int presses, double x,
            double y)
   {
     const auto it = bound.find (item);
     if (it == bound.end () || !std::exchange (it->second.pressed, false)
-        || !gtk_widget_contains (gtk_list_item_get_child (item), x, y))
+        || !gtk_widget_contains (item, x, y))
       return;
     const auto cell = it->second.cell;
     const auto mods = gtk_event_controller_get_current_event_state (
                           GTK_EVENT_CONTROLLER (gesture))
                       & gtk_accelerator_get_default_mod_mask ();
-    if (mods == GDK_CONTROL_MASK)
-      select (cell, selection_mode::toggle);
-    else if (mods == GDK_SHIFT_MASK)
-      select (cell, selection_mode::extend);
+    auto &t = it->second;
+    if (!t.pressed_mark.empty ())
+      {
+        const auto mark = std::exchange (t.pressed_mark, {});
+        if (mark == t.marks->hit (t.width, t.height, x, y)
+            && session.current (cell))
+          actions.mark (item, t.marks->row, mark, GdkModifierType (mods));
+        return;
+      }
+    if (view.comparing ())
+      {
+        if (!options.pointer && view.layout != board_layout::preview)
+          {
+            if (chosen == cell.id)
+              chosen.reset ();
+            else
+              chosen = cell.id;
+            mark ();
+            notify ();
+          }
+        return;
+      }
+    if (mods == GDK_SHIFT_MASK || mods == GDK_CONTROL_MASK)
+      {
+        // a range in the strip does not activate its endpoint
+        const auto how = mods == GDK_SHIFT_MASK ? selection_mode::extend
+                                                : selection_mode::toggle;
+        if (strip_height && mode == browse_mode::collection)
+          session.select (cell, how, browse_mode::editing);
+        else
+          select (cell, how);
+      }
+    else if (mode != browse_mode::editing)
+      select (cell, selection_mode::replace);
     else if (presses == 1 && !single)
       {
         // a double click must preserve the rest of the selection
@@ -182,34 +440,87 @@ struct thumb_table::state
       }
   }
 
-  void
-  setup (GtkListItem *item)
+  GtkWidget *
+  setup ()
   {
-    auto *box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 4);
+    auto *box = gtk_overlay_new ();
     gtk_widget_add_css_class (box, "thumbnail");
+    gtk_widget_set_overflow (box, GTK_OVERFLOW_HIDDEN);
+    gtk_overlay_set_child (GTK_OVERLAY (box), gtk_drawing_area_new ());
     auto *image = gtk_picture_new ();
     gtk_picture_set_content_fit (GTK_PICTURE (image), GTK_CONTENT_FIT_CONTAIN);
-    gtk_box_append (GTK_BOX (box), image);
-    auto *caption = gtk_label_new (nullptr);
-    gtk_label_set_ellipsize (GTK_LABEL (caption), PANGO_ELLIPSIZE_MIDDLE);
-    gtk_box_append (GTK_BOX (box), caption);
-    gtk_list_item_set_child (item, box);
-    gtk_list_item_set_activatable (item, false);
-    gtk_list_item_set_selectable (item, false);
-
+    gtk_overlay_add_overlay (GTK_OVERLAY (box), image);
+    auto *overlay = gtk_drawing_area_new ();
+    gtk_widget_set_can_target (overlay, false);
+    auto &marks = gtk::attach<thumbnail_overlay> (overlay);
+    gtk::draw (GTK_DRAWING_AREA (overlay),
+               [&marks] (GtkDrawingArea *area, cairo_t *cr, int w, int h)
+                 { marks.draw (area, cr, w, h); });
+    gtk_overlay_add_overlay (GTK_OVERLAY (box), overlay);
+    auto *item = box;
     auto &events = item_links[item];
+    events.push_back (gtk::connect (
+        box, "get-child-position",
+        [this, item, image] (GtkOverlay *parent, GtkWidget *child,
+                             GdkRectangle *rect)
+          {
+            auto it = bound.find (item);
+            if (it == bound.end ())
+              return false;
+            auto &t = it->second;
+            const int w = t.width = gtk_widget_get_width (GTK_WIDGET (parent)),
+                      h = t.height
+                      = gtk_widget_get_height (GTK_WIDGET (parent));
+            if (child == image)
+              {
+                if (t.full_edge > 0)
+                  t.maximum = std::max (
+                      1., t.full_edge / std::max (1, std::max (w, h)));
+                const auto &v = t.viewport;
+                const int sw = std::round (w * v.zoom),
+                          sh = std::round (h * v.zoom);
+                *rect = { int ((w - sw) / 2 + v.x), int ((h - sh) / 2 + v.y),
+                          sw, sh };
+              }
+            else
+              *rect = { 0, 0, w, h };
+            return true;
+          }));
     auto *click = gtk_gesture_click_new ();
     gtk_gesture_single_set_button (GTK_GESTURE_SINGLE (click),
                                    GDK_BUTTON_PRIMARY);
     events.push_back (gtk::connect (
         click, "pressed",
-        [this, item] (GtkGestureClick *gesture, int presses)
+        [this, item] (GtkGestureClick *gesture, int presses, double x,
+                      double y)
           {
             const auto it = bound.find (item);
             if (it == bound.end ())
               return;
             const auto cell = it->second.cell;
-            if (mode == browse_mode::editing)
+            auto &t = it->second;
+            if (actions.mark
+                && !(t.pressed_mark = t.marks->hit (t.width, t.height, x, y))
+                        .empty ())
+              {
+                t.pressed = true;
+                gtk_gesture_set_state (GTK_GESTURE (gesture),
+                                       GTK_EVENT_SEQUENCE_CLAIMED);
+                return;
+              }
+            if (view.comparing ()
+                || (strip_height && mode == browse_mode::collection)
+                || view.layout == board_layout::zoomable
+                || (!strip && session.selection ().size () > 1
+                    && session.selection ().contains (cell.id)))
+              {
+                if (presses != 2)
+                  {
+                    t.pressed = true;
+                    return;
+                  }
+              }
+            else if (mode == browse_mode::editing)
               {
                 it->second.pressed = true;
                 if (presses != 2)
@@ -236,34 +547,56 @@ struct thumb_table::state
             const auto show = this->open;
             show (cell.id);
           }));
-    if (mode == browse_mode::editing)
-      {
-        events.push_back (gtk::connect (click, "cancel",
-                                        [this, item]
-                                          {
-                                            if (auto it = bound.find (item);
-                                                it != bound.end ())
-                                              it->second.pressed = false;
-                                          }));
-        events.push_back (
-            gtk::connect (click, "released",
-                          [this, item] (GtkGestureClick *gesture, int presses,
-                                        double x, double y)
-                            { release (item, gesture, presses, x, y); }));
-      }
+    {
+      events.push_back (gtk::connect (click, "cancel",
+                                      [this, item]
+                                        {
+                                          if (auto it = bound.find (item);
+                                              it != bound.end ())
+                                            it->second.pressed = false;
+                                        }));
+      events.push_back (
+          gtk::connect (click, "released",
+                        [this, item] (GtkGestureClick *gesture, int presses,
+                                      double x, double y)
+                          { release (item, gesture, presses, x, y); }));
+    }
     gtk_widget_add_controller (box, GTK_EVENT_CONTROLLER (click));
 
-    auto *motion = gtk_event_controller_motion_new ();
-    events.push_back (
-        gtk::connect (motion, "enter",
-                      [this, item]
-                        {
-                          if (auto it = bound.find (item); it != bound.end ())
-                            this->session.hover (it->second.cell);
-                        }));
-    events.push_back (
-        gtk::connect (motion, "leave", [this] { this->session.hover ({}); }));
-    gtk_widget_add_controller (box, motion);
+    auto *pointer = gtk_event_controller_motion_new ();
+    for (const char *event : { "enter", "motion" })
+      events.push_back (gtk::connect (
+          pointer, event,
+          [this, item] (GtkEventControllerMotion *, double x, double y)
+            { motion (item, x, y, true); }));
+    events.push_back (gtk::connect (pointer, "leave", [this, item]
+                                      { motion (item, 0, 0, false); }));
+    gtk_widget_add_controller (box, pointer);
+    auto *drag = gtk_gesture_drag_new ();
+    events.push_back (gtk::connect (
+        drag, "drag-update",
+        [this, item] (GtkGestureDrag *gesture, double dx, double dy)
+          {
+            if (!view.comparing () && view.layout != board_layout::zoomable)
+              return;
+            const auto held = bound.find (item);
+            if (held == bound.end ())
+              return;
+            if (std::hypot (dx, dy) > 3)
+              held->second.pressed = false;
+            auto &last = *gtk::attached<std::pair<double, double>> (gesture);
+            const bool solo = gtk_event_controller_get_current_event_state (
+                                  GTK_EVENT_CONTROLLER (gesture))
+                              & GDK_SHIFT_MASK;
+            pan (dx - last.first, dy - last.second, solo);
+            last = { dx, dy };
+          }));
+    gtk::attach<std::pair<double, double>> (drag);
+    events.push_back (gtk::connect (
+        drag, "drag-begin",
+        [drag] { *gtk::attached<std::pair<double, double>> (drag) = {}; }));
+    gtk_widget_add_controller (box, GTK_EVENT_CONTROLLER (drag));
+    return box;
   }
 
   std::optional<std::size_t>
@@ -281,72 +614,93 @@ struct thumb_table::state
   }
 
   void
-  mark (GtkListItem *item, const tile &t)
+  mark (GtkWidget *item, const tile &t)
   {
-    auto *box = gtk_list_item_get_child (item);
     auto style = session.selection ().contains (t.cell.id)
                      ? gtk_widget_add_css_class
                      : gtk_widget_remove_css_class;
-    style (box, "selected");
+    style (item, "selected");
     style = session.anchor () == t.cell.id ? gtk_widget_add_css_class
                                            : gtk_widget_remove_css_class;
-    style (box, "anchor");
+    style (item, "anchor");
+    (options.pointer ? gtk_widget_add_css_class
+                     : gtk_widget_remove_css_class) (item, "pointer");
+    (chosen == t.cell.id && view.layout != board_layout::preview
+         ? gtk_widget_add_css_class
+         : gtk_widget_remove_css_class) (item, "chosen");
   }
 
   void
   mark ()
   {
-    if (strip_height)
-      {
-        const auto at = anchor ().value_or (0);
-        if (page.offset != (at > culling / 2 ? at - culling / 2 : 0))
-          {
-            refresh ();
-            return;
-          }
-        gtk_widget_queue_allocate (gtk_widget_get_parent (scroller.get ()));
-      }
     for (const auto &[item, t] : bound)
       mark (item, t);
   }
 
   void
-  bind (GtkListItem *item)
+  describe (GtkWidget *item, tile &t, const browse_row &row)
   {
-    const auto i = gtk_list_item_get_position (item);
-    const auto &row = page.rows.at (i);
-    auto *box = gtk_list_item_get_child (item);
-    auto *picture = GTK_PICTURE (gtk_widget_get_first_child (box));
-    const int edge = strip_height ? strip_height
-                     : strip      ? 68
-                     : culling    ? 480
-                                  : 156;
-    gtk_widget_set_size_request (GTK_WIDGET (picture),
-                                 strip_height ? 1
-                                 : strip      ? 74
-                                 : culling    ? 100
-                                              : 1,
-                                 strip_height       ? strip_height - 6
-                                 : strip || culling ? edge
-                                                    : 164);
-    auto *caption = GTK_LABEL (gtk_widget_get_last_child (box));
-    gtk_widget_set_visible (GTK_WIDGET (caption),
-                            !strip_height && (strip || culling));
     std::string label = row.filename.empty () ? _ ("offline") : row.filename;
     if (!g_utf8_validate (label.c_str (), -1, nullptr))
       label = _ ("unreadable filename");
-    if (row.group_size > 1)
-      label += "  (" + std::to_string (row.group_size) + ")";
     if (row.rejected)
-      label += std::string ("  ") + _ ("rejected");
+      label += std::string (" ") + _ ("rejected");
     else if (row.rating)
-      label += "  " + std::string (row.rating, '*');
-    gtk_label_set_text (caption, label.c_str ());
-    gtk_picture_set_alternative_text (picture, label.c_str ());
-    gtk_widget_set_tooltip_text (box, label.c_str ());
+      label += " " + std::string (row.rating, '*');
+    gtk_picture_set_alternative_text (t.picture, label.c_str ());
+    gtk_widget_set_tooltip_text (item, nullptr);
+    t.marks->row = row;
+    t.marks->options = options;
+  }
 
-    auto &t = bound.emplace (item, tile{ page.cell (i), picture, {}, edge })
+  void
+  bind (GtkWidget *item, std::size_t i)
+  {
+    const auto &row = page.rows.at (i);
+    auto *picture = GTK_PICTURE (gtk_widget_get_next_sibling (
+        gtk_overlay_get_child (GTK_OVERLAY (item))));
+    auto *overlay = gtk_widget_get_next_sibling (GTK_WIDGET (picture));
+    gtk_widget_set_size_request (
+        item,
+        view.layout == board_layout::zoomable ? std::max (1, row_height - 6)
+        : strip && !strip_height              ? 74
+                                              : 1,
+        view.comparing () ? 1 : std::max (1, row_height - 6));
+    const int w = view.comparing () ? placement[i].width
+                  : strip           ? row_height
+                                    : width / columns;
+    const int h = view.comparing () ? placement[i].height : row_height;
+    auto &t = bound
+                  .try_emplace (item, page.cell (i), picture, std::nullopt,
+                                view.layout == board_layout::preview
+                                    ? std::max (width, height)
+                                    : std::max (w, h))
                   .first->second;
+    t.index = i;
+    t.width = w;
+    t.height = h;
+    t.overlay = overlay;
+    t.marks = gtk::attached<thumbnail_overlay> (overlay);
+    describe (item, t, row);
+    motion (item, 0, 0, false);
+    if (actions.mark && view.layout == board_layout::grid)
+      bind_transfer (
+          item, {},
+          [this, cell = t.cell] () -> std::optional<transfer_payload>
+            {
+              if (!session.current (cell))
+                return {};
+              auto ids = session.selection ().contains (cell.id)
+                             ? session.freeze (false, false).versions
+                             : std::vector{ cell.id };
+              version_transfer payload{ { cell.generation }, std::move (ids) };
+              for (auto id : payload.versions)
+                payload.files.push_back (
+                    session.page (*session.position (id), 1)
+                        .rows.front ()
+                        .path);
+              return payload;
+            });
     mark (item, t);
     render (i, t);
   }
@@ -359,10 +713,22 @@ struct thumb_table::state
     t.result = queue.submit (
         [source
          = browse_page{ page.generation, page.offset + i, { page.rows[i] } },
-         load = load, edge = t.edge] (std::stop_token stop)
+         load = load, edge = t.edge, details = actions.details,
+         peak = options.peaking] (std::stop_token stop)
           {
             check_canceled (stop);
-            return load (source, edge, stop);
+            auto info = details ? details (source.rows.front ())
+                                : thumbnail_details{};
+            auto photo = load (source, edge, stop);
+            check_canceled (stop);
+            auto &frame = photo.frame;
+            auto &pixels
+                = frame.monitor_codes ? *frame.monitor_codes : frame.pixels;
+            info.regions = std::move (photo.regions);
+            if (peak)
+              pixels
+                  = focus_peaking (pixels, frame.monitor_codes.has_value ());
+            return loaded{ std::move (photo), std::move (info) };
           },
         done.remote ());
   }
@@ -398,21 +764,37 @@ struct thumb_table::state
           continue;
         try
           {
-            auto reply = result->get ();
+            auto loaded_tile = result->get ();
+            auto &reply = loaded_tile.photo;
             if (reply.ticket->cell != t.cell)
               continue;
             g_autoptr (GdkTexture) texture = frame_texture (reply.frame);
             g_autoptr (GdkPaintable) paintable
                 = _logical (texture, double (reply.ticket->extent) / t.edge);
             gtk_picture_set_paintable (t.picture, paintable);
+            t.marks->details = std::move (loaded_tile.details);
+            const auto &info = t.marks->details;
+            const auto area = reply.frame.pixels.bounds ();
+            const auto extent = std::max (area.width, area.height)
+                                / reply.frame.pixels.grid ().scale;
+            const auto density = double (reply.ticket->extent) / t.edge;
+            t.full_edge = extent / density;
+            if (view.comparing () && t.viewport.zoom == 1)
+              {
+                aspects[t.index] = double (area.width) / area.height;
+                placement = pack_comparison (aspects, width, height);
+                gtk_widget_queue_allocate (GTK_WIDGET (comparison));
+              }
+            gtk_widget_set_tooltip_markup (
+                item, options.tooltip && !info.tooltip.empty ()
+                          ? info.tooltip.c_str ()
+                          : nullptr);
+            t.redraw ();
           }
         catch (const std::exception &error)
           {
-            gtk_label_set_text (GTK_LABEL (gtk_widget_get_last_child (
-                                    gtk_list_item_get_child (item))),
-                                _ ("unavailable"));
-            gtk_widget_set_tooltip_text (gtk_list_item_get_child (item),
-                                         error.what ());
+            gtk_picture_set_alternative_text (t.picture, _ ("unavailable"));
+            gtk_widget_set_tooltip_text (item, error.what ());
           }
       }
   }
@@ -422,31 +804,107 @@ struct thumb_table::state
   {
     if (session.generation () != page.generation)
       single = {};
+    const auto at = anchor ();
+    std::size_t start = 0;
+    if (strip_height)
+      start = strip_start;
+    else if (strip && at)
+      start = std::min (*at,
+                        session.size () - std::min (session.size (), culling));
+    auto actual = view;
+    if (view.layout == board_layout::dynamic
+        && session.selection ().size () > 1)
+      actual.size = std::min<int> (session.selection ().size (), 25);
+    if (view.comparing ())
+      culling = actual.size;
+    auto next
+        = view.comparing ()
+              ? comparison_page (session, actual)
+              : session.page (start, culling ? culling : session.size ());
+    // updating facts revokes render tickets, not the comparison geometry
+    if (view.comparing () && next.generation != page.generation
+        && std::ranges::equal (page.rows, next.rows, {}, &browse_row::id,
+                               &browse_row::id))
+      {
+        page = std::move (next);
+        for (auto &[item, t] : bound)
+          {
+            t.cell = page.cell (t.index);
+            t.pressed = false;
+            t.pressed_mark.clear ();
+            if (t.inside)
+              session.hover (t.cell);
+            describe (item, t, page.rows[t.index]);
+            mark (item, t);
+            t.redraw ();
+            render (t.index, t);
+          }
+        return;
+      }
     // GTK may keep the old list items until its next layout. invalidate
     // their tickets immediately when the collection changes.
     for (auto &[item, t] : bound)
-      {
-        if (t.result)
-          t.result->cancel ();
-        gtk_picture_set_paintable (t.picture, nullptr);
-      }
+      clear (t);
     bound.clear ();
-    std::size_t start = 0;
-    const auto at = anchor ();
-    if (strip_height && at)
-      start = *at > culling / 2 ? *at - culling / 2 : 0;
-    else if (culling && at)
-      start = std::min (*at,
-                        session.size () - std::min (session.size (), culling));
-    page = session.page (start, culling ? culling : session.size ());
-    const auto columns = strip_height
-                             ? std::max<std::size_t> (1, page.rows.size ())
-                         : culling ? culling
-                                   : 5;
+    page = std::move (next);
+    const int count = page.rows.size ();
+    auto *window = GTK_SCROLLED_WINDOW (scroller.get ());
+    if (view.comparing ())
+      {
+        if (view.layout != board_layout::preview && chosen
+            && !std::ranges::contains (page.rows, *chosen, &browse_row::id))
+          chosen.reset ();
+        if (gtk_scrolled_window_get_child (window) != viewport.get ())
+          {
+            gtk_string_list_splice (
+                model, 0, g_list_model_get_n_items (G_LIST_MODEL (model)),
+                nullptr);
+            gtk_scrolled_window_set_child (window, viewport.get ());
+            gtk_scrolled_window_set_policy (window, GTK_POLICY_EXTERNAL,
+                                            GTK_POLICY_EXTERNAL);
+            gtk_widget_add_css_class (scroller.get (), "comparison");
+          }
+        aspects.assign (count, 1.);
+        placement = pack_comparison (aspects, width, height);
+        while (slots.size () < page.rows.size ())
+          {
+            auto *box = setup ();
+            gtk_overlay_add_overlay (comparison, box);
+            slots.push_back (box);
+          }
+        for (std::size_t i = 0; i < slots.size (); ++i)
+          {
+            const bool visible = i < page.rows.size ();
+            gtk_widget_set_visible (slots[i], visible);
+            if (visible)
+              bind (slots[i], i);
+          }
+        gtk_widget_queue_allocate (GTK_WIDGET (comparison));
+        return;
+      }
+    if (gtk_scrolled_window_get_child (window) != GTK_WIDGET (grid))
+      {
+        gtk_scrolled_window_set_child (window, GTK_WIDGET (grid));
+        gtk_widget_remove_css_class (scroller.get (), "comparison");
+      }
+    columns = strip                                   ? std::max (1, count)
+              : view.layout == board_layout::zoomable ? 13
+                                                      : view.size;
+    row_height
+        = strip ? (strip_height ? strip_height : 94) : width / view.size;
     gtk_grid_view_set_min_columns (grid, 1);
     gtk_grid_view_set_max_columns (grid, columns);
-    if (strip_height || !culling)
-      gtk_grid_view_set_min_columns (grid, columns);
+    gtk_grid_view_set_min_columns (grid, columns);
+    if (!strip)
+      {
+        const auto policy
+            = options.scrollbars ? GTK_POLICY_AUTOMATIC : GTK_POLICY_EXTERNAL;
+        gtk_scrolled_window_set_policy (GTK_SCROLLED_WINDOW (scroller.get ()),
+                                        view.layout == board_layout::zoomable
+                                            ? policy
+                                            : GTK_POLICY_EXTERNAL,
+                                        policy);
+      }
     std::vector<const char *> names;
     for (const auto &row : page.rows)
       names.push_back (g_utf8_validate (row.filename.c_str (), -1, nullptr)
@@ -456,7 +914,7 @@ struct thumb_table::state
     gtk_string_list_splice (model, 0,
                             g_list_model_get_n_items (G_LIST_MODEL (model)),
                             names.data ());
-    if (at)
+    if (at && *at >= start && *at < start + page.rows.size ())
       gtk_grid_view_scroll_to (grid, *at - start, GTK_LIST_SCROLL_NONE,
                                nullptr);
   }
@@ -464,7 +922,16 @@ struct thumb_table::state
   bool
   step (int delta)
   {
-    if (!session.step (delta, mode))
+    if (view.restricted && !session.selection ().empty ())
+      {
+        auto ids = session.freeze (false, false).versions;
+        auto current = std::ranges::find (ids, session.anchor ());
+        const auto next = current - ids.begin () + delta;
+        if (next < 0 || std::size_t (next) >= ids.size ())
+          return false;
+        session.focus ({ session.generation (), ids[next] });
+      }
+    else if (!session.step (delta, mode))
       return false;
     if (culling)
       refresh ();
@@ -528,6 +995,11 @@ thumb_table::culling () const
 {
   return data->culling;
 }
+std::optional<version_id>
+thumb_table::culling_selection () const
+{
+  return data->chosen;
+}
 void
 thumb_table::set_loader (loader load)
 {
@@ -536,8 +1008,12 @@ thumb_table::set_loader (loader load)
 }
 
 void
-thumb_table::filmstrip (std::size_t count, int height)
+thumb_table::filmstrip (std::size_t count, int height, std::size_t first)
 {
+  if (data->strip && data->strip_height == height && data->culling == count
+      && data->strip_start == first)
+    return;
+  data->strip_start = first;
   data->strip = true;
   data->strip_height = height;
   data->culling = count;
@@ -557,8 +1033,7 @@ thumb_table::filmstrip (std::size_t count, int height)
 void
 thumb_table::cull (std::size_t count)
 {
-  data->culling = count;
-  data->refresh ();
+  show (count ? board_view{ board_layout::fixed, int (count) } : board_view{});
 }
 bool
 thumb_table::step (int delta)
@@ -575,5 +1050,97 @@ void
 thumb_table::observe (std::function<void ()> selected)
 {
   data->selected = std::move (selected);
+}
+
+board_view
+thumb_table::view () const
+{
+  auto result = data->view;
+  if (result.comparing ())
+    result.size = data->culling;
+  return result;
+}
+void
+thumb_table::show (board_view view, loader load)
+{
+  if (load)
+    data->load = std::move (load);
+  data->force_info = false;
+  if (!view.comparing ())
+    data->chosen.reset ();
+  data->view = view;
+  data->culling = view.comparing () ? view.size : 0;
+  data->refresh ();
+}
+void
+thumb_table::resize (int width, int height)
+{
+  if (width > 0 && height > 0
+      && (width != data->width || height != data->height))
+    {
+      data->width = width;
+      data->height = height;
+      data->refresh ();
+    }
+}
+int
+thumb_table::edge () const
+{
+  return data->row_height;
+}
+void
+thumb_table::configure (thumbnail_options options)
+{
+  if (std::exchange (data->options.pointer, options.pointer)
+      != options.pointer)
+    {
+      data->chosen.reset ();
+      data->mark ();
+    }
+  if (options != data->options)
+    {
+      data->options = options;
+      data->refresh ();
+    }
+}
+void
+thumb_table::bind (controls actions)
+{
+  data->actions = std::move (actions);
+  data->refresh ();
+}
+void
+thumb_table::zoom (double change, bool single, double x, double y)
+{
+  data->zoom (change, single, x, y);
+}
+void
+thumb_table::show_info (bool enabled)
+{
+  if (!data->view.comparing () || data->force_info == enabled
+      || (data->options.mode != overlay_mode::none
+          && data->options.mode != overlay_mode::block))
+    return;
+  data->force_info = enabled;
+  for (auto &[item, t] : data->bound)
+    data->motion (item, 0, 0, t.inside);
+}
+std::optional<version_id>
+thumb_table::before (double x, double y) const
+{
+  for (const auto &[item, t] : data->bound)
+    {
+      graphene_rect_t box;
+      if (gtk_widget_compute_bounds (t.overlay, widget (), &box)
+          && x >= box.origin.x && y >= box.origin.y
+          && x < box.origin.x + box.size.width
+          && y < box.origin.y + box.size.height)
+        {
+          const auto i = t.index + (x > box.origin.x + box.size.width * .5);
+          if (i < data->page.rows.size ())
+            return data->page.rows[i].id;
+        }
+    }
+  return {};
 }
 }

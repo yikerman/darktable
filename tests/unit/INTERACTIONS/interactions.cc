@@ -568,8 +568,9 @@ _bindings (desk &d)
   auto &actions = d.actions ();
   const auto match = [&] (guint key, GdkModifierType mods = {})
     { return actions.match ({ key, mods }, d.view ()); };
-  check (!match (GDK_KEY_o, GDK_CONTROL_MASK)
-         && !match (GDK_KEY_s, GDK_CONTROL_MASK) && !match (GDK_KEY_F1));
+  check (!match (GDK_KEY_o) && !match (GDK_KEY_o, GDK_CONTROL_MASK)
+         && !match (GDK_KEY_s, GDK_CONTROL_MASK));
+  check (match (GDK_KEY_F1) && match (GDK_KEY_F1)->name == "label/0");
   check (match (GDK_KEY_i, GdkModifierType (GDK_SHIFT_MASK | GDK_CONTROL_MASK))
              ->name
          == "import/copy");

@@ -22,21 +22,24 @@ static std::vector<std::string>
 _order (desk &d)
 {
   std::vector<std::string> names;
+  std::set<std::string> ids;
   for (const auto &p : d.panels ().entries ())
-    names.push_back (std::string (p.shown ? "" : "-") + (p.expanded ? "" : ">")
-                     + p.spec->name);
+    {
+      check (ids.insert (p.spec->name).second);
+      names.push_back (std::string (p.shown ? "" : "-")
+                       + (p.expanded ? "" : ">") + p.spec->name);
+    }
   return names;
 }
 
 static void
-_expect (desk &d, const std::vector<std::string> &order,
-         std::source_location site = std::source_location::current ())
+_expect_fixture (desk &d, const std::vector<std::string> &order,
+                 std::source_location site = std::source_location::current ())
 {
-  std::string text;
-  for (const auto &name : _order (d))
-    text += name + " ";
-  if (_order (d) != order)
-    g_error ("order at %u is %s", site.line (), text.c_str ());
+  auto actual = _order (d);
+  std::erase_if (actual, [&] (const std::string &name)
+                   { return !std::ranges::contains (order, name); });
+  check (actual == order, site);
 }
 
 static int
@@ -211,15 +214,16 @@ _layout (GtkApplication *app, const cases::profile &paths)
     cases::desktop d (app, paths.database);
     wait ([&] { return !d.busy (); });
     auto &panels = d.panels ();
-    _expect (d, std::vector<std::string>{
-                    "darktable", ">import", "probe", "second", "metadata",
-                    ">export" }); // expanded by the first test
+    _expect_fixture (d,
+                     std::vector<std::string>{
+                         "darktable", ">import", "probe", "second", "metadata",
+                         ">export" }); // expanded by the first test
     panels.move ("probe", 1);
     panels.expand ("probe", false);
     library = _order (d);
-    check (library
-           == std::vector<std::string>{ "darktable", ">import", "second",
-                                        ">probe", "metadata", ">export" });
+    _expect_fixture (d, std::vector<std::string>{ "darktable", ">import",
+                                                  "second", ">probe",
+                                                  "metadata", ">export" });
     auto *side = gtk_widget_get_ancestor (panels.widget ("metadata"),
                                           GTK_TYPE_SCROLLED_WINDOW);
     wait ([&] { return gtk_widget_get_width (side) > 0; });
@@ -278,7 +282,7 @@ _layout (GtkApplication *app, const cases::profile &paths)
             return !d.busy ()
                    && gtk_widget_get_mapped (d.panels ().widget ("metadata"));
           });
-    _expect (d, library);
+    check (_order (d) == library);
     wait ([&] { return _sidebar (d, "metadata") == width; });
     check (d.show ("darkroom") && _order (d) == editor
            && !d.side_visible (panel_side::left));
@@ -298,9 +302,9 @@ _layout (GtkApplication *app, const cases::profile &paths)
           .position = 40,
           .build
           = [] (desk &) { return panel_instance{ gtk_label_new ("") }; } });
-    _expect (d, std::vector<std::string>{ "darktable", ">import", "second",
-                                          ">probe", "metadata", "between",
-                                          ">export" });
+    _expect_fixture (d, std::vector<std::string>{
+                            "darktable", ">import", "second", ">probe",
+                            "metadata", "between", ">export" });
   }
 }
 

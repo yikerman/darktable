@@ -320,13 +320,27 @@ browse_session::clear_selection ()
 }
 
 browse_targets
+browse_session::target (browse_cell cell) const
+{
+  return current (cell) ? targets (cell.id, true)
+                        : browse_targets{ serial, {} };
+}
+
+browse_targets
 browse_session::freeze (bool include_group, bool use_hover) const
 {
-  browse_targets result{ serial, {} };
   const auto single = use_hover && hovered && !selected.contains (*hovered)
                           ? hovered
                       : selected.empty () ? active
                                           : std::nullopt;
+  return targets (single, include_group);
+}
+
+browse_targets
+browse_session::targets (std::optional<version_id> single,
+                         bool include_group) const
+{
+  browse_targets result{ serial, {} };
   if (single && (!include_group || !query.group_sources))
     return { serial, { *single } };
   for (const auto &row : ordered)

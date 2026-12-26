@@ -197,7 +197,7 @@ public:
   {
     return screen->output ();
   }
-  thumb_table::loader thumbnails () const;
+  thumb_table::loader thumbnails (bool detect = false) const;
   module_hooks modules ();
 
   // set and store values, or restore all of them and throw
@@ -206,6 +206,11 @@ public:
   void toggle_controls ();
   void show_side (panel_side side, bool visible);
   bool side_visible (panel_side side) const;
+  void
+  resize_filmstrip (int pixels)
+  {
+    shell.set_size (panel_side::bottom, pixels);
+  }
   void arrange_sides (); // after a change of the panels
   void
   hide_all (bool hidden); // panels and bars, until asked again in that view

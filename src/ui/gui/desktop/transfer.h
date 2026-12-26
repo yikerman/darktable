@@ -24,6 +24,7 @@ struct version_transfer
 {
   session_id session;
   std::vector<version_id> versions;
+  std::vector<std::filesystem::path> files{};
   bool operator== (const version_transfer &) const = default;
 };
 

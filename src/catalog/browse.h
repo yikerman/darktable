@@ -147,6 +147,9 @@ public:
     notify = std::move (changed);
   }
 
+  // a direct mark addresses only its row and any collapsed members
+  browse_targets target (browse_cell cell) const;
+
   // hovering an unselected image targets only that row. without a selection
   // or hover the keyboard anchor supplies the current version.
   browse_targets freeze (bool include_group = true,
@@ -154,6 +157,8 @@ public:
 
 private:
   void project (std::vector<browse_row> rows, bool grouped);
+  browse_targets targets (std::optional<version_id> single,
+                          bool include_group) const;
 
   browse_query query;
   std::uint64_t serial = 0;

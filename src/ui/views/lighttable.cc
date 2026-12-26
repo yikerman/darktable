@@ -5,11 +5,14 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "catalog/photo_groups.h"
 #include "ui/gui/desktop/transfer.h"
 #include "ui/gui/preferences_dialogs.hpp"
 #include "ui/gui/view_router.hpp"
 #include "ui/libs/file_jobs.hpp"
+#include "ui/views/preview.hpp"
 
+#include <algorithm>
 #include <glib/gi18n.h>
 
 namespace dt
@@ -23,6 +26,9 @@ struct lighttable
   GtkBox *center = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 0));
   GtkWidget *empty = gtk_box_new (GTK_ORIENTATION_VERTICAL, 14);
   std::size_t counted = 0;
+  gtk::connections links;
+  gtk::source resize;
+  GtkEventController *release = gtk_event_controller_key_new ();
 
   explicit lighttable (desk &d)
       : owner (d), grid (d.browse (), d.workers (), d.thumbnails (),
@@ -41,20 +47,85 @@ struct lighttable
     files::button (GTK_BOX (empty), _ ("choose photographs"),
                    [&d] { d.run ("import"); });
     gtk_box_append (center, empty);
-    gtk_box_append (center, grid.widget ());
-    bind_transfer (GTK_WIDGET (center),
-                   [&d] (transfer_payload payload, auto)
-                     {
-                       auto *files = std::get_if<local_files> (&payload);
-                       if (files)
-                         import_files (d, std::move (*files));
-                       return files != nullptr;
-                     });
+    bind_board (d, grid, false);
+    grid.observe ([&d] { d.changed (); });
+    auto *surface = gtk_overlay_new ();
+    auto *size = gtk_drawing_area_new ();
+    gtk_widget_set_vexpand (surface, true);
+    gtk_overlay_set_child (GTK_OVERLAY (surface), size);
+    gtk_overlay_add_overlay (GTK_OVERLAY (surface), grid.widget ());
+    links.push_back (gtk::connect (size, "resize",
+                                   [this] (GtkDrawingArea *, int w, int h)
+                                     {
+                                       resize = gtk::idle (
+                                           [this, w, h]
+                                             {
+                                               grid.resize (w, h);
+                                               update_board (owner, grid,
+                                                             false);
+                                             });
+                                     }));
+    gtk_box_append (center, surface);
+    gtk_event_controller_set_propagation_phase (release, GTK_PHASE_CAPTURE);
+    links.push_back (gtk::connect (
+        release, "key-released",
+        [&d] (GtkEventControllerKey *, guint key)
+          {
+            if (gdk_keyval_to_lower (key) == GDK_KEY_w)
+              release_preview (d);
+            if (gdk_keyval_to_lower (key) == GDK_KEY_i && d.table ())
+              d.table ()->show_info (false);
+          }));
+    links.push_back (gtk::connect (d.window (), "notify::is-active",
+                                   [&d]
+                                     {
+                                       if (!gtk_window_is_active (d.window ()))
+                                         release_preview (d);
+                                       if (!gtk_window_is_active (d.window ())
+                                           && d.table ())
+                                         d.table ()->show_info (false);
+                                     }));
+    gtk_widget_add_controller (GTK_WIDGET (d.window ()), release);
+    bind_transfer (
+        GTK_WIDGET (center),
+        [&d] (transfer_payload payload, std::optional<drop_point> point)
+          {
+            if (auto *order = std::get_if<version_transfer> (&payload))
+              {
+                auto &b = d.browse ();
+                if (b.filter ().sort != browse_sort::custom
+                    || order->session.value != b.generation ())
+                  return false;
+                auto before = point ? d.table ()->before (point->x, point->y)
+                                    : std::optional<version_id>{};
+
+                if (b.filter ().descending)
+                  {
+                    std::ranges::reverse (order->versions);
+                    const auto next
+                        = before ? *b.position (*before) : b.size ();
+                    before = next ? std::optional (
+                                        b.page (next - 1, 1).cell (0).id)
+                                  : std::nullopt;
+                  }
+                if (std::ranges::contains (order->versions, before))
+                  return false;
+                move_versions (d.store (), d.events (), order->versions,
+                               before);
+                return true;
+              }
+            auto *files = std::get_if<local_files> (&payload);
+            if (files)
+              import_files (d, std::move (*files));
+            return files != nullptr;
+          });
   }
 
   ~lighttable ()
   {
-    gtk_box_remove (center, grid.widget ());
+    links.clear ();
+    gtk_widget_remove_controller (GTK_WIDGET (owner.window ()), release);
+    unbind_transfer (GTK_WIDGET (center));
     g_object_unref (center);
   }
 
@@ -63,7 +134,9 @@ struct lighttable
   {
     const auto &browse = owner.browse ();
     gtk_widget_set_visible (empty, !browse.size ());
-    gtk_widget_set_visible (grid.widget (), browse.size () != 0);
+    gtk_widget_set_visible (gtk_widget_get_parent (grid.widget ()),
+                            browse.size () != 0);
+    update_board (owner, grid, false);
     if (std::exchange (counted, browse.size ()) == browse.size ())
       return;
     owner.report (std::to_string (browse.size ()) + " "
@@ -77,7 +150,14 @@ _build (desk &d)
   auto view = std::make_shared<lighttable> (d);
   return { .widget = GTK_WIDGET (view->center),
            .owner = view,
+           .leave =
+               [&d]
+             {
+               leave_preview (d);
+               return std::string{};
+             },
            .update = [v = view.get ()] { v->update (); },
+           .busy = [v = view.get ()] { return bool (v->resize); },
            .table = &view->grid };
 }
 
@@ -119,30 +199,6 @@ _select (const char *name, const char *label, guint key, selection_mode mode)
            { { key } } };
 }
 
-std::vector<action_spec>
-_ratings ()
-{
-  std::vector<action_spec> list;
-  const auto add
-      = [&] (std::string name, std::string label, guint key, facts_patch patch)
-    {
-      list.push_back ({ "rate/" + name,
-                        std::move (label),
-                        [patch] (const action_call &c)
-                          {
-                            change_facts (c.host.store (), c.host.events (),
-                                          c.photos.versions, patch);
-                          },
-                        {},
-                        { { key } } });
-    };
-  for (int n = 0; n <= 5; ++n)
-    add (std::to_string (n), std::string (n, '*'), GDK_KEY_0 + n,
-         { .rating = n, .rejected = false });
-  list.front ().label = N_ ("no stars");
-  add ("reject", N_ ("reject"), GDK_KEY_r, { .rejected = true });
-  return list;
-}
 }
 
 namespace parts
@@ -164,7 +220,7 @@ extern const part lighttable{
 extern const part collection{
   .actions
   = { _filter ("collection/hide_rejected", N_ ("hide rejected"),
-               &browse_query::hide_rejected, 30, action_place::toolbar,
+               &browse_query::hide_rejected, 30, action_place::menu,
                [] (const paint_context &ctx)
                  {
                    auto *cr = ctx.cr;
@@ -212,51 +268,6 @@ extern const part collection{
             const auto &browse = c.host.browse ();
             return browse.filter ().group_sources && browse.anchor ()
                    && browse.position (*browse.anchor ());
-          } } }
-};
-
-extern const part ratings{ .actions = _ratings () };
-}
-
-namespace parts
-{
-extern const part culling{
-  .actions
-  = { { "culling",
-        N_ ("culling"),
-        [] (const action_call &c)
-          {
-            auto *table = c.host.table ();
-            table->cull (table->culling () ? 0 : 2);
-          },
-        { "lighttable" },
-        { { GDK_KEY_x } },
-        action_place::footer_center,
-        40,
-        {},
-        [] (desk &d) { return d.table () && d.table ()->culling () != 0; },
-        [] (const paint_context &ctx)
-          {
-            auto *cr = ctx.cr;
-            cairo_rectangle (cr, .16, .22, .31, .56);
-            cairo_rectangle (cr, .53, .22, .31, .56);
-            cairo_move_to (cr, .22, .36);
-            cairo_line_to (cr, .4, .64);
-            cairo_move_to (cr, .22, .64);
-            cairo_line_to (cr, .4, .36);
-            cairo_move_to (cr, .59, .36);
-            cairo_line_to (cr, .68, .5);
-            cairo_line_to (cr, .77, .36);
-            cairo_move_to (cr, .68, .5);
-            cairo_line_to (cr, .68, .64);
-            cairo_stroke (cr);
-            for (double x : { 0., 1. })
-              {
-                cairo_move_to (cr, x, .5);
-                cairo_line_to (cr, .11 + x * .78, .4);
-                cairo_line_to (cr, .11 + x * .78, .6);
-                cairo_fill (cr);
-              }
           } } }
 };
 }

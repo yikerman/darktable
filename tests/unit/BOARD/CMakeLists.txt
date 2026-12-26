@@ -1,2 +1,7 @@
 dt_test(BOARD_FOCUS focus.cc dt_focus)
+if(BUILD_DESKTOP)
+  dt_gtk_test(BOARD board.cc TIFF::TIFF)
+  dt_desktop(test_BOARD)
+  dt_gtk_test(BOARD_RECYCLE recycle.cc dt_thumbtable dt_import TIFF::TIFF)
+endif()
 dt_test(BOARD_PROJECTION projection.cc dt_focus dt_thumbnails dt_import TIFF::TIFF JPEG::JPEG PkgConfig::EXIV2)

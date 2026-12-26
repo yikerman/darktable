@@ -5,9 +5,11 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
-#include "ui/gui/view_router.hpp"
+#include "ui/gui/desktop/input.h"
+#include "ui/views/preview.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <glib/gi18n.h>
 
 namespace dt
@@ -17,20 +19,92 @@ _filmstrip (desk &d)
 {
   struct filmstrip
   {
+    desk &owner;
     thumb_table table;
+    gtk::owned<GtkWidget> widget = gtk::hold (gtk_overlay_new ());
+    std::optional<std::size_t> active;
+    double center = 0;
+    int x = 0;
     gtk::source resize;
     gtk::connections links;
     explicit filmstrip (desk &d)
-        : table (
+        : owner (d),
+          table (
               d.browse (), d.workers (), d.thumbnails (),
               [&d] (version_id id) { d.open (id); },
               d.editor () ? browse_mode::editing : browse_mode::collection)
     {
+      bind_board (d, table, true);
+      bind_input (
+          widget.get (),
+          { .scroll =
+                [this] (pointer_sample point, double dx, double dy)
+              {
+                const auto delta = std::abs (dx) > std::abs (dy) ? dx : dy;
+                if (!delta)
+                  return false;
+                const int width = gtk_widget_get_width (widget.get ());
+                const int height = gtk_widget_get_height (widget.get ());
+                const int direction = delta > 0 ? 1 : -1;
+                if (point.modifiers == GDK_CONTROL_MASK)
+                  {
+                    const int step = std::abs (dx) > std::abs (dy) ? -direction
+                                                                   : direction;
+                    const int n = std::max (0, width / height / 2 + step);
+                    owner.resize_filmstrip (width / (2 * n + 1));
+                  }
+                else
+                  {
+                    center += direction
+                              * (point.modifiers == GDK_SHIFT_MASK
+                                     ? double (width - height) / height
+                                     : 1.);
+                    arrange ();
+                  }
+                return true;
+              },
+            .capture = true,
+            .discrete = true });
+    }
+
+    ~filmstrip () { unbind_input (widget.get ()); }
+
+    void
+    arrange ()
+    {
+      const int width = gtk_widget_get_width (widget.get ());
+      const int height = gtk_widget_get_height (widget.get ());
+      if (height <= 0 || width <= 0)
+        return;
+      const auto &browse = owner.browse ();
+      auto id = browse.anchor ();
+      if (owner.view () == "lighttable" && owner.table ()->view ().comparing ()
+          && !owner.table ()->rows ().empty ())
+        id = owner.table ()->rows ().front ().id;
+      const auto at = id ? browse.position (*id) : std::nullopt;
+      if (at && active != at)
+        {
+          const double reach
+              = owner.settings ().get (center_strip)
+                    ? 0.
+                    : std::max (0., (double (width) / height - 1) / 2);
+          center = active ? std::clamp (center, *at - reach, *at + reach)
+                          : double (*at);
+        }
+      active = at;
+      center = std::clamp (center, 0.,
+                           std::max (0., double (browse.size ()) - 1));
+      // the center may fall between two photographs when scrolling a page
+      const double left = center - (double (width) / height - 1) / 2;
+      const auto first = std::size_t (std::max (0., std::floor (left)));
+      x = std::round ((first - left) * height);
+      table.filmstrip ((width + height - 1) / height + 1, height, first);
+      gtk_widget_queue_allocate (widget.get ());
     }
   };
   auto state = std::make_shared<filmstrip> (d);
   auto *strip = &state->table;
-  auto *widget = gtk_overlay_new ();
+  auto *widget = state->widget.get ();
   auto *area = gtk_drawing_area_new ();
   gtk_overlay_set_child (GTK_OVERLAY (widget), area);
   gtk_widget_set_hexpand (widget, true);
@@ -56,49 +130,49 @@ _filmstrip (desk &d)
   gtk_widget_add_css_class (indicator, "filmstrip-marker");
   gtk_overlay_add_overlay (GTK_OVERLAY (widget), indicator);
   d.set_filmstrip (strip);
-  state->links.push_back (gtk::connect (
-      area, "resize",
-      [strip, &pending = state->resize] (GtkDrawingArea *, int width,
-                                         int height)
-        {
-          if (height > 0)
-            pending = gtk::idle (
-                [strip, width, height]
-                  {
-                    const int neighbors
-                        = (width + 2 * height - 1) / (2 * height);
-                    strip->filmstrip (2 * neighbors + 1, height);
-                  });
-        }));
+  state->links.push_back (
+      gtk::connect (area, "resize",
+                    [s = state.get ()]
+                      {
+                        s->resize = gtk::idle (
+                            [s]
+                              {
+                                s->arrange ();
+                                update_board (s->owner, s->table, true);
+                              });
+                      }));
   state->links.push_back (gtk::connect (
       widget, "get-child-position",
-      [strip, &d] (GtkOverlay *overlay, GtkWidget *child, GdkRectangle *bounds)
+      [strip, s = state.get ()] (GtkOverlay *overlay, GtkWidget *child,
+                                 GdkRectangle *bounds)
         {
           if (child != strip->widget ())
             return false;
           const int height = gtk_widget_get_height (GTK_WIDGET (overlay));
-          const auto rows = strip->rows ();
-          const auto anchor = d.browse ().anchor ();
-          auto current = std::ranges::find (rows, anchor, &browse_row::id);
-          const int index
-              = current == rows.end () ? 0 : current - rows.begin ();
-          const int x
-              = (gtk_widget_get_width (GTK_WIDGET (overlay)) - height) / 2
-                - index * height;
-          *bounds = { x, 0, height * int (rows.size ()), height };
+          *bounds = { s->x, 0, height * int (strip->rows ().size ()), height };
           return true;
         }));
-  return { widget, state };
+  auto update = [&d, strip, widget, s = state.get ()]
+    {
+      gtk_widget_set_visible (widget, d.view () != "lighttable"
+                                          || d.table ()->view ().comparing ());
+      s->arrange ();
+      update_board (d, *strip, true);
+    };
+  update ();
+  return { widget, state, update };
 }
 
 namespace parts
 {
-extern const part filmstrip{ .panels = { { .name = "filmstrip",
-                                           .label = N_ ("filmstrip"),
-                                           .views = { "darkroom", "map" },
-                                           .side = panel_side::bottom,
-                                           .position = 0,
-                                           .build = _filmstrip,
-                                           .heading = false } } };
+extern const part filmstrip{
+  .panels = { { .name = "filmstrip",
+                .label = N_ ("filmstrip"),
+                .views = { "darkroom", "map", "lighttable" },
+                .side = panel_side::bottom,
+                .position = 0,
+                .build = _filmstrip,
+                .heading = false } }
+};
 }
 }

@@ -57,6 +57,18 @@ _provider (const transfer_payload &payload)
 {
   if (!_valid (payload))
     return nullptr;
+  if (const auto *v = std::get_if<version_transfer> (&payload);
+      v && !v->files.empty ())
+    {
+      auto *files = _provider (v->files);
+      if (!files)
+        return nullptr;
+      std::array providers{
+        gdk_content_provider_new_typed (_local_type (), &payload), files
+      };
+      return gdk_content_provider_new_union (providers.data (),
+                                             providers.size ());
+    }
   const auto *paths = std::get_if<local_files> (&payload);
   if (!paths)
     return gdk_content_provider_new_typed (_local_type (), &payload);

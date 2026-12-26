@@ -14,7 +14,9 @@ until cat "$catalog"* | grep -aq "a folder/50% gray.png"; do
   test "$tries" -lt 50
   sleep .1
 done
-xdotool windowfocus --sync "$window" key ctrl+w
+xdotool windowfocus --sync "$window" key l keydown Ctrl keydown w sleep .2
+xdotool getwindowname "$window" | grep -qx darktable
+xdotool keyup w keyup Ctrl key ctrl+q
 wait "$pid"
 status=0
 "$1" --catalog "$catalog" https://example.org/remote.png 2> /dev/null || status=$?
