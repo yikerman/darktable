@@ -264,6 +264,29 @@ public:
   }
 };
 
+template <typename Space> class Component : public Generator<Component<Space>>
+{
+public:
+  Image source{ "source" };
+  GeneratorInput<int> channel{ "channel" };
+  Space space;
+  GeneratorOutput<Buffer<float, 3>> output{ "output" };
+
+  void
+  generate ()
+  {
+    Var x, y, c;
+    const Channels values = space (_pixel (source, x, y), x, y, 0);
+    Expr component = 0.f;
+    for (int i = 0; i < DEVELOP_BLENDIF_SIZE; ++i)
+      if (values[i].defined ())
+        component = select (channel == i, values[i], component);
+    output (x, y, c) = component;
+    dt::interleaved_rgba (source);
+    _schedule_plane (this->get_target (), output, x, y, c);
+  }
+};
+
 template <typename Space> class Channel : public Generator<Channel<Space>>
 {
 public:
@@ -297,6 +320,8 @@ public:
 };
 }
 
+HALIDE_REGISTER_GENERATOR (Component<Lab>, dt_mask_value_lab)
+HALIDE_REGISTER_GENERATOR (Component<RGBChannels<Linear>>, dt_mask_value_rgb)
 HALIDE_REGISTER_GENERATOR (Fill, dt_blend_fill)
 HALIDE_REGISTER_GENERATOR (Threshold, dt_blend_threshold)
 HALIDE_REGISTER_GENERATOR (Opacity, dt_blend_opacity)

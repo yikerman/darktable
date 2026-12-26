@@ -61,6 +61,9 @@ struct cache_key::inputs
   sample_grid grid;
   std::optional<mask_id> plane;
   std::optional<operation_view> view;
+  std::optional<channel_view> channel;
+  bool show_mask = false, false_color = false;
+  float mask_mix = 0;
   bool detail;
   std::vector<branch> upstream;
   std::optional<target_key> delivery, proof, monitor;
@@ -107,6 +110,7 @@ make_cache_key (const render_request &request, const decoded_image &original,
     key->format = { color_model::rgb, channel_role::alpha };
   key->plane = o.plane;
   key->view = o.view;
+  key->channel = o.channel;
   key->detail = o.detail;
 
   // closure order identifies each overlay's exact prefix, including local
@@ -161,6 +165,11 @@ make_cache_key (const render_request &request, const decoded_image &original,
   if (stage == cache_stage::display && o.display)
     {
       key->monitor = _target (o.display->monitor);
+      key->show_mask = o.show_mask;
+      if (o.show_mask && !o.channel)
+        key->mask_mix = o.mask_mix;
+      if (o.channel)
+        key->false_color = o.false_color;
       if (o.display->proof)
         key->proof = _target (*o.display->proof);
       key->paper = o.display->paper;
@@ -229,6 +238,7 @@ render_cache::publish (const cache_key &key, const evaluated_image &result,
   const auto &k = *key.data;
   if (k.stage != cache_stage::working || k.format != result.pixels.format ()
       || k.region != result.pixels.bounds () || k.grid != result.pixels.grid ()
+      || bool (k.channel) != bool (result.channel)
       || (!k.plane && result.plane) || (!k.detail && result.detail))
     throw std::invalid_argument ("unexpected cache output");
   // an absent requested plane may represent an inactive mask. never retain
@@ -238,7 +248,8 @@ render_cache::publish (const cache_key &key, const evaluated_image &result,
     return false;
   const bool scalar = k.format.role == channel_role::coverage;
   const auto lanes = k.format.channels () + int (!scalar && result.plane)
-                     + int (bool (result.detail));
+                     + int (bool (result.detail))
+                     + int (bool (result.channel));
   const auto bytes = std::size_t (k.region.width) * k.region.height * lanes
                      * sizeof (float);
   {
@@ -266,6 +277,8 @@ render_cache::publish (const cache_key &key, const evaluated_image &result,
       evaluated_image saved{ copy (result.pixels), {} };
       if (result.plane)
         saved.plane = scalar ? saved.pixels : copy (*result.plane);
+      if (result.channel)
+        saved.channel = copy (*result.channel);
       if (result.detail)
         saved.detail = copy (*result.detail);
       auto owned = std::make_shared<const evaluated_image> (std::move (saved));

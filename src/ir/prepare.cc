@@ -123,9 +123,13 @@ _dependencies (prepared_stage &stage, const stage_inputs &needed,
     if (!root || id != options.plane)
       stage.steps[i].release.push_back (id);
   std::erase_if (stage.steps,
-                 [] (const prepared_step &step)
+                 [&] (const prepared_step &step)
                    {
-                     return !step.candidate && step.produce.empty ()
+                     const bool inspect = root && options.channel
+                                          && options.channel->id
+                                                 == image.stack[step.index].id;
+                     return !inspect && !step.candidate
+                            && step.produce.empty ()
                             && step.measurements.empty ();
                    });
 }

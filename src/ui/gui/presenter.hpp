@@ -57,6 +57,7 @@ struct canvas_tool
   std::function<bool (pointer_sample, double dx, double dy,
                       const canvas_frame &)>
       scroll{};
+  std::function<void (pointer_sample, const canvas_frame &)> secondary{};
   std::function<void (GtkSnapshot *, const canvas_frame &)> overlay{};
   // return or escape outside a drag. an unhandled cancel ends the tool
   std::function<bool (tool_key)> key{};

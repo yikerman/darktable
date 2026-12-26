@@ -556,6 +556,14 @@ bind_canvas (GtkWidget *canvas, std::shared_ptr<render_view> view,
           { _drag (canvas, phase, point); },
         .motion = [canvas] (pointer_sample point) { _hover (canvas, point); },
         .leave = [canvas] { _hover (canvas, {}); },
+        .secondary =
+            [canvas] (pointer_sample p)
+          {
+            const auto tool = _state (canvas).tool ();
+            if (const auto frame = _frame (canvas);
+                frame && tool->secondary && !_state (canvas).held)
+              tool->secondary (p, *frame);
+          },
         .scroll =
             [canvas] (pointer_sample point, double dx, double dy)
           {

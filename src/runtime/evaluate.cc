@@ -85,6 +85,7 @@ struct stage_run
   std::vector<observation> readings{}; // of the root
   std::optional<image_buffer> detail{};
   coverage_planes planes{};
+  std::optional<image_buffer> channel{};
 
   const render_request &request = *plan.request;
   const std::vector<measurement_request> &wanted
@@ -152,6 +153,8 @@ struct stage_run
         plane = run (*plane, step, context);
     if (detail)
       detail = run (*detail, step, context);
+    if (channel)
+      channel = run (*channel, step, context);
     if (step.input.model != step.output.model)
       enter_rgb (step, context);
   }
@@ -210,6 +213,11 @@ struct stage_run
     if (step.op.spec->geometry || step.replaces ())
       result = current; // what a mask of a bypassed one can compare
     cover (step, result ? &*result : nullptr);
+    if (const auto &probe = request.options.channel;
+        probe && probe->id == item.id && &stage == &plan.stages.back ())
+      channel = channel_values (
+          chain, probe->from == guide::candidate ? *result : current,
+          probe->component, image.working);
     if (step.apply && !step.replaces ())
       current = context.view || !item.blend_enabled
                         || (!item.coverage && item.opacity == 1
@@ -259,15 +267,17 @@ struct stage_run
           plane = move (*plane);
         if (detail)
           detail = move (*detail);
+        if (channel)
+          channel = move (*channel);
       }
     for (std::size_t i = 0; i < wanted.size (); ++i)
       if (!wanted[i].through)
         readings[i] = _observe (chain, request, current, wanted[i]);
     if (options.format.role != channel_role::coverage)
-      return { current, plane, detail, std::move (readings) };
+      return { current, plane, detail, std::move (readings), channel };
     if (!plane)
       throw std::invalid_argument ("requested coverage is inactive");
-    return { *plane, plane, detail, std::move (readings) };
+    return { *plane, plane, detail, std::move (readings), channel };
   }
 };
 
@@ -277,6 +287,7 @@ complete (device_chain &chain, const evaluated_image &result)
   chain.complete (result.pixels);
   complete (chain, result.plane);
   complete (chain, result.detail);
+  complete (chain, result.channel);
 }
 
 device_result<evaluated_image>
@@ -310,12 +321,14 @@ evaluate (const prepared_render &plan,
             }
           return run (plan.stages.back ()).deliver (region);
         });
-  auto &[pixels, plane, detail, readings] = result.pixels;
+  auto &[pixels, plane, detail, readings, channel] = result.pixels;
   pixels = pixels.crop (region);
   if (plane)
     plane = plane->crop (region);
   if (detail)
     detail = detail->crop (region);
+  if (channel)
+    channel = channel->crop (region);
   return result;
 }
 }

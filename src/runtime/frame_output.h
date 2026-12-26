@@ -22,6 +22,7 @@ struct render_frame
   // its LUT
   std::optional<image_buffer> monitor_codes{};
   std::vector<observation> observations{};
+  std::optional<image_buffer> channel{};
 
   const bound_target &
   target () const
@@ -33,4 +34,6 @@ struct render_frame
 render_frame make_frame (const render_request &request,
                          const evaluated_image &image);
 image_buffer encode_frame (const render_frame &frame);
+mask_band pick_band (const image_buffer &channel, mask_channel component,
+                     pixel_rect region);
 }

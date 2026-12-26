@@ -24,6 +24,10 @@ struct mask_domain
   const image_buffer *detail = nullptr;
 };
 
+image_buffer channel_values (device_chain &chain, const image_buffer &source,
+                             mask_channel component,
+                             dt_colorspaces_color_profile_type_t working);
+
 int feather_radius (float radius, double scale, pixel_rect frame);
 std::optional<image_buffer>
 make_coverage (device_chain &chain, const mask &part,

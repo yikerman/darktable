@@ -21,6 +21,8 @@
 #include "kernels/mask_combine.h"
 #include "kernels/mask_feather.h"
 #include "kernels/mask_tone.h"
+#include "kernels/mask_value_lab.h"
+#include "kernels/mask_value_rgb.h"
 #include "kernels/scharr.h"
 
 #include <algorithm>
@@ -75,12 +77,35 @@ _lookup (const image_buffer &input, const coverage_planes &planes, mask_id id)
   return it->second;
 }
 
+static int
+_slot (mask_channel component)
+{
+  constexpr std::array slots{ 0, 1, 2, 3, 8, 9, 10, 8, 9, 10, 0, 1, 2, 8, 9 };
+  return slots[int (component)];
+}
+
+image_buffer
+channel_values (device_chain &chain, const image_buffer &source,
+                mask_channel component,
+                dt_colorspaces_color_profile_type_t working)
+{
+  const int channel = _slot (component);
+  if (component >= mask_channel::lab_l)
+    return invoke_image (chain, source.bounds (), _coverage, source.grid (),
+                         kernels::mask_value_lab,
+                         rgb_to_lab (chain, source, working), channel);
+  const auto &m = working_profile (working).to_xyz;
+  return invoke_image (chain, source.bounds (), _coverage, source.grid (),
+                       kernels::mask_value_rgb, source, channel, m[1], m[4],
+                       m[7], m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7],
+                       m[8], int (component >= mask_channel::jz));
+}
+
 static image_buffer
 _band (device_chain &chain, const parametric &band, const image_buffer &input,
        const image_buffer *candidate, const mask_domain &domain)
 {
-  constexpr int slots[]{ 0, 1, 2, 3, 8, 9, 10, 8, 9, 10, 0, 1, 2, 8, 9 };
-  const int channel = slots[int (band.component)];
+  const int channel = _slot (band.component);
   auto table = std::make_shared<Halide::Runtime::Buffer<float>> (
       DEVELOP_BLENDIF_SIZE * DEVELOP_BLENDIF_PARAMETER_ITEMS);
   table->fill (0.f);

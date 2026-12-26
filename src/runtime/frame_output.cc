@@ -16,6 +16,8 @@
 #include "dt_hl_gamut_flags_cpu.h"
 #include "dt_hl_hdr_to_hdr_cpu.h"
 #include "dt_hl_ink_fraction_cpu.h"
+#include "dt_hl_mask_display_cpu.h"
+#include "dt_hl_mask_range_cpu.h"
 #include "dt_hl_pack_u16_cpu.h"
 #include "dt_hl_restore_alpha_cpu.h"
 
@@ -345,8 +347,72 @@ make_frame (const render_request &request, const evaluated_image &image)
             }
         }
     }
-  return { std::move (pixels),        delivery,          display, encoding,
-           std::move (monitor_codes), image.observations };
+  const auto &options = request.options;
+  const bool overlay = options.show_mask && image.plane;
+  if (overlay || image.channel)
+    {
+      const auto &monitor = display->monitor;
+      const auto codes = monitor_codes ? *monitor_codes
+                                       : _encode (pixels, encoding, monitor);
+      const auto &plane = overlay ? *image.plane : *image.channel;
+      const auto &probe = image.channel ? *image.channel : plane;
+      auto painted = image_buffer::allocate (codes.bounds (), codes.format (),
+                                             codes.grid ());
+      if (dt_hl_mask_display_cpu (
+              codes.raw (), plane.raw (), probe.raw (), int (overlay),
+              image.channel ? int (options.channel->component) : -1,
+              int (options.false_color), options.mask_mix, painted.raw ()))
+        throw std::runtime_error ("mask display failed");
+      monitor_codes = painted;
+      if (const auto transfer
+          = dt_colorspaces_hdr_transfer (monitor.settings.type))
+        pixels = _convert (_hdr (painted, transfer, DT_HDR_NONE),
+                           _linear (monitor), encoding);
+      else
+        {
+          const auto profile = icc::open (output_icc (monitor).value ());
+          const auto light = icc::open (linear_icc (encoding));
+          pixels = icc::transform<float> (painted, painted.format (),
+                                          profile.get (), TYPE_RGBA_FLT,
+                                          light.get (), TYPE_RGBA_FLT,
+                                          INTENT_RELATIVE_COLORIMETRIC, false);
+        }
+    }
+  return {
+    std::move (pixels),        delivery,           display,      encoding,
+    std::move (monitor_codes), image.observations, image.channel
+  };
+}
+
+mask_band
+pick_band (const image_buffer &channel, mask_channel component,
+           pixel_rect region)
+{
+  auto sample = channel.crop (region);
+  Halide::Runtime::Buffer<float, 1> range (4);
+  if (dt_hl_mask_range_cpu (sample.raw (), range.raw_buffer ()))
+    throw std::runtime_error ("mask range failed");
+  const bool hue = component == mask_channel::hue
+                   || component == mask_channel::hz
+                   || component == mask_channel::lab_hue;
+  const bool wrap = hue && range (3) - range (2) < range (1) - range (0)
+                    && range (2) < .5f && range (3) > .5f;
+  const float low = wrap ? range (3) - .5f : range (0);
+  const float high = wrap ? range (2) + .5f : range (1);
+  const bool signed_lab
+      = component == mask_channel::lab_a || component == mask_channel::lab_b;
+  const bool jz
+      = component == mask_channel::jz || component == mask_channel::cz;
+  const float span = jz ? .01f : 1.f;
+  const float edge = span * .01f;
+  const float inner = high - low < 2 * edge ? 0 : edge;
+  mask_band band{ { low - edge, low + inner, high - inner, high + edge },
+                  true,
+                  wrap };
+  const float start = signed_lab ? -.5f : 0.f;
+  for (auto &limit : band.limits)
+    limit = std::clamp (limit, start, start + span);
+  return band;
 }
 
 image_buffer

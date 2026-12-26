@@ -94,6 +94,8 @@ struct resolver
 
     stage_inputs needed;
     std::vector<mask_id> masks;
+    if (requested && render->candidate)
+      needed.candidates.insert (*render->candidate);
     if (requested && render->plane)
       masks.push_back (*render->plane);
     if (!render && !stage.through)

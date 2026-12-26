@@ -29,6 +29,7 @@ struct evaluated_image
   std::optional<image_buffer> plane;
   std::optional<image_buffer> detail{};
   std::vector<observation> observations{};
+  std::optional<image_buffer> channel{};
 };
 
 operation_context context_of (const prepared_render &plan,

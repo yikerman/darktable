@@ -93,6 +93,14 @@ struct measurement_request
   bool operator== (const measurement_request &) const = default;
 };
 
+struct channel_view
+{
+  instance_id id;
+  guide from;
+  mask_channel component;
+  bool operator== (const channel_view &) const = default;
+};
+
 struct render_options
 {
   pixel_rect region;
@@ -111,6 +119,10 @@ struct render_options
   std::optional<display_targets> display{};
   std::vector<measurement_request> measurements{};
   bool detail = false;
+  std::optional<channel_view> channel{};
+  bool show_mask = false;
+  float mask_mix = .3f;
+  bool false_color = true;
 };
 
 // show the frame at the input of an instance: leave out every change of frame

@@ -91,13 +91,36 @@ capture_request (const valid_edit &root, const revision_resources &available,
   if (options.display && options.display->monitor.model != color_model::rgb)
     throw std::invalid_argument ("display requires RGB");
 
-  auto closure = resolve_render (
-      root, available, { options.through, options.plane, !replacement });
+  if ((options.show_mask || options.channel)
+      && (options.purpose != render_purpose::preview || options.view
+          || !options.display || (options.show_mask && !options.plane)
+          || !(options.mask_mix >= 0 && options.mask_mix <= 1)))
+    throw std::invalid_argument ("invalid mask preview");
+  render_selection selection{ options.through, options.plane, !replacement };
+  if (const auto &channel = options.channel)
+    {
+      const auto *item = find_instance (*root, channel->id);
+      const auto *spec = item ? &operation (item->params.name) : nullptr;
+      if (!spec || spec->reads != picture::rgb || spec->geometry
+          || (channel->from != guide::candidate
+              && channel->from != guide::input)
+          || channel->component < mask_channel::gray
+          || channel->component > mask_channel::lab_hue)
+        throw std::invalid_argument ("invalid mask channel");
+      if (channel->from == guide::candidate)
+        selection.candidate = channel->id;
+    }
+  auto closure = resolve_render (root, available, selection);
   const edit &image = *closure.root;
   const auto &stack = image.stack;
   auto end = stack.end ();
   if (options.through)
     end = std::ranges::find (stack, *options.through, &instance::id) + 1;
+  if (options.channel
+      && std::ranges::find (stack.begin (), end, options.channel->id,
+                            &instance::id)
+             == end)
+    throw std::invalid_argument ("channel outside requested stages");
   for (const auto id : options.unframed)
     {
       const auto item = std::ranges::find (stack, id, &instance::id);

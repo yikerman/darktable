@@ -15,7 +15,7 @@ dt_device_kernels(dt_point primaries clip_gamut rgb_to_lab lab_to_rgb)
 add_library(dt_cover STATIC coverage.cc masks/draw.cc)
 target_link_libraries(dt_cover PUBLIC dt_buffer dt_point dt_shape)
 dt_device_kernels(dt_cover blend_fill blend_opacity blend_scene blend_threshold blend_mask_rgb blend_mask_lab
-                  mask_combine mask_tone mask_blur mask_feather mask_ellipse mask_gradient mask_stroke
+                  mask_value_lab mask_value_rgb mask_combine mask_tone mask_blur mask_feather mask_ellipse mask_gradient mask_stroke
                   scharr detail_mask)
 
 add_library(dt_spatial STATIC spatial.cc)
@@ -33,7 +33,7 @@ dt_device_kernels(dt_analysis picker_summary histogram_rgb histogram_lab wavefor
 
 add_library(dt_frame STATIC frame_output.cc delivery.cc)
 target_link_libraries(dt_frame PUBLIC dt_prepare dt_point PRIVATE dt_input_image dt_output_tags PkgConfig::LCMS2
-  dt_hl_frame_rgb_cpu dt_hl_hdr_to_hdr_cpu dt_hl_gamut_flags_cpu dt_hl_restore_alpha_cpu
+  dt_hl_mask_display_cpu dt_hl_mask_range_cpu dt_hl_frame_rgb_cpu dt_hl_hdr_to_hdr_cpu dt_hl_gamut_flags_cpu dt_hl_restore_alpha_cpu
   dt_hl_ink_fraction_cpu dt_hl_pack_u8_cpu dt_hl_pack_u16_cpu)
 
 # runs the kernel of a registered operation. dt_operations provides them
