@@ -177,10 +177,11 @@ bin/fuzz_edit -max_total_time=3600 -timeout=20 fuzz/edit fuzz/seeds/edit
 
 ## The former C code
 
-The code that this tree replaces is not here. Comments that name files such as `common/colorspaces.c:55` mean it.
-Read it from the history:
+Compare behavior, defaults and interactions with `color-management-export` at
+`568e41788a142a2fc2fc4c8c9533bc7307589689`. References to former C files such as
+`common/colorspaces.c:55` use that tree unless they name another revision.
 
 ```sh
-git show origin/master:src/iop/sigmoid.c
-git grep -n dt_iop_estimate_exp origin/master -- src
+git show 568e41788a:src/iop/sigmoid.c
+git grep -n dt_iop_estimate_exp 568e41788a -- src
 ```

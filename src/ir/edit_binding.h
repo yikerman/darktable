@@ -248,7 +248,7 @@ struct operation_spec : parameter_spec
   // or blended. neither is one before rgb
   picture reads = picture::rgb, gives = picture::rgb;
   // the place in a new edit, from low to high. the numbers are those of
-  // v50_order in origin/master:src/common/iop_order.c
+  // v50_order in 568e41788a:src/common/iop_order.c:306
   double order = 0;
   // the settings of a new edit of this original, if it has the operation
   std::function<std::optional<typed_settings> (const input_facts &)> initial{};
