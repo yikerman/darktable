@@ -8,12 +8,16 @@
 #include "runtime/frame_output.h"
 #include "screen.h"
 #include "tests/unit/support/edits.h"
+#include "ui/gtk_ffi.hpp"
 #include "ui/gui/display.hpp"
 #include "ui/gui/presenter.hpp"
 #include "ui/gui/presenter_wayland.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <memory>
+#include <vector>
 
 using namespace dt;
 using cases::check, cases::wait;
@@ -78,31 +82,20 @@ struct view
     check (present_canvas (canvas));
   }
 
-  void
-  wait_managed () const
+  bool
+  managed () const
   {
-    auto *clock = gtk_widget_get_frame_clock (canvas);
-    g_autoptr (GdkPaintable) scene = gtk_widget_paintable_new (canvas);
-    // only a presented hole in GTK's surface exposes the synchronized layer
+    // only a hole in GTK's surface exposes the synchronized layer
     // beneath it (presenter_wayland.cc:608)
-    wait (
-        [&]
-          {
-            auto *frame = gdk_frame_clock_get_current_timings (clock);
-            if (!frame || !gdk_frame_timings_get_presentation_time (frame))
-              return false;
-            auto *snapshot = gtk_snapshot_new ();
-            gdk_paintable_snapshot (scene, GDK_SNAPSHOT (snapshot),
-                                    gtk_widget_get_width (canvas),
-                                    gtk_widget_get_height (canvas));
-            g_autoptr (GskRenderNode) node
-                = gtk_snapshot_free_to_node (snapshot);
-            return node
-                   && gsk_render_node_get_node_type (node)
-                          == GSK_COMPOSITE_NODE
-                   && gsk_composite_node_get_operator (node)
-                          == GSK_PORTER_DUFF_DEST_OUT_SOURCE;
-          });
+    g_autoptr (GdkPaintable) scene = gtk_widget_paintable_new (canvas);
+    auto *snapshot = gtk_snapshot_new ();
+    gdk_paintable_snapshot (scene, GDK_SNAPSHOT (snapshot),
+                            gtk_widget_get_width (canvas),
+                            gtk_widget_get_height (canvas));
+    g_autoptr (GskRenderNode) node = gtk_snapshot_free_to_node (snapshot);
+    return node && gsk_render_node_get_node_type (node) == GSK_COMPOSITE_NODE
+           && gsk_composite_node_get_operator (node)
+                  == GSK_PORTER_DUFF_DEST_OUT_SOURCE;
   }
 
   std::array<int, 2>
@@ -112,6 +105,38 @@ struct view
     return { int (p.x * scale), int (p.y * scale) };
   }
 };
+
+static void
+_wait_managed (const view &plain, const view &dense)
+{
+  // the clock can advance to a skipped frame before feedback arrives
+  using timing
+      = std::unique_ptr<GdkFrameTimings, decltype (&gdk_frame_timings_unref)>;
+  using frames = std::vector<timing>;
+  const auto observe = [] (const view &v, frames &managed)
+    {
+      return gtk::connect (
+          gtk_widget_get_frame_clock (v.canvas), "after-paint",
+          [&] (GdkFrameClock *clock)
+            {
+              if (v.managed ())
+                {
+                  auto *frame = gdk_frame_clock_get_current_timings (clock);
+                  managed.push_back ({ gdk_frame_timings_ref (frame),
+                                       gdk_frame_timings_unref });
+                }
+            });
+    };
+  const auto presented = [] (const frames &managed)
+    {
+      return std::ranges::any_of (
+          managed, gdk_frame_timings_get_presentation_time, &timing::get);
+    };
+  frames plain_frames, dense_frames;
+  auto first = observe (plain, plain_frames);
+  auto second = observe (dense, dense_frames);
+  wait ([&] { return presented (plain_frames) && presented (dense_frames); });
+}
 
 static bool
 _near (std::array<int, 3> a, std::array<int, 3> b)
@@ -203,8 +228,7 @@ main ()
     };
   for (auto *v : { &plain, &dense })
     v->show (request, 64, 64, quadrants);
-  plain.wait_managed ();
-  dense.wait_managed ();
+  _wait_managed (plain, dense);
   check (verify (plain, codes));
   check (verify (dense, codes));
 
