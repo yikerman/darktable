@@ -98,6 +98,7 @@ struct module_hooks
   std::function<std::vector<menu_action> (instance_id)> menu{};
   // once per header, which is built again after a structural change
   std::function<void (GtkBox *header, instance_id)> header{};
+  std::function<void (GtkBox *header, GtkBox *body, instance_id)> blend{};
 };
 
 class panel_stack

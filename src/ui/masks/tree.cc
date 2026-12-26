@@ -24,6 +24,10 @@ rows (const edit &image, std::optional<mask_id> root)
       pending.pop_back ();
       out.push_back (current);
       const auto id = current.at.id;
+      if (current.at.parent
+          && image.masks.at (*current.at.parent).producer
+                 != image.masks.at (id).producer)
+        continue;
       if (!seen.insert (id).second)
         continue;
       if (const auto *g = std::get_if<mask_group> (&image.masks.at (id).value))
@@ -160,6 +164,29 @@ tree::move (row at, int delta)
 }
 
 row
+tree::drop (row from, row to, bool inside)
+{
+  const auto parent = inside ? to.id : to.parent.value ();
+  if (mask_closure (image.masks, { from.id }).contains (parent))
+    return from;
+  if (!inside && from.parent == to.parent)
+    {
+      const int step = from.index < to.index ? 1 : -1;
+      while (from.index != to.index)
+        from = move (from, step);
+      return from;
+    }
+  auto member = edge (from);
+  remove (from);
+  if (inside)
+    return add (parent, member);
+  auto &g = group (parent);
+  member.combine = g.combine;
+  g.members.insert (g.members.begin () + to.index, member);
+  return { from.id, parent, to.index };
+}
+
+row
 tree::wrap (std::vector<row> picks)
 {
   std::ranges::sort (picks, {}, &row::index);
@@ -184,7 +211,9 @@ tree::wrap (std::vector<row> picks)
 row
 tree::unlink (row at)
 {
-  at.id = edge (at).child = create (read (at.id));
+  const auto copy = create (read (at.id));
+  edge (at).child = copy;
+  at.id = copy;
   return at;
 }
 }

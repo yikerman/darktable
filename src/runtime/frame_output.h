@@ -23,6 +23,7 @@ struct render_frame
   std::optional<image_buffer> monitor_codes{};
   std::vector<observation> observations{};
   std::optional<image_buffer> channel{};
+  bool mask_displayed = false;
 
   const bound_target &
   target () const

@@ -269,7 +269,9 @@ darkroom::arrange ()
 bool
 darkroom::key (guint key, GdkModifierType modifiers)
 {
-  return primary.canvas && canvas_key (primary.canvas.get (), key, modifiers);
+  return (masks && masks->key (key, modifiers))
+         || (primary.canvas
+             && canvas_key (primary.canvas.get (), key, modifiers));
 }
 
 void
@@ -557,6 +559,13 @@ darkroom::bind_panels ()
   const auto &facts = shown->source ().facts;
   for (const auto &item : image->document.editor.current ()->stack)
     last_id = std::max (last_id, item.id.value);
+  auto hooks = host.modules;
+  masks = std::make_unique<mask_editor> (
+      primary.canvas.get (), image, events, store, workers,
+      shown->originals.first (), primary.view, execution,
+      [this] { modules->show (panel_page::masks); });
+  hooks.blend = [this] (GtkBox *header, GtkBox *body, instance_id id)
+    { masks->attach (header, body, id); };
   modules = std::make_unique<panel_stack> (
       (layout ? controls : pages[0]).get (), store, image, events,
       camera_exposure (facts), facts.baseline_exposure, definitions,
@@ -580,13 +589,12 @@ darkroom::bind_panels ()
         { start_sample (id, space, std::move (receive), true); },
       shown->originals.first (), [this] (canvas_tool tool)
         { return claim_canvas (primary.canvas.get (), std::move (tool)); },
-      host.modules, &workers);
+      std::move (hooks), &workers);
   if (!layout)
     modules->place (
         { pages[0].get (), pages[1].get (), pages[2].get (), pages[3].get () },
         host.reveal ? host.reveal : [] (panel_page) {});
-  masks = std::make_unique<mask_editor> (modules->mask_tools (),
-                                         primary.canvas.get (), image, events);
+  masks->place (modules->mask_tools ());
 }
 
 void

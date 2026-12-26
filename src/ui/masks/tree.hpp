@@ -43,6 +43,7 @@ public:
   void remove (row at);
   void combine (mask_id id, dt_masks_combine_t rule);
   row move (row at, int delta);
+  row drop (row from, row to, bool inside);
   row wrap (std::vector<row> picks);
   row unlink (row at);
 

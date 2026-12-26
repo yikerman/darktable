@@ -528,6 +528,7 @@ _page (panel_page page, const char *label, panel_side side, int position,
            .build = [page] (desk &d)
              { return panel_instance{ d.editor ()->page (page) }; },
            .expanded = expanded,
+           .shown = page != panel_page::masks,
            .heading = page != panel_page::modules,
            .help = help };
 }
@@ -743,7 +744,7 @@ extern const part history{
 };
 extern const part masks{
   .panels
-  = { _page (panel_page::masks, N_ ("masks"), panel_side::left, 20, false,
+  = { _page (panel_page::masks, N_ ("masking"), panel_side::left, 20, false,
              "module-reference/utility-modules/darkroom/mask-manager/") }
 };
 }

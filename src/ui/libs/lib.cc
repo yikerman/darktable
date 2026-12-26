@@ -180,7 +180,7 @@ struct panel_stack::state : std::enable_shared_from_this<state>
   std::function<void (edit_session::snapshot)> compare;
   GtkWidget *root = gtk_box_new (GTK_ORIENTATION_VERTICAL, 6);
   GtkStack *tabs = GTK_STACK (gtk_stack_new ());
-  GtkBox *modules, *quick, *history, *masks, *forms;
+  GtkBox *modules, *quick, *history, *masks;
   std::function<void (panel_page)>
       reveal; // set while the pages are placed elsewhere
   module_hooks hooks;
@@ -221,8 +221,6 @@ struct panel_stack::state : std::enable_shared_from_this<state>
     quick = page ("quick", _ ("quick access"), "starred-symbolic");
     history = page ("history", _ ("history"), "document-open-recent-symbolic");
     masks = page ("masks", _ ("masks"), "edit-select-all-symbolic");
-    forms = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 4));
-    gtk_box_append (masks, GTK_WIDGET (forms));
     gtk_widget_add_css_class (GTK_WIDGET (quick), "quick-access");
   }
 
@@ -582,7 +580,15 @@ struct panel_stack::state : std::enable_shared_from_this<state>
       hooks.header (GTK_BOX (f.header), id);
     auto content
         = def && def->build ? def->build (context, id) : panel_content{};
-    if (content.widget)
+    if (content.widget && hooks.blend && spec.reads == picture::rgb
+        && !spec.geometry)
+      {
+        auto *body = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 0));
+        gtk_box_append (body, content.widget);
+        hooks.blend (GTK_BOX (f.header), body, id);
+        f.fill (GTK_WIDGET (body), true);
+      }
+    else if (content.widget)
       f.fill (content.widget, true);
     else
       {
@@ -660,8 +666,6 @@ struct panel_stack::state : std::enable_shared_from_this<state>
   {
     if (visible (history))
       show_history ();
-    if (visible (masks))
-      show_masks ();
   }
 
   void
@@ -714,25 +718,6 @@ struct panel_stack::state : std::enable_shared_from_this<state>
       }
   }
 
-  void
-  show_masks ()
-  {
-    _clear (forms);
-    const auto image = context.editor.current ();
-    for (const auto &[id, part] : image->masks)
-      {
-        // a valid mask has a producer
-        const auto &producer = present (find_instance (*image, part.producer));
-        const auto title
-            = (part.name.empty ()
-                   ? std::string (_ ("mask")) + " " + std::to_string (id.value)
-                   : part.name)
-              + "   " + label (producer);
-        gtk_box_append (
-            forms, _button (title, run ([producer = part.producer] (state &s)
-                                          { s.focus (producer); })));
-      }
-  }
 };
 
 panel_stack::panel_stack (GtkBox *parent, catalog_store &store,

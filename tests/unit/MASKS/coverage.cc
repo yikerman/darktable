@@ -10,6 +10,7 @@
 #include "codecs/render_assets.h"
 #include "ir/edit_codec.h"
 #include "ops/exposure/settings.h"
+#include "runtime/frame_output.h"
 #include "runtime/tiles.h"
 #include "session/edit_action.h"
 #include "session/edited_export.h"
@@ -343,4 +344,23 @@ main (int argc, char **argv)
           && TIFFReadScanline (tiff.get (), row, 1) >= 0);
   _close (row[2], 1);
   _close (row[1], 0);
+
+  // the yellow tint adds exactly the exported coverage to red and
+  // green relative to blue, regardless of the gray behind it
+  options.display = display_targets{ bind_target (image.output) };
+  options.show_mask = true;
+  const auto preview
+      = capture_request (cases::valid (image), resources, options);
+  const auto rendered
+      = evaluate_photo (preview, decode_original (image, resources));
+  const auto overlay = encode_frame (make_frame (*preview, rendered));
+  for (int y = 0; y < 3; ++y)
+    {
+      _check (TIFFReadScanline (tiff.get (), row, y) >= 0);
+      for (int x = 0; x < 5; ++x)
+        {
+          _close (overlay (x, y, 0) - overlay (x, y, 2), row[x]);
+          _close (overlay (x, y, 1) - overlay (x, y, 2), row[x]);
+        }
+    }
 }

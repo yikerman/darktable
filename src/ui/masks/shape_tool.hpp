@@ -40,7 +40,9 @@ struct handle
 std::optional<handle> locate (const drawn_shape &shape,
                               const coordinates &view, pixel_point cursor);
 void paint_handles (cairo_t *cr, const drawn_shape &shape,
-                    const coordinates &view);
+                    const coordinates &view,
+                    std::optional<pixel_point> cursor);
+double path_size (const stroke &path);
 void smooth (stroke &s, std::size_t i);
 bool erase (stroke &s, handle hit);
 handle insert (stroke &s, std::size_t segment, mask_point p);

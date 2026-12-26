@@ -7,78 +7,168 @@
 
 #pragma once
 
+#include "runtime/dispatch.h"
 #include "session/edit_switch.h"
+#include "ui/bauhaus/controls.h"
 #include "ui/gtk_ffi.hpp"
-#include "ui/gui/presenter.hpp"
+#include "ui/gui/desktop/dialogs.h"
+#include "ui/masks/layouts.h"
+#include "ui/masks/shape_tool.hpp"
 
 namespace dt
 {
 class mask_editor
 {
 public:
-  mask_editor (GtkBox *page, GtkWidget *canvas,
-               std::shared_ptr<bound_image> image, edit_events &events);
+  mask_editor (GtkWidget *canvas, std::shared_ptr<bound_image> image,
+               edit_events &events, catalog_store &store, work_queue &workers,
+               std::shared_ptr<const decoded_image> original,
+               std::shared_ptr<render_view> view,
+               std::shared_ptr<render_dispatch> engine,
+               std::function<void ()> reveal);
   ~mask_editor ();
   mask_editor (const mask_editor &) = delete;
 
+  void attach (GtkBox *header, GtkBox *body, instance_id id);
+  void place (GtkBox *page);
+  bool key (guint key, GdkModifierType mods);
+
 private:
+  using row = masks::row;
+  using tree = masks::tree;
+  using action = std::function<void ()>;
   enum class tool
   {
     pan,
+    edit,
     brush,
     circle,
     ellipse,
     gradient,
     path,
-    move
+    pick
+  };
+  struct strip
+  {
+    gtk::weak<GtkBox> body;
+    std::shared_ptr<int> lifetime;
+    GtkWidget *lock, *indicator, *show, *edit, *expand, *toggle, *solo;
+    gtk::connections links;
   };
   struct drawing
   {
-    gesture token;
-    tool kind;
-    mask_id id, group;
-    instance_id anchor; // the producer of the mask
+    masks::coordinates view;
     mask_point origin;
-    stroke paint{};
+    drawn_shape shape;
+    masks::handle grip;
+    row at;
+    set_masks changes;
+    GdkModifierType mods;
   };
+  GtkWidget *canvas;
   std::shared_ptr<bound_image> image;
-  gtk::owned<GtkWidget> canvas;
+  edit_session &editor;
+  const std::filesystem::path database;
+  work_queue &workers;
+  std::shared_ptr<const decoded_image> original;
+  std::shared_ptr<render_view> primary;
+  std::shared_ptr<render_dispatch> engine;
+  action reveal;
+  std::optional<instance_id> target;
+  std::map<instance_id, strip> headers;
+  GtkBox *page = nullptr;
   gtk::owned<GtkBox> root;
-  GtkDropDown *target, *tools, *operation, *forms, *mode, *channel, *source,
-      *guide, *pressure;
-  GtkSpinButton *radius, *hardness, *density, *opacity, *feather, *blur,
-      *contrast, *brightness, *detail;
-  GtkSpinButton *mix, *gain;
-  std::array<GtkSpinButton *, 4> limits;
-  GtkCheckButton *enabled, *invert, *first, *reverse;
-  GtkEntry *name;
+  GtkBox *body = nullptr;
   GtkLabel *error;
-  edit_events::subscription subscription;
-  gtk::connections links;
-  std::vector<instance_id> targets;
-  std::vector<mask_id> ids;
-  std::vector<dt_develop_blend_mode_t> modes;
-  std::optional<drawing> active;
-  std::shared_ptr<canvas_claim> claim;
+  GtkWidget *menu = nullptr;
+  gtk::connections links, controls;
+  std::shared_ptr<const valid_edit> binding;
+  std::optional<row> focus, dragged;
+  std::set<mask_id> collapsed;
+  std::vector<row> picks;
   std::int64_t last_id = 0;
-  bool updating = false;
+  tool mode = tool::pan;
+  bool overlay = false, expanded = false, solo = false;
+  std::weak_ptr<const valid_edit> listing;
+  std::optional<std::pair<unsigned, float>> empty_hint;
+  gtk::source hide_hint;
+  std::optional<gesture> token;
+  std::optional<drawing> active;
+  std::optional<channel_view> channel;
+  std::optional<pixel_point> cursor, start;
+  stroke path;
+  std::set<std::size_t> sharp;
+  std::shared_ptr<canvas_claim> claim;
+  struct pick_target
+  {
+    row at;
+    channel_view source;
+    bool operator== (const pick_target &) const = default;
+  };
+  struct range_result
+  {
+    request_id request;
+    pick_target target;
+    mask_band band;
+  };
+  struct raster_result
+  {
+    valid_edit root;
+    instance_id target;
+    std::optional<row> at;
+    pinned_asset asset;
+  };
+  std::optional<pick_target> armed;
+  std::optional<job<range_result>> picked;
+  std::optional<job<raster_result>> imported;
+  using saved = std::map<std::string, std::string>;
+  std::optional<job<saved>> layouts;
+  gtk::wakeup done{ [this] { finish (); } };
+  gtk::wakeup update{ [this] { refresh (); } };
+  edit_events::subscription subscription;
 
-  std::optional<instance_id> selected () const;
-  std::optional<mask_id> form () const;
-  const instance *
-  item (instance_id id) const; // null once it has left the edit
-  void refresh (std::optional<mask_id> focus = {});
-  void refresh_modes (dt_develop_blend_mode_t flags);
+  const instance *item () const;
+  void activate (instance_id id);
+  void refresh ();
+  void relocate ();
   bool send (edit_command change);
-  set_masks compose (instance_id target, mask_id id, mask_id group,
-                     std::optional<mask> addition) const;
-  void apply ();
-  void add_band ();
-  void cancel ();
+  void change (std::function<void (tree &)> modify);
+  bool begin ();
+  void end (bool cancel);
+  bool enable_mask (bool display);
+  void focus_one (std::optional<row> at);
+  void select (std::optional<row> next);
+  action bound_action (action run) const;
+  void reset_mask ();
+  std::optional<mask_id> selected_group () const;
+  mask_id destination (tree &t) const;
+  void add (mask form);
+  void remove ();
+  GtkWidget *button (GtkBox *box, const char *icon, const char *label,
+                     action run);
+  void slider (GtkBox *box, const char *label, bauhaus::limits limits,
+               double value, std::function<void (double)> apply);
+  void blending (const instance &op);
+  void branch (GtkBox *box, masks::entry node);
+  void toolbar (GtkBox *box);
+  void settings (GtkBox *box, row at, const mask &part);
+  void parametric_panel (GtkBox *box, row at, const parametric &band);
+  void range (row at, guide side, mask_band band);
+  void shape_controls (GtkBox *box, const drawn_shape &shape);
+  void sources (GtkWidget *button);
+  void external (GtkWidget *button);
+  void presets ();
+  void save_layout (std::string name);
+  void finish ();
+  void use (tool next);
   void take_canvas ();
-  void preview (drawing &d, pointer_sample point, const canvas_frame &frame);
-  bool drag (drag_phase phase, pointer_sample point,
-             const canvas_frame &frame);
-  void overlay (GtkSnapshot *snapshot, const canvas_frame &frame);
+  void cancel ();
+  bool drag (drag_phase phase, pointer_sample p, const canvas_frame &frame);
+  bool scroll (pointer_sample p, double dy, const canvas_frame &frame);
+  void secondary (pointer_sample p, const canvas_frame &frame);
+  void empty_notice (GtkSnapshot *snapshot, const canvas_frame &frame);
+  void draw (GtkSnapshot *snapshot, const canvas_frame &frame);
+  void close_path ();
+  void pick (pixel_point end, const canvas_frame &frame);
 };
 }

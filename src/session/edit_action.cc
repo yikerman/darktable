@@ -114,6 +114,10 @@ edit_actions::apply (const edit_command &command)
       for (const auto id : change->remove)
         if (!next.masks.erase (id))
           return edit_result::rejected;
+      if (change->blend_enabled
+          && (!change->changes.empty () || change->coverage != item->coverage
+              || !item->blend_enabled))
+        item->enabled = true;
       item->coverage = change->coverage;
       item->blend_enabled = change->blend_enabled;
       return store (std::move (next), change->drag);
@@ -146,6 +150,7 @@ edit_actions::apply (const edit_command &command)
       auto *item = find (change->target);
       if (!item || !allows (change->drag, change->target))
         return edit_result::rejected;
+      item->enabled = true;
       item->opacity = change->opacity;
       item->mode = change->mode;
       item->blend_ev = change->gain_ev;
@@ -161,7 +166,8 @@ edit_actions::apply (const edit_command &command)
   if (const auto *lock = std::get_if<set_mask_lock> (&command))
     {
       auto *item = find (lock->target);
-      if (!item)
+      if (!item
+          || (lock->locked && !item->mask_locked && !mask_active (*item)))
         return edit_result::rejected;
       item->mask_locked = lock->locked;
       return store (std::move (next), {});

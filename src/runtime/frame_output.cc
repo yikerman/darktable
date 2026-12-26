@@ -379,8 +379,8 @@ make_frame (const render_request &request, const evaluated_image &image)
         }
     }
   return {
-    std::move (pixels),        delivery,           display,      encoding,
-    std::move (monitor_codes), image.observations, image.channel
+    std::move (pixels),        delivery,           display,       encoding,
+    std::move (monitor_codes), image.observations, image.channel, overlay
   };
 }
 

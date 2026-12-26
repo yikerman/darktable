@@ -84,6 +84,15 @@ main ()
   const auto &members
       = std::get<mask_group> (image.masks.at (added).value).members;
   _check (members[1].child == path.id && members[2].child == copy.id);
+  tree moved (image, image.stack.front (), last);
+  const auto lifted = moved.drop ({ copy.id, added, 2 }, { root }, true);
+  _check (moved.edge (lifted).combine == DT_MASKS_COMBINE_PRODUCT);
+  _check (moved.group (added).members.size () == 2);
+  send (moved);
+  tree order (image, image.stack.front (), last);
+  const auto first_row = order.drop (lifted, { added, root, 0 }, false);
+  _check (first_row.index == 0 && first_row.id == copy.id);
+  send (order);
 
   // crop [100,700) x [100,300), then a clockwise quarter turn
   edit_projection projection (image, first,

@@ -38,7 +38,7 @@ _wait (auto ready,
 static GtkWidget *
 _tool (GtkWidget *root)
 {
-  if (!std::strcmp (gtk_widget_get_name (root), "mask-tool"))
+  if (!std::strcmp (gtk_widget_get_name (root), "mask-brush"))
     return root;
   for (auto *w = gtk_widget_get_first_child (root); w;
        w = gtk_widget_get_next_sibling (w))
@@ -111,11 +111,13 @@ main ()
     auto &editor = bound->document.editor;
     auto *canvas = room.canvas ();
     room.panels ()->show (panel_page::masks);
-    auto *tool = _tool (GTK_WIDGET (room.window ()));
-    if (!tool)
-      return 4;
-    _wait ([&] { return gtk_widget_get_mapped (tool); });
-    gtk_drop_down_set_selected (GTK_DROP_DOWN (tool), 1);
+    _wait (
+        [&]
+          {
+            auto *tool = _tool (GTK_WIDGET (room.window ()));
+            return tool && gtk_widget_get_mapped (tool);
+          });
+    g_signal_emit_by_name (_tool (GTK_WIDGET (room.window ())), "clicked");
     gtk_test_widget_wait_for_draw (canvas);
     const auto original = editor.current ();
     const auto start = _move (canvas, { .5, 1 });
@@ -135,9 +137,12 @@ main ()
           });
     const auto first = editor.current ();
     if (!room.error ().empty () || editor.revisions ().size () != 2
-        || first->masks.size () != 1)
+        || first->masks.size () != 2)
       return 6;
-    const auto id = *first->stack.front ().coverage;
+    const auto root = *first->stack.front ().coverage;
+    const auto id = std::get<mask_group> (first->masks.at (root).value)
+                        .members.at (0)
+                        .child;
     const auto &points = std::get<stroke> (first->masks.at (id).value).knots;
     // the photograph is cropped after the mask producer. samples are relative
     // to the full original

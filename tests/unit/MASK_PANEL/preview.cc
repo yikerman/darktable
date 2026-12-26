@@ -48,6 +48,7 @@ main ()
   constexpr mask_id mask{ 77 };
   edit image{};
   image.source = source.id ();
+  image.working = original.facts.working;
   image.stack = { { first, exposure_settings{ 1 }, false, mask },
                   { second, crop_settings{ .25f, 0, .75f, 1 } } };
   image.masks.emplace (mask, dt::mask{ first, .25f });
@@ -73,7 +74,20 @@ main ()
   const memory_budget budget (32 * 1024 * 1024);
   const auto shown = evaluate_tiled (display, original, budget, { 5, 6 });
   const auto before = make_frame (*display, shown);
+  _check (before.mask_displayed);
   const auto codes = encode_frame (before);
+  auto empty = image;
+  empty.stack.front ().enabled = true;
+  empty.stack.front ().opacity = .5f;
+  empty.masks.at (mask).value = mask_group{};
+  const auto fallback
+      = capture_request (cases::valid (empty), assets, options);
+  const auto flat = evaluate_photo (fallback, original);
+  const auto plain = make_frame (*fallback, flat);
+  _check (!flat.plane && !plain.mask_displayed);
+  const auto no_tint = encode_frame (plain);
+  const auto sample = options.region;
+  _check (no_tint (sample.x, sample.y, 0) == no_tint (sample.x, sample.y, 2));
   const auto x = options.region.x, y = options.region.y;
   const auto close
       = [] (float a, float b) { return std::abs (a - b) < .00002f; };

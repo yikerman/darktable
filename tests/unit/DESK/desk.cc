@@ -286,8 +286,8 @@ _layout (GtkApplication *app, const cases::profile &paths)
     check (d.panels ().reveal ("scopes")
            && gtk_widget_get_visible (d.panels ().widget ("scopes")));
     d.panels ().reset ();
-    check (std::ranges::none_of (_order (d), [] (const auto &name)
-                                   { return name[0] == '-'; }));
+    for (const auto &panel : d.panels ().entries ())
+      check (panel.shown == panel.spec->shown);
     // a panel nobody knew keeps its initial neighbor
     check (d.show ("lighttable"));
     auto added = d.panels ().add (

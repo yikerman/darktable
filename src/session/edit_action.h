@@ -55,6 +55,14 @@ struct set_blend
   float gain_ev = 0;
   std::optional<gesture> drag{};
 };
+inline bool
+mask_active (const instance &item)
+{
+  return item.blend_enabled
+         && (item.coverage || item.mode != DEVELOP_BLEND_NORMAL2
+             || item.opacity != 1);
+}
+
 struct set_mask_lock
 {
   instance_id target;

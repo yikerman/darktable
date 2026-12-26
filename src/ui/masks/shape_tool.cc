@@ -41,6 +41,29 @@ _radial (mask_point center, double radius, double angle, pixel_rect d)
                   d);
 }
 
+double
+_area (const stroke &path)
+{
+  double area = 0;
+  auto a = path.knots.back ().point;
+  for (const auto &k : path.knots)
+    {
+      area += double (a.x) * k.point.y - double (a.y) * k.point.x;
+      a = k.point;
+    }
+  return area;
+}
+
+mask_point
+_normal (const stroke &s, std::size_t i)
+{
+  const auto &k = s.knots[i];
+  auto a = k.in.value_or (
+      s.knots[(i + s.knots.size () - 1) % s.knots.size ()].point);
+  auto b = k.out.value_or (s.knots[(i + 1) % s.knots.size ()].point);
+  return { b.y - a.y, a.x - b.x };
+}
+
 void
 _handles (const drawn_shape &shape, pixel_rect d, const auto &show)
 {
@@ -48,6 +71,7 @@ _handles (const drawn_shape &shape, pixel_rect d, const auto &show)
   constexpr double quarter = std::numbers::pi / 2;
   if (const auto *s = std::get_if<stroke> (&shape))
     {
+      const auto winding = _area (*s) < 0 ? -1 : 1;
       for (std::size_t i = 0; i < s->knots.size (); ++i)
         {
           const auto &k = s->knots[i];
@@ -56,8 +80,12 @@ _handles (const drawn_shape &shape, pixel_rect d, const auto &show)
             show (handle{ inward, i }, *k.in, k.point);
           if (k.out)
             show (handle{ outward, i }, *k.out, k.point);
-          show (handle{ border, i }, _offset (k.point, 0, -k.radius, d),
-                k.point);
+          const auto normal = _normal (*s, i);
+          const auto direction = s->closed ? std::atan2 (normal.y * d.width,
+                                                         normal.x * d.height)
+                                           : -quarter;
+          show (handle{ border, i },
+                _radial (k.point, winding * k.radius, direction, d), k.point);
         }
     }
   else if (const auto *e = std::get_if<ellipse> (&shape))
@@ -148,31 +176,77 @@ locate (const drawn_shape &shape, const coordinates &view, pixel_point cursor)
   return result;
 }
 
-void
-paint_handles (cairo_t *cr, const drawn_shape &shape, const coordinates &view)
+double
+path_size (const stroke &path)
 {
-  _handles (shape, view.stage.bounds,
-            [&] (handle hit, mask_point point, mask_point anchor)
-              {
-                const auto p = view.project (point);
-                if (hit.part == grip::inward || hit.part == grip::outward
-                    || hit.part == grip::rotate)
-                  {
-                    const auto q = view.project (anchor);
-                    cairo_move_to (cr, q.x, q.y);
-                    cairo_line_to (cr, p.x, p.y);
-                    paint_trace (cr, .5);
-                  }
-                if (hit.part == grip::inward || hit.part == grip::outward)
-                  cairo_arc (cr, p.x, p.y, 3, 0, 2 * std::numbers::pi);
-                else
-                  cairo_rectangle (cr, p.x - 3, p.y - 3, 6, 6);
-                cairo_set_source_rgba (cr, 1, 1, 1, .72);
-                cairo_fill_preserve (cr);
-                cairo_set_source_rgba (cr, 0, 0, 0, .8);
-                cairo_set_line_width (cr, 1);
-                cairo_stroke (cr);
-              });
+  return .5 * std::sqrt (std::abs (_area (path)));
+}
+
+void
+paint_handles (cairo_t *cr, const drawn_shape &shape, const coordinates &view,
+               std::optional<pixel_point> cursor)
+{
+  const auto d = view.stage.bounds;
+  cairo_save (cr);
+  constexpr std::array dash{ 4., 4. };
+  cairo_set_dash (cr, dash.data (), dash.size (), 0);
+  if (const auto *s = std::get_if<stroke> (&shape); s && s->closed)
+    {
+      const auto vertices = stroke_outline (*s, d);
+      const auto n = vertices.size () - 1;
+      const auto winding = _area (*s) < 0 ? -1 : 1;
+      for (std::size_t i = 0; i < n; ++i)
+        {
+          const auto &a = vertices[(i + n - 1) % n],
+                     &b = vertices[(i + 1) % n], &v = vertices[i];
+          const auto angle = std::atan2 (a.x - b.x, b.y - a.y);
+          const auto p = view.project (
+              { (v.x + .5f - d.x + winding * v.radius * std::cos (angle))
+                    / d.width,
+                (v.y + .5f - d.y + winding * v.radius * std::sin (angle))
+                    / d.height });
+          cairo_line_to (cr, p.x, p.y);
+        }
+      cairo_close_path (cr);
+      paint_trace (cr, .75);
+    }
+  else if (const auto *e = std::get_if<ellipse> (&shape))
+    {
+      auto outer = *e;
+      outer.rx += e->border * (e->proportional ? e->rx : 1);
+      outer.ry += e->border * (e->proportional ? e->ry : 1);
+      trace_shape (cr, outer, view.stage, view.screen);
+      paint_trace (cr, .75);
+    }
+  cairo_restore (cr);
+  _handles (
+      shape, view.stage.bounds,
+      [&] (handle hit, mask_point point, mask_point anchor)
+        {
+          const auto p = view.project (point);
+          if (std::holds_alternative<stroke> (shape) && hit.part != grip::node
+              && (!cursor
+                  || (_distance (p, *cursor) > 14
+                      && _distance (view.project (anchor), *cursor) > 18)))
+            return;
+          if (hit.part == grip::inward || hit.part == grip::outward
+              || hit.part == grip::rotate)
+            {
+              const auto q = view.project (anchor);
+              cairo_move_to (cr, q.x, q.y);
+              cairo_line_to (cr, p.x, p.y);
+              paint_trace (cr, .5);
+            }
+          if (hit.part == grip::inward || hit.part == grip::outward)
+            cairo_arc (cr, p.x, p.y, 3, 0, 2 * std::numbers::pi);
+          else
+            cairo_rectangle (cr, p.x - 3, p.y - 3, 6, 6);
+          cairo_set_source_rgba (cr, 1, 1, 1, .72);
+          cairo_fill_preserve (cr);
+          cairo_set_source_rgba (cr, 0, 0, 0, .8);
+          cairo_set_line_width (cr, 1);
+          cairo_stroke (cr);
+        });
 }
 
 void
