@@ -46,7 +46,7 @@ target_link_libraries(dt_panels PUBLIC dt_quick dt_canvas dt_switch dt_style dt_
 add_library(dt_picker STATIC gui/color_picker_proxy.cc)
 target_link_libraries(dt_picker PUBLIC dt_switch dt_views dt_cpu)
 
-add_library(dt_darkroom STATIC views/darkroom.cc masks/editor.cc)
+add_library(dt_darkroom STATIC views/darkroom.cc masks/editor.cc masks/tree.cc masks/shape_tool.cc masks/layouts.cc)
 target_link_libraries(dt_darkroom PUBLIC dt_switch dt_control dt_canvas dt_shell dt_picker dt_panels dt_dispatch dt_originals
   PRIVATE dt_input_image)
 
