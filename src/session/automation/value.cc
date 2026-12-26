@@ -45,6 +45,9 @@ _read (JsonNode *node)
         case G_TYPE_INT64:
           return std::int64_t (json_node_get_int (node));
         case G_TYPE_DOUBLE:
+          // a number beyond a double would be written as null
+          if (!std::isfinite (json_node_get_double (node)))
+            throw std::invalid_argument ("JSON number out of range");
           return json_node_get_double (node);
         default:
           return std::string (json_node_get_string (node));

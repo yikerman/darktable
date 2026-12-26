@@ -20,6 +20,27 @@ using automation::command_service;
 
 namespace
 {
+// JSON has no infinity, so a number that is read can be written
+void
+numbers ()
+{
+  using namespace automation;
+  check (parse_json ("[1e308,-3]") == value (list{ 1e308, -3 }));
+  for (const auto *text : { "1e999", "[-1e999]", "{\"ev\":1e400}" })
+    {
+      bool refused = false;
+      try
+        {
+          parse_json (text);
+        }
+      catch (const std::invalid_argument &)
+        {
+          refused = true;
+        }
+      check (refused);
+    }
+}
+
 struct workspace
 {
   profile paths;
@@ -621,6 +642,7 @@ main ()
 {
   try
     {
+      numbers ();
       workspace w;
       headless ();
       const auto one = w.paths.home / "one.tif",
