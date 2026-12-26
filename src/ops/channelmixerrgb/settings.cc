@@ -6,8 +6,8 @@
 */
 
 #include "ops/channelmixerrgb/settings.h"
-#include "core/decoded_image.h"
 #include "ir/operation_definition.hpp"
+#include "runtime/camera.h"
 
 namespace dt::ops
 {
@@ -31,7 +31,7 @@ extern const operation_spec channelmixerrgb_spec = operation_definition<s>{
                 .choices = { "as shot in camera", "custom" } },
               { "x", &s::x, "x chromaticity", .15, .7, .0001, 4 },
               { "y", &s::y, "y chromaticity", .15, .7, .0001, 4 } },
-  .valid = [] (const s &p) { return p.x + p.y < 1; },
+  .valid = [] (const s &p) { return usable_light (p.x, p.y); },
   .order = 28.5,
   .initial = _initial,
   .lacks =

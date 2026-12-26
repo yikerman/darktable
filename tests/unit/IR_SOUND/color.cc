@@ -72,7 +72,9 @@ static const triple d65 = _light (.31271, .32902);
 static const triple lights[]{ d65, _light (.44757, .40745), // A
                               _light (.34567, .35850),      // D50
                               _light (.37208, .37529),      // FL2
-                              _light (.27, .28) };
+                              _light (.27, .28),
+                              // blue lamps, beyond what can be set by hand
+                              _light (.18, .12), _light (.17, .08) };
 
 // XYZ to the sensor of a real camera, in the way of DNG
 static const std::array<float, 9> camera{ .8139f,  -.2171f, -.0664f,
@@ -269,6 +271,42 @@ _unknown (const std::filesystem::path &path)
       }
 }
 
+// a camera can record a white that no light has, for example without its
+// infrared filter. sensor gains that do not fit the file do the same
+static void
+_impossible (const std::filesystem::path &path)
+{
+  photograph photo (path, lights[1], { .25, .5, .4 });
+  const auto unadapted = [&]
+    {
+      auto without = photo;
+      without.image.stack.pop_back ();
+      return without.render ();
+    };
+  const auto changes = [&]
+    {
+      const auto shown = photo.render (), plain = unadapted ();
+      double most = 0;
+      for (int c = 0; c < 3; ++c)
+        most = std::max<double> (
+            most, std::abs (shown (30, 30, c) - plain (30, 30, c)));
+      return most > 0;
+    };
+  _check (photo.image.stack.back ().params.is<channelmixerrgb_settings> ());
+  _check (changes ());
+  photo.image.stack.front ().params
+      = rawprepare_settings{ std::array{ 1.f, 1.f, .01f, 1.f } };
+  _check (!changes ());
+  photo.image.stack.front ().params = rawprepare_settings{};
+  for (const auto neutral : { std::array{ .5f, 1.f, .01f },
+                              { 1e-6f, 1.f, 1e-6f },
+                              { 1.f, 1.f, 100.f } })
+    {
+      photo.decoded.facts.as_shot_neutral = neutral;
+      _check (!changes ());
+    }
+}
+
 static void
 _assigned (const std::filesystem::path &path)
 {
@@ -386,6 +424,7 @@ main ()
   const cases::profile paths;
   _sensor (paths.output / "sensor.dng");
   _unknown (paths.output / "sensor.dng");
+  _impossible (paths.output / "sensor.dng");
   _assigned (paths.output / "sensor.dng");
   _gamut ();
 }

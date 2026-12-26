@@ -95,7 +95,7 @@ camera_to_working (const input_facts &facts,
   return result;
 }
 
-std::array<float, 3>
+std::optional<std::array<float, 3>>
 camera_illuminant (const input_facts &facts, const sensor_levels &gains,
                    dt_colorspaces_color_profile_type_t working)
 {
@@ -108,8 +108,10 @@ camera_illuminant (const input_facts &facts, const sensor_levels &gains,
     for (int j = 0; j < 3; ++j)
       xyz.n[j] += camera[3 * i + j] * neutral[i] * gains[i];
   xyz = applied (adaptation (*cmsD50_XYZ (), _d65 ()), xyz);
-  if (!(xyz.n[1] > 0))
-    throw std::invalid_argument ("invalid scene white");
-  return { float (xyz.n[0] / xyz.n[1]), 1.f, float (xyz.n[2] / xyz.n[1]) };
+  const auto sum = xyz.n[0] + xyz.n[1] + xyz.n[2];
+  if (!(xyz.n[1] > 0) || !usable_light (xyz.n[0] / sum, xyz.n[1] / sum))
+    return {};
+  return std::array{ float (xyz.n[0] / xyz.n[1]), 1.f,
+                     float (xyz.n[2] / xyz.n[1]) };
 }
 }

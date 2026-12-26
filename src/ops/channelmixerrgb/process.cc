@@ -11,6 +11,8 @@
 #include "runtime/operation.h"
 #include "runtime/point.h"
 
+#include <bit>
+
 namespace dt::ops
 {
 image_buffer
@@ -23,12 +25,9 @@ channelmixerrgb (device_chain &chain, const image_buffer &input,
   if (recorded && !facts.traits ().color_sensor ())
     return input;
 
-  // CAT16 at full adaptation (common/chromatic_adaptation.h:92,313-329).
-  // fold into one linear operation, preserving negative and HDR working
-  // samples
-  constexpr cmsMAT3 cat{ { { { .401288, .650173, -.051461 } },
-                           { { -.250268, 1.204414, .045854 } },
-                           { { -.002079, .048952, .953127 } } } };
+  // CAT16 at full adaptation (common/chromatic_adaptation.h:313-329). fold
+  // into one linear operation, preserving negative and HDR working samples
+  constexpr auto cat = std::bit_cast<cmsMAT3> (cat16);
   constexpr cmsCIExyY d65{ DT_D65_X, DT_D65_Y, 1 };
   cmsCIEXYZ white;
   cmsxyY2XYZ (&white, &d65);
@@ -39,7 +38,9 @@ channelmixerrgb (device_chain &chain, const image_buffer &input,
     {
       const auto xyz
           = camera_illuminant (facts, context.saturation, context.working);
-      light = { { xyz[0], xyz[1], xyz[2] } };
+      if (!xyz)
+        return input;
+      light = { { (*xyz)[0], (*xyz)[1], (*xyz)[2] } };
     }
   const auto wanted = applied (cat, { { white.X, white.Y, white.Z } });
   const auto origin = applied (cat, light);
@@ -47,12 +48,8 @@ channelmixerrgb (device_chain &chain, const image_buffer &input,
   const auto cones = product (cat, from_pcs);
   auto adapted = product (cones, matrix_of (profile.to_xyz));
   for (int c = 0; c < 3; ++c)
-    {
-      if (!(origin.n[c] > 0))
-        throw std::invalid_argument ("nonpositive cone response");
-      for (double &value : adapted.v[c].n)
-        value *= wanted.n[c] / origin.n[c];
-    }
+    for (double &value : adapted.v[c].n)
+      value *= wanted.n[c] / origin.n[c];
   return apply_matrix (chain, input,
                        columns (product (matrix_of (profile.from_xyz),
                                          product (inverse (cones), adapted))));

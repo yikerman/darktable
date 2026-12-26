@@ -21,9 +21,33 @@ using sensor_columns = std::array<float, 12>;
 sensor_columns camera_to_xyz (const input_facts &facts,
                               dt_colorspaces_color_profile_type_t working);
 
-// the light of the scene as XYZ, relative to Y=1. the gains are those that
-// balanced the sensor
-std::array<float, 3>
+// from XYZ to the cones of CAT16 (common/chromatic_adaptation.h:92)
+inline constexpr double cat16[3][3]{ { .401288, .650173, -.051461 },
+                                     { -.250268, 1.204414, .045854 },
+                                     { -.002079, .048952, .953127 } };
+
+// whether a picture can be adapted from a light with this CIE 1931
+// chromaticity. all cones have to respond to it, and none may need a gain
+// above 25 relative to D65, which holds for each x and y from .15 to .7
+constexpr bool
+usable_light (double x, double y)
+{
+  if (!(x > 0 && y > 0 && x + y < 1))
+    return false;
+  for (const auto &cone : cat16)
+    {
+      const auto response = [&] (double u, double v)
+        { return (cone[0] * u + cone[1] * v + cone[2] * (1 - u - v)) / v; };
+      if (!(25 * response (x, y) >= response (DT_D65_X, DT_D65_Y)))
+        return false;
+    }
+  return true;
+}
+
+// the light of the scene as XYZ, relative to Y=1, or nothing if what the
+// camera recorded is no usable one. the gains are those that balanced the
+// sensor
+std::optional<std::array<float, 3>>
 camera_illuminant (const input_facts &facts, const sensor_levels &gains,
                    dt_colorspaces_color_profile_type_t working);
 
