@@ -50,14 +50,17 @@ namespace
 struct bar
 {
   message_log &log;
+  GtkWidget *row, *button;
   GtkLabel *latest;
   GtkBox *conditions;
   gtk::source timer{};
 
   void
-  fade ()
+  display (bool active)
   {
-    timer = gtk::after (8000, [this] { gtk_label_set_text (latest, ""); });
+    gtk_widget_set_visible (button, active);
+    gtk_widget_set_visible (
+        row, active || gtk_widget_get_first_child (GTK_WIDGET (conditions)));
   }
 
   void
@@ -66,7 +69,7 @@ struct bar
     if (!log.history ().empty ())
       {
         gtk_label_set_text (latest, log.history ().back ().text.c_str ());
-        fade ();
+        timer = gtk::after (8000, [this] { display (false); });
       }
     while (auto *child = gtk_widget_get_first_child (GTK_WIDGET (conditions)))
       gtk_box_remove (conditions, child);
@@ -81,6 +84,7 @@ struct bar
         if (state.resolve)
           files::button (conditions, state.answer.c_str (), state.resolve);
       }
+    display (!log.history ().empty ());
   }
 };
 }
@@ -92,7 +96,7 @@ message_bar (message_log &log)
   auto *button = gtk_button_new ();
   // the row can outlive the log, and the log the row
   auto b = std::make_shared<bar> (
-      log, GTK_LABEL (gtk_label_new (nullptr)),
+      log, GTK_WIDGET (row), button, GTK_LABEL (gtk_label_new (nullptr)),
       GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6)));
   gtk_label_set_ellipsize (b->latest, PANGO_ELLIPSIZE_MIDDLE);
   gtk_label_set_xalign (b->latest, 0);

@@ -8,6 +8,7 @@
 #pragma once
 
 #include "catalog/browse.h"
+#include "ui/dtgtk/paint.hpp"
 
 #include <functional>
 #include <gtk/gtk.h>
@@ -35,6 +36,10 @@ struct accelerator
 enum class action_place
 {
   toolbar,
+  toolbar_end,
+  footer,
+  footer_center,
+  footer_end,
   menu,
   module
 }; // module is the menu in the header of each module
@@ -50,6 +55,8 @@ struct action_spec
   int position = 0;
   std::function<bool (const action_call &)> enabled{};
   std::function<bool (desk &)> active{}; // makes it a switch
+
+  painter icon{};
 
   bool available (std::string_view view) const;
 };

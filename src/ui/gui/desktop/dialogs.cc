@@ -218,18 +218,16 @@ popup_menu (GtkWidget *receiver, std::vector<menu_action> actions,
   return GTK_POPOVER (menu);
 }
 
-void
-ask (GtkWidget *receiver, const char *message,
-     std::vector<menu_action> answers, std::function<void ()> dismissed)
+static void
+_ask (GtkWidget *receiver, const char *title, const char *message,
+      std::vector<menu_action> answers, guint cancel)
 {
   const auto p = _begin (receiver);
   p->actions = std::move (answers);
-  p->actions.insert (p->actions.begin (),
-                     { _ ("cancel"), std::move (dismissed) });
   p->popup = GTK_WIDGET (g_object_new (
       GTK_TYPE_WINDOW, "accessible-role", GTK_ACCESSIBLE_ROLE_ALERT_DIALOG,
       "transient-for", gtk_widget_get_root (receiver), "modal", true,
-      "resizable", false, "title", "darktable", nullptr));
+      "resizable", false, "title", title, nullptr));
   auto *dialog = GTK_WINDOW (p->popup);
   _attach (p);
   auto *body = gtk_box_new (GTK_ORIENTATION_VERTICAL, 18);
@@ -255,14 +253,17 @@ ask (GtkWidget *receiver, const char *message,
       gtk_actionable_set_action_name (GTK_ACTIONABLE (button),
                                       "prompt.activate");
       gtk_box_append (GTK_BOX (buttons), button);
-      if (!i)
-        gtk_window_set_default_widget (dialog, button);
+      if (i == cancel)
+        {
+          gtk_window_set_default_widget (dialog, button);
+          gtk_window_set_focus (dialog, button);
+        }
     }
   gtk::on (dialog, "close-request",
-           [] (GtkWidget *window)
+           [cancel] (GtkWidget *window)
              {
                return bool (gtk_widget_activate_action (
-                   window, "prompt.activate", "u", 0));
+                   window, "prompt.activate", "u", cancel));
              });
   bind_input (p->popup, { .key = [dialog] (guint k, GdkModifierType)
                             {
@@ -272,6 +273,22 @@ ask (GtkWidget *receiver, const char *message,
                               return true;
                             } });
   gtk_window_present (dialog);
+}
+
+void
+ask (GtkWidget *receiver, const char *message,
+     std::vector<menu_action> answers, std::function<void ()> dismissed)
+{
+  answers.insert (answers.begin (), { _ ("cancel"), std::move (dismissed) });
+  _ask (receiver, "darktable", message, std::move (answers), 0);
+}
+
+void
+confirm (GtkWidget *receiver, const char *title, const char *message,
+         std::function<void ()> yes)
+{
+  _ask (receiver, title, message,
+        { { _ ("yes"), std::move (yes) }, { _ ("no"), {} } }, 1);
 }
 
 void

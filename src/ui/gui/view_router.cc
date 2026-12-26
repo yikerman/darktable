@@ -8,7 +8,6 @@
 #include "ui/gui/view_router.hpp"
 #include "catalog/library.h"
 #include "ui/gui/desktop/input.h"
-#include "ui/gui/preferences_dialogs.hpp"
 #include "ui/views/darkroom.hpp"
 
 #include <algorithm>
@@ -56,22 +55,61 @@ desk::desk (GtkApplication *app, options options)
   gtk_window_set_default_size (
       host.get (),
       std::max (640,
-                std::atoi (stored.text ("layout", "width", "1160").c_str ())),
+                std::atoi (stored.text ("layout", "width", "1236").c_str ())),
       std::max (400,
-                std::atoi (stored.text ("layout", "height", "760").c_str ())));
-  if (stored.text ("layout", "maximized") == "1")
+                std::atoi (stored.text ("layout", "height", "500").c_str ())));
+  if (stored.text ("layout", "maximized", "1") == "1")
     gtk_window_maximize (host.get ());
 
   middle = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 0));
-  shell = show_workspace (host.get (), GTK_WIDGET (middle));
-  strips = gtk::hold (GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 0)));
-  auto *status = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 3));
-  gtk_widget_set_hexpand (GTK_WIDGET (status), true);
-  gtk_box_append (status, job_list (board));
-  gtk_box_append (status, message_bar (log));
-  gtk_box_append (shell.bottom, GTK_WIDGET (status));
-  utilities = std::make_unique<panel_host> (
-      *this, stored, std::array{ shell.left, shell.right, strips.get () });
+  auto *canvas = GTK_OVERLAY (gtk_overlay_new ());
+  gtk_overlay_set_child (canvas, GTK_WIDGET (middle));
+  shell = show_workspace (host.get (), GTK_WIDGET (canvas), true);
+  auto *messages = message_bar (log);
+  gtk_widget_add_css_class (messages, "messages");
+  gtk_widget_set_valign (messages, GTK_ALIGN_END);
+  gtk_widget_set_halign (messages, GTK_ALIGN_CENTER);
+  gtk_overlay_add_overlay (canvas, messages);
+  gtk_box_append (shell.slot (panel_side::left, panel_slot::end),
+                  job_list (board));
+  utilities = std::make_unique<panel_host> (*this, stored, shell);
+  switcher = GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0));
+  gtk_widget_add_css_class (GTK_WIDGET (switcher), "view-switcher");
+  gtk_box_append (shell.slot (panel_side::header, panel_slot::end),
+                  GTK_WIDGET (switcher));
+  const auto append
+      = [&] (action_place place, panel_side side, panel_slot slot)
+    {
+      auto *bar = GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 3));
+      bars[unsigned (place)] = bar;
+      gtk_widget_set_halign (GTK_WIDGET (bar), GTK_ALIGN_CENTER);
+      if (slot == panel_slot::middle)
+        gtk_widget_set_hexpand (GTK_WIDGET (bar), true);
+      gtk_box_append (shell.slot (side, slot), GTK_WIDGET (bar));
+    };
+  append (action_place::toolbar, panel_side::top_toolbar, panel_slot::start);
+  append (action_place::toolbar_end, panel_side::top_toolbar, panel_slot::end);
+  append (action_place::footer, panel_side::bottom_toolbar, panel_slot::start);
+  append (action_place::footer_center, panel_side::bottom_toolbar,
+          panel_slot::middle);
+  append (action_place::footer_end, panel_side::bottom_toolbar,
+          panel_slot::end);
+  for (auto side : { panel_side::left, panel_side::right, panel_side::header,
+                     panel_side::bottom })
+    {
+      const char *action = side == panel_side::left     ? "panels/left"
+                           : side == panel_side::right  ? "panels/right"
+                           : side == panel_side::header ? "panels/top"
+                                                        : "panels/bottom";
+      shell.bind (
+          side, [this, action] { run (action); },
+          [this, side] { show_side (side, false); },
+          [this]
+            {
+              report (_ (
+                  "cannot expand panel: minimum visible canvas size reached"));
+            });
+    }
 
   for (const auto *p : setup.parts)
     {
@@ -89,8 +127,8 @@ desk::desk (GtkApplication *app, options options)
                 [name] (const action_call &c) { c.host.show (name); },
                 {},
                 view.keys,
-                action_place::toolbar,
-                -1000 + view.position,
+                {},
+                view.position,
                 {},
                 [name] (desk &d) { return d.view () == name; } }));
         }
@@ -210,6 +248,15 @@ desk::let_go ()
   auto *window = host.get ();
   host = {};
   closer = {};
+  switch_links.clear ();
+  bar_links.clear ();
+  for (const auto &r : shell.regions)
+    {
+      if (r.handle)
+        unbind_input (r.handle);
+      if (r.border)
+        unbind_input (r.border);
+    }
   unbind_input (GTK_WIDGET (window));
   gtk_window_set_child (window, nullptr);
 }
@@ -234,26 +281,23 @@ desk::finish ()
 static const char *
 _name (panel_side side)
 {
-  static constexpr const char *names[]{ "left", "right", "bottom" };
+  static constexpr std::array names{
+    "left", "right", "bottom", "header", "top_toolbar", "bottom_toolbar"
+  };
   return names[unsigned (side)];
 }
 
-// widths and visibility belong to the view, the size of the window to all of
-// them
 void
 desk::remember_sizes ()
 {
-  if (!spec || spec->bare || alone)
-    return;
   auto &s = settings ();
-  for (const auto side : { panel_side::left, panel_side::right })
-    {
-      auto *box = side == panel_side::left ? shell.left : shell.right;
-      if (const int n = shell.sidebar_width (box);
-          shell.sidebar_visible (box) && n > 0)
-        s.set_text ("layout/" + current, std::string (_name (side)) + "_width",
-                    std::to_string (n));
-    }
+  if (spec && !spec->bare)
+    for (auto side :
+         { panel_side::left, panel_side::right, panel_side::bottom })
+      s.set_text ("layout/" + current,
+                  std::string (_name (side))
+                      + (side == panel_side::bottom ? "_height" : "_width"),
+                  std::to_string (shell.size (side)));
   const bool maximized = gtk_window_is_maximized (host.get ());
   s.set_text ("layout", "maximized", maximized ? "1" : "0");
   if (maximized || gtk_window_is_fullscreen (host.get ()))
@@ -266,51 +310,73 @@ desk::remember_sizes ()
     s.set_text ("layout", "height", std::to_string (height));
 }
 
-// a side without panels takes no room
 void
 desk::arrange_sides ()
 {
-  const bool hidden = !spec || spec->bare || alone;
-  for (const auto side : { panel_side::left, panel_side::right })
-    {
-      auto *box = side == panel_side::left ? shell.left : shell.right;
-      const bool visible
-          = !hidden && side_visible (side) && utilities->populated (side);
-      if (visible && !shell.sidebar_visible (box))
-        {
-          const auto width = settings ().text (
-              "layout/" + current, std::string (_name (side)) + "_width");
-          shell.set_sidebar_width (
-              box,
-              std::max (120,
-                        width.empty () ? 270 : std::atoi (width.c_str ())));
-        }
-      shell.show_sidebar (box, visible);
-    }
-  gtk_widget_set_visible (GTK_WIDGET (strips.get ()),
-                          !hidden && side_visible (panel_side::bottom));
-  gtk_widget_set_visible (GTK_WIDGET (shell.toolbar), !hidden);
-  gtk_widget_set_visible (GTK_WIDGET (shell.bottom), !hidden);
+  for (auto side : panel_sides)
+    shell.show (side, side_visible (side));
+  shell.controls (spec && !spec->bare
+                  && settings ().text ("layout/" + current, "borders", "1")
+                         == "1");
 }
 
 bool
 desk::side_visible (panel_side side) const
 {
-  return settings ().text ("layout/" + current, _name (side), "1") == "1";
+  return spec && !spec->bare && !alone
+         && settings ().text ("layout/" + current, _name (side), "1") == "1";
 }
 
 void
 desk::show_side (panel_side side, bool visible)
 {
-  if (!spec || spec->bare)
+  if (!spec || spec->bare || visible == side_visible (side))
     return;
-  remember_sizes ();
-  if (visible)
-    alone = false;
-  settings ().set_text ("layout/" + current, _name (side),
-                        visible ? "1" : "0");
+  const auto group = "layout/" + current;
+  if (!visible
+      && std::ranges::none_of (
+          panel_sides,
+          [&] (auto other) { return other != side && side_visible (other); }))
+    {
+      hide_all (true);
+      return;
+    }
+  if (alone)
+    {
+      // showing one panel while collapsed starts a new arrangement
+      for (auto other : panel_sides)
+        settings ().set_text (group, _name (other), "0");
+      settings ().set_text (group, "collapsed", "0");
+      alone = false;
+    }
+  settings ().set_text (group, _name (side), visible ? "1" : "0");
   arrange_sides ();
   toolbar_state ();
+}
+
+void
+desk::toggle_border (panel_side outer)
+{
+  auto side = outer;
+  if (outer == panel_side::header || outer == panel_side::bottom)
+    {
+      const auto inner = outer == panel_side::header
+                             ? panel_side::top_toolbar
+                             : panel_side::bottom_toolbar;
+      if (side_visible (outer) == side_visible (inner))
+        side = inner;
+    }
+  show_side (side, !side_visible (side));
+}
+
+void
+desk::toggle_controls ()
+{
+  const auto group = "layout/" + current;
+  settings ().set_text (group, "borders",
+                        settings ().text (group, "borders", "1") == "1" ? "0"
+                                                                        : "1");
+  arrange_sides ();
 }
 
 void
@@ -318,7 +384,7 @@ desk::hide_all (bool hidden)
 {
   if (!spec || spec->bare || alone == hidden)
     return;
-  remember_sizes ();
+  settings ().set_text ("layout/" + current, "collapsed", hidden ? "1" : "0");
   alone = hidden;
   arrange_sides ();
 }
@@ -370,22 +436,30 @@ desk::mount (view_instance next, const view_spec &view)
   cancel_dialog (GTK_WIDGET (host.get ()));
   remember_sizes ();
   unmount ();
-  alone = false;
   spec = &view;
   current = view.name;
   shown = std::move (next);
   gtk_widget_set_vexpand (shown.widget, true);
   gtk_box_append (middle, shown.widget);
-  gtk_box_append (middle, GTK_WIDGET (strips.get ()));
-  // hidden first, so that each view gets its own widths
-  shell.show_sidebar (shell.left, false);
-  shell.show_sidebar (shell.right, false);
+  const auto group = "layout/" + current;
+  alone = settings ().text (group, "collapsed") == "1";
+  const bool dark = current == "darkroom";
+  const auto restore = [&] (panel_side side, const char *key, int initial)
+    {
+      const auto value = settings ().text (group, key);
+      shell.set_size (side, std::atoi (value.c_str ()), initial);
+    };
+  restore (panel_side::left, "left_width", dark ? 296 : 295);
+  restore (panel_side::right, "right_width", dark ? 289 : 271);
+  restore (panel_side::bottom, "bottom_height", 120);
   if (view.bare)
     arrange_sides ();
   else
     utilities->open (current);
+  switch_views ();
   toolbar ();
-  gtk_widget_grab_focus (shown.widget);
+  if (!gtk_widget_grab_focus (shown.widget))
+    gtk_widget_grab_focus (shell.center);
   changed ();
 }
 
@@ -395,8 +469,6 @@ desk::unmount ()
 {
   utilities->close ();
   strip = nullptr;
-  if (gtk_widget_get_parent (GTK_WIDGET (strips.get ())))
-    gtk_box_remove (middle, GTK_WIDGET (strips.get ()));
   auto last = std::exchange (shown, {});
   if (last.widget)
     gtk_box_remove (middle, last.widget);
@@ -460,8 +532,8 @@ desk::key (guint key, GdkModifierType modifiers)
     return true;
   // outside the view it moves the focus
   if (auto *focus = gtk_window_get_focus (host.get ());
-      key == GDK_KEY_Tab && focus && focus != shown.widget
-      && !gtk_widget_is_ancestor (focus, shown.widget))
+      key == GDK_KEY_Tab && focus && focus != shell.center
+      && !gtk_widget_is_ancestor (focus, shell.center))
     return false;
   const auto action = commands.match ({ key, modifiers }, current);
   if (!action || (action->enabled && !action->enabled ({ *this, targets () })))
@@ -470,48 +542,127 @@ desk::key (guint key, GdkModifierType modifiers)
   return true;
 }
 
+static void
+_clear (GtkBox *box)
+{
+  while (auto *child = gtk_widget_get_first_child (GTK_WIDGET (box)))
+    gtk_box_remove (box, child);
+}
+
+void
+desk::switch_views ()
+{
+  switch_links.clear ();
+  _clear (switcher);
+  std::vector<menu_action> others;
+  const char *label = _ ("other");
+  bool selected = false;
+  for (const auto *view : views)
+    {
+      const std::string name = view->name;
+      const auto activate = [this, name] { run ("view/" + name); };
+      if (name == "lighttable" || name == "darkroom")
+        {
+          auto *button = gtk_button_new_with_label (_ (view->label));
+          gtk_box_append (switcher, button);
+          switch_links.push_back (gtk::connect (button, "clicked", activate));
+          gtk_widget_set_focus_on_click (button, false);
+          gtk_label_set_ellipsize (
+              GTK_LABEL (gtk_button_get_child (GTK_BUTTON (button))),
+              PANGO_ELLIPSIZE_END);
+          if (current == name)
+            gtk_widget_add_css_class (button, "current");
+          gtk_box_append (switcher, gtk_label_new ("|"));
+        }
+      else
+        {
+          others.push_back ({ _ (view->label), activate });
+          if (name == current)
+            {
+              label = _ (view->label);
+              selected = true;
+            }
+        }
+    }
+  if (others.empty ())
+    {
+      if (auto *child = gtk_widget_get_last_child (GTK_WIDGET (switcher)))
+        gtk_box_remove (switcher, child);
+      return;
+    }
+  auto *button = gtk_button_new ();
+  auto *row = GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 4));
+  auto *title = gtk_label_new (label);
+  gtk_label_set_ellipsize (GTK_LABEL (title), PANGO_ELLIPSIZE_END);
+  gtk_widget_set_size_request (GTK_WIDGET (row), 126, -1);
+  gtk_widget_set_hexpand (title, true);
+  gtk_widget_set_hexpand (button, false);
+  gtk_label_set_xalign (GTK_LABEL (title), 0);
+  gtk_box_append (row, title);
+  gtk_box_append (row, gtk_image_new_from_icon_name ("pan-down-symbolic"));
+  gtk_button_set_child (GTK_BUTTON (button), GTK_WIDGET (row));
+  gtk_widget_set_focus_on_click (button, false);
+  if (selected)
+    gtk_widget_add_css_class (button, "current");
+  switch_links.push_back (gtk::connect (button, "clicked",
+                                        [button, others = std::move (others)]
+                                          { popup_menu (button, others); }));
+  gtk_box_append (switcher, button);
+}
+
 void
 desk::toolbar ()
 {
   if (!host)
     return;
+  bar_links.clear ();
   buttons.clear ();
-  while (auto *child = gtk_widget_get_first_child (GTK_WIDGET (shell.toolbar)))
-    gtk_box_remove (shell.toolbar, child);
-  bool views = true;
-  for (const auto &action : commands.list (current, action_place::toolbar))
+  for (auto *bar : bars)
+    _clear (bar);
+  for (const auto &action : commands.list (current))
     {
-      if (std::exchange (views, action->position < 0) && !views)
-        {
-          auto *space = gtk_separator_new (GTK_ORIENTATION_VERTICAL);
-          gtk_box_append (shell.toolbar, space);
-        }
+      if (!action->place || unsigned (*action->place) >= bars.size ())
+        continue;
       const auto start = [this, weak = std::weak_ptr (action)]
         {
           if (const auto a = weak.lock ())
             run (*a);
         };
-      auto *button
-          = action->active
-                ? gtk_toggle_button_new_with_label (_ (action->label.c_str ()))
-                : gtk_button_new_with_label (_ (action->label.c_str ()));
+      const auto *label = _ (action->label.c_str ());
+      GtkWidget *button;
+      if (action->icon)
+        button = (action->active ? toggle_button : icon_button) (
+            label,
+            [paint = action->icon] (const paint_context &ctx)
+              {
+                const double size = std::min (ctx.width, ctx.height) * .66;
+                cairo_translate (ctx.cr, (ctx.width - size) / 2,
+                                 (ctx.height - size) / 2);
+                cairo_scale (ctx.cr, size, size);
+                cairo_set_line_width (ctx.cr, 1.2 / size);
+                paint (ctx);
+              });
+      else
+        button = action->active ? gtk_toggle_button_new_with_label (label)
+                                : gtk_button_new_with_label (label);
+      gtk_widget_set_focus_on_click (button, false);
       if (!action->keys.empty ())
         {
           g_autofree char *keys = gtk_accelerator_get_label (
               action->keys[0].key, action->keys[0].modifiers);
-          gtk_widget_set_tooltip_text (button, keys);
+          gtk_widget_set_tooltip_text (
+              button,
+              (std::string (_ (action->label.c_str ())) + " (" + keys + ")")
+                  .c_str ());
         }
-      files::clicked (button, start);
-      gtk_box_append (shell.toolbar, button);
+      bar_links.push_back (gtk::connect (button, "clicked", start));
+      gtk_box_append (bars[unsigned (*action->place)], button);
       buttons.emplace_back (action, button);
     }
-  auto *space = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0);
-  gtk_widget_set_hexpand (space, true);
-  gtk_box_append (shell.toolbar, space);
   auto *more = gtk_button_new_from_icon_name ("open-menu-symbolic");
   gtk_widget_set_tooltip_text (more, _ ("menu"));
-  files::clicked (
-      more,
+  bar_links.push_back (gtk::connect (
+      more, "clicked",
       [this, more]
         {
           std::vector<menu_action> entries;
@@ -531,8 +682,9 @@ desk::toolbar ()
                                      } });
             }
           popup_menu (more, std::move (entries));
-        });
-  gtk_box_append (shell.toolbar, more);
+        }));
+  gtk_widget_set_focus_on_click (more, false);
+  gtk_box_append (bars[unsigned (action_place::toolbar_end)], more);
   toolbar_state ();
 }
 

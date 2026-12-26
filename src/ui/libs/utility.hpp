@@ -8,15 +8,11 @@
 #pragma once
 
 #include "ui/gui/settings.hpp"
+#include "ui/gui/workspace.hpp"
 
 namespace dt
 {
-enum class panel_side
-{
-  left,
-  right,
-  bottom
-};
+settings_spec workspace_preferences ();
 
 // built when it is first expanded in a view, and dropped before that view is
 // left. what must outlive the visit belongs in settings or in a service
@@ -38,6 +34,7 @@ struct panel_spec
   std::function<panel_instance (desk &)> build;
   bool expanded = true, shown = true; // initially
   bool heading = true;                // without one it is always expanded
+  panel_slot slot = panel_slot::middle;
   const char *help = nullptr;         // below the root of the user manual
 };
 
@@ -47,9 +44,8 @@ class panel_host
 public:
   using handle = std::shared_ptr<const panel_spec>;
 
-  // boxes are borrowed, by panel_side
-  panel_host (desk &owner, settings_store &store,
-              std::array<GtkBox *, 3> sides);
+  // boxes are borrowed from the window
+  panel_host (desk &owner, settings_store &store, workspace shell);
   ~panel_host ();
   panel_host (const panel_host &) = delete;
 
@@ -73,10 +69,14 @@ public:
     bool shown, expanded;
   };
   std::vector<entry> entries () const;
+  void configure ();
   bool populated (panel_side side) const;
 
 private:
   struct mounted;
+  void toggle (const std::string &name, GdkModifierType mods);
+  void place (mounted &panel, panel_side side, mounted *before);
+  void drag (mounted &panel, GtkWidget *header);
   void arrange ();
   void build (mounted &panel);
   void menu (const std::string &name, GtkWidget *button);
@@ -85,7 +85,8 @@ private:
 
   desk &owner;
   settings_store &settings;
-  std::array<GtkBox *, 3> sides;
+  workspace shell;
+
   std::vector<std::weak_ptr<const panel_spec>> specs;
   std::vector<std::unique_ptr<mounted>> panels;
   std::string view;

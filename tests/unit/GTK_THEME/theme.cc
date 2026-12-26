@@ -97,7 +97,7 @@ main ()
   gtk_box_append (GTK_BOX (panel), toggle);
   gtk_window_present (window);
 
-  constexpr const char *foreground[]{ "#f1f1f1", "#e2e2e2", "#d4d4d4",
+  constexpr const char *foreground[]{ "#c4c4c4", "#e2e2e2", "#d4d4d4",
                                       "#ffffff" };
   for (const auto p : { palette::grey, palette::dark, palette::darker,
                         palette::high_contrast })
@@ -168,7 +168,7 @@ main ()
       || !_color (root, "#ff0088"))
     return 8;
   _load (root, {});
-  if (!_color (root, "#f1f1f1") || edits != 1)
+  if (!_color (root, "#c4c4c4") || edits != 1)
     return 9;
   gtk_window_destroy (window);
 }

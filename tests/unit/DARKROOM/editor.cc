@@ -227,8 +227,11 @@ main ()
     if (!editor.current ()->stack.empty ()
         || find_version (store, imported)->head)
       return 21;
-    auto *toolbar = gtk_widget_get_first_child (gtk_window_get_child (host));
-    auto *button = gtk_widget_get_first_child (toolbar);
+    auto *grid = gtk_widget_get_first_child (gtk_window_get_child (host));
+    auto *toolbar = gtk_grid_get_child_at (GTK_GRID (grid), 1, 0);
+    auto *tools
+        = gtk_widget_get_next_sibling (gtk_widget_get_first_child (toolbar));
+    auto *button = gtk_widget_get_first_child (tools);
     while (button
            && std::strcmp (gtk_button_get_label (GTK_BUTTON (button)),
                            _ ("add exposure")))

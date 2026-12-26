@@ -49,4 +49,5 @@ struct input_handlers
 // unbinding or hiding ends an active gesture with cancel.
 void bind_input (GtkWidget *widget, input_handlers handlers);
 void unbind_input (GtkWidget *widget);
+void bind_sidebar_scroll (GtkScrolledWindow *sidebar, bool scroll_by_default);
 }

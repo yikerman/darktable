@@ -29,6 +29,8 @@ GtkPopover *popup_menu (GtkWidget *receiver, std::vector<menu_action> actions,
 void ask (GtkWidget *receiver, const char *message,
           std::vector<menu_action> answers,
           std::function<void ()> dismissed = {});
+void confirm (GtkWidget *receiver, const char *title, const char *message,
+              std::function<void ()> yes);
 
 enum class file_choice
 {

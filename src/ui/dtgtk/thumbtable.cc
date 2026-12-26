@@ -51,6 +51,7 @@ struct thumb_table::state
   std::map<GtkListItem *, tile> bound;
   std::size_t culling = 0;
   bool strip = false;
+  int strip_height = 0;
   gtk::wakeup done{ [this] { poll (); } };
   gtk::connections links;
   // GTK can keep a list item, or a widget in it, beyond the table
@@ -231,6 +232,16 @@ struct thumb_table::state
   void
   mark ()
   {
+    if (strip_height)
+      {
+        const auto at = anchor ().value_or (0);
+        if (page.offset != (at > culling / 2 ? at - culling / 2 : 0))
+          {
+            refresh ();
+            return;
+          }
+        gtk_widget_queue_allocate (gtk_widget_get_parent (scroller.get ()));
+      }
     for (const auto &[item, t] : bound)
       mark (item, t);
   }
@@ -242,13 +253,21 @@ struct thumb_table::state
     const auto &row = page.rows.at (i);
     auto *box = gtk_list_item_get_child (item);
     auto *picture = GTK_PICTURE (gtk_widget_get_first_child (box));
-    const int edge = strip ? 68 : culling ? 480 : 156;
+    const int edge = strip_height ? strip_height
+                     : strip      ? 68
+                     : culling    ? 480
+                                  : 156;
     gtk_widget_set_size_request (GTK_WIDGET (picture),
-                                 strip     ? 74
-                                 : culling ? 100
-                                           : 136,
-                                 edge);
+                                 strip_height ? 1
+                                 : strip      ? 74
+                                 : culling    ? 100
+                                              : 1,
+                                 strip_height       ? strip_height - 6
+                                 : strip || culling ? edge
+                                                    : 164);
     auto *caption = GTK_LABEL (gtk_widget_get_last_child (box));
+    gtk_widget_set_visible (GTK_WIDGET (caption),
+                            !strip_height && (strip || culling));
     std::string label = row.filename.empty () ? _ ("offline") : row.filename;
     if (!g_utf8_validate (label.c_str (), -1, nullptr))
       label = _ ("unreadable filename");
@@ -348,11 +367,20 @@ struct thumb_table::state
     bound.clear ();
     std::size_t start = 0;
     const auto at = anchor ();
-    if (culling && at)
+    if (strip_height && at)
+      start = *at > culling / 2 ? *at - culling / 2 : 0;
+    else if (culling && at)
       start = std::min (*at,
                         session.size () - std::min (session.size (), culling));
     page = session.page (start, culling ? culling : session.size ());
-    gtk_grid_view_set_max_columns (grid, culling ? culling : 12);
+    const auto columns = strip_height
+                             ? std::max<std::size_t> (1, page.rows.size ())
+                         : culling ? culling
+                                   : 5;
+    gtk_grid_view_set_min_columns (grid, 1);
+    gtk_grid_view_set_max_columns (grid, columns);
+    if (strip_height || !culling)
+      gtk_grid_view_set_min_columns (grid, columns);
     std::vector<const char *> names;
     for (const auto &row : page.rows)
       names.push_back (g_utf8_validate (row.filename.c_str (), -1, nullptr)
@@ -442,12 +470,21 @@ thumb_table::set_loader (loader load)
 }
 
 void
-thumb_table::filmstrip (std::size_t count)
+thumb_table::filmstrip (std::size_t count, int height)
 {
   data->strip = true;
+  data->strip_height = height;
   data->culling = count;
   gtk_widget_set_vexpand (data->scroller.get (), false);
-  gtk_widget_set_size_request (data->scroller.get (), 200, 126);
+  if (height)
+    {
+      gtk_widget_add_css_class (data->scroller.get (), "filmstrip");
+      gtk_scrolled_window_set_policy (
+          GTK_SCROLLED_WINDOW (data->scroller.get ()), GTK_POLICY_EXTERNAL,
+          GTK_POLICY_EXTERNAL);
+    }
+  else
+    gtk_widget_set_size_request (data->scroller.get (), 200, 126);
   data->refresh ();
 }
 

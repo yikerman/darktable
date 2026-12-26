@@ -12,7 +12,7 @@ add_library(dt_transfer STATIC gui/desktop/transfer.cc)
 target_link_libraries(dt_transfer PUBLIC PkgConfig::GTK4)
 
 add_library(dt_shell STATIC gui/workspace.cc)
-target_link_libraries(dt_shell PUBLIC PkgConfig::GTK4)
+target_link_libraries(dt_shell PUBLIC PkgConfig::GTK4 PRIVATE dt_input)
 
 add_library(dt_guides STATIC gui/guides.cc)
 target_link_libraries(dt_guides PUBLIC PkgConfig::GTK4)

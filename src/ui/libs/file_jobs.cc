@@ -164,9 +164,37 @@ _export (desk &owner, const browse_targets &targets,
         });
 }
 
+static panel_instance
+_files_button (desk &owner, const char *name, const char *label)
+{
+  auto *button = gtk_button_new_with_label (label);
+  return { .widget = button,
+           .owner = std::make_shared<gtk::connection> (gtk::connect (
+               button, "clicked", [&owner, name] { owner.run (name); })),
+           .update = [&owner, name, button]
+             {
+               auto action = owner.actions ().find (name);
+               gtk_widget_set_sensitive (
+                   button,
+                   action
+                       && (!action->enabled
+                           || action->enabled ({ owner, owner.targets () })));
+             } };
+}
+
 namespace parts
 {
 extern const part import{
+  .panels
+  = { { .name = "import",
+        .label = N_ ("import"),
+        .views = { "lighttable" },
+        .side = panel_side::left,
+        .position = 0,
+        .build = [] (desk &d)
+          { return _files_button (d, "import", _ ("add to library...")); },
+        .expanded = false,
+        .help = "module-reference/utility-modules/lighttable/import/" } },
   .actions
   = { { "import",
         N_ ("import"),
@@ -180,7 +208,7 @@ extern const part import{
           },
         { "lighttable" },
         { { GDK_KEY_o, GDK_CONTROL_MASK } },
-        action_place::toolbar,
+        {},
         10 } }
 };
 }
@@ -197,6 +225,24 @@ struct exporter
 namespace parts
 {
 extern const part file_export{
+  .panels = { { .name = "export",
+                .label = N_ ("export"),
+                .views = { "lighttable" },
+                .side = panel_side::right,
+                .position = 100,
+                .build = [] (desk &d)
+                  { return _files_button (d, "export", _ ("export")); },
+                .expanded = false,
+                .help = "module-reference/utility-modules/shared/export/" },
+              { .name = "darkroom_export",
+                .label = N_ ("export"),
+                .views = { "darkroom" },
+                .side = panel_side::left,
+                .position = 100,
+                .build = [] (desk &d)
+                  { return _files_button (d, "export", _ ("export")); },
+                .expanded = false,
+                .help = "module-reference/utility-modules/shared/export/" } },
   .start = [] (desk &d) -> std::shared_ptr<void>
     {
       auto state = std::make_shared<exporter> ();
@@ -218,7 +264,7 @@ extern const part file_export{
               },
             {},
             { { GDK_KEY_e, GDK_CONTROL_MASK } },
-            action_place::toolbar,
+            {},
             20,
             [] (const action_call &c)
               { return !c.photos.versions.empty (); } });

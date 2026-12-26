@@ -147,6 +147,55 @@ main ()
       || samples.back ().x != 80 || samples.back ().y != 50)
     return 1;
 
+  std::vector<GdkModifierType> wheel;
+  const auto receive = [&] (pointer_sample p, double, double)
+    {
+      wheel.push_back (p.modifiers);
+      return true;
+    };
+  bind_input (control, { .scroll = receive });
+  const auto invert = GdkModifierType (GDK_CONTROL_MASK | GDK_ALT_MASK);
+  const std::string override_scroll
+      = "keydown ctrl keydown alt click 4 keyup alt keyup ctrl";
+  _send (move (50, 150) + " " + override_scroll);
+  _wait ([&] { return !wheel.empty (); });
+  if (wheel.front () != invert)
+    return 10;
+  auto *sidebar = GTK_SCROLLED_WINDOW (gtk_scrolled_window_new ());
+  auto *child = gtk_drawing_area_new ();
+  gtk_widget_set_size_request (child, 100, 800);
+  gtk_widget_set_size_request (GTK_WIDGET (sidebar), 150, 120);
+  gtk_scrolled_window_set_child (sidebar, child);
+  gtk_box_append (GTK_BOX (box), GTK_WIDGET (sidebar));
+  gtk_test_widget_wait_for_draw (child);
+  bind_input (child, { .scroll = receive });
+  graphene_rect_t bounds;
+  if (!gtk_widget_compute_bounds (GTK_WIDGET (sidebar), GTK_WIDGET (window),
+                                  &bounds))
+    return 11;
+  _send (move (bounds.origin.x + 30, bounds.origin.y + 30));
+  auto *adjustment = gtk_scrolled_window_get_vadjustment (sidebar);
+  for (bool by_default : { false, true })
+    {
+      bind_sidebar_scroll (sidebar, by_default);
+      wheel.clear ();
+      gtk_adjustment_set_value (adjustment, 100);
+      _send (by_default ? "click 4" : override_scroll);
+      _wait ([&] { return gtk_adjustment_get_value (adjustment) < 100; });
+      _send (by_default ? override_scroll : "click 4");
+      _send ("keydown ctrl click 4 keyup ctrl keydown shift click 4 keyup "
+             "shift keydown ctrl keydown alt keydown shift click 4 keyup "
+             "shift keyup alt keyup ctrl");
+      _wait ([&] { return wheel.size () >= 4; });
+      if (wheel
+          != std::vector<GdkModifierType>{
+              {},
+              GDK_CONTROL_MASK,
+              GDK_SHIFT_MASK,
+              GdkModifierType (invert | GDK_SHIFT_MASK) })
+        return 12;
+    }
+  gtk_box_remove (GTK_BOX (box), GTK_WIDGET (sidebar));
   phases.clear ();
   _send (move (80, 36) + " click --repeat 2 --delay 50 1 " + move (125, 95)
          + " click 1");

@@ -78,13 +78,27 @@ _registrations (GtkApplication *app, const cases::profile &paths)
     click (GTK_WIDGET (d.window ()), "probe action");
     check (probe.photos.size () == 2);
     // tab hides the panels from the view, and moves the focus among the panels
-    send ("key Tab");
+    for (const char *answer : { "no", "yes" })
+      {
+        send ("windowfocus --sync");
+        wait ([&] { return gtk_window_is_active (d.window ()); });
+        gtk_widget_grab_focus (d.table ()->widget ());
+        send ("key Tab");
+        wait ([] { return window ("collapsing panels"); });
+        check (!d.alone_shown ());
+        click (GTK_WIDGET (window ("collapsing panels")), answer);
+        wait ([] { return !window ("collapsing panels"); });
+      }
     wait ([&]
             { return !gtk_widget_get_mapped (d.panels ().widget ("probe")); });
+    send ("windowfocus --sync");
+    wait ([&] { return gtk_window_is_active (d.window ()); });
     gtk_widget_grab_focus (d.table ()->widget ());
     send ("key Tab");
     wait ([&]
             { return gtk_widget_get_mapped (d.panels ().widget ("probe")); });
+    check (d.panels ().reveal ("metadata"));
+    wait ([&] { return button (GTK_WIDGET (d.window ()), "add tag"); });
     auto *first = button (GTK_WIDGET (d.window ()), "add tag");
     check (first && gtk_widget_grab_focus (first));
     send ("key Tab");
@@ -196,23 +210,33 @@ _layout (GtkApplication *app, const cases::profile &paths)
     cases::desktop d (app, paths.database);
     wait ([&] { return !d.busy (); });
     auto &panels = d.panels ();
-    _expect (
-        d, std::vector<std::string>{
-               "probe", "second", "metadata" }); // expanded by the first test
+    _expect (d, std::vector<std::string>{
+                    "darktable", ">import", "probe", "second", "metadata",
+                    ">export" }); // expanded by the first test
     panels.move ("probe", 1);
     panels.expand ("probe", false);
     library = _order (d);
     check (library
-           == std::vector<std::string>{ "second", ">probe", "metadata" });
+           == std::vector<std::string>{ "darktable", ">import", "second",
+                                        ">probe", "metadata", ">export" });
     auto *side = gtk_widget_get_ancestor (panels.widget ("metadata"),
                                           GTK_TYPE_SCROLLED_WINDOW);
-    auto *paned = GTK_PANED (gtk_widget_get_parent (side));
-    wait ([&]
-            { return gtk_widget_get_width (side) == 270; }); // the initial one
-    gtk_paned_set_position (paned, gtk_paned_get_position (paned) - 77);
-    run_for (.2);
+    wait ([&] { return gtk_widget_get_width (side) > 0; });
+    const int initial = _sidebar (d, "metadata");
+    check (initial >= 174);
+    graphene_rect_t bounds;
+    check (
+        gtk_widget_compute_bounds (side, GTK_WIDGET (d.window ()), &bounds));
+    const auto scale = gtk_widget_get_scale_factor (side);
+    auto move = [scale, bounds] (int delta)
+      {
+        return "mousemove --window %1 "
+               + std::to_string (int (bounds.origin.x + 2 + delta) * scale)
+               + " " + std::to_string (int (bounds.origin.y + 50) * scale);
+      };
+    send (move (0) + " mousedown 1 " + move (24) + " mouseup 1");
+    wait ([&] { return _sidebar (d, "metadata") == initial - 24; });
     width = _sidebar (d, "metadata");
-    check (width == 347);
 
     // an idle window draws nothing, once the transitions of the theme have
     // ended
@@ -273,8 +297,9 @@ _layout (GtkApplication *app, const cases::profile &paths)
           .position = 40,
           .build
           = [] (desk &) { return panel_instance{ gtk_label_new ("") }; } });
-    _expect (d, std::vector<std::string>{ "second", ">probe", "metadata",
-                                          "between" });
+    _expect (d, std::vector<std::string>{ "darktable", ">import", "second",
+                                          ">probe", "metadata", "between",
+                                          ">export" });
   }
 }
 

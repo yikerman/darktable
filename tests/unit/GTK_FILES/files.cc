@@ -165,7 +165,8 @@ _workflow (GtkApplication *app, const cases::profile &paths)
       || library.monitor ().settings.type != DT_COLORSPACE_DISPLAY_P3)
     return 3;
 
-  auto *dialog = _open (host, "import", "import photographs");
+  _click (GTK_WIDGET (host), "import");
+  auto *dialog = _open (host, "add to library...", "import photographs");
   gtk_window_close (_open (dialog, "choose folder", "choose photographs"));
   _wait ([] { return !_window ("choose photographs"); }, "folder dismissal");
   wait ();
@@ -208,7 +209,25 @@ _workflow (GtkApplication *app, const cases::profile &paths)
   library.browse ().select ({ library.browse ().generation (), id });
 
   library.browse ().hover ({});
-  dialog = _open (host, "export", "export photographs");
+  const auto export_dialog = [&]
+    {
+      const auto *name = library.editor () ? "darkroom_export" : "export";
+      if (!library.panels ().reveal (name))
+        g_error ("missing export panel");
+      auto *panel = library.panels ().widget (name);
+      _wait (
+          [&]
+            {
+              return gtk_widget_get_mapped (panel)
+                     && gtk_widget_is_sensitive (panel);
+            },
+          "enabled export");
+      _click (panel, "export");
+      _wait ([] { return _window ("export photographs"); },
+             "export photographs");
+      return _window ("export photographs");
+    };
+  dialog = export_dialog ();
   auto *format = GTK_DROP_DOWN (_field (dialog, "format"));
   for (unsigned i = 0;
        i < g_list_model_get_n_items (gtk_drop_down_get_model (format)); ++i)
@@ -230,7 +249,7 @@ _workflow (GtkApplication *app, const cases::profile &paths)
   _click (GTK_WIDGET (dialog), "export");
 
   library.browse ().hover ({});
-  dialog = _open (host, "export", "export photographs");
+  dialog = export_dialog ();
   _select (dialog, "profile", "linear Rec. 2020");
   _select (dialog, "precision", "32-bit float");
   _click (GTK_WIDGET (dialog), "cancel");
@@ -251,7 +270,7 @@ _workflow (GtkApplication *app, const cases::profile &paths)
   }
 
   library.browse ().hover ({});
-  dialog = _open (host, "export", "export photographs");
+  dialog = export_dialog ();
   _click (GTK_WIDGET (dialog), "export");
   wait ();
   library.run ("messages");
@@ -272,7 +291,8 @@ _workflow (GtkApplication *app, const cases::profile &paths)
   if (!library.open (id))
     return 14;
   wait ();
-  _click (GTK_WIDGET (host), "add exposure");
+  if (!library.run ("add_exposure"))
+    g_error ("missing add exposure");
   const auto live = library.editor ()->current ();
   auto *slider = library.editor ()->exposure_slider (
       live->document.editor.current ()->stack.back ().id);
@@ -282,10 +302,11 @@ _workflow (GtkApplication *app, const cases::profile &paths)
   const auto captured = live->document.editor.current ();
   if (!live->document.dirty ())
     return 16;
-  dialog = _open (host, "export", "export photographs");
+  dialog = export_dialog ();
   gtk_editable_set_text (GTK_EDITABLE (_field (dialog, "filename")), "live");
   _click (GTK_WIDGET (dialog), "export");
-  _click (GTK_WIDGET (host), "undo");
+  if (!library.run ("undo"))
+    g_error ("missing undo");
   if (captured == live->document.editor.current ()
       || !library.show ("lighttable"))
     return 17;

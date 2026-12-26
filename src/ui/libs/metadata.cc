@@ -30,6 +30,7 @@ extern const part metadata{
         .side = panel_side::right,
         .position = 30,
         .build = _metadata,
+        .expanded = false,
         .help
         = "module-reference/utility-modules/shared/metadata-editor/" } }
 };

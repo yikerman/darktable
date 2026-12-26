@@ -200,12 +200,13 @@ public:
 
   // set and store values, or restore all of them and throw
   void change_settings (const std::function<void (settings_store &)> &edit);
-  // whether the user wants it. a side without panels stays hidden
+  void toggle_border (panel_side side);
+  void toggle_controls ();
   void show_side (panel_side side, bool visible);
   bool side_visible (panel_side side) const;
   void arrange_sides (); // after a change of the panels
-  void hide_all (
-      bool hidden); // panels and bars, until asked again or the view is left
+  void
+  hide_all (bool hidden); // panels and bars, until asked again in that view
   bool
   alone_shown () const
   {
@@ -247,7 +248,10 @@ private:
   gtk::weak<GtkWindow> host;
   workspace shell{};
   GtkBox *middle = nullptr;
-  gtk::owned<GtkBox> strips;
+  GtkBox *switcher = nullptr;
+  std::array<GtkBox *, unsigned (action_place::menu)> bars{};
+  gtk::connections switch_links, bar_links;
+  void switch_views ();
   std::unique_ptr<window_display> screen;
   std::unique_ptr<panel_host> utilities;
   std::vector<const view_spec *> views;

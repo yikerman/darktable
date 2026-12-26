@@ -19,14 +19,113 @@ _side (const char *name, const char *label, panel_side side, guint key,
 {
   return { name,
            label,
-           [side] (const action_call &c)
-             { c.host.show_side (side, !c.host.side_visible (side)); },
+           [side] (const action_call &c) { c.host.toggle_border (side); },
            {},
            { { key, GdkModifierType (GDK_CONTROL_MASK | GDK_SHIFT_MASK) } },
            action_place::menu,
            position,
            {},
            [side] (desk &d) { return d.side_visible (side); } };
+}
+
+action_spec
+_bar (const char *name, const char *label, panel_side side, guint key = 0)
+{
+  action_spec spec{ name, label, [side] (const action_call &c)
+                      {
+                        c.host.show_side (side, !c.host.side_visible (side));
+                      } };
+  if (key)
+    spec.keys.push_back ({ key, GDK_CONTROL_MASK });
+  return spec;
+}
+
+action_spec
+_pair (const char *name, const char *label, panel_side outer, panel_side inner)
+{
+  return { name, label, [outer, inner] (const action_call &c)
+             {
+               bool show = !c.host.side_visible (outer)
+                           && !c.host.side_visible (inner);
+               c.host.show_side (outer, show);
+               c.host.show_side (inner, show);
+             } };
+}
+
+void
+_collapse (const action_call &c)
+{
+  auto &host = c.host;
+  if (host.alone_shown ()
+      || host.settings ().text ("ui", "collapse_help_shown") == "1")
+    {
+      host.hide_all (!host.alone_shown ());
+      return;
+    }
+  confirm (GTK_WIDGET (host.window ()), _ ("collapsing panels"),
+           _ ("this is the first time you pressed the shortcut\n"
+              "to collapse all side and top/bottom panels.\n"
+              "by default this is the TAB key.\n"
+              "pressing it again will restore the panels.\n\n"
+              "do you want to collapse all panels now?"),
+           [&host]
+             {
+               host.settings ().set_text ("ui", "collapse_help_shown", "1");
+               host.hide_all (true);
+             });
+}
+
+const char *
+_logo ()
+{
+  g_autoptr (GDateTime) now = g_date_time_new_now_local ();
+  int y, m, d;
+  g_date_time_get_ymd (now, &y, &m, &d);
+  if ((m == 10 && d == 31) || (m == 11 && d == 1))
+    return "/org/darktable/themes/idbutton-1.svg";
+  if (m == 12 && d >= 24)
+    return "/org/darktable/themes/idbutton-2.svg";
+  // western Easter, src/common/utility.c:475
+  const int a = y % 19, b = y / 100, c = y % 100, f = (b + 8) / 25;
+  const int h = (19 * a + b - b / 4 - (b - f + 1) / 3 + 15) % 30;
+  const int l = (32 + 2 * (b % 4) + 2 * (c / 4) - h - c % 4) % 7;
+  const int date = h + l - 7 * ((a + 11 * h + 22 * l) / 451) + 114;
+  g_autoptr (GDateTime) easter
+      = g_date_time_new_local (y, date / 31, date % 31 + 1, 0, 0, 0);
+  if (std::abs (g_date_time_difference (now, easter)) <= 2 * G_TIME_SPAN_DAY)
+    return "/org/darktable/themes/idbutton-3.svg";
+  return "/org/darktable/themes/idbutton.svg";
+}
+
+panel_instance
+_brand (desk &d)
+{
+  auto *button = gtk_button_new ();
+  auto *row = GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 5));
+  auto *logo = gtk_picture_new_for_resource (_logo ());
+  gtk_widget_set_size_request (logo, 60, 50);
+  gtk_widget_set_margin_top (logo, 7);
+  gtk_picture_set_content_fit (GTK_PICTURE (logo), GTK_CONTENT_FIT_SCALE_DOWN);
+  gtk_box_append (row, logo);
+  auto *stack = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 0));
+  auto *wordmark
+      = gtk_picture_new_for_resource ("/org/darktable/themes/dt_text.svg");
+  gtk_widget_set_size_request (wordmark, 103, 19);
+  gtk_picture_set_content_fit (GTK_PICTURE (wordmark),
+                               GTK_CONTENT_FIT_SCALE_DOWN);
+  gtk_widget_set_halign (wordmark, GTK_ALIGN_START);
+  gtk_widget_set_margin_top (GTK_WIDGET (stack), 12);
+  gtk_box_append (stack, wordmark);
+  auto *version = gtk_label_new (DT_VERSION);
+  gtk_label_set_xalign (GTK_LABEL (version), 0);
+  gtk_box_append (stack, version);
+  gtk_box_append (row, GTK_WIDGET (stack));
+  gtk_button_set_child (GTK_BUTTON (button), GTK_WIDGET (row));
+  gtk_widget_add_css_class (button, "brand");
+  gtk_widget_set_focus_on_click (button, false);
+  gtk_widget_set_tooltip_text (button, _ ("about darktable"));
+  return { button, std::make_shared<gtk::connection> (gtk::connect (
+                       button, "clicked", [&d] { d.run ("about"); })) };
 }
 
 void
@@ -83,6 +182,14 @@ _about (const action_call &c)
 namespace parts
 {
 extern const part window{
+  .panels = { { .name = "darktable",
+                .label = N_ ("darktable"),
+                .views = {},
+                .side = panel_side::header,
+                .position = 0,
+                .build = _brand,
+                .heading = false,
+                .slot = panel_slot::start } },
   .actions
   = { { "panels",
         N_ ("panels"),
@@ -97,10 +204,25 @@ extern const part window{
              12),
       _side ("panels/bottom", N_ ("bottom panels"), panel_side::bottom,
              GDK_KEY_b, 13),
+      _side ("panels/top", N_ ("top"), panel_side::header, GDK_KEY_t, 13),
+      _bar ("panels/header", N_ ("header"), panel_side::header, GDK_KEY_h),
+      _bar ("panels/filmstrip", N_ ("filmstrip and timeline"),
+            panel_side::bottom, GDK_KEY_f),
+      _bar ("panels/top_toolbar", N_ ("top toolbar"), panel_side::top_toolbar),
+      _bar ("panels/bottom_toolbar", N_ ("bottom toolbar"),
+            panel_side::bottom_toolbar),
+      _pair ("panels/all_top", N_ ("all top"), panel_side::header,
+             panel_side::top_toolbar),
+      _pair ("panels/all_bottom", N_ ("all bottom"), panel_side::bottom,
+             panel_side::bottom_toolbar),
+      { "panels/controls",
+        N_ ("collapsing controls"),
+        [] (const action_call &c) { c.host.toggle_controls (); },
+        {},
+        { { GDK_KEY_b } } },
       { "panels/hide",
         N_ ("hide panels and bars"),
-        [] (const action_call &c)
-          { c.host.hide_all (!c.host.alone_shown ()); },
+        _collapse,
         {},
         { { GDK_KEY_Tab } },
         action_place::menu,
@@ -122,7 +244,8 @@ extern const part window{
         20,
         {},
         [] (desk &d)
-          { return bool (gtk_window_is_fullscreen (d.window ())); } } }
+          { return bool (gtk_window_is_fullscreen (d.window ())); } } },
+  .settings = { workspace_preferences () }
 };
 
 extern const part help{
@@ -139,8 +262,19 @@ extern const part help{
                  _help,
                  {},
                  { { GDK_KEY_F1 } },
-                 action_place::menu,
-                 95 },
+                 action_place::toolbar_end,
+                 95,
+                 {},
+                 {},
+                 [] (const paint_context &ctx)
+                   {
+                     auto *cr = ctx.cr;
+                     cairo_arc (cr, .5, .25, .2, -G_PI, G_PI / 4);
+                     cairo_arc_negative (cr, .85, .7, .35, -.75 * G_PI, -G_PI);
+                     cairo_stroke (cr);
+                     cairo_arc (cr, .5, .925, .04, 0, 2 * G_PI);
+                     cairo_fill (cr);
+                   } },
                { "about",
                  N_ ("about darktable"),
                  _about,

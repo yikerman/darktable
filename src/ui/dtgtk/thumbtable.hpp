@@ -31,7 +31,7 @@ public:
   void mark ();                // the selection or anchor changed elsewhere
   void reload (version_id id); // its edit changed
   void set_loader (loader load);
-  void filmstrip (std::size_t count);
+  void filmstrip (std::size_t count, int height = 0);
   void cull (std::size_t count);
   std::size_t culling () const;
   bool step (int delta);

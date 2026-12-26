@@ -84,7 +84,7 @@ _build (desk &d)
 // a switch of the present filter
 action_spec
 _filter (const char *name, const char *label, bool browse_query::*field,
-         int position)
+         int position, action_place place, painter icon)
 {
   return { name,
            label,
@@ -96,10 +96,11 @@ _filter (const char *name, const char *label, bool browse_query::*field,
              },
            { "lighttable" },
            {},
-           action_place::toolbar,
+           place,
            position,
            {},
-           [field] (desk &d) { return d.browse ().filter ().*field; } };
+           [field] (desk &d) { return d.browse ().filter ().*field; },
+           std::move (icon) };
 }
 
 std::vector<action_spec>
@@ -141,9 +142,35 @@ extern const part lighttable{ .views = { { "lighttable",
 extern const part collection{
   .actions
   = { _filter ("collection/hide_rejected", N_ ("hide rejected"),
-               &browse_query::hide_rejected, 30),
+               &browse_query::hide_rejected, 30, action_place::toolbar,
+               [] (const paint_context &ctx)
+                 {
+                   auto *cr = ctx.cr;
+                   cairo_arc (cr, .5, .5, .45, 0, 2 * G_PI);
+                   cairo_move_to (cr, .7, .3);
+                   cairo_line_to (cr, .3, .7);
+                   cairo_move_to (cr, .3, .3);
+                   cairo_line_to (cr, .7, .7);
+                   cairo_stroke (cr);
+                 }),
       _filter ("collection/group", N_ ("group versions"),
-               &browse_query::group_sources, 31),
+               &browse_query::group_sources, 31, action_place::toolbar_end,
+               [] (const paint_context &ctx)
+                 {
+                   auto *cr = ctx.cr;
+                   for (double offset : { 0., .1 })
+                     {
+                       cairo_move_to (cr, .3 - offset, .15 + offset);
+                       cairo_line_to (cr, .95 - offset, .15 + offset);
+                       cairo_line_to (cr, .95 - offset, .65 + offset);
+                     }
+                   cairo_stroke (cr);
+                   cairo_rectangle (cr, .05, .35, .7, .5);
+                   if (ctx.state & GTK_STATE_FLAG_CHECKED)
+                     cairo_fill (cr);
+                   else
+                     cairo_stroke (cr);
+                 }),
       { "collection/expand",
         N_ ("expand group"),
         [] (const action_call &c)
@@ -156,7 +183,7 @@ extern const part collection{
           },
         { "lighttable" },
         {},
-        action_place::toolbar,
+        action_place::menu,
         32,
         [] (const action_call &c)
           {
@@ -182,10 +209,33 @@ extern const part culling{
           },
         { "lighttable" },
         { { GDK_KEY_x } },
-        action_place::toolbar,
+        action_place::footer_center,
         40,
         {},
-        [] (desk &d) { return d.table () && d.table ()->culling () != 0; } } }
+        [] (desk &d) { return d.table () && d.table ()->culling () != 0; },
+        [] (const paint_context &ctx)
+          {
+            auto *cr = ctx.cr;
+            cairo_rectangle (cr, .16, .22, .31, .56);
+            cairo_rectangle (cr, .53, .22, .31, .56);
+            cairo_move_to (cr, .22, .36);
+            cairo_line_to (cr, .4, .64);
+            cairo_move_to (cr, .22, .64);
+            cairo_line_to (cr, .4, .36);
+            cairo_move_to (cr, .59, .36);
+            cairo_line_to (cr, .68, .5);
+            cairo_line_to (cr, .77, .36);
+            cairo_move_to (cr, .68, .5);
+            cairo_line_to (cr, .68, .64);
+            cairo_stroke (cr);
+            for (double x : { 0., 1. })
+              {
+                cairo_move_to (cr, x, .5);
+                cairo_line_to (cr, .11 + x * .78, .4);
+                cairo_line_to (cr, .11 + x * .78, .6);
+                cairo_fill (cr);
+              }
+          } } }
 };
 }
 }

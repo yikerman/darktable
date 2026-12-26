@@ -298,8 +298,23 @@ extern const part preferences{
                  [] (const action_call &c) { show_preferences (c.host); },
                  {},
                  { { GDK_KEY_comma, GDK_CONTROL_MASK } },
-                 action_place::menu,
-                 90 } },
+                 action_place::toolbar_end,
+                 100,
+                 {},
+                 {},
+                 [] (const paint_context &ctx)
+                   {
+                     auto *cr = ctx.cr;
+                     cairo_translate (cr, .5, .5);
+                     cairo_rotate (cr, G_PI / 12);
+                     for (int i = 0; i < 12; ++i)
+                       cairo_arc (cr, 0, 0, i % 2 ? .38 : .475, i * G_PI / 6,
+                                  (i + 1) * G_PI / 6);
+                     cairo_close_path (cr);
+                     cairo_new_sub_path (cr);
+                     cairo_arc (cr, 0, 0, .145, 0, 2 * G_PI);
+                     cairo_stroke (cr);
+                   } } },
   .settings = { { "import",
                   N_ ("defaults for new photographs"),
                   { &output, &recursive, &ignore_jpeg, &metadata[0],

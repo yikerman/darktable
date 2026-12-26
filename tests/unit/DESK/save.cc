@@ -415,6 +415,12 @@ main (int argc, char **argv)
     doc.editor.apply (cases::valid (image));
     check (doc.save (store, events));
   }
+  // keep the pointer on the canvas so a filmstrip tooltip cannot open
+  // during a save (GTK 4.24.2, see tests/unit/support/gtk_x11.h)
+  int status;
+  check (g_spawn_command_line_sync ("xdotool mousemove 618 208", nullptr,
+                                    nullptr, &status, nullptr)
+         && !status);
   _within_bound (app, paths.database, id);
   _killed (argv[0], paths.database, id);
   _failing (app, paths.database, id);

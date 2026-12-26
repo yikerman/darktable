@@ -166,6 +166,12 @@ _primary (GtkGestureClick *gesture, int count, double x, double y,
       _sample (GTK_EVENT_CONTROLLER (gesture), x, y));
 }
 
+struct sidebar_scroll
+{
+  bool by_default;
+};
+constexpr auto invert = GdkModifierType (GDK_CONTROL_MASK | GDK_ALT_MASK);
+
 static bool
 _scroll (GtkEventControllerScroll *scroll, double dx, double dy,
          const owner &state)
@@ -175,6 +181,18 @@ _scroll (GtkEventControllerScroll *scroll, double dx, double dy,
   auto point = _sample (GTK_EVENT_CONTROLLER (scroll), state->cursor.x,
                         state->cursor.y);
   point.unit = gtk_event_controller_scroll_get_unit (scroll);
+  // gtk.c:595 - a control receives the unmodified step when Ctrl+Alt
+  // has already selected the destination of the scroll
+  if (point.modifiers == invert)
+    for (auto *parent = gtk_widget_get_parent (
+             gtk_event_controller_get_widget (GTK_EVENT_CONTROLLER (scroll)));
+         parent; parent = gtk_widget_get_parent (parent))
+      if (const auto *mode = gtk::attached<sidebar_scroll> (parent))
+        {
+          if (mode->by_default)
+            point.modifiers = {};
+          break;
+        }
   return state->handlers.scroll (point, dx, dy);
 }
 
@@ -218,6 +236,30 @@ _detach (GtkWidget *widget)
     gtk_widget_remove_controller (widget, controller);
   return state;
 }
+}
+
+void
+bind_sidebar_scroll (GtkScrolledWindow *sidebar, bool scroll_by_default)
+{
+  gtk::attach<sidebar_scroll> (sidebar, scroll_by_default);
+  bind_input (
+      GTK_WIDGET (sidebar),
+      { .scroll =
+            [sidebar, scroll_by_default] (pointer_sample p, double, double dy)
+          {
+            if (p.modifiers
+                != (scroll_by_default ? GdkModifierType{} : invert))
+              return false;
+            auto *adjustment = gtk_scrolled_window_get_vadjustment (sidebar);
+            const auto unit
+                = p.unit == GDK_SCROLL_UNIT_WHEEL
+                      ? gtk_adjustment_get_step_increment (adjustment)
+                      : 1.;
+            gtk_adjustment_set_value (
+                adjustment, gtk_adjustment_get_value (adjustment) + dy * unit);
+            return true;
+          },
+        .capture = true });
 }
 
 void

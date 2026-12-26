@@ -137,22 +137,26 @@ _page (panel_page page, const char *label, panel_side side, int position,
            .build = [page] (desk &d)
              { return panel_instance{ d.editor ()->page (page) }; },
            .expanded = expanded,
+           .heading = page != panel_page::modules,
            .help = help };
 }
 
 action_spec
 _edit (const char *name, const char *label, std::vector<accelerator> keys,
-       int position, void (*run) (darkroom &))
+       int position, void (*run) (darkroom &),
+       action_place place = action_place::menu, painter icon = {})
 {
   return { name,
            label,
            [run] (const action_call &c) { run (*c.host.editor ()); },
            { "darkroom" },
            std::move (keys),
-           action_place::toolbar,
+           place,
            position,
            [] (const action_call &c)
-             { return c.host.editor () && c.host.editor ()->current (); } };
+             { return c.host.editor () && c.host.editor ()->current (); },
+           {},
+           std::move (icon) };
 }
 
 action_spec
@@ -253,10 +257,24 @@ extern const part colors{
 
 namespace parts
 {
-extern const part proof{ .actions = { _edit ("proof", N_ ("soft proof"),
-                                             { { GDK_KEY_s, GDK_ALT_MASK } },
-                                             71, [] (dt::darkroom &r)
-                                               { r.soft_proof (); }) } };
+extern const part proof{
+  .actions = { _edit (
+      "proof", N_ ("soft proof"), { { GDK_KEY_s, GDK_ALT_MASK } }, 71,
+      [] (dt::darkroom &r) { r.soft_proof (); }, action_place::footer_end,
+      [] (const paint_context &ctx)
+        {
+          auto *cr = ctx.cr;
+          cairo_move_to (cr, .3, 1);
+          cairo_curve_to (cr, .14, .91, .03, .12, .18, 0);
+          cairo_curve_to (cr, .32, -.08, .69, .37, .97, .68);
+          cairo_close_path (cr);
+          cairo_move_to (cr, .28, .93);
+          cairo_line_to (cr, .37, .25);
+          cairo_line_to (cr, .82, .58);
+          cairo_set_fill_rule (cr, CAIRO_FILL_RULE_EVEN_ODD);
+          cairo_fill (cr);
+        }) }
+};
 extern const part scopes{
   .panels
   = { { .name = "scopes",
@@ -266,6 +284,8 @@ extern const part scopes{
         .position = 0,
         .build
         = [] (desk &d) { return panel_instance{ d.editor ()->scopes () }; },
+        .heading = false,
+        .slot = panel_slot::start,
         .help = "module-reference/utility-modules/shared/scopes/" } }
 };
 extern const part modules{
@@ -279,7 +299,7 @@ extern const part quick{
 };
 extern const part history{
   .panels
-  = { _page (panel_page::history, N_ ("history"), panel_side::left, 10, true,
+  = { _page (panel_page::history, N_ ("history"), panel_side::left, 10, false,
              "module-reference/utility-modules/darkroom/history-stack/") }
 };
 extern const part masks{

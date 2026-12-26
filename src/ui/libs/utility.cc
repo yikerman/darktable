@@ -7,7 +7,7 @@
 
 #include "ui/libs/utility.hpp"
 #include "ui/gtk_ffi.hpp"
-#include "ui/gui/preferences_dialogs.hpp"
+#include "ui/gui/desktop/input.h"
 #include "ui/gui/view_router.hpp"
 
 #include <algorithm>
@@ -16,30 +16,86 @@
 
 namespace dt
 {
+namespace
+{
+const setting<bool> single{ "lighttable/ui", "single_module",
+                            N_ ("expand a single utility module at a time") };
+const setting<bool> scroll_top{
+  "lighttable/ui", "scroll_to_module",
+  N_ ("scroll utility modules to the top when expanded")
+};
+const setting<bool> scroll_default{
+  "darkroom/ui", "sidebar_scroll_default",
+  N_ ("mouse wheel scrolls modules side panel by default")
+};
+const setting<bool> always{ "ui", "panel_scrollbars_always_visible",
+                            N_ ("always show panels' scrollbars"), true };
+const setting<int> duration{ "darkroom/ui",
+                             "transition_duration",
+                             N_ ("duration of the UI transitions in ms"),
+                             250,
+                             0,
+                             1000 };
+}
+
+settings_spec
+workspace_preferences ()
+{
+  return { "panels",
+           N_ ("panels"),
+           { &single, &scroll_top, &scroll_default, &always, &duration },
+           [] (desk &d) { d.panels ().configure (); } };
+}
+
 struct panel_host::mounted
 {
   handle spec;
   bool shown, expanded;
-  gtk::owned<GtkWidget> frame;
+  panel_side side;
+  gtk::owned<GtkWidget> frame{};
+  GtkRevealer *body = nullptr;
   GtkWidget *arrow = nullptr;
+  gtk::connections links{};
   std::optional<panel_instance> content{};
 
   ~mounted ()
   {
+    if (arrow)
+      unbind_input (gtk_widget_get_parent (arrow));
+    links.clear ();
     if (auto *parent = gtk_widget_get_parent (frame.get ()))
       gtk_box_remove (GTK_BOX (parent), frame.get ());
-    if (content)
+    if (body)
+      gtk_revealer_set_child (body, nullptr);
+    else if (content)
       gtk_box_remove (GTK_BOX (frame.get ()), content->widget);
   }
 };
 
-panel_host::panel_host (desk &owner, settings_store &store,
-                        std::array<GtkBox *, 3> sides)
-    : owner (owner), settings (store), sides (sides)
+panel_host::panel_host (desk &owner, settings_store &store, workspace shell)
+    : owner (owner), settings (store), shell (shell)
 {
 }
 
 panel_host::~panel_host () { close (); }
+
+void
+panel_host::configure ()
+{
+  for (auto side : { panel_side::left, panel_side::right })
+    {
+      auto *box = GTK_WIDGET (shell.slot (side));
+      auto *scroll = GTK_SCROLLED_WINDOW (
+          gtk_widget_get_ancestor (box, GTK_TYPE_SCROLLED_WINDOW));
+      gtk_scrolled_window_set_policy (
+          scroll, GTK_POLICY_AUTOMATIC,
+          settings.get (always) ? GTK_POLICY_ALWAYS : GTK_POLICY_AUTOMATIC);
+      bind_sidebar_scroll (scroll, settings.get (scroll_default));
+    }
+  for (auto &p : panels)
+    if (p->body)
+      gtk_revealer_set_transition_duration (p->body, settings.get (duration));
+}
 
 panel_host::handle
 panel_host::add (panel_spec spec)
@@ -90,8 +146,15 @@ panel_host::open (const std::string &next)
             shown = item[0] == '+';
             expanded = item[1] == 'v';
           }
+      auto side = spec->side;
+      if (spec->heading
+          && (side == panel_side::left || side == panel_side::right)
+          && settings.text ("layout/" + view,
+                            std::string (spec->name) + "_swapped")
+                 == "1")
+        side = side == panel_side::left ? panel_side::right : panel_side::left;
       panels.push_back (
-          std::make_unique<mounted> (std::move (spec), shown, expanded));
+          std::make_unique<mounted> (std::move (spec), shown, expanded, side));
     }
   std::ranges::stable_sort (panels, {},
                             [] (const auto &p) { return p->spec->position; });
@@ -139,25 +202,45 @@ panel_host::open (const std::string &next)
           continue;
         }
       gtk_widget_add_css_class (p->frame.get (), "module");
+      gtk_widget_add_css_class (p->frame.get (), "utility");
       auto *header = GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 3));
       gtk_widget_add_css_class (GTK_WIDGET (header), "module-header");
       const std::string name = p->spec->name;
-      auto *title = files::button (header, _ (p->spec->label),
-                                   [this, name]
-                                     {
-                                       if (const auto *entry = find (name))
-                                         expand (name, !entry->expanded);
-                                     });
-      gtk_widget_set_halign (gtk_button_get_child (GTK_BUTTON (title)),
-                             GTK_ALIGN_START);
+      auto *handle = GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0));
+      gtk_box_append (header, GTK_WIDGET (handle));
+      auto *title = gtk_button_new_with_label (_ (p->spec->label));
+      gtk_box_append (handle, title);
+      p->links.push_back (gtk::connect (title, "clicked",
+                                        [this, name] { toggle (name, {}); }));
+      auto *label = GTK_LABEL (gtk_button_get_child (GTK_BUTTON (title)));
+      gtk_label_set_xalign (label, 0);
+      gtk_label_set_ellipsize (label, PANGO_ELLIPSIZE_END);
       gtk_widget_add_css_class (title, "flat");
+      gtk_widget_add_css_class (title, "panel-toggle");
       gtk_widget_set_hexpand (title, true);
+      gtk_widget_set_focus_on_click (title, false);
+      gtk_widget_set_tooltip_text (title, _ (p->spec->label));
       p->arrow = title;
-      auto *more = gtk_button_new_from_icon_name ("view-more-symbolic");
+      drag (*p, GTK_WIDGET (handle));
+      if (p->spec->help)
+        {
+          auto *info
+              = gtk_button_new_from_icon_name ("dialog-information-symbolic");
+          gtk_widget_set_tooltip_text (info, _ ("help"));
+          gtk_box_append (header, info);
+          p->links.push_back (gtk::connect (info, "clicked",
+                                            [this, page = p->spec->help]
+                                              { owner.help (page); }));
+        }
+      auto *more = gtk_button_new_from_icon_name ("open-menu-symbolic");
       gtk_box_append (header, more);
       gtk_widget_set_tooltip_text (more, _ ("panel actions"));
-      files::clicked (more, [this, name, more] { menu (name, more); });
+      p->links.push_back (gtk::connect (more, "clicked", [this, name, more]
+                                          { menu (name, more); }));
       gtk_box_append (GTK_BOX (p->frame.get ()), GTK_WIDGET (header));
+      p->body = GTK_REVEALER (gtk_revealer_new ());
+      gtk_revealer_set_transition_duration (p->body, settings.get (duration));
+      gtk_box_append (GTK_BOX (p->frame.get ()), GTK_WIDGET (p->body));
     }
   arrange ();
 }
@@ -181,7 +264,10 @@ panel_host::build (mounted &panel)
       gtk_label_set_wrap (GTK_LABEL (label), true);
       panel.content = panel_instance{ label };
     }
-  gtk_box_append (GTK_BOX (panel.frame.get ()), panel.content->widget);
+  if (panel.body)
+    gtk_revealer_set_child (panel.body, panel.content->widget);
+  else
+    gtk_box_append (GTK_BOX (panel.frame.get ()), panel.content->widget);
   if (panel.content->update)
     panel.content->update ();
 }
@@ -191,10 +277,12 @@ panel_host::arrange ()
 {
   for (auto &p : panels)
     {
-      auto *side = sides[unsigned (p->spec->side)];
+      auto *side = shell.slot (p->side, p->spec->slot);
       auto *parent = gtk_widget_get_parent (p->frame.get ());
       if (!parent)
         gtk_box_append (side, p->frame.get ());
+      else if (parent != GTK_WIDGET (side))
+        move_panel (p->frame.get (), side);
       gtk_box_reorder_child_after (
           side, p->frame.get (),
           gtk_widget_get_last_child (GTK_WIDGET (side)));
@@ -202,8 +290,8 @@ panel_host::arrange ()
       const bool open = p->shown && p->expanded;
       if (open && !p->content)
         build (*p);
-      if (p->content)
-        gtk_widget_set_visible (p->content->widget, p->expanded);
+      if (p->body)
+        gtk_revealer_set_reveal_child (p->body, p->expanded);
       if (p->arrow)
         gtk_accessible_update_state (GTK_ACCESSIBLE (p->arrow),
                                      GTK_ACCESSIBLE_STATE_EXPANDED,
@@ -218,7 +306,7 @@ bool
 panel_host::populated (panel_side side) const
 {
   return std::ranges::any_of (panels, [&] (const auto &p)
-                                { return p->shown && p->spec->side == side; });
+                                { return p->shown && p->side == side; });
 }
 
 void
@@ -247,7 +335,7 @@ panel_host::reveal (std::string_view name)
     return false;
   show (name, true);
   expand (name, true);
-  owner.show_side (p->spec->side, true);
+  owner.show_side (p->side, true);
   return true;
 }
 
@@ -274,6 +362,152 @@ panel_host::expand (std::string_view name, bool expanded)
 }
 
 void
+panel_host::toggle (const std::string &name, GdkModifierType mods)
+{
+  auto *p = find (name);
+  if (!p || mods == (GDK_SHIFT_MASK | GDK_CONTROL_MASK))
+    return;
+  bool open = !p->expanded;
+  if (settings.get (single) != (mods == GDK_SHIFT_MASK))
+    {
+      for (auto &other : panels)
+        if (other.get () != p && other->side == p->side
+            && other->spec->slot == p->spec->slot && other->spec->heading
+            && other->shown && other->expanded)
+          {
+            other->expanded = false;
+            open = true;
+          }
+    }
+  p->expanded = open;
+  arrange ();
+  store ();
+  if (open)
+    {
+      auto *frame = p->frame.get ();
+      gtk::each_frame (
+          frame,
+          [frame, body = p->body, top = settings.get (scroll_top),
+           settled = false] () mutable
+            {
+              auto *scroll
+                  = gtk_widget_get_ancestor (frame, GTK_TYPE_SCROLLED_WINDOW);
+              graphene_rect_t bounds;
+              if (!scroll || !gtk_revealer_get_reveal_child (body)
+                  || !gtk_widget_compute_bounds (
+                      frame, gtk_widget_get_parent (frame), &bounds))
+                return false;
+              auto *position = gtk_scrolled_window_get_vadjustment (
+                  GTK_SCROLLED_WINDOW (scroll));
+              const double y = bounds.origin.y;
+              const double spare
+                  = std::max (0., gtk_adjustment_get_page_size (position)
+                                      - bounds.size.height);
+              gtk_adjustment_set_value (
+                  position,
+                  top ? y
+                      : std::clamp (gtk_adjustment_get_value (position),
+                                    y - spare, y));
+              return !std::exchange (
+                  settled, bool (gtk_revealer_get_child_revealed (body)));
+            });
+    }
+}
+
+void
+panel_host::place (mounted &panel, panel_side side, mounted *before)
+{
+  if (&panel == before)
+    return;
+  panel.side = side;
+  settings.set_text ("layout/" + view,
+                     std::string (panel.spec->name) + "_swapped",
+                     panel.spec->side != side ? "1" : "0");
+  auto from
+      = std::ranges::find (panels, &panel, &std::unique_ptr<mounted>::get);
+  auto to = std::ranges::find (panels, before, &std::unique_ptr<mounted>::get);
+  if (from < to)
+    std::rotate (from, from + 1, to);
+  else
+    std::rotate (to, from, from + 1);
+  arrange ();
+  store ();
+}
+
+void
+panel_host::drag (mounted &panel, GtkWidget *header)
+{
+  const std::string name = panel.spec->name;
+  bind_input (
+      header,
+      { .drag =
+            [this, name, header, start = pointer_sample{},
+             marked = gtk::weak<GtkWidget>{}] (drag_phase phase,
+                                               pointer_sample point) mutable
+          {
+            if (marked)
+              {
+                gtk_widget_remove_css_class (marked.get (), "drop-before");
+                marked = {};
+              }
+            if (phase == drag_phase::cancel)
+              return;
+            if (phase == drag_phase::begin)
+              {
+                start = point;
+                toggle (name, point.modifiers);
+                return;
+              }
+            auto *source = find (name);
+            if (!source)
+              return;
+            if (!gtk_drag_check_threshold (header, start.x, start.y, point.x,
+                                           point.y))
+              return;
+            if (source->spec->slot != panel_slot::middle
+                || (source->side != panel_side::left
+                    && source->side != panel_side::right))
+              return;
+            const graphene_point_t pos{ float (point.x), float (point.y) };
+            for (auto side : { panel_side::left, panel_side::right })
+              {
+                auto *target = GTK_WIDGET (shell.slot (side));
+                graphene_point_t local;
+                if (!gtk_widget_get_mapped (target)
+                    || !gtk_widget_compute_point (header, target, &pos, &local)
+                    || !gtk_widget_contains (target, local.x, local.y))
+                  continue;
+                mounted *before = nullptr;
+                for (auto &p : panels)
+                  {
+                    if (!p->shown || p->side != side
+                        || p->spec->slot != panel_slot::middle)
+                      continue;
+                    graphene_rect_t bounds;
+                    if (gtk_widget_compute_bounds (p->frame.get (), target,
+                                                   &bounds)
+                        && local.y < bounds.origin.y + bounds.size.height * .5)
+                      {
+                        before = p.get ();
+                        break;
+                      }
+                  }
+                if (phase == drag_phase::end)
+                  place (*source, side, before);
+                else if (before && source != before)
+                  {
+                    marked = gtk::weak<GtkWidget> (before->frame.get ());
+                    gtk_widget_add_css_class (marked.get (), "drop-before");
+                  }
+                return;
+              }
+          },
+        .secondary
+        = [this, name, header] (pointer_sample) { menu (name, header); },
+        .capture = true });
+}
+
+void
 panel_host::move (std::string_view name, int delta)
 {
   const auto at = std::ranges::find_if (panels, [&] (const auto &p)
@@ -283,9 +517,9 @@ panel_host::move (std::string_view name, int delta)
   const auto count = std::ssize (panels);
   const auto from = at - panels.begin ();
   auto to = from + delta;
-  while (
-      to >= 0 && to < count
-      && (!panels[to]->shown || panels[to]->spec->side != (*at)->spec->side))
+  while (to >= 0 && to < count
+         && (!panels[to]->shown || panels[to]->side != (*at)->side
+             || panels[to]->spec->slot != (*at)->spec->slot))
     to += delta;
   if (to < 0 || to >= count)
     return;
@@ -300,6 +534,9 @@ panel_host::move (std::string_view name, int delta)
 void
 panel_host::reset ()
 {
+  for (const auto &p : panels)
+    settings.set_text ("layout/" + view,
+                       std::string (p->spec->name) + "_swapped", "0");
   settings.set_text ("layout/" + view, "panels", "");
   open (std::string (view));
 }
