@@ -187,7 +187,7 @@ _catalog (const cases::profile &paths)
   const edit_fragment fragment{ latest.stack, latest.masks };
   if (*style.fragment != fragment)
     return 15;
-  const auto boost = load_preset (store, "boost");
+  const auto boost = load_preset (store, "exposure", "boost");
   if (boost.values != exposure_settings{ 2, -.5f }
       || boost.keys != std::vector<std::string>{ "ev" })
     return 16;

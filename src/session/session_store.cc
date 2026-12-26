@@ -67,6 +67,14 @@ document_session::capture_save () const
   return { editor.id (), binding, editor.accepted (), resources };
 }
 
+asset_id
+document_session::own (pinned_asset asset)
+{
+  const auto id = asset.id ();
+  resources.assets.emplace (id, std::move (asset));
+  return id;
+}
+
 std::optional<version_info>
 commit_save (catalog_store &store, const save_snapshot &saved)
 {

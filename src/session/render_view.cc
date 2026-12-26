@@ -60,11 +60,17 @@ render_view::hide ()
   displayed.reset ();
 }
 
-request_id
-render_view::request (request_ptr input)
+void
+render_view::supersede ()
 {
   invalidate ();
   ++latest.sequence;
+}
+
+request_id
+render_view::request (request_ptr input)
+{
+  supersede ();
   if (visible)
     wanted = std::make_shared<const submission> (latest, std::move (input));
   return latest;

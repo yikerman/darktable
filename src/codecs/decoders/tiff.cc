@@ -7,12 +7,14 @@
 
 #include "codecs/decoders/dng.h"
 #include "codecs/decoders/raw.h"
+#include "codecs/dng_profile.h"
 #include "dt_hl_unpack_f16_plane_cpu.h"
 
 #include <algorithm>
 #include <climits>
 #include <cmath>
 #include <cstring>
+#include <exiv2/exiv2.hpp>
 #include <stdexcept>
 #include <tiffio.h>
 #include <vector>
@@ -144,8 +146,6 @@ _camera (TIFF *file, input_facts &facts)
           facts.fourth->neutral = coeff[3];
         }
     }
-  TIFFGetField (file, TIFFTAG_CALIBRATIONILLUMINANT1,
-                &facts.calibration_illuminant);
   if (TIFFGetField (file, TIFFTAG_COLORMATRIX1, &n, &coeff) && n != 3)
     {
       if ((n != 9 && n != 12)
@@ -427,6 +427,14 @@ _read (const decode_context &ctx)
     {
       auto raw = _mosaic (file, facts, photo == PHOTOMETRIC_CFA,
                           format == SAMPLEFORMAT_IEEEFP, bits, ctx.admit);
+      if (facts.traits ().color_sensor () && !facts.fourth)
+        {
+          const auto bytes = ctx.bytes ();
+          const auto tags
+              = Exiv2::ImageFactory::open (bytes.data (), bytes.size ());
+          tags->readMetadata ();
+          read_calibration (facts, tags->exifData ());
+        }
       std::uint32_t size = 0;
       std::uint8_t *data = nullptr;
       if (TIFFGetField (file, TIFFTAG_OPCODELIST3, &size, &data))

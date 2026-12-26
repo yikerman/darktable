@@ -7,6 +7,7 @@
 
 #include "codecs/decoders/dng.h"
 #include "codecs/decoders/raw.h"
+#include "codecs/dng_profile.h"
 #include "dt_hl_reorient_cpu.h"
 
 #include <exiv2/exiv2.hpp>
@@ -345,7 +346,6 @@ _sensor (const decode_context &ctx, rawspeed::RawDecoder &decoder,
 
   if (!mono)
     {
-      f.calibration_illuminant = 21;
       if (four && !m.wbCoeffs)
         throw std::invalid_argument ("invalid four-color sensor calibration");
       if (m.colorMatrix.size () >= 9)
@@ -460,6 +460,11 @@ _read ([[maybe_unused]] const decode_context &ctx)
     m.reset ();
   if (facts.fourth && !(facts.as_shot_neutral && facts.xyz_to_camera))
     throw std::invalid_argument ("invalid four-color sensor calibration");
+  if (const auto &tags = file->exifData ();
+      !facts.fourth
+      && tags.findKey (Exiv2::ExifKey ("Exif.Image.DNGVersion"))
+             != tags.end ())
+    read_calibration (facts, tags);
   return decoded;
 #else
   throw std::invalid_argument ("camera decoders disabled");

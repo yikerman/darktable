@@ -133,7 +133,6 @@ decode_libraw (const decode_context &ctx, input_facts f)
           if (f.fourth)
             std::ranges::copy (m[3], f.fourth->xyz.begin ());
         };
-      f.calibration_illuminant = 21;
       copy (color.cam_xyz);
       if (std::ranges::all_of (matrix, [] (auto v) { return v == 0; }))
         for (const auto &slot : color.dng_color)

@@ -98,7 +98,6 @@ main ()
       || facts.white != 1023)
     return 7;
   if (facts.model != "test camera" || facts.baseline_exposure != .25f
-      || facts.calibration_illuminant != 21
       || facts.as_shot_neutral.value ()[0] != .5f
       || facts.xyz_to_camera.value ()[8] != 1.f)
     return 8;

@@ -41,6 +41,8 @@ public:
   {
     visible = true;
   }
+  // the last frame stays visible while the next request lacks its original
+  void supersede ();
   request_id request (request_ptr input);
   bool current (request_id id) const;
 

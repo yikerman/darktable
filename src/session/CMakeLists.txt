@@ -13,6 +13,9 @@ target_link_libraries(dt_switch PUBLIC dt_document dt_action)
 add_library(dt_views STATIC render_view.cc)
 target_link_libraries(dt_views PUBLIC dt_request dt_queue dt_events)
 
+add_library(dt_originals STATIC decoded_originals.cc)
+target_link_libraries(dt_originals PUBLIC dt_request dt_queue PRIVATE dt_cpu)
+
 add_library(dt_pin STATIC jobs/pinned_export.cc)
 target_link_libraries(dt_pin PUBLIC dt_queue dt_request dt_session)
 

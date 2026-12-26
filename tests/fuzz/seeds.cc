@@ -13,7 +13,7 @@
 #include "ops/exposure/settings.h"
 #include "tests/laws/edits.hpp"
 #include "tests/laws/pictures.hpp"
-#include "tests/unit/RAW_LAYOUT/fixtures.h"
+#include "tests/unit/COLOR_BOUNDARY/camera.h"
 #include "tests/unit/support/profile.h"
 
 #include <fstream>
@@ -72,6 +72,10 @@ _edits (const fs::path &root)
       laws::dice d (seed);
       const auto image = laws::any_edit (d, laws::any_photograph (d));
       saved.add (encode_edit (image));
+      saved.add (encode_colors (
+          { .input = image->color, .working = image->working }));
+      saved.add (encode_colors (
+          { .output = output_color{ image->output, image->output_profile } }));
       std::vector<std::uint8_t> bytes (std::size_t (d.from (100, 4000)));
       for (auto &byte : bytes)
         byte = std::uint8_t (d.below (256));
@@ -123,6 +127,16 @@ _pictures (const fs::path &root, const fs::path &work)
       cases::write_sensor (path, layout);
       file ();
     }
+  cases::dng_tags camera;
+  camera.map = { 2, 2, 2, true,
+                 std::vector<float>{ 0, 1, 1, 9, 1, 1, 0, 1, 1, -9, 1, 2,
+                                     0, 1, 1, 5, 2, 1, 0, 1, 1, 0,  1, 1 } };
+  cases::write_sensor (
+      path, { input_kind::bayer, 16, true }, cases::sensor_signal,
+      [&] (TIFF *t) { cases::write_dng_profile (t, camera, { .5, 1, .7 }); });
+  file ();
+  for (const bool little : { false, true })
+    pictures.add (cases::dcp_file (camera, little), 2);
   using std::string_view_literals::operator""sv;
   for (const auto text :
        { "P1 3 2 1 0 1 0 1 0"sv, "P2 2 2 255 0 9 200 255"sv,

@@ -8,6 +8,7 @@
 #include "runtime/photo.h"
 #include "codecs/input.h"
 #include "kernels/sensor_codes.h"
+#include "runtime/camera_profile.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -39,19 +40,13 @@ decoded_image
 decode_original (const edit &image, const revision_resources &available,
                  const decode_admission &admit)
 {
-  const auto &[profile, icc, gamut] = image.color;
-  assigned_profile assigned{ profile };
-  if (icc)
-    assigned.icc = available.assets.at (*icc);
+  const decode_binding needed (image);
+  assigned_profile assigned{ needed.profile };
+  if (needed.icc)
+    assigned.icc = available.assets.at (*needed.icc);
   return decode_source (present (available.originals.at (image.source)),
                         decode_quality::full, { image.working, assigned },
                         admit);
-}
-
-prepared_photo::binding::binding (const edit &image)
-    : source (image.source), working (image.working),
-      profile (image.color.profile), icc (image.color.icc)
-{
 }
 
 operation_frame
@@ -193,7 +188,7 @@ prepare_input (const prepared_stage &stage, const decoded_image &input,
 const decoded_image &
 prepared_photo::source (const prepared_stage &stage) const
 {
-  return *inputs.at (binding (*stage.image));
+  return *inputs.at (decode_binding (*stage.image));
 }
 
 // before rgb, only the input of the last step that measures the complete
@@ -262,6 +257,21 @@ _retain (prepared_render &plan, prepared_stage &stage,
   stage.retained = { end, std::move (pixels) };
 }
 
+static std::shared_ptr<const camera_profile>
+_camera (const prepared_stage &stage, const input_facts &facts,
+         const std::map<asset_id, pinned_asset> &assets)
+{
+  const auto rgb = std::ranges::find_if (
+      stage.steps, [] (const prepared_step &step)
+        { return step.op.spec->gives == picture::rgb; });
+  // a mosaic that is not turned into rgb needs no profile
+  if (rgb == stage.steps.end ())
+    return {};
+  return std::make_shared<const camera_profile> (facts, stage.image->color,
+                                                 assets, stage.image->working,
+                                                 rgb->saturation);
+}
+
 prepared_photo
 prepare_photo (request_ptr request, const decoded_image &original,
                const decode_admission &admit, const decode_admission &analysis,
@@ -270,7 +280,7 @@ prepare_photo (request_ptr request, const decoded_image &original,
   // decode each demanded source in its requested space once. a nested stage
   // never follows a filename or a catalog head after submission.
   const auto &closure = request->closure;
-  using key = prepared_photo::binding;
+  using key = decode_binding;
   prepared_photo photo;
   auto &inputs = photo.inputs;
   if (!matches (*closure.root, original))
@@ -318,6 +328,10 @@ prepare_photo (request_ptr request, const decoded_image &original,
             }
           stage.histogram = histogram;
         }
+      if (decoded.facts.mosaic ()
+          && stage.image->color.profile != DT_COLORSPACE_NONE)
+        stage.camera
+            = _camera (stage, decoded.facts, closure.resources.assets);
       _retain (photo.plan, stage, decoded, admit, analysis);
     }
   return photo;

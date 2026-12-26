@@ -432,24 +432,21 @@ _parts (IO &io, auto &image)
 
 template <typename IO>
 void
-_edit (IO &io, auto &image)
+_input (IO &io, auto &color)
 {
-  _require (io.tag ("darktable-edit"));
-  _version (io);
-  _require (io.tag ("source"));
-  io.bytes (image.source.bytes.data (), image.source.bytes.size ());
-  _enum (io, image.input.kind, std::uint32_t (input_kind::monochrome));
-  _enum (io, image.input.color, std::uint32_t (sensor_color::as_shot));
-  _require (io.tag ("color"));
-  bool replaced = image.color.profile != DT_COLORSPACE_NONE;
+  bool replaced = color.profile != DT_COLORSPACE_NONE;
   _flag (io, replaced);
   if (replaced)
-    _enum (io, image.color.profile, DT_COLORSPACE_LAST - 1);
-  if (_present (io, image.color.icc))
-    io.bytes (image.color.icc->bytes.data (), image.color.icc->bytes.size ());
-  _enum (io, image.color.gamut, std::uint32_t (color_gamut::rec2020));
-  _enum (io, image.working, DT_COLORSPACE_LAST - 1);
-  auto &t = image.output;
+    _enum (io, color.profile, DT_COLORSPACE_LAST - 1);
+  if (_present (io, color.icc))
+    io.bytes (color.icc->bytes.data (), color.icc->bytes.size ());
+  _enum (io, color.gamut, std::uint32_t (color_gamut::rec2020));
+}
+
+template <typename IO>
+void
+_output (IO &io, auto &t, auto &profile)
+{
   _require (io.tag ("output"));
   _enum (io, t.type, DT_COLORSPACE_LAST - 1);
   const auto length = strnlen (t.filename, sizeof (t.filename));
@@ -461,9 +458,38 @@ _edit (IO &io, auto &image)
   _flag (io, t.bpc);
   _number (io, t.peak);
   _require (io.tag ("profile"));
-  if (_present (io, image.output_profile))
-    io.bytes (image.output_profile->bytes.data (),
-              image.output_profile->bytes.size ());
+  if (_present (io, profile))
+    io.bytes (profile->bytes.data (), profile->bytes.size ());
+}
+
+template <typename IO>
+void
+_colors (IO &io, auto &change)
+{
+  _require (io.tag ("darktable-colors"));
+  _version (io);
+  if (_present (io, change.input))
+    _input (io, *change.input);
+  if (_present (io, change.working))
+    _enum (io, *change.working, DT_COLORSPACE_LAST - 1);
+  if (_present (io, change.output))
+    _output (io, change.output->target, change.output->profile);
+}
+
+template <typename IO>
+void
+_edit (IO &io, auto &image)
+{
+  _require (io.tag ("darktable-edit"));
+  _version (io);
+  _require (io.tag ("source"));
+  io.bytes (image.source.bytes.data (), image.source.bytes.size ());
+  _enum (io, image.input.kind, std::uint32_t (input_kind::monochrome));
+  _enum (io, image.input.color, std::uint32_t (sensor_color::as_shot));
+  _require (io.tag ("color"));
+  _input (io, image.color);
+  _enum (io, image.working, DT_COLORSPACE_LAST - 1);
+  _output (io, image.output, image.output_profile);
   _parts (io, image);
 }
 
@@ -552,5 +578,19 @@ decode_settings (std::span<const std::uint8_t> bytes)
   auto preset = _decode<partial_settings> (bytes, _preset);
   _require (_valid (preset));
   return preset;
+}
+
+std::vector<std::uint8_t>
+encode_colors (const color_change &change)
+{
+  writer out;
+  _colors (out, change);
+  return std::move (out.data);
+}
+
+color_change
+decode_colors (std::span<const std::uint8_t> bytes)
+{
+  return _decode<color_change> (bytes, _colors);
 }
 }

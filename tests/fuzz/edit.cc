@@ -5,7 +5,8 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
-// saved edits, fragments and settings: refused, or read and written the same
+// saved edits, fragments, settings and colors: refused, or read and written
+// the same
 
 #include "ir/edit_codec.h"
 #include "tests/fuzz/fuzz.hpp"
@@ -37,6 +38,7 @@ fuzz (std::span<const std::uint8_t> bytes)
 {
   _same (bytes, decode_edit, encode_edit);
   _same (bytes, decode_settings, encode_settings);
+  _same (bytes, decode_colors, encode_colors);
   // the document of a fragment is not kept
   try
     {

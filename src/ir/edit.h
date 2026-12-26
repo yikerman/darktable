@@ -124,13 +124,31 @@ struct instance
 struct input_color
 {
   // DT_COLORSPACE_NONE takes what the file says, and the camera matrix of a
-  // sensor
+  // sensor. DT_COLORSPACE_DNG_LOOK is the profile that a DNG carries
   dt_colorspaces_color_profile_type_t profile = DT_COLORSPACE_NONE;
-  std::optional<asset_id> icc{}; // of DT_COLORSPACE_FILE
+  // of DT_COLORSPACE_FILE. for a sensor it can be a DCP file as well
+  std::optional<asset_id> icc{};
   // colors outside of it move to its edge. bright ones stay as they are,
   // because light has no upper limit
   color_gamut gamut = color_gamut::unlimited;
   bool operator== (const input_color &) const = default;
+};
+
+// what a delivery is made for
+struct output_color
+{
+  dt_color_target_t target;
+  std::optional<asset_id> profile{}; // of a target with a file
+  bool operator== (const output_color &) const = default;
+};
+
+// some of the colors of a document. what is absent stays as it is
+struct color_change
+{
+  std::optional<input_color> input{};
+  std::optional<dt_colorspaces_color_profile_type_t> working{};
+  std::optional<output_color> output{};
+  bool operator== (const color_change &) const = default;
 };
 
 // the colors of the original, the working space and the output are properties
@@ -157,6 +175,21 @@ struct edit_fragment
   std::map<mask_id, mask> masks;
   bool operator== (const edit_fragment &) const = default;
 };
+
+inline edit
+with_colors (edit image, const color_change &change)
+{
+  if (change.input)
+    image.color = *change.input;
+  if (change.working)
+    image.working = *change.working;
+  if (change.output)
+    {
+      image.output = change.output->target;
+      image.output_profile = change.output->profile;
+    }
+  return image;
+}
 
 // null if the edit has no such instance. it points into the edit
 inline const instance *

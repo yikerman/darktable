@@ -95,8 +95,24 @@ gets there and how it leaves belongs to the document. No instance can move, mask
 - `edit::working` is linear Rec. 709, Rec. 2020 or ProPhoto RGB.
 - `edit::output` with `output_profile` is the target of a delivery.
 
-`decode_original()` decodes for an edit, and `matches()` tells whether an original was decoded for it. `edit::input` is
-what the edit knows of the file, so validation needs no pixels. Rendering refuses an original that differs.
+`decode_original()` decodes for an edit, and `matches()` tells whether an original was decoded for it. What the samples
+depend on is a `decode_binding`: the file, and for rgb also the profile and the working space. The colors of a sensor
+are read after demosaic, so its original fits every edit. `decoded_originals` in `src/session` keeps the originals that
+the screens need. `edit::input` is what the edit knows of the file, so validation needs no pixels. Rendering refuses an
+original that differs.
+
+`set_colors` changes these properties. The bytes of a profile belong to the document before the edit names them, see
+`document_session::own()`.
+
+A sensor with three colors can have a profile in place of its camera matrix: a linear space, an ICC profile, a DCP file,
+or the profile that its DNG carries (`DT_COLORSPACE_DNG_LOOK`). `check_input_profile()` says whether a file fits before
+an edit refers to it, and `camera_profile` prepares it once for a render.
+
+- A table ends where the brightest channel is one. Above it, k times the light gives k times the result, so bright light
+  keeps its color. A map of a DNG profile neither clips the value nor a saturation outside of ProPhoto RGB.
+- A DNG profile renders the scene as if its light was D50. `camera_profile` puts the light of the scene back, with the
+  cones of `channelmixerrgb`, so that both together give what the specification says and the light is adapted once.
+- Without a choice, the matrix is that of the calibration nearest to D65. It is what the gains of `rawprepare` follow.
 
 `rawprepare` multiplies the colors of a sensor so that D65 is neutral. The gains follow from the camera matrix and
 never from the photograph. A sensor without a matrix has them in `reference_gains`. The light of the scene is up to

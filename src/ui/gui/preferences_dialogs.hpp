@@ -96,11 +96,16 @@ struct profile_fields
   GtkCheckButton *bpc;
 
   profile_fields (GtkBox *body, const dt_color_target_t &initial,
-                  bool allow_image);
+                  bool allow_image, const char *profile_label = _ ("profile"),
+                  const char *intent_label = _ ("intent"));
   std::optional<bound_target> target () const;
   // unbound choices, to save and restore. the file can be missing.
   dt_color_target_t settings () const;
   void set (const dt_color_target_t &values) const;
+
+private:
+  std::vector<dt_colorspaces_color_profile_type_t> types;
+  unsigned index (dt_colorspaces_color_profile_type_t profile) const;
 };
 
 struct metadata_inputs

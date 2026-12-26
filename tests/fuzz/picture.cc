@@ -8,8 +8,10 @@
 // files that our own code takes apart, as far as a picture on the screen. the
 // libraries behind other formats have their own fuzzing
 
+#include "codecs/dng_profile.h"
 #include "codecs/input.h"
 #include "codecs/render_assets.h"
+#include "runtime/camera_profile.h"
 #include "runtime/photo.h"
 #include "tests/fuzz/fuzz.hpp"
 
@@ -61,6 +63,36 @@ _picture (std::span<const std::uint8_t> bytes)
   revision_resources available;
   available.originals.emplace (source.id (), source);
   evaluate_photo (capture_request (image, available, { bounds }), original);
+  if (!original.facts.dng || !original.facts.dng->profile)
+    return;
+  const auto shown = validate_order (with_colors (
+      *image, { .input = input_color{ DT_COLORSPACE_DNG_LOOK } }));
+  require (shown.has_value ());
+  evaluate_photo (capture_request (*shown, available, { bounds }), original);
+}
+
+// a profile that can be read gives finite samples, or fits no camera
+static void
+_profile (std::span<const std::uint8_t> bytes)
+{
+  const pinned_asset file (bytes);
+  read_dcp (bytes);
+  input_facts facts{};
+  facts.decoder = image_decoder::bayer;
+  facts.as_shot_neutral = { .5f, 1, .7f };
+  const camera_profile profile (facts, { DT_COLORSPACE_FILE, file.id () },
+                                { { file.id (), file } },
+                                DT_COLORSPACE_LIN_REC2020, { 2, 1, 1.5f, 1 });
+  auto image = image_buffer::allocate (
+      { 0, 0, 5, 5 }, { color_model::rgb, channel_role::alpha });
+  constexpr float samples[]{ -1e9f, -.1f, 0, .3f, 1e9f, 1, 7 };
+  for (int i = 0; i < 100; ++i)
+    image (i / 4 % 5, i / 20, i % 4) = samples[(i + i / 7) % 7];
+  const auto result
+      = on_host ([&] (device_chain &chain)
+                   { return apply_profile (chain, image, profile); });
+  for (int i = 0; i < 100; ++i)
+    require (std::isfinite (result (i / 4 % 5, i / 20, i % 4)));
 }
 
 void
@@ -69,10 +101,15 @@ fuzz (std::span<const std::uint8_t> bytes)
   // whatever stops a decoder is an exception, and memory that it has not
   try
     {
-      if (choose (bytes, 8) == 0)
-        _bounded (decode_raster (pinned_asset (bytes)));
-      else
-        _picture (bytes);
+      switch (choose (bytes, 8))
+        {
+        case 0:
+          return _bounded (decode_raster (pinned_asset (bytes)));
+        case 2:
+          return _profile (bytes);
+        default:
+          _picture (bytes);
+        }
     }
   catch (const std::exception &)
     {

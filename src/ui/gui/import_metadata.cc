@@ -192,9 +192,12 @@ path (GtkBox *body, const char *label, file_choice type,
                     {
                       if (!reply.error.empty ())
                         ask (GTK_WIDGET (entry), reply.error.c_str (), {});
-                      if (!reply.paths.empty ())
-                        gtk_editable_set_text (GTK_EDITABLE (entry),
-                                               reply.paths.front ().c_str ());
+                      if (reply.paths.empty ())
+                        return;
+                      gtk_editable_set_text (GTK_EDITABLE (entry),
+                                             reply.paths.front ().c_str ());
+                      // as if it was typed
+                      g_signal_emit_by_name (entry, "activate");
                     },
                   read (entry));
             });

@@ -182,6 +182,11 @@ any_edit (dice &d, const photograph &photo)
 {
   auto start = *initial_edit (photo.original);
   start.color.gamut = d.upto (color_gamut::rec2020);
+  if (const auto &dng = photo.original.facts.dng;
+      dng && dng->profile && !d.one_in (4))
+    start.color.profile = DT_COLORSPACE_DNG_LOOK;
+  else if (photo.original.facts.kind () == input_kind::bayer && d.one_in (4))
+    start.color.profile = DT_COLORSPACE_LIN_REC2020;
   // a layer in another working space would need the file
   if (const auto &others = photo.available.revisions; !others.empty ())
     start.working = others.begin ()->second->working;

@@ -83,10 +83,13 @@ _vary (dice &d, input_color &color, const input_traits &original)
 {
   auto &[profile, icc, gamut] = color;
   gamut = d.upto (color_gamut::rec2020);
-  if (original.kind == input_kind::monochrome)
+  if (original.kind == input_kind::monochrome
+      || original.kind == input_kind::four_color)
     return;
-  profile = d.among (
-      { DT_COLORSPACE_NONE, DT_COLORSPACE_FILE, DT_COLORSPACE_LIN_REC2020 });
+  profile = d.among ({ DT_COLORSPACE_NONE, DT_COLORSPACE_FILE,
+                       DT_COLORSPACE_LIN_REC2020,
+                       original.color_sensor () ? DT_COLORSPACE_DNG_LOOK
+                                                : DT_COLORSPACE_ADOBERGB });
   icc.reset ();
   if (profile == DT_COLORSPACE_FILE)
     icc = _asset (d);

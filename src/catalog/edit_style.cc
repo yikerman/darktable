@@ -36,13 +36,70 @@ save_preset (catalog_store &store, std::string_view name,
 }
 
 partial_settings
-load_preset (catalog_store &store, std::string_view name)
+load_preset (catalog_store &store, std::string_view operation,
+             std::string_view name)
 {
-  statement row (
-      store, "SELECT edit FROM styles WHERE name=? AND operation<>''", name);
+  statement row (store, "SELECT edit FROM styles WHERE operation=? AND name=?",
+                 operation, name);
   if (!row.step ())
     throw std::invalid_argument ("missing preset");
   return decode_settings (row.blob (0));
+}
+
+static void
+_keep_assets (catalog_write &tx, std::int64_t style,
+              const std::map<asset_id, pinned_asset> &assets)
+{
+  for (const auto &[id, asset] : assets)
+    statement (tx, "INSERT INTO style_assets(style,asset) VALUES(?,?)", style,
+               id.bytes)
+        .run ();
+}
+
+static void
+_check_panel (std::string_view panel, const color_change &colors)
+{
+  const bool input = colors.input || colors.working;
+  if (input == colors.output.has_value ()
+      || panel != (input ? input_color_panel : output_color_panel))
+    throw std::invalid_argument ("invalid color preset");
+}
+
+void
+save_color_preset (catalog_store &store, std::string_view panel,
+                   std::string_view name, const color_preset &preset)
+{
+  _check_panel (panel, preset.colors);
+  const auto &[input, working, output] = preset.colors;
+  revision_resources used;
+  for (const auto &id : { input ? input->icc : std::nullopt,
+                          output ? output->profile : std::nullopt })
+    if (id)
+      {
+        auto asset = preset.profiles.find (*id);
+        if (asset == preset.profiles.end () || asset->second.id () != *id)
+          throw std::invalid_argument ("missing color profile");
+        used.assets.insert (*asset);
+      }
+  catalog_write tx (store);
+  const auto key = _store (tx, name, encode_colors (preset.colors), panel);
+  store_resources (tx, used);
+  _keep_assets (tx, key, used.assets);
+  tx.commit ();
+}
+
+color_preset
+load_color_preset (catalog_store &store, std::string_view panel,
+                   std::string_view name)
+{
+  statement row (store,
+                 "SELECT id,edit FROM styles WHERE operation=? AND name=?",
+                 panel, name);
+  if (!row.step ())
+    throw std::invalid_argument ("missing preset");
+  auto colors = decode_colors (row.blob (1));
+  _check_panel (panel, colors);
+  return { colors, load_style_resources (store, row.integer (0)).assets };
 }
 
 edit_change
@@ -69,10 +126,7 @@ save_style (catalog_store &store, std::string_view name,
   catalog_write tx (store);
   const auto key = _store (tx, name, bytes, {});
   store_resources (tx, owned);
-  for (const auto &[id, asset] : owned.assets)
-    statement (tx, "INSERT INTO style_assets(style,asset) VALUES(?,?)", key,
-               id.bytes)
-        .run ();
+  _keep_assets (tx, key, owned.assets);
   for (const auto &[id, nested] : owned.revisions)
     statement (tx, "INSERT INTO style_refs(style,target) VALUES(?,?)", key,
                id.value)

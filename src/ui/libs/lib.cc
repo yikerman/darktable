@@ -10,10 +10,12 @@
 #include "ui/gui/desktop/dialogs.h"
 #include "ui/gui/desktop/theme.h"
 #include "ui/libs/modulegroups.hpp"
+#include "ui/panels/color_boundary.hpp"
 #include "ui/panels/operation_gui.hpp"
 
 #include <algorithm>
 #include <glib/gi18n.h>
+#include <set>
 #include <utility>
 
 namespace dt
@@ -91,6 +93,68 @@ struct row
   GtkWidget *heading, *enabled, *menu;
   panel_content content, quick;
 };
+
+struct color_row
+{
+  const color_panel *definition;
+  GtkWidget *heading, *menu;
+  color_controls content;
+};
+
+// the header of a module, and what it opens
+struct frame
+{
+  GtkWidget *module = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
+  GtkWidget *header = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 3);
+  GtkWidget *heading = gtk_toggle_button_new ();
+  GtkWidget *menu = gtk_button_new_from_icon_name ("view-more-symbolic");
+
+  // the switch and the icon can be null
+  frame (const char *title, GtkWidget *enabled, const char *icon,
+         action open_menu)
+  {
+    gtk_widget_add_css_class (module, "module");
+    gtk_widget_add_css_class (header, "module-header");
+    if (enabled)
+      gtk_box_append (GTK_BOX (header), enabled);
+    if (icon)
+      gtk_box_append (GTK_BOX (header), module_icon (icon));
+    auto *name = gtk_label_new (title);
+    gtk_widget_set_tooltip_text (heading, title);
+    gtk_label_set_ellipsize (GTK_LABEL (name), PANGO_ELLIPSIZE_END);
+    gtk_label_set_xalign (GTK_LABEL (name), 0);
+    gtk_button_set_child (GTK_BUTTON (heading), name);
+    gtk_widget_add_css_class (heading, "flat");
+    gtk_widget_set_hexpand (heading, true);
+    gtk_box_append (GTK_BOX (header), heading);
+    gtk_widget_set_tooltip_text (menu, _ ("module actions"));
+    gtk::on (menu, "clicked", std::move (open_menu));
+    gtk_box_append (GTK_BOX (header), menu);
+    gtk_box_append (GTK_BOX (module), header);
+  }
+
+  void
+  fill (GtkWidget *content, bool open) const
+  {
+    gtk_box_append (GTK_BOX (module), content);
+    gtk::on (heading, "toggled",
+             [weak = gtk::weak (content)] (GtkToggleButton *button)
+               {
+                 auto *body = weak.get ();
+                 if (!body)
+                   return;
+                 const bool visible = gtk_toggle_button_get_active (button);
+                 gtk_widget_set_visible (body, visible);
+                 auto *parent = gtk_widget_get_parent (body);
+                 if (visible)
+                   gtk_widget_add_css_class (parent, "expanded");
+                 else
+                   gtk_widget_remove_css_class (parent, "expanded");
+               });
+    gtk_widget_set_visible (content, open);
+    gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (heading), open);
+  }
+};
 }
 
 std::span<const panel_definition>
@@ -121,6 +185,9 @@ struct panel_stack::state : std::enable_shared_from_this<state>
       reveal; // set while the pages are placed elsewhere
   module_hooks hooks;
   std::vector<row> rows;
+  std::optional<color_document> document;
+  std::vector<color_row> colors;
+  std::set<const color_panel *> opened; // kept when the rows are made again
   std::vector<edit_session::snapshot> snapshots;
   edit_events::subscription subscription;
   gtk::connections links;
@@ -191,7 +258,16 @@ struct panel_stack::state : std::enable_shared_from_this<state>
         if (r.quick.unbind)
           r.quick.unbind ();
       }
+    opened.clear ();
+    for (auto &r : colors)
+      {
+        if (gtk_toggle_button_get_active (GTK_TOGGLE_BUTTON (r.heading)))
+          opened.insert (r.definition);
+        cancel_dialog (r.menu);
+        r.content.unbind ();
+      }
     rows.clear ();
+    colors.clear ();
     _clear (modules);
     _clear (quick);
   }
@@ -313,8 +389,12 @@ struct panel_stack::state : std::enable_shared_from_this<state>
   bool
   preset (instance_id id, const std::string &name)
   {
-    const auto next = apply_preset (*context.editor.current (), id,
-                                    load_preset (store, name));
+    const auto *item = context.find (id);
+    if (!item)
+      return false;
+    const auto next
+        = apply_preset (*context.editor.current (), id,
+                        load_preset (store, item->params.name, name));
     return next
            && send (replace_settings{
                id, present (find_instance (**next, id)).params });
@@ -356,9 +436,17 @@ struct panel_stack::state : std::enable_shared_from_this<state>
     choices.push_back (
         { _ ("remove"),
           run ([id] (state &s) { s.send (delete_instance{ id }); }) });
-    auto *popover = popup_menu (r->menu, std::move (choices));
+    return open_menu (r->menu, std::move (choices),
+                      [id] (state &s) { return s.reset (id); });
+  }
+
+  GtkPopover *
+  open_menu (GtkWidget *button, std::vector<menu_action> choices,
+             std::function<bool (state &)> reset)
+  {
+    auto *popover = popup_menu (button, std::move (choices));
     bind_input (GTK_WIDGET (popover),
-                { .key = [weak = weak_from_this (), id,
+                { .key = [weak = weak_from_this (), reset = std::move (reset),
                           popover] (guint key, GdkModifierType mods)
                     {
                       auto s = weak.lock ();
@@ -369,10 +457,74 @@ struct panel_stack::state : std::enable_shared_from_this<state>
                       if (key == GDK_KEY_z)
                         return s->send (undo{});
                       if (key == GDK_KEY_r)
-                        return s->reset (id);
+                        return reset (*s);
                       return false;
                     } });
     return popover;
+  }
+
+  color_row *
+  find (const color_panel &panel)
+  {
+    const auto it = std::ranges::find (colors, &panel, &color_row::definition);
+    return it == colors.end () ? nullptr : &*it;
+  }
+
+  bool
+  focus (const color_panel &panel)
+  {
+    const auto *r = find (panel);
+    if (!r)
+      return false;
+    show (panel_page::modules);
+    gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (r->heading), true);
+    return gtk_widget_grab_focus (r->heading);
+  }
+
+  bool
+  reset (const color_panel &panel)
+  {
+    const auto changed = send (set_colors{ panel.defaults });
+    // also discard an unfinished file choice if the defaults already apply
+    if (auto *r = find (panel))
+      r->content.refresh (true);
+    return changed;
+  }
+
+  void
+  preset (const color_panel &panel, const std::string &name)
+  {
+    const auto [colors, profiles]
+        = load_color_preset (store, panel.name, name);
+    present (document).change (colors, profiles);
+  }
+
+  GtkPopover *
+  menu (const color_panel &panel)
+  {
+    const auto *r = find (panel);
+    if (!r || !gtk_widget_get_mapped (r->menu))
+      return nullptr;
+    std::vector<menu_action> choices{
+      { _ ("reset"), run ([&panel] (state &s) { s.reset (panel); }) }
+    };
+    for (const auto &name : preset_names (store, panel.name))
+      choices.push_back ({ name, run ([&panel, name] (state &s)
+                                        { s.preset (panel, name); }) });
+    return open_menu (r->menu, std::move (choices),
+                      [&panel] (state &s) { return s.reset (panel); });
+  }
+
+  void
+  add (const color_panel &panel)
+  {
+    const frame f (_ (panel.label), nullptr, panel.name,
+                   run ([&panel] (state &s) { s.menu (panel); }));
+    auto content = panel.build (*document);
+    // most photographs need no other colors, so it is the user who opens it
+    f.fill (content.widget, opened.contains (&panel));
+    gtk_box_append (modules, f.module);
+    colors.push_back ({ &panel, f.heading, f.menu, std::move (content) });
   }
 
   const panel_definition *
@@ -397,10 +549,6 @@ struct panel_stack::state : std::enable_shared_from_this<state>
   {
     const auto id = item.id;
     const auto *def = definition (item.params);
-    auto *module = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
-    gtk_widget_add_css_class (module, "module");
-    auto *header = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 3);
-    gtk_widget_add_css_class (header, "module-header");
     auto *enabled = gtk_check_button_new ();
     const auto &spec = operation (item.params.name);
     gtk_widget_set_sensitive (enabled, spec.reads == spec.gives);
@@ -409,53 +557,20 @@ struct panel_stack::state : std::enable_shared_from_this<state>
     gtk_accessible_update_property (GTK_ACCESSIBLE (enabled),
                                     GTK_ACCESSIBLE_PROPERTY_LABEL,
                                     description.c_str (), -1);
-    gtk_box_append (GTK_BOX (header), enabled);
-    if (def)
-      gtk_box_append (GTK_BOX (header), module_icon (def->name));
-    auto *heading = gtk_toggle_button_new ();
-    auto *name = gtk_label_new (title.c_str ());
-    gtk_widget_set_tooltip_text (heading, title.c_str ());
-    gtk_label_set_ellipsize (GTK_LABEL (name), PANGO_ELLIPSIZE_END);
-    gtk_label_set_xalign (GTK_LABEL (name), 0);
-    gtk_button_set_child (GTK_BUTTON (heading), name);
-    gtk_widget_add_css_class (heading, "flat");
-    gtk_widget_set_hexpand (heading, true);
-    gtk_box_append (GTK_BOX (header), heading);
-    auto *menu = gtk_button_new_from_icon_name ("view-more-symbolic");
-    gtk_widget_set_tooltip_text (menu, _ ("module actions"));
-    gtk::on (menu, "clicked", run ([id] (state &s) { s.menu (id); }));
-    gtk_box_append (GTK_BOX (header), menu);
+    const frame f (title.c_str (), enabled, def ? def->name : nullptr,
+                   run ([id] (state &s) { s.menu (id); }));
     if (hooks.header)
-      hooks.header (GTK_BOX (header), id);
-    gtk_box_append (GTK_BOX (module), header);
+      hooks.header (GTK_BOX (f.header), id);
     auto content
         = def && def->build ? def->build (context, id) : panel_content{};
     if (content.widget)
-      {
-        gtk_box_append (GTK_BOX (module), content.widget);
-        gtk::on (heading, "toggled",
-                 [weak = gtk::weak (content.widget)] (GtkToggleButton *button)
-                   {
-                     auto *body = weak.get ();
-                     if (!body)
-                       return;
-                     const bool visible
-                         = gtk_toggle_button_get_active (button);
-                     gtk_widget_set_visible (body, visible);
-                     auto *parent = gtk_widget_get_parent (body);
-                     if (visible)
-                       gtk_widget_add_css_class (parent, "expanded");
-                     else
-                       gtk_widget_remove_css_class (parent, "expanded");
-                   });
-        gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (heading), true);
-      }
+      f.fill (content.widget, true);
     else
       {
-        gtk_widget_set_can_target (heading, false);
-        gtk_widget_set_focusable (heading, false);
+        gtk_widget_set_can_target (f.heading, false);
+        gtk_widget_set_focusable (f.heading, false);
       }
-    gtk_box_append (modules, module);
+    gtk_box_append (modules, f.module);
 
     gtk_check_button_set_active (GTK_CHECK_BUTTON (enabled), item.enabled);
     auto toggle = run (
@@ -477,7 +592,7 @@ struct panel_stack::state : std::enable_shared_from_this<state>
         = def && def->quick ? def->quick (context, id) : panel_content{};
     if (projection.widget)
       gtk_box_append (quick, projection.widget);
-    rows.push_back ({ id, def, heading, enabled, menu, std::move (content),
+    rows.push_back ({ id, def, f.heading, enabled, f.menu, std::move (content),
                       std::move (projection) });
   }
 
@@ -485,12 +600,28 @@ struct panel_stack::state : std::enable_shared_from_this<state>
   refresh ()
   {
     const auto root = context.editor.current ();
-    if (!std::ranges::equal (rows, root->stack, {}, &row::id, &instance::id))
+    if ((document && colors.empty ())
+        || !std::ranges::equal (rows, root->stack, {}, &row::id,
+                                &instance::id))
       {
         unbind ();
-        for (const auto &item : root->stack)
-          add (item);
+        // the input is read once there is rgb
+        const auto rgb = std::ranges::find_if (
+            root->stack, [] (const instance &item)
+              { return operation (item.params.name).reads == picture::rgb; });
+        for (auto it = root->stack.begin ();; ++it)
+          {
+            if (it == rgb && document)
+              add (input_colors);
+            if (it == root->stack.end ())
+              break;
+            add (*it);
+          }
+        if (document)
+          add (output_colors);
       }
+    for (auto &r : colors)
+      r.content.refresh (false);
     for (std::size_t i = 0; i < rows.size (); ++i)
       {
         const auto &item = root->stack[i];
@@ -528,7 +659,9 @@ struct panel_stack::state : std::enable_shared_from_this<state>
           {
             const auto &previous = revisions[i - 1]->stack;
             const auto change = std::ranges::mismatch (previous, root->stack);
-            if (root->stack.size () < previous.size ())
+            if (const auto *panel = changed_colors (*revisions[i - 1], *root))
+              title = _ (panel->label);
+            else if (root->stack.size () < previous.size ())
               title = _ ("remove operation");
             else if (change.in2 == root->stack.end ())
               title = _ ("edit settings");
@@ -593,13 +726,15 @@ panel_stack::panel_stack (GtkBox *parent, catalog_store &store,
                           decltype (panel_context::pick_area) pick_area,
                           std::shared_ptr<const decoded_image> original,
                           decltype (panel_context::take_canvas) take_canvas,
-                          module_hooks hooks)
+                          module_hooks hooks, work_queue *workers)
     : binding (std::make_shared<state> (store, std::move (image), events,
                                         facts, baseline, definitions,
                                         std::move (compare)))
 {
   binding->context.pick = std::move (pick);
   binding->context.pick_area = std::move (pick_area);
+  if (workers)
+    binding->document.emplace (binding->image, original, *workers);
   binding->context.original = std::move (original);
   if (take_canvas)
     binding->context.take_canvas
@@ -661,5 +796,25 @@ GtkPopover *
 panel_stack::menu (instance_id id)
 {
   return binding->menu (id);
+}
+bool
+panel_stack::focus (const color_panel &panel)
+{
+  return binding->focus (panel);
+}
+bool
+panel_stack::reset (const color_panel &panel)
+{
+  return binding->reset (panel);
+}
+void
+panel_stack::preset (const color_panel &panel, const std::string &name)
+{
+  binding->preset (panel, name);
+}
+GtkPopover *
+panel_stack::menu (const color_panel &panel)
+{
+  return binding->menu (panel);
 }
 }

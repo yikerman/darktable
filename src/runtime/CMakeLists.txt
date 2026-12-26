@@ -22,8 +22,9 @@ add_library(dt_spatial STATIC spatial.cc)
 target_link_libraries(dt_spatial PUBLIC dt_grid dt_device)
 dt_device_kernels(dt_spatial reorient resample copy_window)
 
-add_library(dt_camera_profile STATIC camera.cc)
-target_link_libraries(dt_camera_profile PUBLIC dt_grid dt_point PkgConfig::LCMS2 PRIVATE dt_input_image)
+add_library(dt_camera_profile STATIC camera.cc camera_profile.cc)
+target_link_libraries(dt_camera_profile PUBLIC dt_grid dt_point dt_order PkgConfig::LCMS2 PRIVATE dt_input_image)
+dt_device_kernels(dt_camera_profile dng_look table_input table_output)
 
 add_library(dt_analysis STATIC analysis.cc)
 target_link_libraries(dt_analysis PUBLIC dt_request dt_spatial PRIVATE dt_hl_histogram_raw_cpu

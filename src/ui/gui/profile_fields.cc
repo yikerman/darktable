@@ -5,6 +5,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "ui/gtk_ffi.hpp"
 #include "ui/gui/preferences_dialogs.hpp"
 
 #include <algorithm>
@@ -12,29 +13,14 @@
 
 namespace dt
 {
-using files::profiles, files::profile_choice;
-
-namespace
-{
 unsigned
-_index (dt_colorspaces_color_profile_type_t type)
+files::profile_fields::index (
+    dt_colorspaces_color_profile_type_t profile) const
 {
-  auto it = std::ranges::find (profiles, type, &profile_choice::type);
-  if (it == std::end (profiles))
+  auto it = std::ranges::find (types, profile);
+  if (it == types.end ())
     throw std::invalid_argument (_ ("unsupported profile"));
-  return it - profiles;
-}
-
-std::vector<const char *>
-_names (bool external, bool image)
-{
-  std::vector<const char *> names;
-  for (auto [type, name] : profiles)
-    if ((external || type != DT_COLORSPACE_FILE)
-        && (image || type != DT_COLORSPACE_NONE))
-      names.push_back (_ (name));
-  return names;
-}
+  return it - types.begin ();
 }
 
 bound_target
@@ -54,12 +40,20 @@ files::bind_profile (dt_color_target_t settings, const std::string &path)
 
 files::profile_fields::profile_fields (GtkBox *body,
                                        const dt_color_target_t &initial,
-                                       bool allow_image)
+                                       bool allow_image,
+                                       const char *profile_label,
+                                       const char *intent_label)
 {
-  type = choice (body, _ ("profile"), _names (true, allow_image),
-                 _index (initial.type));
+  std::vector<const char *> names;
+  for (const auto &[profile, name] : profiles)
+    if (allow_image || profile != DT_COLORSPACE_NONE)
+      {
+        names.push_back (_ (name));
+        types.push_back (profile);
+      }
+  type = choice (body, profile_label, names, index (initial.type));
   icc = path (body, _ ("ICC file"), file_choice::open, initial.filename);
-  intent = choice (body, _ ("intent"),
+  intent = choice (body, intent_label,
                    { _ ("perceptual"), _ ("relative colorimetric"),
                      _ ("saturation"), _ ("absolute colorimetric") },
                    initial.intent);
@@ -68,27 +62,29 @@ files::profile_fields::profile_fields (GtkBox *body,
                  DT_HDR_PQ_PEAK_NITS,
                  initial.peak ? initial.peak : DT_HDR_DEFAULT_PEAK_NITS);
   changed (intent,
-           [control = bpc] (unsigned i)
+           [control = gtk::weak (GTK_WIDGET (bpc))] (unsigned i)
              {
-               gtk_widget_set_sensitive (GTK_WIDGET (control),
-                                         i == DT_INTENT_RELATIVE_COLORIMETRIC);
+               if (control)
+                 gtk_widget_set_sensitive (
+                     control.get (), i == DT_INTENT_RELATIVE_COLORIMETRIC);
              });
+  const auto row = [] (auto *control)
+    { return gtk::weak (gtk_widget_get_parent (GTK_WIDGET (control))); };
   changed (type,
-           [f = *this] (unsigned i)
+           [types = types, path = row (icc), intent = row (intent),
+            peak = row (peak), bpc = gtk::weak (GTK_WIDGET (bpc))] (unsigned i)
              {
-               const auto t = profiles[i].type;
+               // a retained chooser can outlive the other fields
+               if (!path || !intent || !peak || !bpc)
+                 return;
+               const auto t = types[i];
                const bool own = t != DT_COLORSPACE_NONE;
+               gtk_widget_set_visible (path.get (), t == DT_COLORSPACE_FILE);
+               gtk_widget_set_visible (intent.get (), own);
+               gtk_widget_set_visible (bpc.get (), own);
                gtk_widget_set_visible (
-                   gtk_widget_get_parent (GTK_WIDGET (f.icc)),
-                   t == DT_COLORSPACE_FILE);
-               gtk_widget_set_visible (
-                   gtk_widget_get_parent (GTK_WIDGET (f.intent)), own);
-               gtk_widget_set_visible (GTK_WIDGET (f.bpc), own);
-               gtk_widget_set_visible (
-                   gtk_widget_get_parent (GTK_WIDGET (f.peak)),
-                   t == DT_COLORSPACE_FILE || t == DT_COLORSPACE_LIN_REC709
-                       || t == DT_COLORSPACE_LIN_REC2020
-                       || t == DT_COLORSPACE_PROPHOTO_RGB
+                   peak.get (),
+                   t == DT_COLORSPACE_FILE || linear_working (t)
                        || dt_colorspaces_hdr_transfer (t) == DT_HDR_PQ);
              });
 }
@@ -96,7 +92,7 @@ files::profile_fields::profile_fields (GtkBox *body,
 std::optional<bound_target>
 files::profile_fields::target () const
 {
-  const auto profile = profiles[read (type)].type;
+  const auto profile = types[read (type)];
   if (profile == DT_COLORSPACE_NONE)
     return {};
   return bind_profile ({ profile, "", dt_iop_color_intent_t (read (intent)),
@@ -107,7 +103,7 @@ files::profile_fields::target () const
 dt_color_target_t
 files::profile_fields::settings () const
 {
-  dt_color_target_t values{ profiles[read (type)].type, "",
+  dt_color_target_t values{ types[read (type)], "",
                             dt_iop_color_intent_t (read (intent)), read (bpc),
                             float (read (peak)) };
   g_strlcpy (values.filename, read (icc).c_str (), sizeof values.filename);
@@ -117,7 +113,7 @@ files::profile_fields::settings () const
 void
 files::profile_fields::set (const dt_color_target_t &values) const
 {
-  gtk_drop_down_set_selected (type, _index (values.type));
+  gtk_drop_down_set_selected (type, index (values.type));
   gtk_editable_set_text (GTK_EDITABLE (icc), values.filename);
   gtk_drop_down_set_selected (intent, values.intent);
   gtk_check_button_set_active (bpc, values.bpc);

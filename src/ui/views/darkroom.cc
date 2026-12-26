@@ -459,13 +459,12 @@ darkroom::open (version_id version)
 void
 darkroom::bind (screen &s)
 {
-  const auto &[image, source] = *shown;
+  const auto &image = shown->edit;
   s.view = std::make_shared<render_view> (image->document.editor.id (),
                                           view_id{ &s == &proof ? 2u : 1u });
   if (&s == &primary)
     sampling.reset ();
-  // canvas and tools keep the photograph for as long as they show it
-  const std::shared_ptr<const decoded_image> original (shown, &source);
+  const auto &original = shown->originals.first ();
   const auto refresh = [this, &s] { request (s); };
   if (s.canvas)
     bind_canvas (s.canvas.get (), s.view, original, refresh);
@@ -491,14 +490,14 @@ darkroom::add_exposure ()
 {
   if (!shown || last_id == std::numeric_limits<std::int64_t>::max ())
     return;
-  const auto &[image, source] = *shown;
+  const auto &image = shown->edit;
   const auto root = image->document.editor.current ();
   const bool first
       = std::ranges::none_of (root->stack, [] (const instance &i)
                                 { return i.params.is<exposure_settings> (); });
   const auto e = default_exposure (first, root->input.kind != input_kind::rgb,
                                    root->input.kind == input_kind::monochrome,
-                                   source.facts.baseline_exposure);
+                                   shown->source ().facts.baseline_exposure);
   image->actions.send (image->document.editor.id (),
                        add_default{ { instance_id{ ++last_id }, e } });
 }
@@ -529,13 +528,13 @@ darkroom::bind_panels ()
   clear_sample ();
   masks.reset ();
   modules.reset ();
-  const auto &[image, source] = *shown;
+  const auto &image = shown->edit;
+  const auto &facts = shown->source ().facts;
   for (const auto &item : image->document.editor.current ()->stack)
     last_id = std::max (last_id, item.id.value);
   modules = std::make_unique<panel_stack> (
       (layout ? controls : pages[0]).get (), store, image, events,
-      camera_exposure (source.facts), source.facts.baseline_exposure,
-      definitions,
+      camera_exposure (facts), facts.baseline_exposure, definitions,
       [this] (auto reference) { show_reference (std::move (reference)); },
       [this] (instance_id id, auto receive)
         {
@@ -554,10 +553,9 @@ darkroom::bind_panels ()
         },
       [this] (instance_id id, measurement_space space, sample_receiver receive)
         { start_sample (id, space, std::move (receive), true); },
-      std::shared_ptr<const decoded_image> (shown, &source),
-      [this] (canvas_tool tool)
+      shown->originals.first (), [this] (canvas_tool tool)
         { return claim_canvas (primary.canvas.get (), std::move (tool)); },
-      host.modules);
+      host.modules, &workers);
   if (!layout)
     modules->place (
         { pages[0].get (), pages[1].get (), pages[2].get (), pages[3].get () },
@@ -722,7 +720,7 @@ darkroom::select_scope ()
     observe ({ { selected == 2 ? measurement_kind::histogram
                                : measurement_kind::waveform,
                  measurement_space::delivery,
-                 photo_frame (shown->source).bounds } });
+                 photo_frame (shown->source ()).bounds } });
 }
 
 void
@@ -818,7 +816,7 @@ darkroom::refresh_readings ()
       return;
     }
   suggestion = exposure_suggestion::from (
-      *primary.view, 0, camera_exposure (shown->source.facts));
+      *primary.view, 0, camera_exposure (shown->source ().facts));
   gtk_widget_set_visible (apply_sample, suggestion.has_value ());
 }
 
@@ -830,13 +828,27 @@ darkroom::request (screen &s)
     return;
   try
     {
-      const auto &[image, source] = *shown;
-      const auto &doc = image->document;
+      const auto &doc = shown->edit->document;
       const auto root = s.reference.value_or (doc.editor.current ());
+      if (&s == &primary)
+        {
+          suggestion.reset ();
+          gtk_widget_set_visible (apply_sample, false);
+        }
+      decode_missing ();
+      // until then the last picture stays
+      auto original = shown->originals.find (*root);
+      s.waiting = !original;
+      if (s.waiting)
+        {
+          s.view->supersede ();
+          return;
+        }
+      s.input = std::move (original);
       render_options options{};
       if (&s == &primary)
         adjust_view (s.canvas.get (), options);
-      options.region = photo_bounds (*root, source, options);
+      options.region = photo_bounds (*root, *s.input, options);
       for (auto &reading : s.readings)
         if (reading.kind != measurement_kind::picker)
           reading.region = options.region;
@@ -845,11 +857,6 @@ darkroom::request (screen &s)
         {
           options.display->proof = s.simulation;
           options.display->paper = s.paper;
-        }
-      if (&s == &primary)
-        {
-          suggestion.reset ();
-          gtk_widget_set_visible (apply_sample, false);
         }
       std::erase_if (s.readings,
                      [&] (const auto &reading)
@@ -876,10 +883,24 @@ darkroom::request (screen &s)
     }
 }
 
+void
+darkroom::decode_missing ()
+{
+  if (!shown)
+    return;
+  std::vector<edit_session::snapshot> roots;
+  const auto &doc = shown->edit->document;
+  for (const auto *s : { &primary, &proof })
+    if (s->window && gtk_widget_get_visible (GTK_WIDGET (s->window.get ())))
+      roots.push_back (s->reference.value_or (doc.editor.current ()));
+  shown->originals.want (roots, doc.resources, workers, progress.remote ());
+}
+
 bool
 darkroom::busy () const
 {
-  return pending || (primary.view && primary.view->busy ())
+  return pending || (shown && shown->originals.busy ())
+         || (primary.view && primary.view->busy ())
          || (proof.view && proof.view->busy ());
 }
 
@@ -910,8 +931,8 @@ darkroom::poll ()
             throw std::runtime_error (
                 _ ("edit changed while opening the image"));
           ready->image->actions.gesture_ended = progress.remote ();
-          shown = std::make_shared<const photograph> (ready->image,
-                                                      std::move (decoded));
+          shown = std::make_shared<photograph> (ready->image,
+                                                std::move (decoded));
           masks.reset ();
           bind (primary);
           bind_panels ();
@@ -930,6 +951,23 @@ darkroom::poll ()
         }
     }
 
+  bool arrived = false;
+  try
+    {
+      arrived = shown && shown->originals.poll ();
+    }
+  catch (const std::exception &error)
+    {
+      // the picture stays that of the last colors that could be read
+      report (error.what ());
+      arrived = true;
+    }
+  if (arrived)
+    decode_missing ();
+  for (auto *s : { &primary, &proof })
+    if (arrived && s->waiting)
+      request (*s);
+
   for (auto *s : { &primary, &proof })
     if (s->view && s->view->busy ())
       {
@@ -937,11 +975,11 @@ darkroom::poll ()
           {
             if (s->view->poll (
                     workers,
-                    [input = shown->source, engine = execution] (
+                    [input = s->input, engine = execution] (
                         request_ptr request, std::stop_token stop)
                       {
                         const auto image
-                            = engine->render (request, input, stop);
+                            = engine->render (request, *input, stop);
                         check_canceled (stop);
                         return std::make_shared<const render_frame> (
                             make_frame (*request, image));

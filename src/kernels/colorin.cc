@@ -5,43 +5,73 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "color.h"
 #include "pointwise.h"
-#include "transfer.h"
 
 namespace
 {
 using namespace Halide;
 
-struct InputSpace
+// a table ends where the brightest channel reaches one. above it, light keeps
+// its color: a k times brighter color gives a k times brighter result
+Expr
+brightness (const dt::RGB &rgb)
 {
-  GeneratorInput<int> transfer{ "input_transfer" }, lab{ "input_lab" };
+  return max (1.f, max (rgb[0], rgb[1], rgb[2]));
+}
 
-  dt::RGB
-  operator() (const dt::RGB &v) const
+class TableInput : public Generator<TableInput>
+{
+public:
+  Input<Buffer<float, 3>> input{ "input" };
+  Output<Buffer<float, 3>> output{ "output" };
+
+  void
+  generate ()
   {
-    const dt::RGB xyz = dt::lab_to_xyz (v);
-    dt::RGB result = dt::decode_hdr (v, transfer);
-    for (int k = 0; k < 3; k++)
-      result[k] = select (lab != 0, xyz[k], result[k]);
-    return result;
+    Var x, y, c;
+    const dt::RGB rgb{ input (x, y, 0), input (x, y, 1), input (x, y, 2) };
+    output (x, y, c)
+        = select (c < 3, input (x, y, c) / brightness (rgb), input (x, y, c));
+    dt::schedule_rgba (get_target (), input, output, x, y, c);
   }
 };
 
-struct DngLook
+class TableOutput : public Generator<TableOutput>
 {
-  GeneratorInput<Buffer<float, 4>> map{ "map" };
-  GeneratorInput<float[9]> from_prophoto{ "from_prophoto" };
-  GeneratorInput<float> exposure{ "exposure" };
-  GeneratorInput<int> encoding{ "encoding" };
+public:
+  Input<Buffer<float, 3>> input{ "input" }, original{ "original" };
+  Output<Buffer<float, 3>> output{ "output" };
+
+  void
+  generate ()
+  {
+    Var x, y, c;
+    const dt::RGB rgb{ original (x, y, 0), original (x, y, 1),
+                       original (x, y, 2) };
+    output (x, y, c) = select (c < 3, input (x, y, c) * brightness (rgb),
+                               original (x, y, c));
+    dt::interleaved_rgba (original);
+    dt::schedule_rgba (get_target (), input, output, x, y, c);
+  }
+};
+
+// the hue and saturation map of a DNG profile (DNG 1.7.1, chapter 6)
+class DngLook : public Generator<DngLook>
+{
+public:
+  Input<Buffer<float, 3>> input{ "input" };
+  // three corrections, by saturation, hue and value
+  Input<Buffer<float, 4>> map{ "map" };
+  Input<int> encoded{ "encoded" };
+  // the map works in linear ProPhoto RGB
+  Input<float[9]> to{ "to" }, from{ "from" };
+  Output<Buffer<float, 3>> output{ "output" };
 
   dt::RGB
   lookup (const dt::RGB &hsv)
   {
-    map.dim (0).set_bounds (0, 3);
-    for (int i = 1; i < 4; i++)
-      map.dim (i).set_min (0);
-
-    // hue wraps at one turn. Saturation and value include both endpoints
+    // hue wraps at one turn. saturation and value include both endpoints
     const Expr ns = map.dim (1).extent (), nh = map.dim (2).extent (),
                nv = map.dim (3).extent ();
     const Expr h = hsv[0] * nh, s = clamp (hsv[1], 0.f, 1.f) * (ns - 1);
@@ -65,95 +95,45 @@ struct DngLook
     return correction;
   }
 
-  dt::RGB
-  operator() (dt::RGB prophoto)
-  {
-    // the map is defined at the exposure before white balance
-    for (auto &channel : prophoto)
-      channel /= exposure;
-    dt::RGB hsv = dt::rgb_to_hsv (prophoto);
-    hsv[2] = select (encoding == 1, dt::encode_srgb (clamp (hsv[2], 0.f, 1.f)),
-                     hsv[2]);
-    const dt::RGB correction = lookup (hsv);
-    const Expr hue = hsv[0] + correction[0] / 360.f;
-    const Expr value = hsv[2] * correction[2];
-    hsv[0] = hue - floor (hue);
-    hsv[1] = clamp (hsv[1] * correction[1], 0.f, 1.f);
-    hsv[2] = clamp (select (encoding == 1, dt::decode_srgb (value), value),
-                    0.f, 1.f);
-    prophoto = dt::hsv_to_rgb (hsv);
-    for (auto &channel : prophoto)
-      channel *= exposure;
-    return dt::transform (from_prophoto, prophoto);
-  }
-};
-
-template <typename Decode, typename Encode, typename Look = dt::LinearRGB>
-class Colorin : public Generator<Colorin<Decode, Encode, Look>>
-{
-public:
-  GeneratorInput<Buffer<float, 3>> input{ "input" };
-  GeneratorInput<float[3]> correction{ "correction" };
-  GeneratorInput<float[9]> matrix{ "matrix" }, from_gamut{ "from_gamut" };
-  GeneratorInput<int> blue_mapping{ "blue_mapping" }, clip{ "clip" },
-      output_rgb{ "output_rgb" };
-  Decode decode;
-  Look look;
-  Encode encode;
-  GeneratorOutput<Buffer<float, 3>> output{ "output" };
-
   void
   generate ()
   {
+    map.dim (0).set_bounds (0, 3).set_stride (1);
+    for (int i = 1; i < 4; i++)
+      map.dim (i).set_min (0);
+
     Var x, y, c;
-    dt::RGB cam;
+    const dt::RGB rgb = dt::transform (
+        to, { input (x, y, 0), input (x, y, 1), input (x, y, 2) });
+    const Expr bright = brightness (rgb);
+    dt::RGB inside;
     for (int k = 0; k < 3; k++)
-      cam[k] = input (x, y, k) * correction[k];
-
-    cam = decode (cam);
-
-    const Expr sum = cam[0] + cam[1] + cam[2];
-    const Expr blue = cam[2] / sum;
-    const Expr delta
-        = select (blue_mapping != 0 && sum > 0.f && blue > .5f,
-                  (blue - .5f) * 2.f * min (1.f, sum * 2.f) * .11f, 0.f);
-    cam[1] += delta;
-    cam[2] -= delta;
-
-    dt::RGB linear = dt::transform (matrix, cam);
-    dt::RGB clipped;
+      inside[k] = rgb[k] / bright;
+    dt::RGB hsv = dt::rgb_to_hsv (inside);
+    hsv[2] = select (encoded != 0, dt::encode_srgb (hsv[2]), hsv[2]);
+    const dt::RGB correction = lookup (hsv);
+    const Expr hue = hsv[0] + correction[0] / 360.f;
+    const Expr value = hsv[2] * correction[2];
+    // the map moves no color out of the space, and does not clip one that
+    // is outside already
+    dt::RGB mapped = dt::hsv_to_rgb (
+        { hue - floor (hue), min (hsv[1] * correction[1], max (hsv[1], 1.f)),
+          select (encoded != 0, dt::decode_srgb (value), value) });
+    // without light there is no hue, see rgb_to_hsv()
+    const Expr dark = max (rgb[0], rgb[1], rgb[2]) <= 1e-6f;
     for (int k = 0; k < 3; k++)
-      clipped[k] = clamp (linear[k], 0.f, 1.f);
-    const dt::RGB mapped = dt::transform (from_gamut, clipped);
-    for (int k = 0; k < 3; k++)
-      linear[k] = select (clip != 0, mapped[k], linear[k]);
-
-    linear = look (linear);
-    const dt::RGB lab = dt::xyz_to_lab (linear);
-    const dt::RGB rgb = encode (linear);
-    output (x, y, c) = select (
-        output_rgb != 0, mux (c, { rgb[0], rgb[1], rgb[2], input (x, y, 3) }),
-        mux (c, { lab[0], lab[1], lab[2], 0.f }));
-    dt::schedule_rgba (this->get_target (), input, output, x, y, c);
+      mapped[k] = select (dark, rgb[k], mapped[k] * bright);
+    const dt::RGB result = dt::transform (from, mapped);
+    output (x, y, c)
+        = mux (c, { result[0], result[1], result[2], input (x, y, 3) });
+    dt::schedule_rgba (get_target (), input, output, x, y, c);
   }
 };
-
-using Linear = Colorin<dt::LinearRGB, dt::LinearRGB>;
-using Direct = Colorin<InputSpace, dt::HDRTransfer<false>>;
-using DecodeTRC = Colorin<dt::ProfileCurves<true>, dt::HDRTransfer<false>>;
-using EncodeTRC = Colorin<InputSpace, dt::ProfileCurves<false>>;
-using BothTRC = Colorin<dt::ProfileCurves<true>, dt::ProfileCurves<false>>;
-using Dng = Colorin<dt::LinearRGB, dt::HDRTransfer<false>, DngLook>;
-using DngTRC = Colorin<dt::LinearRGB, dt::ProfileCurves<false>, DngLook>;
 }
 
-HALIDE_REGISTER_GENERATOR (Linear, dt_colorin)
-HALIDE_REGISTER_GENERATOR (Direct, dt_colorin_hdr)
-HALIDE_REGISTER_GENERATOR (DecodeTRC, dt_colorin_decode)
-HALIDE_REGISTER_GENERATOR (EncodeTRC, dt_colorin_encode)
-HALIDE_REGISTER_GENERATOR (BothTRC, dt_colorin_curves)
-HALIDE_REGISTER_GENERATOR (Dng, dt_colorin_dng)
-HALIDE_REGISTER_GENERATOR (DngTRC, dt_colorin_dng_trc)
+HALIDE_REGISTER_GENERATOR (TableInput, dt_table_input)
+HALIDE_REGISTER_GENERATOR (TableOutput, dt_table_output)
+HALIDE_REGISTER_GENERATOR (DngLook, dt_dng_look)
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent

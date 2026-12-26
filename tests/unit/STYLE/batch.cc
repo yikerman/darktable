@@ -114,7 +114,7 @@ main ()
   if (!style.resources.assets.contains (raster.id ())
       || !style.resources.revisions.contains (layer))
     return 4;
-  auto preset = load_preset (reopened, "boost");
+  auto preset = load_preset (reopened, "exposure", "boost");
   auto expected = fragment;
   cases::set (expected.stack[1].params, &exposure_settings::ev, 2);
   if (*present (apply_preset (fragment, instance_id{ 7 }, preset)) != expected

@@ -37,4 +37,8 @@ struct partial_settings
 };
 std::vector<std::uint8_t> encode_settings (const partial_settings &preset);
 partial_settings decode_settings (std::span<const std::uint8_t> bytes);
+
+// the edit that takes the colors says whether they fit
+std::vector<std::uint8_t> encode_colors (const color_change &change);
+color_change decode_colors (std::span<const std::uint8_t> bytes);
 }

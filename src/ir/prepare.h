@@ -15,6 +15,7 @@
 namespace dt
 {
 struct raw_histogram;
+struct camera_profile;
 
 struct prepared_step
 {
@@ -69,6 +70,7 @@ struct prepared_stage
       last_reader{}; // stage consuming the nested result
   std::optional<retained_input> retained{};
   std::shared_ptr<const raw_histogram> histogram{};
+  std::shared_ptr<const camera_profile> camera{}; // of a sensor with one
 };
 
 struct prepared_render

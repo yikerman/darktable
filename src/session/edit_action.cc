@@ -124,6 +124,8 @@ edit_actions::apply (const edit_command &command)
   if (session.dragging ())
     return edit_result::rejected;
 
+  if (const auto *set = std::get_if<set_colors> (&command))
+    return store (with_colors (std::move (next), set->change), {});
   if (const auto *change = std::get_if<set_blend> (&command))
     {
       auto *item = find (change->target);

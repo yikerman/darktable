@@ -21,6 +21,21 @@ bound_target::operator== (const bound_target &other) const
          && (!profile || profile->id () == other.profile->id ());
 }
 
+using icc_handle = std::unique_ptr<void, decltype (&cmsCloseProfile)>;
+
+static icc_handle
+_open (const pinned_asset &profile)
+{
+  const auto bytes = profile.bytes ();
+  if (bytes.empty () || bytes.size () > UINT32_MAX)
+    throw std::invalid_argument ("invalid ICC length");
+  icc_handle icc (cmsOpenProfileFromMem (bytes.data (), bytes.size ()),
+                  cmsCloseProfile);
+  if (!icc)
+    throw std::invalid_argument ("invalid ICC profile");
+  return icc;
+}
+
 static bool
 _linear_rgb (cmsHPROFILE icc)
 {
@@ -40,6 +55,14 @@ _linear_rgb (cmsHPROFILE icc)
   return true;
 }
 
+bool
+linear_profile (const pinned_asset &profile)
+{
+  const auto icc = _open (profile);
+  return cmsGetColorSpace (icc.get ()) == cmsSigRgbData
+         && _linear_rgb (icc.get ());
+}
+
 bound_target
 bind_target (dt_color_target_t t, std::optional<pinned_asset> profile)
 {
@@ -54,14 +77,7 @@ bind_target (dt_color_target_t t, std::optional<pinned_asset> profile)
                 || t.type == DT_COLORSPACE_PROPHOTO_RGB;
   if (profile)
     {
-      const auto bytes = profile->bytes ();
-      if (bytes.empty () || bytes.size () > UINT32_MAX)
-        throw std::invalid_argument ("invalid ICC length");
-      const std::unique_ptr<void, decltype (&cmsCloseProfile)> icc (
-          cmsOpenProfileFromMem (bytes.data (), bytes.size ()),
-          cmsCloseProfile);
-      if (!icc)
-        throw std::invalid_argument ("invalid ICC profile");
+      const auto icc = _open (*profile);
       switch (cmsGetColorSpace (icc.get ()))
         {
         case cmsSigCmykData:

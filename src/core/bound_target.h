@@ -29,6 +29,9 @@ struct display_targets
   bool paper = false;
 };
 
+// whether an RGB profile is a matrix and nothing else
+bool linear_profile (const pinned_asset &profile);
+
 // the caller chooses profile bytes by content. a worker never opens a
 // filename.
 bound_target bind_target (dt_color_target_t settings,

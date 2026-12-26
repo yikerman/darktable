@@ -71,14 +71,7 @@ _matrix (profile_type source, profile_type destination)
 {
   if (source == destination)
     return { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
-  const auto &to = _primaries (source).to_xyz;
-  const auto &from = _primaries (destination).from_xyz;
-  std::array<float, 9> m;
-  for (int i = 0; i < 3; ++i)
-    for (int j = 0; j < 3; ++j)
-      m[3 * i + j] = to[3 * i] * from[j] + to[3 * i + 1] * from[j + 3]
-                     + to[3 * i + 2] * from[j + 6];
-  return m;
+  return matrix_between (_primaries (source), _primaries (destination));
 }
 
 static image_buffer
@@ -334,8 +327,8 @@ gamut_flags (const image_buffer &input, profile_type working,
       input.bounds (), { color_model::none, channel_role::gamut },
       input.grid ());
   if (dt_hl_gamut_flags_cpu (wanted.raw (), made.raw (),
-                             space == DT_COLORSPACE_NONE, transfer, 1, lower,
-                             high, high, high, tolerance, 1e-6f, flags.raw ()))
+                             space == DT_COLORSPACE_NONE, transfer, lower,
+                             high, tolerance, 1e-6f, flags.raw ()))
     throw std::runtime_error ("gamut check failed");
   return flags;
 }

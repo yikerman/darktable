@@ -14,6 +14,7 @@
 #include "runtime/analysis.h"
 #include "runtime/cache.h"
 #include "runtime/camera.h"
+#include "runtime/operation.h"
 #include "runtime/tiles.h"
 #include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
@@ -443,9 +444,11 @@ _four_color (const std::filesystem::path &path, backend device)
       auto neutral = patch.decoded.facts;
       neutral.as_shot_neutral = { white[0], white[1], white[2] };
       neutral.fourth->neutral = white[3];
-      const auto scene
-          = camera_illuminant (neutral, sensor_gains ({}, neutral), working)
-                .value ();
+      operation_context context{};
+      context.frame.facts = &neutral;
+      context.working = working;
+      context.saturation = sensor_gains ({}, neutral);
+      const auto scene = camera_illuminant (context).value ();
       _close (scene[0], d65[0], .001);
       _close (scene[2], d65[2], .001);
       revision_resources available;

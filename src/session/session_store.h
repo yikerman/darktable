@@ -43,6 +43,8 @@ public:
   // a completed change is not in the catalog. a running gesture does not count
   bool unsaved () const;
   save_snapshot capture_save () const;
+  // for the changes that follow. an asset is saved once an edit uses it
+  asset_id own (pinned_asset asset);
   // publishes what the catalog now holds
   bool acknowledge (const save_snapshot &saved, const version_info &stored,
                     edit_events &events);

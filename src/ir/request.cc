@@ -12,18 +12,39 @@
 
 namespace dt
 {
+decode_binding::decode_binding (const edit &image) : source (image.source)
+{
+  if (image.input.kind != input_kind::rgb)
+    return;
+  working = image.working;
+  profile = image.color.profile;
+  icc = image.color.icc;
+}
+
+decode_binding::decode_binding (const decoded_image &original)
+    : source (original.source)
+{
+  const auto &facts = original.facts;
+  if (facts.mosaic ())
+    return;
+  working = facts.working;
+  profile = facts.assigned.type;
+  if (facts.assigned.icc)
+    icc = facts.assigned.icc->id ();
+}
+
 bool
 matches (const edit &image, const decoded_image &original)
 {
   const auto &facts = original.facts;
-  const auto &[type, icc] = facts.assigned;
-  return original.source == image.source && facts.traits () == image.input
+  const bool own_profile = image.color.profile == DT_COLORSPACE_DNG_LOOK;
+  // older edits can predate recognition of the as-shot light in a file
+  const auto available = facts.traits ();
+  return available.kind == image.input.kind
+         && available.color >= image.input.color
+         && (!own_profile || (facts.dng && facts.dng->profile))
          && facts.quality == decode_quality::full
-         && type == image.color.profile
-         && (icc ? std::optional{ icc->id () } : std::nullopt)
-                == image.color.icc
-         && (image.input.kind != input_kind::rgb
-             || facts.working == image.working);
+         && decode_binding (image) == decode_binding (original);
 }
 
 const pinned_source &

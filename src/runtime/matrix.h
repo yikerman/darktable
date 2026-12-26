@@ -51,6 +51,25 @@ applied (const cmsMAT3 &m, const cmsVEC3 &v)
   return result;
 }
 
+inline cmsMAT3
+diagonal (const cmsVEC3 &v)
+{
+  return {
+    { { { v.n[0], 0, 0 } }, { { 0, v.n[1], 0 } }, { { 0, 0, v.n[2] } } }
+  };
+}
+
+// from one light to another, by gains on the responses of these cones
+inline cmsMAT3
+adaptation (const cmsMAT3 &cones, const cmsVEC3 &from, const cmsVEC3 &to)
+{
+  const auto a = applied (cones, from), b = applied (cones, to);
+  return product (inverse (cones),
+                  product (diagonal ({ { b.n[0] / a.n[0], b.n[1] / a.n[1],
+                                         b.n[2] / a.n[2] } }),
+                           cones));
+}
+
 // the change of white that ICC profiles use
 inline cmsMAT3
 adaptation (const cmsCIEXYZ &from, const cmsCIEXYZ &to)

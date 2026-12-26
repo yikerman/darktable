@@ -57,7 +57,7 @@ struct gain_map
   std::vector<float> values;
 };
 
-// a profile that replaces what a file says of its colors
+// a profile that replaces what a file says of its rgb samples
 struct assigned_profile
 {
   dt_colorspaces_color_profile_type_t type = DT_COLORSPACE_NONE;
@@ -72,6 +72,41 @@ struct fourth_channel
   std::array<float, 3> xyz{};
   float neutral = 0;
   bool operator== (const fourth_channel &) const = default;
+};
+
+// how a camera sees colors, from a DNG or a DCP file (DNG 1.7.1, chapter 6)
+struct dng_profile
+{
+  // of one of up to three calibration illuminants. matrices are rows
+  struct light
+  {
+    std::size_t index;
+    double temperature;
+    std::array<float, 9> color; // from XYZ to the camera
+    // from the camera, balanced for the scene, to XYZ D50. rows give D50
+    std::optional<std::array<float, 9>> forward{};
+    // hue shifts in degrees, factors of saturation and of value. the
+    // saturation varies first, then the hue
+    std::vector<float> map{};
+    bool operator== (const light &) const = default;
+  };
+  std::vector<light> lights;
+  int hues = 0, saturations = 0, values = 0; // divisions of each map
+  bool encoded = false; // whether a map reads and scales values as sRGB codes
+  std::string name{}, signature{};
+  bool operator== (const dng_profile &) const = default;
+};
+
+// how the camera of a DNG differs from its model
+struct dng_camera
+{
+  std::array<float, 3> balance{ 1, 1, 1 };
+  // for the illuminants of a profile with the same signature
+  std::array<std::optional<std::array<float, 9>>, 3> calibration{};
+  std::string signature{};
+  std::optional<dng_profile> profile{}; // if it says more than one matrix
+  // the sensor response to this white depends on the chosen profile
+  std::optional<std::array<float, 2>> white_xy{};
 };
 
 struct input_facts
@@ -90,9 +125,13 @@ struct input_facts
   float white = 65535;
   std::optional<std::array<float, 3>> as_shot_neutral{};
   std::optional<std::array<float, 9>> xyz_to_camera{};
-  std::uint16_t calibration_illuminant = 0;
+  std::shared_ptr<const dng_camera> dng{};
 
+  // of samples that are no mosaic, as the file stores them. gray is rgb
+  color_model samples = color_model::rgb;
   std::optional<dt_colorspaces_color_profile_type_t> cicp{};
+  // what the decoder takes rgb samples for if the file has no profile
+  dt_colorspaces_color_profile_type_t encoding = DT_COLORSPACE_NONE;
   std::optional<pinned_asset> embedded_profile{};
   dt_colorspaces_color_profile_type_t working = DT_COLORSPACE_NONE;
   assigned_profile assigned{};
@@ -131,7 +170,7 @@ struct input_facts
                                         : sensor_color::as_shot;
     return result;
   }
-  // the gain maps of two decodings are never equal
+  // the gain maps and DNG profiles of two decodings are never equal
   bool operator== (const input_facts &) const = default;
 };
 

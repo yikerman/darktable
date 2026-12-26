@@ -120,37 +120,6 @@ _valid (const instance &item)
          && supports_blend (item.mode);
 }
 
-// whether the profile can replace what such an original says of its colors
-bool
-_assignable (dt_colorspaces_color_profile_type_t type,
-             const input_traits &original)
-{
-  if (type == DT_COLORSPACE_NONE)
-    return true;
-  if (original.kind == input_kind::monochrome)
-    return false;
-  if (type == DT_COLORSPACE_FILE || linear_working (type))
-    return true;
-  // a sensor is linear
-  if (original.color_sensor ())
-    return false;
-  switch (type)
-    {
-    case DT_COLORSPACE_SRGB:
-    case DT_COLORSPACE_ADOBERGB:
-    case DT_COLORSPACE_REC709:
-    case DT_COLORSPACE_DISPLAY_P3:
-    case DT_COLORSPACE_SRGB_TRC_REC2020:
-    case DT_COLORSPACE_PQ_REC2020:
-    case DT_COLORSPACE_HLG_REC2020:
-    case DT_COLORSPACE_PQ_P3:
-    case DT_COLORSPACE_HLG_P3:
-      return true;
-    default:
-      return false;
-    }
-}
-
 bool
 _valid_document (const edit &image)
 {
@@ -161,7 +130,7 @@ _valid_document (const edit &image)
          && recorded >= sensor_color::unknown
          && recorded <= sensor_color::as_shot
          && (image.input.color_sensor () || recorded == sensor_color::as_shot)
-         && _assignable (c.profile, image.input)
+         && assignable (c.profile, image.input)
          && c.icc.has_value () == (c.profile == DT_COLORSPACE_FILE)
          && c.gamut >= color_gamut::unlimited
          && c.gamut <= color_gamut::rec2020 && linear_working (image.working)
@@ -318,6 +287,38 @@ struct checker
     return coverage ();
   }
 };
+}
+
+bool
+assignable (dt_colorspaces_color_profile_type_t type,
+            const input_traits &original)
+{
+  if (type == DT_COLORSPACE_NONE)
+    return true;
+  // a profile has three channels
+  if (original.kind == input_kind::monochrome
+      || original.kind == input_kind::four_color)
+    return false;
+  if (type == DT_COLORSPACE_FILE || linear_working (type))
+    return true;
+  // a sensor is linear, and a DNG can have a profile of its own
+  if (original.color_sensor ())
+    return type == DT_COLORSPACE_DNG_LOOK;
+  switch (type)
+    {
+    case DT_COLORSPACE_SRGB:
+    case DT_COLORSPACE_ADOBERGB:
+    case DT_COLORSPACE_REC709:
+    case DT_COLORSPACE_DISPLAY_P3:
+    case DT_COLORSPACE_SRGB_TRC_REC2020:
+    case DT_COLORSPACE_PQ_REC2020:
+    case DT_COLORSPACE_HLG_REC2020:
+    case DT_COLORSPACE_PQ_P3:
+    case DT_COLORSPACE_HLG_P3:
+      return true;
+    default:
+      return false;
+    }
 }
 
 std::expected<valid_edit, edit_error>

@@ -43,17 +43,8 @@ struct edit_projection
 
 struct prepared_photo
 {
-  // stages share an original if they give it the same colors
-  struct binding
-  {
-    source_id source;
-    dt_colorspaces_color_profile_type_t working, profile;
-    std::optional<asset_id> icc;
-    explicit binding (const edit &image);
-    auto operator<=> (const binding &) const = default;
-  };
   // the plan points to the facts of these originals
-  std::map<binding, std::shared_ptr<const decoded_image>> inputs;
+  std::map<decode_binding, std::shared_ptr<const decoded_image>> inputs;
   prepared_render plan;
 
   const decoded_image &source (const prepared_stage &stage) const;

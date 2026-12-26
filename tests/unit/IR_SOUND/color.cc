@@ -321,17 +321,12 @@ _assigned (const std::filesystem::path &path)
       photo.image.color = file ? input_color{ DT_COLORSPACE_FILE, wide.id () }
                                : input_color{ DT_COLORSPACE_LIN_REC2020 };
       std::map<asset_id, pinned_asset> assets{ { wide.id (), wide } };
-      _check (_rejects ([&] { photo.render (assets); }));
-      photo.decoded.facts.assigned
-          = { photo.image.color.profile,
-              file ? std::optional{ wide } : std::nullopt };
       const auto pixels = photo.render (assets);
       const triple patch{ .25, .5, .4 };
       for (int c = 0; c < 3; ++c)
         _close (pixels (30, 30, c), patch[c] * gains[c], 1e-4);
     }
-  _check (
-      _rejects ([] { linear_primaries (builtin_icc (DT_COLORSPACE_SRGB)); }));
+  _check (!linear_primaries (builtin_icc (DT_COLORSPACE_SRGB)));
 
   // the samples of a picture mean what the edit says
   cases::write_chart (path);

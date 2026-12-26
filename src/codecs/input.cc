@@ -6,7 +6,9 @@
 */
 
 #include "codecs/decoders/decoder.h"
+#include "codecs/dng_profile.h"
 #include "codecs/icc.h"
+#include "core/bound_target.h"
 
 #include "dt_hl_bound_samples_cpu.h"
 #include "dt_hl_hdr_to_hdr_cpu.h"
@@ -113,13 +115,13 @@ linear_icc (dt_colorspaces_color_profile_type_t working)
   return builtin_icc (working);
 }
 
-std::array<float, 9>
+std::optional<std::array<float, 9>>
 linear_primaries (const pinned_asset &profile)
 {
+  if (!linear_profile (profile))
+    return {};
   const auto from = icc::open (profile);
   const icc_handle xyz (cmsCreateXYZProfile (), cmsCloseProfile);
-  if (cmsGetColorSpace (from.get ()) != cmsSigRgbData)
-    throw std::invalid_argument ("expected an RGB profile");
   const std::unique_ptr<void, decltype (&cmsDeleteTransform)> transform (
       cmsCreateTransform (from.get (), TYPE_RGB_DBL, xyz.get (), TYPE_XYZ_DBL,
                           INTENT_RELATIVE_COLORIMETRIC,
@@ -127,30 +129,99 @@ linear_primaries (const pinned_asset &profile)
       cmsDeleteTransform);
   if (!transform)
     throw std::invalid_argument ("unsupported input profile transform");
-  using triple = std::array<double, 3>;
-  const auto at = [&] (const triple &rgb)
-    {
-      triple out;
-      cmsDoTransform (transform.get (), rgb.data (), out.data (), 1);
-      return out;
-    };
-  const triple columns[]{ at ({ 1, 0, 0 }), at ({ 0, 1, 0 }),
-                          at ({ 0, 0, 1 }) };
-  for (const triple &probe :
-       { triple{ 0, 0, 0 }, { .5, .25, .125 }, { .1, .7, .3 } })
-    {
-      const auto found = at (probe);
-      for (int j = 0; j < 3; ++j)
-        if (!(std::abs (found[j] - probe[0] * columns[0][j]
-                        - probe[1] * columns[1][j] - probe[2] * columns[2][j])
-              < 1e-3))
-          throw std::invalid_argument (
-              "the profile of a sensor must be linear");
-    }
+  constexpr std::array<double, 9> unit{ 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+  std::array<double, 9> columns;
+  cmsDoTransform (transform.get (), unit.data (), columns.data (), 3);
   std::array<float, 9> result;
-  for (int i = 0; i < 9; ++i)
-    result[i] = float (columns[i / 3][i % 3]);
+  std::ranges::transform (columns, result.begin (),
+                          [] (double v) { return float (v); });
   return result;
+}
+
+// it can be used by several threads
+static std::shared_ptr<void>
+_transform (cmsHPROFILE from, cmsUInt32Number in, const pinned_asset &to,
+            cmsUInt32Number out)
+{
+  const auto output = icc::open (to);
+  std::shared_ptr<void> result (
+      cmsCreateTransform (
+          from, in, output.get (), out, INTENT_RELATIVE_COLORIMETRIC,
+          cmsFLAGS_NOCACHE
+              | (T_EXTRA (in) == T_EXTRA (out) ? cmsFLAGS_COPY_ALPHA : 0)),
+      [] (cmsHTRANSFORM transform)
+        {
+          if (transform)
+            cmsDeleteTransform (transform);
+        });
+  if (!result)
+    throw std::invalid_argument ("unsupported input profile transform");
+  return result;
+}
+
+std::shared_ptr<void>
+rgb_transform (const pinned_asset &from, const pinned_asset &to)
+{
+  const auto input = icc::open (from);
+  if (cmsGetColorSpace (input.get ()) != cmsSigRgbData)
+    throw std::invalid_argument ("expected an RGB profile");
+  return _transform (input.get (), TYPE_RGBA_FLT, to, TYPE_RGBA_FLT);
+}
+
+void
+check_input_profile (const pinned_asset &profile, const input_facts &facts)
+{
+  const auto linear = linear_icc (DT_COLORSPACE_LIN_REC2020);
+  if (facts.mosaic ())
+    {
+      if (facts.kind () == input_kind::four_color
+          || !facts.traits ().color_sensor ())
+        throw std::invalid_argument ("this sensor takes no input profile");
+      if (is_dcp (profile.bytes ()))
+        read_dcp (profile.bytes ());
+      else
+        rgb_transform (profile, linear);
+      return;
+    }
+  const auto input = icc::open (profile);
+  const auto space = cmsGetColorSpace (input.get ());
+  const auto file_space
+      = facts.samples == color_model::lab    ? cmsSigLabData
+        : facts.samples == color_model::cmyk ? cmsSigCmykData
+        : facts.embedded_profile
+            ? cmsGetColorSpace (icc::open (*facts.embedded_profile).get ())
+            : cmsSigRgbData;
+  if (file_space == cmsSigLabData)
+    throw std::invalid_argument ("Lab samples take no input profile");
+  // gray samples can be read as rgb as well
+  if (space != file_space
+      && !(space == cmsSigRgbData && file_space == cmsSigGrayData))
+    throw std::invalid_argument (
+        "the profile is for other samples than those of the file");
+  _transform (input.get (),
+              space == cmsSigCmykData   ? TYPE_CMYK_16
+              : space == cmsSigGrayData ? TYPE_GRAY_FLT
+                                        : TYPE_RGB_FLT,
+              linear, TYPE_RGB_FLT);
+}
+
+std::string
+profile_name (const pinned_asset &profile)
+{
+  try
+    {
+      if (is_dcp (profile.bytes ()))
+        return read_dcp (profile.bytes ()).name;
+      const auto icc = icc::open (profile);
+      char name[256]{};
+      cmsGetProfileInfoASCII (icc.get (), cmsInfoDescription, "en", "US", name,
+                              sizeof name);
+      return name;
+    }
+  catch (const std::invalid_argument &)
+    {
+      return {};
+    }
 }
 
 pinned_asset
@@ -316,50 +387,38 @@ _bound (const image_buffer &image)
     throw std::runtime_error ("sample check failed");
 }
 
+image_buffer
+transformed (const std::shared_ptr<void> &transform, const image_buffer &rgba)
+{
+  const auto r = rgba.bounds ();
+  auto result = image_buffer::allocate (r, rgba.format (), rgba.grid ());
+  cmsDoTransformLineStride (transform.get (), &rgba (r.x, r.y),
+                            result.raw ()->host, r.width, r.height,
+                            rgba.row_stride () * sizeof (float),
+                            result.row_stride () * sizeof (float), 0, 0);
+  result.raw ()->set_host_dirty ();
+  _bound (result);
+  return result;
+}
+
 static image_buffer
 _to_working (const image_buffer &image, const pinned_asset &source,
              const pinned_asset &target, const decode_admission &admit)
 {
   if (source.id () == target.id ())
     return image;
-  auto open = [] (const pinned_asset &profile)
-    {
-      const auto bytes = profile.bytes ();
-      if (bytes.size () > UINT32_MAX)
-        throw std::invalid_argument ("invalid ICC length");
-      icc_handle handle (cmsOpenProfileFromMem (bytes.data (), bytes.size ()),
-                         cmsCloseProfile);
-      if (!handle)
-        throw std::invalid_argument ("invalid input profile");
-      return handle;
-    };
-  const auto input = open (source), output = open (target);
-  const auto space = cmsGetColorSpace (input.get ());
-  const bool gray = space == cmsSigGrayData;
-  if (!gray && space != cmsSigRgbData)
-    throw std::invalid_argument ("expected an RGB or gray profile");
+  const auto input = icc::open (source);
+  if (cmsGetColorSpace (input.get ()) != cmsSigGrayData)
+    return transformed (rgb_transform (source, target), image);
   // gray is replicated to RGB on unpack. skip both copies and restore the
   // original alpha.
-  const auto format = gray ? TYPE_GRAY_FLT | EXTRA_SH (3) : TYPE_RGBA_FLT;
-  const std::unique_ptr<void, decltype (&cmsDeleteTransform)> transform (
-      cmsCreateTransform (input.get (), format, output.get (), TYPE_RGBA_FLT,
-                          INTENT_RELATIVE_COLORIMETRIC,
-                          (gray ? 0 : cmsFLAGS_COPY_ALPHA) | cmsFLAGS_NOCACHE),
-      cmsDeleteTransform);
-  if (!transform)
-    throw std::invalid_argument ("unsupported input profile transform");
-  const auto bounds = image.bounds ();
-  auto result = image_buffer::allocate (bounds, image.format ());
-  cmsDoTransformLineStride (transform.get (), image.raw ()->host,
-                            result.raw ()->host, bounds.width, bounds.height,
-                            image.row_stride () * sizeof (float),
-                            result.row_stride () * sizeof (float), 0, 0);
-  result.raw ()->set_host_dirty ();
-  if (!gray)
-    return result;
+  const auto result
+      = transformed (_transform (input.get (), TYPE_GRAY_FLT | EXTRA_SH (3),
+                                 target, TYPE_RGBA_FLT),
+                     image);
   if (admit)
-    admit (std::size_t (bounds.width) * bounds.height * 4 * sizeof (float));
-  auto rgba = image_buffer::allocate (bounds, image.format ());
+    admit (image.raw ()->number_of_elements () * sizeof (float));
+  auto rgba = image_buffer::allocate (image.bounds (), image.format ());
   if (dt_hl_restore_alpha_cpu (result.raw (), image.raw (), rgba.raw ()))
     throw std::runtime_error ("cannot restore gray alpha");
   return rgba;
@@ -389,28 +448,17 @@ decode_context::finish_cmyk (input_facts f, const void *interleaved, int bits,
                            : color.assigned.icc;
   if (!chosen)
     throw std::invalid_argument ("CMYK input requires an ICC profile");
-  const auto profile = chosen->bytes ();
-  const auto working_profile = linear_icc (color.working);
-  const auto linear = working_profile.bytes ();
-  const icc_handle input (
-      cmsOpenProfileFromMem (profile.data (), profile.size ()),
-      cmsCloseProfile);
-  const icc_handle output (
-      cmsOpenProfileFromMem (linear.data (), linear.size ()), cmsCloseProfile);
-  if (!input || !output || cmsGetColorSpace (input.get ()) != cmsSigCmykData)
+  const auto input = icc::open (*chosen);
+  if (cmsGetColorSpace (input.get ()) != cmsSigCmykData)
     throw std::invalid_argument ("invalid CMYK profile");
-
-  const auto format = bits == 16 ? TYPE_CMYK_16
-                      : inverted ? TYPE_CMYK_8_REV
-                                 : TYPE_CMYK_8;
-  const std::unique_ptr<void, decltype (&cmsDeleteTransform)> transform (
-      cmsCreateTransform (input.get (), format, output.get (), TYPE_RGB_FLT,
-                          INTENT_RELATIVE_COLORIMETRIC, cmsFLAGS_NOCACHE),
-      cmsDeleteTransform);
-  if (!transform)
-    throw std::invalid_argument ("unsupported CMYK input transform");
+  const auto transform = _transform (input.get (),
+                                     bits == 16 ? TYPE_CMYK_16
+                                     : inverted ? TYPE_CMYK_8_REV
+                                                : TYPE_CMYK_8,
+                                     linear_icc (color.working), TYPE_RGB_FLT);
   const auto count = f.full.width * f.full.height;
   f.working = color.working;
+  f.samples = color_model::cmyk;
   auto convert = [&]
     {
       std::vector<float> rgb (3 * count);
@@ -433,6 +481,7 @@ decode_context::finish_rgb (input_facts f, image_buffer pixels,
   _bound (pixels);
   const auto &assigned = color.assigned;
   const bool replaced = assigned.type != DT_COLORSPACE_NONE;
+  f.encoding = fallback;
   if (replaced && fallback == DT_COLORSPACE_LAB)
     throw std::invalid_argument ("Lab samples take no input profile");
   if (replaced)
@@ -442,20 +491,12 @@ decode_context::finish_rgb (input_facts f, image_buffer pixels,
   f.working = color.working;
   if (fallback == DT_COLORSPACE_LAB)
     {
-      const auto bytes = target.bytes ();
+      f.samples = color_model::lab;
       const icc_handle lab (cmsCreateLab4Profile (nullptr), cmsCloseProfile);
-      const icc_handle linear (
-          cmsOpenProfileFromMem (bytes.data (), bytes.size ()),
-          cmsCloseProfile);
-      if (!lab || !linear)
+      if (!lab)
         throw std::runtime_error ("unavailable Lab conversion");
-      const std::unique_ptr<void, decltype (&cmsDeleteTransform)> transform (
-          cmsCreateTransform (lab.get (), TYPE_LabA_FLT, linear.get (),
-                              TYPE_RGBA_FLT, INTENT_RELATIVE_COLORIMETRIC,
-                              cmsFLAGS_COPY_ALPHA | cmsFLAGS_NOCACHE),
-          cmsDeleteTransform);
-      if (!transform)
-        throw std::invalid_argument ("unsupported Lab conversion");
+      const auto transform
+          = _transform (lab.get (), TYPE_LabA_FLT, target, TYPE_RGBA_FLT);
       auto rgb = image_buffer::allocate (f.full, pixels.format ());
       cmsDoTransform (transform.get (), pixels.raw ()->host, rgb.raw ()->host,
                       f.full.width * f.full.height);
@@ -491,7 +532,8 @@ decode_source (const pinned_source &source, decode_quality quality,
 {
   const auto &codec = select_decoder (source.bytes ());
   auto image = codec.read ({ source, quality, color, admit });
-  image.facts.assigned = color.assigned;
+  if (!image.facts.mosaic ())
+    image.facts.assigned = color.assigned;
   // a sensor, or a curve of the input profile
   if (const auto *samples = std::get_if<image_buffer> (&image.pixels))
     _bound (*samples);

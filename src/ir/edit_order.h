@@ -133,6 +133,10 @@ private:
   edit_fragment parts;
 };
 
+// whether the profile can replace what such an original says of its colors
+bool assignable (dt_colorspaces_color_profile_type_t profile,
+                 const input_traits &original);
+
 // total: every value of these types has an answer
 [[nodiscard]] std::expected<valid_edit, edit_error>
 validate_order (edit image);

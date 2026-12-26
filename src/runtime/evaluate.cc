@@ -2,6 +2,7 @@
 #include "codecs/render_assets.h"
 #include "kernels/scharr.h"
 #include "runtime/camera.h"
+#include "runtime/camera_profile.h"
 #include "runtime/coverage.h"
 #include "runtime/delivery.h"
 #include "runtime/point.h"
@@ -23,6 +24,7 @@ context_of (const prepared_render &plan, const prepared_stage &stage,
   return { .frame = step.frame,
            .window = tag<space::output> (window),
            .working = stage.image->working,
+           .camera = stage.camera.get (),
            .rgb = step.output,
            .saturation = step.saturation,
            .delivery = &request.delivery,
@@ -50,37 +52,24 @@ _observe (device_chain &chain, const render_request &request,
           const image_buffer &image, const measurement_request &measurement)
 {
   const auto working = request.closure.root->working;
-  const auto lab = [&]
-    {
-      return rgb_to_lab (chain, window_of (chain, image, measurement.region),
-                         working);
-    };
+  const auto part
+      = [&] { return window_of (chain, image, measurement.region); };
   switch (measurement.space)
     {
     case measurement_space::working:
       return measure (chain, image, measurement);
     case measurement_space::lab:
-      return measure (chain, lab (), measurement);
+      return measure (chain, rgb_to_lab (chain, part (), working),
+                      measurement);
     case measurement_space::linear_rec709:
       return measure (
           chain,
-          working == DT_COLORSPACE_LIN_REC709
-              ? image
-              : lab_to_rgb (chain, lab (), DT_COLORSPACE_LIN_REC709),
+          change_space (chain, part (), working, DT_COLORSPACE_LIN_REC709),
           measurement);
     default:
       return measure (chain, _encoded (chain, request, image, measurement),
                       measurement);
     }
-}
-
-static image_buffer
-_in_working_space (device_chain &chain, const image_buffer &layer,
-                   dt_colorspaces_color_profile_type_t from,
-                   dt_colorspaces_color_profile_type_t to)
-{
-  return from == to ? layer
-                    : lab_to_rgb (chain, rgb_to_lab (chain, layer, from), to);
 }
 
 using layer_pictures = std::map<std::size_t, image_buffer>;
@@ -119,7 +108,7 @@ struct stage_run
 
   // the picture of the camera becomes one in the working space
   void
-  enter_rgb (const prepared_step &step)
+  enter_rgb (const prepared_step &step, const operation_context &context)
   {
     const auto &facts = *step.frame.facts;
     const bool combined = combined_colors (facts.kind ());
@@ -135,9 +124,11 @@ struct stage_run
                                current.grid (), kernels::scharr, current,
                                1 / g[0], 1 / g[1], 1 / g[2]);
       }
-    if (!combined)
+    if (context.camera)
+      current = apply_profile (chain, current, *context.camera);
+    else if (!combined)
       {
-        const auto matrix = camera_to_working (facts, image.working);
+        const auto matrix = camera_to_working (context);
         std::array<float, 9> columns;
         std::copy_n (matrix.begin (), columns.size (), columns.begin ());
         current = apply_matrix (chain, current, columns);
@@ -162,7 +153,7 @@ struct stage_run
     if (detail)
       detail = run (*detail, step, context);
     if (step.input.model != step.output.model)
-      enter_rgb (step);
+      enter_rgb (step, context);
   }
 
   image_buffer
@@ -171,9 +162,9 @@ struct stage_run
     std::optional<image_buffer> layer;
     if (step.layer)
       {
-        layer = _in_working_space (chain, layers.at (*step.layer),
-                                   plan.stages[*step.layer].image->working,
-                                   image.working);
+        layer = change_space (chain, layers.at (*step.layer),
+                              plan.stages[*step.layer].image->working,
+                              image.working);
         if (layer->grid () != current.grid ())
           throw std::invalid_argument ("incompatible overlay samples");
         context.layer = &*layer;

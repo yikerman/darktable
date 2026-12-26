@@ -295,6 +295,36 @@ any_fields (dice &d, const parameter_spec &spec)
   return fields;
 }
 
+// two lights, of which one can lack what the other has
+static std::shared_ptr<const dng_camera>
+_any_dng (dice &d, const std::array<float, 9> &color)
+{
+  auto camera = std::make_shared<dng_camera> ();
+  for (auto &v : camera->balance)
+    v = float (d.between (.9, 1.1));
+  auto &profile = camera->profile.emplace ();
+  profile.hues = d.from (1, 6);
+  profile.saturations = d.from (2, 4);
+  profile.values = d.among ({ 1, 3 });
+  profile.encoded = d.one_in (2);
+  const auto entries = profile.hues * profile.saturations * profile.values;
+  for (std::size_t i = 0; i < 2; ++i)
+    {
+      dng_profile::light light{ i, i ? 6500. : 2850., color };
+      if (d.one_in (2))
+        // the primaries of ProPhoto RGB
+        light.forward
+            = { .7977f, .1352f, .0313f, .2880f, .7119f, .0001f, 0, 0, .8249f };
+      if (d.one_in (2))
+        for (int n = 0; n < entries; ++n)
+          light.map.insert (
+              light.map.end (),
+              { d.number (-30, 30), d.number (.5, 1.5), d.number (.5, 1.5) });
+      profile.lights.push_back (std::move (light));
+    }
+  return camera;
+}
+
 input_facts
 any_facts (dice &d, input_kind kind, int width, int height)
 {
@@ -363,7 +393,10 @@ any_facts (dice &d, input_kind kind, int width, int height)
       f.cfa = { { 0, 1, 3, 2 } };
       f.fourth
           = fourth_channel{ { -.1566f, 1.1051f, .0557f }, d.number (.3, .9) };
+      return f;
     }
+  if (d.one_in (2))
+    f.dng = _any_dng (d, camera);
   return f;
 }
 

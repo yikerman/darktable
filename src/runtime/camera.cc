@@ -6,9 +6,10 @@
 */
 
 #include "runtime/camera.h"
-#include "codecs/input.h"
 #include "core/contract.hpp"
+#include "runtime/camera_profile.h"
 #include "runtime/matrix.h"
+#include "runtime/operation.h"
 #include "runtime/point.h"
 
 #include <algorithm>
@@ -24,20 +25,15 @@ _d65 ()
   return result;
 }
 
-sensor_columns
-camera_to_xyz (const input_facts &facts,
-               dt_colorspaces_color_profile_type_t working)
+static sensor_columns
+_matrix (const operation_context &context)
 {
+  const auto &facts = *context.frame.facts;
   sensor_columns result{};
-  if (const auto &[type, icc] = facts.assigned; type != DT_COLORSPACE_NONE)
-    {
-      std::ranges::copy (linear_primaries (icc ? *icc : linear_icc (type)),
-                         result.begin ());
-      return result;
-    }
   if (!facts.xyz_to_camera)
     {
-      std::ranges::copy (working_profile (working).to_xyz, result.begin ());
+      std::ranges::copy (working_profile (context.working).to_xyz,
+                         result.begin ());
       return result;
     }
 
@@ -80,12 +76,11 @@ camera_to_xyz (const input_facts &facts,
 }
 
 sensor_columns
-camera_to_working (const input_facts &facts,
-                   dt_colorspaces_color_profile_type_t working)
+camera_to_working (const operation_context &context)
 {
-  const auto camera = camera_to_xyz (facts, working);
+  const auto camera = _matrix (context);
   sensor_columns result;
-  const auto from_xyz = matrix_of (working_profile (working).from_xyz);
+  const auto from_xyz = matrix_of (working_profile (context.working).from_xyz);
   for (int i = 0; i < 4; ++i)
     {
       const auto *xyz = camera.data () + 3 * i;
@@ -96,10 +91,22 @@ camera_to_working (const input_facts &facts,
 }
 
 std::optional<std::array<float, 3>>
-camera_illuminant (const input_facts &facts, const sensor_levels &gains,
-                   dt_colorspaces_color_profile_type_t working)
+light_of (double x, double y, double z)
 {
-  const auto camera = camera_to_xyz (facts, working);
+  const auto sum = x + y + z;
+  if (!(y > 0) || !usable_light (x / sum, y / sum))
+    return {};
+  return std::array{ float (x / y), 1.f, float (z / y) };
+}
+
+std::optional<std::array<float, 3>>
+camera_illuminant (const operation_context &context)
+{
+  if (context.camera)
+    return context.camera->illuminant;
+  const auto camera = _matrix (context);
+  const auto &facts = *context.frame.facts;
+  const auto &gains = context.saturation;
   const auto &n = present (facts.as_shot_neutral);
   const std::array neutral{ n[0], n[1], n[2],
                             facts.fourth ? facts.fourth->neutral : 0 };
@@ -108,10 +115,6 @@ camera_illuminant (const input_facts &facts, const sensor_levels &gains,
     for (int j = 0; j < 3; ++j)
       xyz.n[j] += camera[3 * i + j] * neutral[i] * gains[i];
   xyz = applied (adaptation (*cmsD50_XYZ (), _d65 ()), xyz);
-  const auto sum = xyz.n[0] + xyz.n[1] + xyz.n[2];
-  if (!(xyz.n[1] > 0) || !usable_light (xyz.n[0] / sum, xyz.n[1] / sum))
-    return {};
-  return std::array{ float (xyz.n[0] / xyz.n[1]), 1.f,
-                     float (xyz.n[2] / xyz.n[1]) };
+  return light_of (xyz.n[0], xyz.n[1], xyz.n[2]);
 }
 }

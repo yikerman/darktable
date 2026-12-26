@@ -272,7 +272,7 @@ demosaic (device_chain &chain, const image_buffer &mosaic,
   auto rgb = _interpolate (chain, raw, sites, p, context.saturation,
                            facts.iso > p.fdc_iso, context.rgb,
                            combined_colors (facts.kind ())
-                               ? camera_to_working (facts, context.working)
+                               ? camera_to_working (context)
                                : camera_rgb);
   if (!p.passthrough () && p.sharpen)
     rgb = _sharpen (chain, rgb, raw, sites, p, context);

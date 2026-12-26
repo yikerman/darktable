@@ -27,6 +27,21 @@ enum class render_quality
   proxy
 };
 
+// what decoded samples depend on. edits with the same one share an original
+struct decode_binding
+{
+  source_id source;
+  // of samples that are rgb. a sensor keeps its own colors until demosaic, so
+  // the working space and the profile of the edit are not in its samples
+  dt_colorspaces_color_profile_type_t working = DT_COLORSPACE_NONE,
+                                      profile = DT_COLORSPACE_NONE;
+  std::optional<asset_id> icc{};
+
+  explicit decode_binding (const edit &image);
+  explicit decode_binding (const decoded_image &original);
+  auto operator<=> (const decode_binding &) const = default;
+};
+
 // whether the samples were decoded for this edit, in their full quality, and
 // their file has what the edit recorded of it
 bool matches (const edit &image, const decoded_image &original);

@@ -83,6 +83,11 @@ struct duplicate_group
   instance_id first, last, new_first;
   mask_id new_mask;
 };
+// the assets that it names belong to the document, see document_session::own()
+struct set_colors
+{
+  color_change change;
+};
 struct undo
 {
 };
@@ -94,7 +99,7 @@ using edit_command
     = std::variant<set_exposure, end_drag, set_enabled, add_instance,
                    add_default, delete_instance, reorder, duplicate_group,
                    undo, redo, replace_settings, select_revision, set_masks,
-                   set_blend>;
+                   set_blend, set_colors>;
 
 enum class action_result
 {

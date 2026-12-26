@@ -28,9 +28,17 @@ working_profile (dt_colorspaces_color_profile_type_t working);
 // the linear space with the primaries of a gamut
 const working_matrices &gamut_profile (color_gamut gamut);
 
+// the columns from one linear space to another
+std::array<float, 9> matrix_between (const working_matrices &from,
+                                     const working_matrices &to);
+
 // preserve the grid and fourth lane, whether alpha or padding
 image_buffer apply_matrix (device_chain &chain, const image_buffer &rgb,
                            const std::array<float, 9> &columns);
+// between two working spaces
+image_buffer change_space (device_chain &chain, const image_buffer &rgb,
+                           dt_colorspaces_color_profile_type_t from,
+                           dt_colorspaces_color_profile_type_t to);
 // moves colors outside of the gamut to its edge, however bright they are
 image_buffer clip_gamut (device_chain &chain, const image_buffer &rgb,
                          color_gamut gamut,

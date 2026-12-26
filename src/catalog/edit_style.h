@@ -18,11 +18,27 @@ namespace dt
 // a preset changes some settings of an instance of its operation
 void save_preset (catalog_store &store, std::string_view name,
                   const partial_settings &preset);
-partial_settings load_preset (catalog_store &store, std::string_view name);
+partial_settings load_preset (catalog_store &store, std::string_view operation,
+                              std::string_view name);
 [[nodiscard]] edit_change apply_preset (edit image, instance_id target,
                                         const partial_settings &preset);
 std::vector<std::string> preset_names (catalog_store &store,
                                        std::string_view operation);
+
+// some colors of a document, with the profiles that they name. the panel of
+// these colors stands for the operation
+inline constexpr char input_color_panel[] = "colorin";
+inline constexpr char output_color_panel[] = "colorout";
+
+struct color_preset
+{
+  color_change colors;
+  std::map<asset_id, pinned_asset> profiles{};
+};
+void save_color_preset (catalog_store &store, std::string_view panel,
+                        std::string_view name, const color_preset &preset);
+color_preset load_color_preset (catalog_store &store, std::string_view panel,
+                                std::string_view name);
 
 // the target keeps its own original, working space and output profile
 struct edit_style

@@ -77,9 +77,8 @@ _camera (const std::filesystem::path &dir)
       || f.exif_orientation != 1 || f.full != pixel_rect{ 0, 0, 3944, 2622 }
       || f.active != pixel_rect{ 30, 18, 3908, 2602 }
       || f.cfa.sites != std::array<std::uint8_t, 4>{ 0, 1, 1, 2 }
-      || f.calibration_illuminant != 21 || !f.xyz_to_camera
-      || !_near ((*f.xyz_to_camera)[0], .6071f) || !f.as_shot_neutral
-      || !_near ((*f.as_shot_neutral)[0], 1024.f / 2166)
+      || !f.xyz_to_camera || !_near ((*f.xyz_to_camera)[0], .6071f)
+      || !f.as_shot_neutral || !_near ((*f.as_shot_neutral)[0], 1024.f / 2166)
       || !_near ((*f.as_shot_neutral)[2], 1024.f / 1432))
     return 12;
   if (reserved < decoded.raw ().raw ()->size_in_bytes ()

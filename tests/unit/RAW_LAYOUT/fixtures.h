@@ -66,7 +66,8 @@ put_float (std::vector<std::uint8_t> &row, float value, int mantissa, int bias)
 
 inline void
 write_sensor (const std::filesystem::path &path, const sensor_layout &layout,
-              const std::function<float (int, int)> &signal = sensor_signal)
+              const std::function<float (int, int)> &signal = sensor_signal,
+              const std::function<void (TIFF *)> &more_tags = {})
 {
   const auto file = create_tiff (path);
   auto *t = file.get ();
@@ -117,6 +118,8 @@ write_sensor (const std::filesystem::path &path, const sensor_layout &layout,
   if (!layout.floating)
     TIFFSetField (t, TIFFTAG_WHITELEVEL, 1, &integer_white);
   TIFFSetField (t, TIFFTAG_ACTIVEAREA, sensor_active);
+  if (more_tags)
+    more_tags (t);
 
   const float white = layout.floating ? 1 : integer_white;
   for (int y = 0; y < sensor_height; ++y)

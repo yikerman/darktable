@@ -15,6 +15,7 @@
 namespace dt
 {
 struct raw_histogram;
+struct camera_profile;
 
 struct operation_context
 {
@@ -23,6 +24,8 @@ struct operation_context
   // operation has geometry
   output_area window;
   dt_colorspaces_color_profile_type_t working;
+  // the profile that an edit gives to a sensor in place of its matrix
+  const camera_profile *camera = nullptr;
   // of a picture that an operation makes from a mosaic
   sample_format rgb{ color_model::rgb, channel_role::alpha };
   sensor_levels saturation{ 1, 1, 1, 1 }; // of the input

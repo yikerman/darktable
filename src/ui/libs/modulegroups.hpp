@@ -15,6 +15,8 @@
 
 namespace dt
 {
+struct color_panel;
+class work_queue;
 struct picker_values;
 struct decoded_image;
 enum class measurement_space;
@@ -110,7 +112,7 @@ public:
                decltype (panel_context::pick_area) pick_area = {},
                std::shared_ptr<const decoded_image> original = {},
                decltype (panel_context::take_canvas) take_canvas = {},
-               module_hooks hooks = {});
+               module_hooks hooks = {}, work_queue *workers = nullptr);
   ~panel_stack ();
   panel_stack (const panel_stack &) = delete;
 
@@ -125,6 +127,11 @@ public:
   bool reset (instance_id id);
   bool preset (instance_id id, const std::string &name);
   GtkPopover *menu (instance_id id);
+  // of input_colors and output_colors. a preset that does not fit throws
+  bool focus (const color_panel &panel);
+  bool reset (const color_panel &panel);
+  void preset (const color_panel &panel, const std::string &name);
+  GtkPopover *menu (const color_panel &panel);
 
 private:
   struct state;

@@ -6,6 +6,7 @@
 */
 
 #include "ui/gui/view_router.hpp"
+#include "ui/panels/color_boundary.hpp"
 #include "ui/views/darkroom.hpp"
 
 #include <glib/gi18n.h>
@@ -154,6 +155,21 @@ _edit (const char *name, const char *label, std::vector<accelerator> keys,
              { return c.host.editor () && c.host.editor ()->current (); } };
 }
 
+action_spec
+_colors (const char *name, const char *label, const color_panel &panel)
+{
+  return { name,
+           label,
+           [&panel] (const action_call &c)
+             { c.host.editor ()->panels ()->focus (panel); },
+           { "darkroom" },
+           {},
+           {},
+           0,
+           [] (const action_call &c)
+             { return c.host.editor () && c.host.editor ()->panels (); } };
+}
+
 // other specifications are not readable before main, so these come at start
 std::shared_ptr<void>
 _operations (desk &d)
@@ -228,6 +244,11 @@ extern const part darkroom{
         [] (const action_call &c) { return c.host.table () != nullptr; } } }
 };
 extern const part operations{ .start = _operations };
+extern const part colors{
+  .actions
+  = { _colors ("input_colors", N_ ("input color profile"), input_colors),
+      _colors ("output_colors", N_ ("output color profile"), output_colors) }
+};
 }
 
 namespace parts

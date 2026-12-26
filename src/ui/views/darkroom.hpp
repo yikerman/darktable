@@ -10,6 +10,7 @@
 #include "core/decoded_image.h"
 #include "runtime/dispatch.h"
 #include "runtime/frame_output.h"
+#include "session/decoded_originals.h"
 #include "session/edit_switch.h"
 #include "ui/gtk_ffi.hpp"
 #include "ui/gui/color_picker_proxy.hpp"
@@ -119,7 +120,20 @@ private:
   struct photograph
   {
     std::shared_ptr<bound_image> edit;
-    decoded_image source;
+    decoded_originals originals;
+
+    photograph (std::shared_ptr<bound_image> edit, decoded_image source)
+        : edit (std::move (edit)),
+          originals (
+              std::make_shared<const decoded_image> (std::move (source)))
+    {
+    }
+    // its frame and its facts are the same in any colors
+    const decoded_image &
+    source () const
+    {
+      return *originals.first ();
+    }
   };
   struct screen
   {
@@ -132,6 +146,8 @@ private:
     std::unique_ptr<window_display> display{};
     std::vector<measurement_request> readings{};
     std::optional<edit_session::snapshot> reference{};
+    decoded_originals::original input{}; // of the last request
+    bool waiting = false;                // for another one
   };
   struct loading
   {
@@ -185,7 +201,7 @@ private:
   std::unique_ptr<panel_stack> modules;
   std::unique_ptr<mask_editor> masks;
   std::optional<loading> pending;
-  std::shared_ptr<const photograph> shown; // null before the first one
+  std::shared_ptr<photograph> shown; // null before the first one
   edit_events::subscription listener;
   std::string message, failure;
   std::optional<saving> committing;
@@ -216,6 +232,7 @@ private:
   void bind_panels ();
   void show_reference (std::optional<edit_session::snapshot> reference);
   void request (screen &s);
+  void decode_missing ();
   void follow_display (screen &s);
   void disconnect ();
 };

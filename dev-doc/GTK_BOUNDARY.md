@@ -104,6 +104,11 @@ extern const part ratings_panel{
 
 A panel for an operation is not a part. See `PANEL` in [ARCHITECTURE.md](ARCHITECTURE.md).
 
+The two color panels belong to the whole document. `panel_stack` places `input_colors` where the stack reaches RGB
+and `output_colors` at the end. They have no instance or enable switch. Their presets use the same names as their
+icons, `colorin` and `colorout`, in the operation column of the catalog. A preset includes its profiles. Apply it
+with `color_document::change()` so the profile is checked against the photograph before the edit changes.
+
 ## Rules of the host
 
 - `desk.browse()` owns the collection, the selection and the current photograph. Move that one with `focus()`,

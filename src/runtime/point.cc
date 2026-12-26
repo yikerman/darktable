@@ -79,6 +79,12 @@ gamut_profile (color_gamut gamut)
     }
 }
 
+std::array<float, 9>
+matrix_between (const working_matrices &from, const working_matrices &to)
+{
+  return columns (product (matrix_of (to.from_xyz), matrix_of (from.to_xyz)));
+}
+
 static image_buffer
 _point (device_chain &chain, const image_buffer &input, color_model from,
         color_model to, const auto &kernel, auto... args)
@@ -99,16 +105,25 @@ apply_matrix (device_chain &chain, const image_buffer &rgb,
 }
 
 image_buffer
+change_space (device_chain &chain, const image_buffer &rgb,
+              dt_colorspaces_color_profile_type_t from,
+              dt_colorspaces_color_profile_type_t to)
+{
+  return from == to ? rgb
+                    : apply_matrix (chain, rgb,
+                                    matrix_between (working_profile (from),
+                                                    working_profile (to)));
+}
+
+image_buffer
 clip_gamut (device_chain &chain, const image_buffer &rgb, color_gamut gamut,
             dt_colorspaces_color_profile_type_t working)
 {
   if (gamut == color_gamut::unlimited)
     return rgb;
   const auto &edge = gamut_profile (gamut), &space = working_profile (working);
-  const auto to = columns (product (matrix_of (edge.from_xyz),
-                                    matrix_of (space.to_xyz))),
-             from = columns (product (matrix_of (space.from_xyz),
-                                      matrix_of (edge.to_xyz)));
+  const auto to = matrix_between (space, edge),
+             from = matrix_between (edge, space);
   return _point (chain, rgb, color_model::rgb, color_model::rgb,
                  kernels::clip_gamut, to[0], to[1], to[2], to[3], to[4], to[5],
                  to[6], to[7], to[8], from[0], from[1], from[2], from[3],
