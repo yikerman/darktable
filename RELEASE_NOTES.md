@@ -67,8 +67,10 @@ changes (where available).
 - Removed the histogram profile. Scopes and color pickers use the output
   color profile, and the scopes have a scale in nits for PQ and HLG.
 
-- The working profile menu only lists linear RGB profiles. Existing edits
-  keep theirs, labeled as legacy.
+- The *input color profile* and *output color profile* panels now have
+  fixed positions in the darkroom. Profile changes can be undone. The
+  working profile menu lists linear RGB spaces. A custom profile stays
+  with the edit even if you move the original profile file.
 
 ## Performance Improvements
 
@@ -119,6 +121,13 @@ changes (where available).
   follow the target peak in *output color profile*.
 
 ## Bug Fixes
+
+- Fixed a blank darkroom when the filmstrip temporarily used the memory
+  needed to open a RAW file.
+
+- Fixed the brightness of DNG and DCP profiles whose hue and saturation
+  tables have a single value plane. The sRGB encoding flag applies only
+  to tables with multiple value planes.
 
 - Fixed high memory use when dragging sliders in the darkroom, which could
   get darktable killed on large screens.
