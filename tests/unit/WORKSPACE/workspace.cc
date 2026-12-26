@@ -153,8 +153,7 @@ _filmstrip (desk &d)
                           - gtk_widget_get_width (film) / 2.)
                     <= 1;
     };
-  wait (centered);
-  check (gtk_widget_get_height (bottom) == 120);
+  wait ([&] { return gtk_widget_get_height (bottom) == 120 && centered (); });
   auto *handle = gtk_widget_get_last_child (bottom);
   gtk_test_widget_wait_for_draw (handle);
   send (_move (d, handle) + "mousedown 1 " + _move (d, handle, 0, -32)
