@@ -12,8 +12,10 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <dirent.h>
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <system_error>
 #include <type_traits>
 #include <unistd.h>
@@ -454,49 +456,132 @@ catalog_store::file () const
   return sqlite3_db_filename (connection (), "main");
 }
 
+namespace
+{
+namespace fs = std::filesystem;
+
+// the lock covers both the database and its journal. a scan must never
+// follow a link or act on the name of a directory alone
+struct copy_stage
+{
+  const fs::path &path;
+  const int fd;
+  bool owned = false;
+
+  explicit copy_stage (const fs::path &path)
+      : path (path), fd (open (path.c_str (), O_RDONLY | O_DIRECTORY
+                                                  | O_CLOEXEC | O_NOFOLLOW))
+  {
+  }
+
+  copy_stage (const copy_stage &) = delete;
+
+  ~copy_stage ()
+  {
+    if (owned)
+      {
+        unlinkat (fd, "snapshot-journal", 0);
+        unlinkat (fd, "snapshot", 0);
+        unlinkat (fd, "owner", 0);
+        rmdir (path.c_str ());
+      }
+    if (fd >= 0)
+      close (fd);
+  }
+
+  static std::string
+  signature (const struct stat &info)
+  {
+    return "darktable catalog copy " + std::to_string (info.st_dev) + "/"
+           + std::to_string (info.st_ino);
+  }
+
+  void
+  start ()
+  {
+    _io_check (fd);
+    _io_check (flock (fd, LOCK_EX));
+    struct stat info{};
+    _io_check (fstat (fd, &info));
+    const auto marker = signature (info);
+    const int owner
+        = openat (fd, "owner", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    _io_check (owner);
+    owned = true;
+    const auto n = write (owner, marker.data (), marker.size ());
+    _io_check (close (owner));
+    if (n != ssize_t (marker.size ()))
+      throw std::runtime_error ("cannot mark catalog copy");
+    const int file = openat (fd, "snapshot",
+                             O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    _io_check (file);
+    _io_check (close (file));
+  }
+
+  void
+  recover ()
+  {
+    struct stat info{};
+    struct stat witness{};
+    if (fd < 0 || fstat (fd, &info) || info.st_uid != geteuid ()
+        || (info.st_mode & 077)
+        || fstatat (fd, "owner", &witness, AT_SYMLINK_NOFOLLOW)
+        || !S_ISREG (witness.st_mode) || witness.st_uid != geteuid ()
+        || witness.st_nlink != 1 || flock (fd, LOCK_EX | LOCK_NB))
+      return;
+    const auto marker = signature (info);
+    std::string contents (marker.size () + 1, '\0');
+    const int owner
+        = openat (fd, "owner", O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (owner < 0)
+      return;
+    const auto n = read (owner, contents.data (), contents.size ());
+    close (owner);
+    owned = n == ssize_t (marker.size ()) && contents.starts_with (marker);
+  }
+};
+}
+
 void
 catalog_store::backup (const std::filesystem::path &destination) const
 {
   if (!sqlite3_get_autocommit (connection ()))
     throw catalog_error (SQLITE_BUSY, "cannot back up during a catalog write");
 
-  // publish one validated file in the destination directory, without replacing
-  // an existing catalog or making a partially copied file available for
-  // restore
-  const auto directory
-      = std::filesystem::absolute (destination).parent_path ();
-  auto temp = (directory / ".darktable-XXXXXX").string ();
-  const int fd = mkstemp (temp.data ());
-  _io_check (fd);
-  try
-    {
-      _io_check (close (fd));
-      {
-        catalog_store copy (nullptr, temp, SQLITE_OPEN_READWRITE);
-        _copy (connection (), copy.connection ());
+  const auto directory = fs::absolute (destination).parent_path ();
+  const auto release = [] (DIR *d) { closedir (d); };
+  const std::unique_ptr<DIR, decltype (release)> parent (
+      opendir (directory.c_str ()));
+  if (!parent)
+    throw std::system_error (errno, std::generic_category ());
+  while (const auto *entry = readdir (parent.get ()))
+    if (std::string_view (entry->d_name).starts_with (".darktable-copy-"))
+      copy_stage (directory / entry->d_name).recover ();
 
-        statement integrity (copy, "PRAGMA integrity_check");
-        if (!integrity.step () || integrity.text (0) != "ok"
-            || statement (copy, "PRAGMA foreign_key_check").step ())
-          throw catalog_error (SQLITE_CORRUPT,
-                               "inconsistent catalog snapshot");
-      }
-      _io_check (renameat2 (AT_FDCWD, temp.c_str (), AT_FDCWD,
-                            destination.c_str (), RENAME_NOREPLACE));
-    }
-  catch (...)
-    {
-      unlink (temp.c_str ());
-      throw;
-    }
-  const int dir
-      = open (directory.c_str (), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-  _io_check (dir);
-  const int result = fsync (dir);
-  const int error = errno;
-  _io_check (close (dir));
-  if (result < 0)
-    throw std::system_error (error, std::generic_category ());
+  auto name = (directory / ".darktable-copy-XXXXXX").string ();
+  if (!mkdtemp (name.data ()))
+    throw std::system_error (errno, std::generic_category ());
+  const fs::path path (name);
+  copy_stage stage (path);
+  stage.start ();
+  {
+    catalog_store copy (nullptr, path / "snapshot", SQLITE_OPEN_READWRITE);
+    _copy (connection (), copy.connection ());
+
+    statement integrity (copy, "PRAGMA integrity_check");
+    if (!integrity.step () || integrity.text (0) != "ok"
+        || statement (copy, "PRAGMA foreign_key_check").step ())
+      throw catalog_error (SQLITE_CORRUPT, "inconsistent catalog snapshot");
+  }
+  // a stale journal could be replayed into the new catalog on first open
+  for (const auto *suffix : { "-journal", "-wal", "-shm" })
+    if (fs::exists (fs::symlink_status (destination.string () + suffix)))
+      throw std::system_error (std::make_error_code (std::errc::file_exists));
+  const int dir = dirfd (parent.get ());
+  _io_check (renameat2 (stage.fd, "snapshot", dir,
+                        destination.filename ().c_str (), RENAME_NOREPLACE));
+  _io_check (fsync (stage.fd));
+  _io_check (fsync (dir));
 }
 
 void

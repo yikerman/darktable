@@ -206,19 +206,20 @@ _backups (const cases::profile &paths)
             });
     };
   int interrupted = 0;
+  auto left = partial ();
   for (int i = 0; i <= 12; ++i)
     {
       std::this_thread::sleep_for (1000ms);
       interrupted += i ? _kill (action, whole * i / 12) : _kill (action);
       if (!i)
         check (partial () > 0);
+      left = std::max (left, partial ());
       const auto present = files ();
       check (present.size () >= 2);
       for (const auto &backup : present)
         check (_open (backup.file));
       check (_open (catalog));
     }
-  const auto left = partial ();
   check (interrupted && left);
   std::printf ("%d backups interrupted, %d partial files\n", interrupted,
                int (left));
