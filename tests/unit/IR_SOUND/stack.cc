@@ -51,8 +51,7 @@ constexpr input_kind kinds[]{ input_kind::rgb, input_kind::bayer,
                               input_kind::xtrans, input_kind::four_color,
                               input_kind::monochrome };
 
-// a stack is valid if and only if each operation reads what the one before
-// gives. this states the rule again, over random stacks
+// check the stack rules independently over random sequences
 static void
 _pictures ()
 {
@@ -80,6 +79,11 @@ _pictures ()
           const bool enabled = random () % 8;
           const float opacity = random () % 8 ? 1 : .5f;
           const auto op = present (bind_operation (params));
+          if (spec->single_instance)
+            expected = expected
+                       && std::ranges::none_of (
+                           image.stack, [&] (const instance &item)
+                             { return item.params.name == spec->name; });
           expected
               = expected && spec->reads == now && !op.lacks (image.input)
                 && (enabled || spec->reads == spec->gives)
@@ -129,9 +133,13 @@ _initial ()
                 && (spec->reads == picture::rgb || kind != input_kind::rgb);
           const auto next
               = insert_default (*image, { instance_id{ 99 }, params });
+          const bool taken
+              = spec->single_instance
+                && std::ranges::contains (image.operations (), spec,
+                                          &bound_operation::spec);
           _check (
               next.has_value ()
-              == (reads
+              == (reads && !taken
                   && !present (bind_operation (params)).lacks (image->input)));
           if (!next)
             continue;

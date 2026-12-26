@@ -269,9 +269,11 @@ _fragments (const trial &t, const valid_edit &image)
   const auto twice = append_fragment (*image, *parts);
   const auto once = [] (const instance &item)
     {
-      return item.enabled && !item.coverage
-             && present (bind_operation (item.params)).unique ()
-             && operation (item.params.name).reads == picture::rgb;
+      const auto &spec = operation (item.params.name);
+      return spec.reads == picture::rgb
+             && (spec.single_instance
+                 || (item.enabled && !item.coverage
+                     && present (bind_operation (item.params)).unique ()));
     };
   if (!twice)
     {

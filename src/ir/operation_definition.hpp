@@ -238,6 +238,7 @@ template <operation_settings T> struct operation_definition
   std::vector<preset> presets{};
   std::vector<operation_upgrade> upgrades{};
   std::optional<parameter_spec> view{};
+  bool single_instance = false;
 
   operator operation_spec () const
   {
@@ -249,6 +250,9 @@ template <operation_settings T> struct operation_definition
     pre (spec.parse (defaults (spec.fields)).has_value ());
     spec.name = T::name;
     spec.label = label;
+    if constexpr (requires { T::aliases; })
+      spec.aliases = T::aliases;
+    spec.single_instance = single_instance;
     spec.model = model;
     spec.reads = reads.value_or (model == color_model::none ? picture::mosaic
                                                             : picture::rgb);

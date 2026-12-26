@@ -242,7 +242,8 @@ void rename_field (operation_fields &fields, const std::string &from,
 // operation_definition instead
 struct operation_spec : parameter_spec
 {
-  const char *name = nullptr, *label = nullptr;
+  const char *name = nullptr, *label = nullptr, *aliases = nullptr;
+  bool single_instance = false;
   color_model model = color_model::none;
   // an operation that gives another picture than it reads is never disabled
   // or blended. neither is one before rgb

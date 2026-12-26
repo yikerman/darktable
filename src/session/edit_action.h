@@ -10,6 +10,7 @@
 #include "ir/edit_events.h"
 #include "ir/edit_order.h"
 #include "ops/exposure/edit.h"
+#include "ops/flip/settings.h"
 #include "session/edit_session.h"
 
 namespace dt
@@ -20,6 +21,13 @@ struct set_exposure
   exposure_field field;
   float value;
   std::optional<gesture> drag{};
+};
+struct orient_photo
+{
+  instance_id target;
+  ops::orientation transform;
+  int camera;
+  bool insert = false;
 };
 struct end_drag
 {
@@ -114,7 +122,7 @@ using edit_command
     = std::variant<set_exposure, end_drag, set_enabled, add_instance,
                    add_default, delete_instance, reorder, duplicate_group,
                    undo, redo, replace_settings, select_revision, set_masks,
-                   set_blend, set_mask_lock, set_colors>;
+                   set_blend, set_mask_lock, set_colors, orient_photo>;
 
 enum class action_result
 {

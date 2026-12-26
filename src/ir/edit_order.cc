@@ -176,6 +176,7 @@ struct checker
   std::optional<edit_error>
   steps ()
   {
+    std::set<const operation_spec *> singles;
     auto now = original ? picture_of (original->kind) : picture::rgb;
     for (std::size_t i = 0; i < stack.size (); ++i)
       {
@@ -188,6 +189,8 @@ struct checker
         if (!op || !_plain (item.name, 4096))
           return at (edit_problem::settings, item);
         const auto &spec = *op->spec;
+        if (spec.single_instance && !singles.insert (&spec).second)
+          return at (edit_problem::duplicate_instance, item);
         if (spec.reads != now)
           return at (edit_problem::wrong_picture, item);
         if (original)
@@ -557,16 +560,24 @@ struct destinations
 {
   std::map<std::pair<std::string, std::string>, std::deque<instance *>> slots;
 
+  static std::pair<std::string, std::string>
+  key (const instance &item)
+  {
+    const auto *spec = find_operation (item.params.name);
+    return { item.params.name,
+             spec && spec->single_instance ? "" : item.name };
+  }
+
   explicit destinations (edit &image)
   {
     for (auto &item : image.stack)
-      slots[{ item.params.name, item.name }].push_back (&item);
+      slots[key (item)].push_back (&item);
   }
 
   instance *
   take (const instance &item)
   {
-    auto &matches = slots[{ item.params.name, item.name }];
+    auto &matches = slots[key (item)];
     if (matches.empty ())
       return nullptr;
     auto *target = matches.front ();
@@ -610,7 +621,9 @@ _merge (edit image, const valid_fragment &added, bool replace,
     {
       operations.insert (item.params.name);
       if (const auto *target = existing.take (item);
-          target && (target->mask_locked || retain.contains (target->id)))
+          target
+          && (target->mask_locked || retain.contains (target->id)
+              || (!replace && operation (item.params.name).single_instance)))
         {
           taken.emplace (item.id, target->id);
           replaced.insert (target->id);

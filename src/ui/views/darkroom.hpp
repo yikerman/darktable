@@ -132,6 +132,7 @@ public:
   void assess_second (bool enabled);
   void toggle_second ();
   void add_exposure ();
+  void orient (ops::orientation step);
   bool add_operation (std::string_view name);
   settings new_settings (std::string_view name) const;
   bool add_operation (settings params);

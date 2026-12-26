@@ -1,0 +1,7 @@
+dt_test(OP_flip values.cc dt_tiles dt_cache dt_operations dt_codec dt_action)
+dt_device_tests(OP_flip)
+if(BUILD_DESKTOP)
+  dt_gtk_test(OP_flip_PANEL panel.cc TIFF::TIFF)
+  dt_desktop(test_OP_flip_PANEL)
+  dt_gtk_run(OP_flip_PANEL_2X env GDK_SCALE=2 $<TARGET_FILE:test_OP_flip_PANEL>)
+endif()

@@ -6,6 +6,7 @@
 */
 
 #include "session/edit_action.h"
+#include "ops/crop/settings.h"
 
 #include <algorithm>
 #include <utility>
@@ -160,6 +161,37 @@ edit_actions::apply (const edit_command &command)
     }
   if (session.dragging ())
     return edit_result::rejected;
+
+  if (const auto *turn = std::get_if<orient_photo> (&command))
+    {
+      auto *item = find (turn->target);
+      if (turn->camera < 1 || turn->camera > 8
+          || turn->transform < ops::orientation::upright
+          || turn->transform >= ops::orientation::automatic
+          || (turn->insert ? item != nullptr
+                           : !item || !item->params.is<ops::flip_settings> ()))
+        return edit_result::rejected;
+      const auto before = item && item->enabled
+                              ? item->params.as<ops::flip_settings> ()
+                              : ops::flip_settings{};
+      const auto after = before.then (turn->transform, turn->camera);
+      // a turn and its crop adjustment are a single edit
+      for (auto &other : next.stack)
+        if (auto crop = other.params.find<crop_settings> ())
+          {
+            ops::orient_crop (*crop, turn->transform);
+            other.params = *crop;
+          }
+      if (item)
+        {
+          item->params = after;
+          item->enabled = true;
+          return store (std::move (next), {});
+        }
+      const auto result
+          = insert_default (std::move (next), { turn->target, after });
+      return result ? session.apply (*result) : edit_result::rejected;
+    }
 
   if (const auto *set = std::get_if<set_colors> (&command))
     return store (with_colors (std::move (next), set->change), {});

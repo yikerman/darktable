@@ -165,15 +165,40 @@ darkroom::darkroom (editor_host place, catalog_store &store,
   gtk_widget_set_visible (scope, false);
   gtk_box_append (controls.get (), scope);
   auto *adder = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 3);
-  auto *names = gtk_string_list_new (nullptr);
+  auto *names = g_list_store_new (GTK_TYPE_STRING_OBJECT);
   for (const auto *spec : operations ())
-    gtk_string_list_append (names, _ (spec->label));
-  auto *choices
-      = GTK_DROP_DOWN (gtk_drop_down_new (G_LIST_MODEL (names), nullptr));
+    {
+      const auto *label = _ (spec->label);
+      std::string terms = label;
+      if (spec->aliases)
+        terms += std::string ("|") + _ (spec->aliases);
+      g_autoptr (GtkStringObject) item
+          = gtk_string_object_new (terms.c_str ());
+      gtk::attach<const char *> (item, label);
+      g_list_store_append (names, item);
+    }
+  auto *choices = GTK_DROP_DOWN (gtk_drop_down_new (
+      G_LIST_MODEL (names), gtk_property_expression_new (
+                                GTK_TYPE_STRING_OBJECT, nullptr, "string")));
   gtk_accessible_update_property (GTK_ACCESSIBLE (choices),
                                   GTK_ACCESSIBLE_PROPERTY_LABEL,
                                   _ ("operation"), -1);
   gtk_drop_down_set_enable_search (choices, true);
+  gtk_drop_down_set_search_match_mode (choices,
+                                       GTK_STRING_FILTER_MATCH_MODE_SUBSTRING);
+  g_autoptr (GtkListItemFactory) labels = gtk_signal_list_item_factory_new ();
+  gtk::on (
+      labels, "bind",
+      [] (GtkListItemFactory *, GtkListItem *item)
+        {
+          const auto *text
+              = *gtk::attached<const char *> (gtk_list_item_get_item (item));
+          auto *label = gtk_label_new (text);
+          gtk_label_set_xalign (GTK_LABEL (label), 0);
+          gtk_label_set_ellipsize (GTK_LABEL (label), PANGO_ELLIPSIZE_END);
+          gtk_list_item_set_child (item, label);
+        });
+  gtk_drop_down_set_factory (choices, labels);
   gtk_widget_set_hexpand (GTK_WIDGET (choices), true);
   gtk_box_append (GTK_BOX (adder), GTK_WIDGET (choices));
   auto *add = gtk_button_new_with_label (_ ("add"));
@@ -510,6 +535,27 @@ darkroom::bind (screen &s)
     select_scope ();
   else
     request (s);
+}
+
+void
+darkroom::orient (ops::orientation step)
+{
+  const auto image = current ();
+  if (!image)
+    return;
+  auto &editor = image->document.editor;
+  const auto &stack = editor.current ()->stack;
+  const auto item = std::ranges::find_if (
+      stack,
+      [] (const instance &i) { return i.params.is<ops::flip_settings> (); });
+  const bool insert = item == stack.end ();
+  if (insert && last_id == std::numeric_limits<std::int64_t>::max ())
+    return;
+  const auto id = insert ? instance_id{ ++last_id } : item->id;
+  image->actions.send (editor.id (),
+                       orient_photo{ id, step,
+                                     shown->source ().facts.exif_orientation,
+                                     insert });
 }
 
 void

@@ -548,7 +548,8 @@ _page (panel_page page, const char *label, panel_side side, int position,
 action_spec
 _edit (const char *name, const char *label, std::vector<accelerator> keys,
        int position, void (*run) (darkroom &),
-       action_place place = action_place::menu, painter icon = {})
+       std::optional<action_place> place = action_place::menu,
+       painter icon = {})
 {
   return { name,
            label,
@@ -613,6 +614,18 @@ extern const part darkroom{
              [] (dt::darkroom &r) { r.history (false); }),
       _edit ("redo", N_ ("redo"), { { GDK_KEY_y, GDK_CONTROL_MASK } }, 51,
              [] (dt::darkroom &r) { r.history (true); }),
+      _edit ("flip/left", N_ ("rotate 90 degrees CCW"),
+             { { GDK_KEY_bracketleft } }, 56,
+             [] (dt::darkroom &r) { r.orient (ops::orientation::left); }, {}),
+      _edit ("flip/right", N_ ("rotate 90 degrees CW"),
+             { { GDK_KEY_bracketright } }, 57,
+             [] (dt::darkroom &r) { r.orient (ops::orientation::right); }, {}),
+      _edit ("flip/horizontal", N_ ("flip horizontally"), {}, 58,
+             [] (dt::darkroom &r) { r.orient (ops::orientation::horizontal); },
+             {}),
+      _edit ("flip/vertical", N_ ("flip vertically"), {}, 59,
+             [] (dt::darkroom &r) { r.orient (ops::orientation::vertical); },
+             {}),
       _edit ("add_exposure", N_ ("add exposure"), {}, 60,
              [] (dt::darkroom &r) { r.add_exposure (); }),
       _edit ("fit", N_ ("fit"), { { GDK_KEY_3, GDK_ALT_MASK } }, 70,
