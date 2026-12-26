@@ -312,6 +312,7 @@ field_panel (const panel_context &context, instance_id id, bool quick)
       if (field.tooltip)
         gtk_widget_set_tooltip_text (widget, _ (field.tooltip));
       gtk_box_append (GTK_BOX (box), widget);
+      gtk::attach<field_address> (widget, id, field.key);
       owner->widgets.emplace_back (&field, widget);
       if (quick)
         break;

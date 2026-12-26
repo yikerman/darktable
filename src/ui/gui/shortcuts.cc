@@ -1,0 +1,1004 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    SPDX-License-Identifier: GPL-3.0-or-later
+*/
+
+#include "ui/gui/shortcuts.hpp"
+#include "ui/gui/view_router.hpp"
+#include "ui/views/darkroom.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <format>
+#include <glib/gi18n.h>
+#include <ranges>
+#include <utility>
+
+namespace dt::shortcuts
+{
+namespace
+{
+const setting<bool> focused{ "accel", "prefer_focused",
+                             N_ ("prefer focused instance"), true };
+const setting<bool> expanded{ "accel", "prefer_expanded",
+                              N_ ("prefer expanded instances") };
+const setting<bool> enabled{ "accel", "prefer_enabled",
+                             N_ ("prefer enabled instances") };
+const setting<bool> unmasked{ "accel", "prefer_unmasked",
+                              N_ ("prefer unmasked instances") };
+const setting<int> order{ "accel",
+                          "select_order",
+                          N_ ("selection order"),
+                          0,
+                          0,
+                          1,
+                          { { 0, N_ ("last instance") },
+                            { 1, N_ ("first instance") } } };
+const setting<bool> relative{
+  "accel", "assign_instance",
+  N_ ("allow visual assignment to specific instances")
+};
+const setting<bool> load_defaults{ "accel", "load_defaults",
+                                   N_ ("load default shortcuts at startup"),
+                                   true };
+const setting<bool> fallbacks{ "accel", "enable_fallbacks",
+                               N_ ("enable fallbacks"), false };
+const setting<bool> zoom_step{ "bauhaus", "zoom_step",
+                               N_ ("scale slider step with min/max"), true };
+const setting<int> midi_port{
+  "plugins/midi", "card", N_ ("MIDI card (-1 to disable)"), -1, -1, 255
+};
+const setting<int> midi_in{
+  "plugins/midi", "input", N_ ("MIDI input"), 0, 0, 255
+};
+const setting<int> midi_mode{ "plugins/midi",
+                              "encoding",
+                              N_ ("MIDI knob encoding"),
+                              0,
+                              0,
+                              6,
+                              { { 0, N_ ("automatic") },
+                                { 1, N_ ("absolute") },
+                                { 2, N_ ("two's complement") },
+                                { 3, N_ ("offset") },
+                                { 4, N_ ("sign") },
+                                { 5, N_ ("offset 5 bit") },
+                                { 6, N_ ("sign 6 bit") } } };
+const setting<int> game_port{
+  "plugins/gamepad", "index", N_ ("gamepad (-1 to disable)"), -1, -1, 255
+};
+
+control
+_identity (control key)
+{
+  key.modifiers = 0;
+  return key;
+}
+
+std::optional<exposure_field>
+_exposure (const shortcut_target &target)
+{
+  if (target.operation != exposure_settings::name)
+    return {};
+  return exposure_key (target.name);
+}
+
+double
+_number (const field_value &value)
+{
+  if (const auto f = std::get_if<float> (&value))
+    return *f;
+  if (const auto b = std::get_if<bool> (&value))
+    return *b;
+  return std::get<std::int32_t> (value);
+}
+}
+
+std::optional<instance_id>
+resolve (desk &d, const shortcut_target &target)
+{
+  auto *room = d.editor ();
+  auto image = room ? room->current () : nullptr;
+  if (!image)
+    return {};
+  auto *panels = room->panels ();
+  const auto focus = panels ? panels->focused () : std::nullopt;
+  if (target.operation.empty ())
+    return focus;
+  const auto root = image->document.editor.current ();
+  auto &preferences = d.settings ();
+  const bool want_focus = preferences.get (focused);
+  const bool want_open = preferences.get (expanded);
+  const bool want_on = preferences.get (enabled);
+  const bool want_clear = preferences.get (unmasked);
+  const bool first = preferences.get (order);
+  std::vector<instance_id> instances;
+  int best = -1;
+  std::optional<instance_id> selected;
+  for (const auto &item : root->stack)
+    if (item.params.name == target.operation)
+      {
+        if (target.instance)
+          {
+            instances.push_back (item.id);
+            continue;
+          }
+        // priority and tie breaking from develop/imageop.c:4388-4461
+        if (want_focus && focus == item.id)
+          return item.id;
+        const int score
+            = (want_open && panels && panels->expanded (item.id) ? 8 : 0)
+              + (want_on && item.enabled ? 4 : 0)
+              + (want_clear && (!item.blend_enabled || !item.coverage) ? 2
+                                                                       : 0);
+        if (score > best || (score == best && !first))
+          {
+            best = score;
+            selected = item.id;
+          }
+      }
+  if (!target.instance)
+    return selected;
+  const auto n = target.instance > 0
+                     ? target.instance - 1
+                     : int (instances.size ()) + target.instance;
+  if (n < 0 || n >= int (instances.size ()))
+    return {};
+  return instances[n];
+}
+
+std::optional<shortcut_target>
+pointed (desk &d, GtkWidget *w)
+{
+  for (; w; w = gtk_widget_get_parent (w))
+    {
+      if (auto *action = gtk::attached<shortcut_target> (w))
+        return *action;
+      const auto *address = gtk::attached<field_address> (w);
+      if (!address || !d.editor ())
+        continue;
+      auto image = d.editor ()->current ();
+      if (!image)
+        return {};
+      const auto root = image->document.editor.current ();
+      const auto *item = find_instance (*root, address->id);
+      if (!item)
+        return {};
+      shortcut_target result{ address->key, item->params.name };
+      if (address->key.empty ())
+        result.effect = GTK_IS_CHECK_BUTTON (w) ? shortcut_effect::toggle
+                                                : shortcut_effect::focus;
+      else if (const auto spec = field (result))
+        result.effect = std::holds_alternative<bool> (spec->initial)
+                            ? shortcut_effect::toggle
+                            : shortcut_effect::edit;
+      else
+        return {};
+      if (d.settings ().get (relative) && resolve (d, result) != item->id)
+        {
+          int total = 0, index = 0;
+          for (const auto &other : root->stack)
+            if (item->params.name == other.params.name)
+              {
+                ++total;
+                if (item->id == other.id)
+                  index = total;
+              }
+          result.instance
+              = total + 1 - index < index ? index - total - 1 : index;
+        }
+      return result;
+    }
+  return {};
+}
+
+void
+load (desk &d)
+{
+  d.actions ().replace (
+      read_shortcuts (d.settings ().text ("accel", "bindings", "[]")),
+      d.settings ().get (load_defaults));
+}
+
+void
+store (desk &d, shortcut_set changes)
+{
+  const auto text = write_shortcuts (changes);
+  const auto before = write_shortcuts (d.actions ().changes ());
+  d.actions ().replace (read_shortcuts (text),
+                        d.settings ().get (load_defaults));
+  d.settings ().set_text ("accel", "previous", before);
+  d.settings ().set_text ("accel", "bindings", text);
+}
+
+struct controller::edit
+{
+  shortcut binding;
+  const field_spec &spec;
+  std::shared_ptr<bound_image> image;
+  edit_session::snapshot base;
+  std::optional<instance_id> id;
+  settings params;
+  bauhaus::limits limits;
+  std::optional<gesture> token{};
+  bool changed = false;
+
+  bool
+  current (desk &d) const
+  {
+    return d.editor () && d.editor ()->current () == image
+           && image->document.editor.accepted () == base
+           && image->document.editor.dragging () == token;
+  }
+
+  double
+  value () const
+  {
+    return display_value (spec, _number (params.fields.at (spec.key)));
+  }
+
+  void
+  set (double displayed)
+  {
+    const auto authored = displayed / spec.display_scale;
+    auto &v = params.fields.at (spec.key);
+    if (std::holds_alternative<float> (v))
+      v = float (authored);
+    else if (std::holds_alternative<bool> (v))
+      v = bool (authored);
+    else
+      v = std::int32_t (std::lround (authored));
+    changed = true;
+    if (!id)
+      return;
+    auto &editor = image->document.editor;
+    auto &actions = image->actions;
+    const auto exposure = _exposure (binding.target);
+    if (!token)
+      token = actions.begin (editor.id (), *id, exposure);
+    if (!token)
+      return;
+    if (exposure)
+      actions.send (editor.id (),
+                    set_exposure{ *id, *exposure, float (authored), token });
+    else
+      actions.send (editor.id (), replace_settings{ *id, params, token });
+    params = present (find_instance (*editor.current (), *id)).params;
+  }
+
+  void
+  adjust (double amount, unsigned mods = 0)
+  {
+    using enum shortcut_effect;
+    double x = value ();
+    const double speed = binding.target.speed;
+    const auto lo = std::min (limits.soft_min, x),
+               hi = std::max (limits.soft_max, x);
+    switch (binding.target.effect)
+      {
+      case down:
+        amount = -amount;
+        [[fallthrough]];
+      case up:
+      case edit:
+      case activate:
+        if (!spec.choices.empty ())
+          x = std::clamp (x + std::round (speed * amount), 0.,
+                          double (spec.choices.size () - 1));
+        else
+          x = limits.stepped (x, speed * amount, lo, hi,
+                              GdkModifierType (mods));
+        break;
+      case reset:
+        x = limits.reset;
+        break;
+      case top:
+        x = hi;
+        break;
+      case bottom:
+        x = lo;
+        break;
+      case set:
+        x = std::clamp (speed, limits.min, limits.max);
+        break;
+      case toggle:
+        x = !x;
+        break;
+      case on:
+        x = 1;
+        break;
+      case off:
+        x = 0;
+        break;
+      case focus:
+        return;
+      }
+    this->set (x);
+  }
+
+  void
+  finish (desk &d, bool cancel)
+  {
+    cancel |= !current (d);
+    if (token)
+      image->actions.send (image->document.editor.id (),
+                           end_drag{ *token, cancel });
+    // an untouched or canceled dormant operation has no history entry
+    else if (!id && !cancel && changed
+             && params != d.editor ()->new_settings (params.name))
+      if (!d.editor ()->add_operation (params))
+        d.report (_ ("operation unavailable at this stage"),
+                  severity::warning);
+  }
+};
+
+void
+controller::finish (bool cancel)
+{
+  settle = {};
+  if (auto current = std::exchange (editing, {}))
+    current->finish (d, cancel);
+}
+
+void
+controller::release_all ()
+{
+  physical.clear ();
+  finish (true);
+  for (auto &[key, release] : std::exchange (held, {}))
+    release (d);
+}
+
+void
+controller::interrupt ()
+{
+  release_all ();
+  mapped = {};
+  if (auto *widget = popup.get ())
+    {
+      popup = {};
+      const auto prior = *gtk::attached<gtk::weak<GtkWidget>> (widget);
+      gtk_overlay_remove_overlay (GTK_OVERLAY (gtk_widget_get_parent (widget)),
+                                  widget);
+      if (auto *focus = prior.get (); focus && gtk_widget_get_mapped (focus))
+        gtk_widget_grab_focus (focus);
+    }
+}
+
+void
+controller::open (std::shared_ptr<edit> request)
+{
+  if (!request->current (d))
+    return;
+  auto *room = d.editor ();
+  if (request->id && room->panels ())
+    {
+      auto *control = room->panels ()->field (*request->id, request->spec.key);
+      if (control && GTK_IS_DROP_DOWN (control))
+        {
+          room->panels ()->focus (*request->id);
+          gtk_widget_activate (control);
+          return;
+        }
+    }
+  if (!request->spec.choices.empty ())
+    {
+      std::vector<menu_action> list;
+      for (const auto *choice : request->spec.choices)
+        list.push_back ({ _ (choice), [weak = weak_from_this (), request,
+                                       index = list.size ()]
+                            {
+                              if (auto self = weak.lock ();
+                                  self && request->current (self->d))
+                                {
+                                  request->set (double (index));
+                                  request->finish (self->d, false);
+                                }
+                            } });
+      popup_menu (room->widget (), std::move (list));
+      return;
+    }
+  interrupt ();
+  auto *widget = bauhaus::slider (
+      _ (request->spec.label), request->limits, request->value (),
+      [weak = weak_from_this (), request] (drag_phase phase, double value)
+        {
+          const auto self = weak.lock ();
+          if (!self)
+            return;
+          if (phase == drag_phase::update && request->current (self->d))
+            request->set (value);
+          else if (phase == drag_phase::end || phase == drag_phase::cancel)
+            {
+              request->finish (self->d, phase == drag_phase::cancel);
+              self->mapped = gtk::idle (
+                  [weak]
+                    {
+                      if (auto self = weak.lock ())
+                        self->interrupt ();
+                    });
+            }
+        });
+  popup = widget;
+  gtk::attach<gtk::weak<GtkWidget>> (widget,
+                                     gtk_window_get_focus (d.window ()));
+  gtk_widget_set_size_request (widget, 222, -1);
+  gtk_widget_set_halign (widget, GTK_ALIGN_CENTER);
+  gtk_widget_set_valign (widget, GTK_ALIGN_CENTER);
+  gtk_overlay_add_overlay (GTK_OVERLAY (room->widget ()), widget);
+  gtk::each_frame (widget,
+                   [weak = weak_from_this (), widget]
+                     {
+                       if (const auto self = weak.lock ();
+                           self && self->popup.get () == widget)
+                         {
+                           if (gtk_widget_get_width (bauhaus::track (widget))
+                               == 0)
+                             return true;
+                           bauhaus::open_editor (widget);
+                         }
+                       return false;
+                     });
+}
+
+std::optional<event>
+desktop_event (GdkEvent *input)
+{
+  auto mods = unsigned (gdk_event_get_modifier_state (input))
+              & unsigned (gtk_accelerator_get_default_mod_mask ());
+  const auto type = gdk_event_get_event_type (input);
+  switch (type)
+    {
+    case GDK_KEY_PRESS:
+    case GDK_KEY_RELEASE:
+      {
+        if (gdk_key_event_is_modifier (input))
+          return {};
+        const auto key = gdk_key_event_get_keyval (input);
+        if (gdk_keyval_to_lower (key) == gdk_keyval_to_upper (key))
+          mods &= ~unsigned (gdk_key_event_get_consumed_modifiers (input));
+        return event{ { kind::key, gdk_keyval_to_lower (key), 0, mods },
+                      type == GDK_KEY_PRESS ? phase::press : phase::release };
+      }
+    case GDK_BUTTON_PRESS:
+    case GDK_BUTTON_RELEASE:
+      return event{ { kind::button, gdk_button_event_get_button (input), 0,
+                      mods },
+                    type == GDK_BUTTON_PRESS ? phase::press : phase::release };
+    case GDK_SCROLL:
+      {
+        double dx = 0, dy = 0;
+        switch (gdk_scroll_event_get_direction (input))
+          {
+          case GDK_SCROLL_UP:
+            dy = -1;
+            break;
+          case GDK_SCROLL_DOWN:
+            dy = 1;
+            break;
+          case GDK_SCROLL_LEFT:
+            dx = -1;
+            break;
+          case GDK_SCROLL_RIGHT:
+            dx = 1;
+            break;
+          case GDK_SCROLL_SMOOTH:
+            gdk_scroll_event_get_deltas (input, &dx, &dy);
+            break;
+          }
+        const bool horizontal = std::abs (dx) > std::abs (dy);
+        return event{ { kind::scroll, unsigned (horizontal), 0, mods },
+                      dx || dy ? phase::move : phase::release,
+                      horizontal ? dx : -dy };
+      }
+    default:
+      return {};
+    }
+}
+
+static bool
+_typing (desk &d)
+{
+  auto *window = d.window ();
+  if (auto *other = d.editor () ? d.editor ()->window (true) : nullptr;
+      other && gtk_window_is_active (other))
+    window = other;
+  auto *w = gtk_window_get_focus (window);
+  return GTK_IS_EDITABLE (w) || GTK_IS_TEXT_VIEW (w);
+}
+
+bool
+controller::capture (GdkEvent *input)
+{
+  double x, y;
+  if (gdk_event_get_position (input, &x, &y))
+    {
+      auto *native
+          = gtk_native_get_for_surface (gdk_event_get_surface (input));
+      pointer = native ? gtk_widget_pick (GTK_WIDGET (native), x, y,
+                                          GTK_PICK_DEFAULT)
+                       : nullptr;
+    }
+  auto next = desktop_event (input);
+  if (!next)
+    return false;
+  if (next->input.type == kind::key)
+    {
+      // releasing shift first can turn a plus back into an equals sign
+      const auto code = gdk_key_event_get_keycode (input);
+      if (next->action == phase::press)
+        physical.emplace (code, next->input);
+      else if (const auto key = physical.extract (code))
+        next->input = key.mapped ();
+    }
+  if (next->action == phase::release)
+    return dispatch (*next);
+  if (_typing (d))
+    return false;
+  if (visual)
+    {
+      if (next->input.type == kind::key && next->input.code == GDK_KEY_Escape)
+        {
+          map (false);
+          return true;
+        }
+      return assign_at_pointer (next->input);
+    }
+  if (next->input.type == kind::key)
+    {
+      if (editing && next->input.code == GDK_KEY_Escape)
+        {
+          interrupt ();
+          return true;
+        }
+      return false; // a focused control gets first refusal
+    }
+  return dispatch (*next);
+}
+
+bool
+controller::assign_at_pointer (control input)
+{
+  auto *widget = pointer.get ();
+  if (!widget)
+    return false;
+  const auto target = pointed (d, widget);
+  if (!target || target->name == "shortcut/mapping")
+    return false;
+  if (input.type == kind::button && input.code == GDK_BUTTON_PRIMARY
+      && !input.modifiers)
+    {
+      map (false);
+      show_editor (d, *target);
+    }
+  else
+    propose (d, GTK_WIDGET (d.window ()), { input, *target });
+  return true;
+}
+
+bool
+controller::dispatch (event next)
+{
+  auto &actions = d.actions ();
+  const auto input = next.input;
+  if (next.action == phase::release)
+    {
+      if (const auto action = held.extract (_identity (input)))
+        {
+          action.mapped () (d);
+          return true;
+        }
+      if (!editing || _identity (editing->binding.input) != _identity (input))
+        return false;
+      if (_typing (d))
+        finish (true);
+      else if (!editing->changed
+               && editing->binding.target.effect == shortcut_effect::edit)
+        open (std::exchange (editing, {}));
+      else
+        finish (false);
+      return true;
+    }
+  if (const auto listen = learn)
+    {
+      listen (input);
+      return true;
+    }
+  if (_typing (d))
+    return false;
+  if (visual)
+    return assign_at_pointer (input);
+  if (held.contains (_identity (input)))
+    return true;
+  auto hit = actions.lookup (input, d.view ());
+  if (!hit && editing && editing->binding.input.type == kind::key
+      && input.type == kind::scroll && d.settings ().get (fallbacks))
+    {
+      if (editing->current (d))
+        editing->adjust (next.amount, input.modifiers);
+      else
+        interrupt ();
+      return true;
+    }
+  unsigned mods = 0;
+  if (!hit && d.settings ().get (fallbacks))
+    {
+      auto simple = input;
+      constexpr auto optional = unsigned (GDK_SHIFT_MASK | GDK_CONTROL_MASK);
+      simple.modifiers &= ~optional;
+      if (simple != input)
+        if (auto base = actions.lookup (simple, d.view ());
+            base && field (base->target))
+          {
+            hit = *base;
+            mods = input.modifiers & optional;
+          }
+    }
+  if (!hit)
+    return false;
+  // releases follow the physical key. adjacent movements share history
+  // only while they resolve to the same binding
+  if (editing && editing->binding != *hit)
+    finish (false);
+  const auto &target = hit->target;
+  if (target.operation.empty ())
+    {
+      auto action = actions.find (target.name);
+      const auto id = action->place == action_place::module
+                          ? resolve (d, target)
+                          : std::nullopt;
+      if (action->release)
+        held.emplace (_identity (input), action->release);
+      if (d.run (*action, id))
+        {
+          if (action->release
+              && (input.type == kind::scroll || input.type == kind::knob))
+            dispatch ({ input, phase::release });
+          return true;
+        }
+      held.erase (_identity (input));
+      return false;
+    }
+  auto *room = d.editor ();
+  const auto image = room ? room->current () : nullptr;
+  if (!image || !find_operation (target.operation))
+    return false;
+  if (!editing)
+    {
+      const auto id = resolve (d, target);
+      if (!id && target.instance)
+        return false;
+      const auto base = image->document.editor.accepted ();
+      if (image->document.editor.dragging ())
+        return false;
+      if (target.name.empty ())
+        {
+          if (!id)
+            return room->add_operation (target.operation);
+          if (target.effect == shortcut_effect::toggle)
+            return image->actions.send (
+                       image->document.editor.id (),
+                       set_enabled{
+                           *id,
+                           !present (find_instance (*base, *id)).enabled })
+                   != action_result::rejected;
+          auto *panels = room->panels ();
+          return panels
+                 && (target.effect == shortcut_effect::reset
+                         ? panels->reset (*id)
+                         : panels->focus (*id));
+        }
+      const auto *spec = field (target);
+      if (!spec)
+        return false;
+      auto params = id ? present (find_instance (*base, *id)).params
+                       : room->new_settings (target.operation);
+      auto limits = field_limits (*spec);
+      if (id && room->panels () && spec->choices.empty ()
+          && !std::holds_alternative<bool> (spec->initial))
+        if (auto *widget = room->panels ()->field (*id, target.name))
+          {
+            const auto original = limits;
+            limits = bauhaus::visible_limits (widget);
+            if (!d.settings ().get (zoom_step))
+              limits.step
+                  = original.increment (original.soft_min, original.soft_max);
+          }
+      editing = std::make_shared<edit> (*hit, *spec, image, base, id,
+                                        std::move (params), limits);
+    }
+  const auto current = editing;
+  if (!current->current (d))
+    {
+      interrupt ();
+      return false;
+    }
+  if (next.action == phase::move || target.effect != shortcut_effect::edit)
+    current->adjust (next.amount, mods);
+  if (input.type == kind::scroll || input.type == kind::knob)
+    settle = gtk::after (180,
+                         [weak = weak_from_this ()]
+                           {
+                             if (auto self = weak.lock ())
+                               self->finish (false);
+                           });
+  return true;
+}
+
+void
+controller::map (bool active)
+{
+  interrupt ();
+  visual = active;
+  gtk_widget_set_cursor_from_name (GTK_WIDGET (d.window ()),
+                                   active ? "crosshair" : nullptr);
+  d.changed ();
+}
+
+struct controller::device
+{
+  kind type;
+  unsigned index;
+  inputs::port port;
+  std::variant<inputs::midi, inputs::gamepad> decoder;
+  std::chrono::steady_clock::time_point last
+      = std::chrono::steady_clock::now ();
+  device (kind type, unsigned index, unsigned subdevice,
+          std::variant<inputs::midi, inputs::gamepad> decoder)
+      : type (type), index (index), port (type, index, subdevice),
+        decoder (std::move (decoder))
+  {
+  }
+  inputs::events
+  next ()
+  {
+    const auto now = std::chrono::steady_clock::now ();
+    const auto elapsed = std::chrono::duration_cast<inputs::elapsed> (
+        now - std::exchange (last, now));
+    const auto bytes = port.receive ();
+    return std::visit (
+        [&] (auto &device)
+          {
+            auto events = device.read (bytes);
+            if constexpr (requires { device.advance (elapsed); })
+              events.append_range (device.advance (elapsed));
+            return events;
+          },
+        decoder);
+  }
+};
+
+void
+controller::restart (bool announce)
+{
+  interrupt ();
+  polling = {};
+  ports.clear ();
+  auto &settings = d.settings ();
+  const auto enable
+      = [&] (kind type, int index, unsigned subdevice, auto decoder)
+    {
+      if (index < 0)
+        return;
+      try
+        {
+          ports.emplace_back (std::make_unique<device> (
+              type, unsigned (index), subdevice, std::move (decoder)));
+        }
+      catch (const std::system_error &e)
+        {
+          d.report (_ ("input device unavailable") + std::string (" - ")
+                        + e.what (),
+                    severity::warning);
+        }
+    };
+  const auto card = settings.get (midi_port);
+  const auto pad = settings.get (game_port);
+  enable (kind::note, card, settings.get (midi_in),
+          inputs::midi (unsigned (card),
+                        inputs::encoding (settings.get (midi_mode))));
+  enable (kind::pad, pad, 0, inputs::gamepad (unsigned (pad)));
+  if (!ports.empty ())
+    polling = gtk::every (10,
+                          [weak = weak_from_this ()]
+                            {
+                              const auto self = weak.lock ();
+                              if (!self)
+                                return false;
+                              self->poll ();
+                              return !self->ports.empty ();
+                            });
+  if (announce)
+    d.report (ports.empty () ? _ ("no input devices connected")
+                             : _ ("input devices reinitialized"));
+}
+
+void
+controller::unplug (kind device, unsigned index)
+{
+  const auto belongs = [=] (control input)
+    {
+      return input.device == index
+             && ((device == kind::note
+                  && (input.type == kind::knob || input.type == kind::note))
+                 || (device == kind::pad
+                     && (input.type == kind::pad
+                         || input.type == kind::axis)));
+    };
+  if (editing && belongs (editing->binding.input))
+    finish (true);
+  std::vector<control> releases;
+  for (const auto &[key, release] : held)
+    if (belongs (key))
+      releases.push_back (key);
+  for (const auto &key : releases)
+    dispatch ({ key, phase::release });
+}
+
+void
+controller::poll ()
+{
+  inputs::events batch;
+  std::erase_if (ports,
+                 [&] (const auto &port)
+                   {
+                     try
+                       {
+                         batch.append_range (port->next ());
+                         return false;
+                       }
+                     catch (const std::system_error &)
+                       {
+                         unplug (port->type, port->index);
+                         d.report (_ ("input device disconnected"),
+                                   severity::warning);
+                         return true;
+                       }
+                   });
+  for (const auto &e : batch)
+    if (d.window () && (learn || gtk_window_is_active (d.window ())))
+      dispatch (e);
+}
+
+controller::controller (desk &d) : d (d) {}
+controller::~controller ()
+{
+  d.actions ().dispatch = {};
+  d.actions ().capture = {};
+  d.actions ().cancel = {};
+  gtk::guard ("cancel shortcuts", [&] { interrupt (); });
+}
+
+using weak_controller = std::weak_ptr<controller>;
+
+std::shared_ptr<controller>
+service (desk &d)
+{
+  auto *state = gtk::attached<weak_controller> (d.window ());
+  return state ? state->lock () : nullptr;
+}
+
+void
+controller::connect ()
+{
+  auto weak = weak_from_this ();
+  gtk::attach<weak_controller> (d.window (), weak);
+  d.actions ().dispatch = [weak] (event e)
+    {
+      auto self = weak.lock ();
+      return self && self->dispatch (e);
+    };
+  d.actions ().capture = [weak] (GdkEvent *input)
+    {
+      auto self = weak.lock ();
+      return self && self->capture (input);
+    };
+  d.actions ().cancel = [weak]
+    {
+      if (auto self = weak.lock ())
+        self->interrupt ();
+    };
+  links.push_back (gtk::connect (
+      d.window (), "notify::is-active",
+      [weak] (GtkWindow *window)
+        {
+          // a popover can take focus on X11. its own unmap
+          // cancels its edit
+          if (auto self = weak.lock (); self && !gtk_window_is_active (window))
+            self->release_all ();
+        }));
+  restart (false);
+}
+}
+
+namespace dt::parts
+{
+using namespace dt::shortcuts;
+
+extern const part shortcuts{
+  .actions
+  = { { "shortcut/help",
+        N_ ("show shortcuts"),
+        [] (const action_call &c) { show_help (c.host); },
+        {},
+        { { GDK_KEY_h } },
+        {},
+        0,
+        {},
+        {},
+        {},
+        {},
+        [] (desk &d) { hide_help (d); } },
+      { "shortcut/editor",
+        N_ ("shortcuts"),
+        [] (const action_call &c) { show_editor (c.host); },
+        {},
+        {},
+        action_place::menu,
+        79 },
+      { "shortcut/mapping",
+        N_ ("visual shortcut mapping"),
+        [] (const action_call &c)
+          {
+            if (auto ctl = service (c.host))
+              ctl->map (!ctl->mapping ());
+          },
+        {},
+        {},
+        action_place::toolbar_end,
+        98,
+        {},
+        [] (desk &d)
+          {
+            auto ctl = service (d);
+            return ctl && ctl->mapping ();
+          },
+        [] (const paint_context &ctx)
+          {
+            auto *cr = ctx.cr;
+            cairo_rectangle (cr, .02, .2, .96, .58);
+            cairo_set_line_width (cr, .07);
+            cairo_stroke (cr);
+            for (int i = 1; i <= 5; ++i)
+              for (double y : { .33, .48 })
+                cairo_rectangle (cr, i / 6. - .04, y, .08, .07);
+            cairo_rectangle (cr, .28, .63, .44, .06);
+            cairo_fill (cr);
+          },
+        [] (desk &d) -> GtkWidget *
+          {
+            show_editor (d);
+            return nullptr;
+          } },
+      { "shortcut/devices",
+        N_ ("reinitialize input devices"),
+        [] (const action_call &c) { service (c.host)->restart (true); },
+        {},
+        { { GDK_KEY_i, GdkModifierType (GDK_SHIFT_MASK | GDK_CONTROL_MASK
+                                        | GDK_ALT_MASK) } },
+        action_place::menu,
+        78 } },
+  .settings = { { "shortcuts",
+                  N_ ("shortcuts"),
+                  { &focused, &expanded, &enabled, &unmasked, &order,
+                    &relative, &load_defaults, &fallbacks, &zoom_step },
+                  [] (desk &d) { load (d); } },
+                { "input_devices",
+                  N_ ("input devices"),
+                  { &midi_port, &midi_in, &midi_mode, &game_port },
+                  [] (desk &d)
+                    {
+                      if (auto ctl = service (d))
+                        ctl->restart (false);
+                    } } },
+  .start =
+      [] (desk &d)
+    {
+      auto ctl = std::make_shared<controller> (d);
+      ctl->connect ();
+      return ctl;
+    }
+};
+}

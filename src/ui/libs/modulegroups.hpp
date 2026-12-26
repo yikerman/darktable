@@ -118,6 +118,9 @@ public:
   panel_stack (const panel_stack &) = delete;
 
   GtkWidget *control (instance_id id) const;
+  GtkWidget *field (instance_id id, std::string_view key) const;
+  std::optional<instance_id> focused () const;
+  bool expanded (instance_id id) const;
   GtkBox *mask_tools () const;
   void show (panel_page page);
   // move the pages out of the tabs, by panel_page. reveal then answers show

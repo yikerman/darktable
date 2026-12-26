@@ -8,6 +8,7 @@
 #pragma once
 
 #include "catalog/browse.h"
+#include "session/input_devices.hpp"
 #include "ui/dtgtk/paint.hpp"
 
 #include <functional>
@@ -60,14 +61,49 @@ struct action_spec
   std::function<GtkWidget *(desk &)>
       options{}; // secondary press on a toolbar button
 
+  std::function<void (desk &)> release{};
+
   bool available (std::string_view view) const;
 };
 
-struct key_binding
+enum class shortcut_effect
 {
-  accelerator input;
-  std::string action;
+  activate,
+  edit,
+  up,
+  down,
+  reset,
+  top,
+  bottom,
+  set,
+  toggle,
+  on,
+  off,
+  focus
 };
+
+struct shortcut_target
+{
+  // a command name, or the field key within an operation
+  std::string name;
+  std::string operation{};
+  shortcut_effect effect = shortcut_effect::activate;
+  int instance = 0; // zero follows preferences, negative counts from the end
+  double speed = 1;
+  bool operator== (const shortcut_target &) const = default;
+};
+
+struct shortcut
+{
+  inputs::control input;
+  shortcut_target target;
+  bool disabled = false;
+  bool operator== (const shortcut &) const = default;
+};
+using shortcut_set = std::vector<shortcut>;
+
+std::string write_shortcuts (const shortcut_set &bindings);
+shortcut_set read_shortcuts (const std::string &text);
 
 // the parts add theirs at start, scripts and styles come and go
 class action_list
@@ -83,11 +119,32 @@ public:
   // an action of the current view goes before one of all views
   handle match (accelerator input, std::string_view view) const;
 
-  // starts with the keys of the actions. a shortcut editor can change it
-  std::vector<key_binding> bindings;
+  std::vector<handle> all () const;
+  shortcut_set bindings () const;
+  std::optional<shortcut> lookup (inputs::control input,
+                                  std::string_view view) const;
+  std::optional<accelerator> first_key (std::string_view action,
+                                        std::string_view view) const;
+  shortcut_set conflicts (const shortcut &next) const;
+  void validate (const shortcut_set &changes, bool importing) const;
+  const shortcut_set &
+  changes () const
+  {
+    return custom;
+  }
+  void replace (shortcut_set changes, bool defaults);
+  shortcut_set assign (const shortcut &next) const;
+  shortcut_set remove (const shortcut &old) const;
+  std::function<bool (inputs::event)> dispatch{};
+  std::function<void ()> cancel{};
+  std::function<bool (GdkEvent *)> capture{};
   std::function<void ()> changed{};
 
 private:
+  bool overlaps (const shortcut &a, const shortcut &b) const;
+  bool available (const shortcut_target &target, std::string_view view) const;
   std::vector<std::weak_ptr<const action_spec>> entries;
+  shortcut_set custom;
+  bool load_defaults = true;
 };
 }

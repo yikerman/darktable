@@ -34,6 +34,8 @@ struct editor_host
   module_hooks modules{};
   std::function<void ()> display_changed{};
   std::function<bool (guint, GdkModifierType)> shortcut{};
+  std::function<bool (GdkEvent *)> shortcut_event{};
+  std::function<void ()> cancel_shortcut{};
   std::function<void ()> unavailable{};
 };
 
@@ -131,6 +133,8 @@ public:
   void toggle_second ();
   void add_exposure ();
   bool add_operation (std::string_view name);
+  settings new_settings (std::string_view name) const;
+  bool add_operation (settings params);
   void set_panels (std::span<const panel_definition> definitions);
   panel_stack *
   panels () const

@@ -121,6 +121,19 @@ _targets (desk &d)
   send ("key 2 keyup w");
   wait ([&] { return !table.culling (); });
   check (facts (preview).rating == 2 && !facts (last).rating);
+  const auto custom_bindings = d.actions ().changes ();
+  const shortcut remapped{
+    { inputs::kind::key, GDK_KEY_F8, 0, GDK_CONTROL_MASK }, { "preview/focus" }
+  };
+  d.actions ().replace (d.actions ().assign (remapped), true);
+  send ("keydown Control_L keydown F8");
+  wait ([&] { return table.view ().detect && !d.busy (); });
+  send ("keyup Control_L key a");
+  run_for (.1);
+  check (table.view ().detect);
+  send ("keyup F8");
+  wait ([&] { return !table.culling (); });
+  d.actions ().replace (custom_bindings, true);
   check (d.run ("culling/dynamic"));
   wait (settled);
   _strip (d, 2, "keydown Ctrl click 1 keyup Ctrl");

@@ -29,7 +29,6 @@ struct lighttable
   std::size_t counted = 0;
   gtk::connections links;
   gtk::source resize;
-  GtkEventController *release = gtk_event_controller_key_new ();
 
   explicit lighttable (desk &d)
       : owner (d), grid (d.browse (), d.workers (), d.thumbnails (),
@@ -67,26 +66,6 @@ struct lighttable
                                              });
                                      }));
     gtk_box_append (center, surface);
-    gtk_event_controller_set_propagation_phase (release, GTK_PHASE_CAPTURE);
-    links.push_back (gtk::connect (
-        release, "key-released",
-        [&d] (GtkEventControllerKey *, guint key)
-          {
-            if (gdk_keyval_to_lower (key) == GDK_KEY_w)
-              release_preview (d);
-            if (gdk_keyval_to_lower (key) == GDK_KEY_i && d.table ())
-              d.table ()->show_info (false);
-          }));
-    links.push_back (gtk::connect (d.window (), "notify::is-active",
-                                   [&d]
-                                     {
-                                       if (!gtk_window_is_active (d.window ()))
-                                         release_preview (d);
-                                       if (!gtk_window_is_active (d.window ())
-                                           && d.table ())
-                                         d.table ()->show_info (false);
-                                     }));
-    gtk_widget_add_controller (GTK_WIDGET (d.window ()), release);
     bind_transfer (
         GTK_WIDGET (center),
         [&d] (transfer_payload payload, std::optional<drop_point> point)
@@ -125,7 +104,6 @@ struct lighttable
   ~lighttable ()
   {
     links.clear ();
-    gtk_widget_remove_controller (GTK_WIDGET (owner.window ()), release);
     unbind_transfer (GTK_WIDGET (center));
     g_object_unref (center);
   }

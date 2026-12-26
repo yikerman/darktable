@@ -43,6 +43,8 @@ struct input_handlers
   bool discrete = false;
   bool motion_on_enter = true;
   std::function<bool (pointer_sample)> press{};
+  // capture a whole shortcut including the release after modifiers change
+  std::function<bool (GdkEvent *)> event{};
 };
 
 // one binding per widget. callbacks capture their action target by value.

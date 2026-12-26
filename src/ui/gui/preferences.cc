@@ -8,6 +8,7 @@
 #include "ui/gui/preferences.hpp"
 #include "ui/gui/desktop/theme.h"
 #include "ui/gui/preferences_dialogs.hpp"
+#include "ui/gui/shortcuts.hpp"
 #include "ui/gui/view_router.hpp"
 
 #include <algorithm>
@@ -272,6 +273,10 @@ void
 show_preferences (desk &owner)
 {
   files::form dialog (owner.window (), _ ("preferences"));
+  if (shortcuts::service (owner))
+    files::button (dialog.buttons, _ ("shortcuts"),
+                   [&owner, window = dialog.window]
+                     { shortcuts::show_editor (owner, {}, window); });
   std::vector<std::function<void (settings_store &)>> groups;
   for (const auto *p : owner.opened ().parts)
     for (const auto &group : p->settings)

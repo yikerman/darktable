@@ -1080,6 +1080,23 @@ set_range_change (GtkWidget *widget, range_change changed)
 }
 
 void
+open_editor (GtkWidget *widget)
+{
+  _control (widget)->open ();
+}
+
+limits
+visible_limits (GtkWidget *widget)
+{
+  const auto state = _control (widget);
+  auto result = state->bounds;
+  const auto [lo, hi] = state->track_limits ();
+  result.soft_min = lo;
+  result.soft_max = hi;
+  return result;
+}
+
+void
 set_change (GtkWidget *widget, change changed)
 {
   set_range_change (widget, _single (std::move (changed)));

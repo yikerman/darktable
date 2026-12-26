@@ -1,1 +1,7 @@
 dt_test(SHORTCUTS_DEVICES devices.cc dt_input_devices)
+if(BUILD_DESKTOP)
+  dt_gtk_test(SHORTCUTS bindings.cc TIFF::TIFF)
+  dt_desktop(test_SHORTCUTS)
+  dt_gtk_run(SHORTCUTS_2X env GDK_SCALE=2 $<TARGET_FILE:test_SHORTCUTS>)
+  set_tests_properties(SHORTCUTS SHORTCUTS_2X PROPERTIES TIMEOUT 60)
+endif()

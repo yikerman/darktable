@@ -217,7 +217,13 @@ desk::desk (GtkApplication *app, options options)
                                     focus, table ()->widget ())))
                            && this->key (key, modifiers);
                   },
-                .capture = true });
+                .capture = true,
+                .event =
+                    [this] (GdkEvent *event)
+                  {
+                    const auto capture = commands.capture;
+                    return capture && capture (event);
+                  } });
   bind_input (gtk_window_get_child (host.get ()),
               { .key = [this] (guint key, GdkModifierType modifiers)
                   {
@@ -436,6 +442,8 @@ desk::hide_all (bool hidden)
 void
 desk::leave (std::function<void ()> then)
 {
+  if (commands.cancel)
+    commands.cancel ();
   if (shown.editor)
     return shown.editor->leave (
         [this, then = std::move (then)] (const std::string &reason)
@@ -634,6 +642,9 @@ desk::key (guint key, GdkModifierType modifiers)
 bool
 desk::shortcut (guint key, GdkModifierType modifiers)
 {
+  if (const auto dispatch = commands.dispatch)
+    return dispatch ({ { inputs::kind::key, key, 0, unsigned (modifiers) },
+                       inputs::phase::press });
   const auto action = commands.match ({ key, modifiers }, current);
   return action && run (*action);
 }
@@ -714,6 +725,8 @@ desk::show_options (std::string_view name)
       {
         close_options ();
         auto *content = action->options (*this);
+        if (!content)
+          return;
         auto *popup = GTK_POPOVER (gtk_popover_new ());
         options_popup = popup;
         gtk_popover_set_position (popup, GTK_POS_TOP);
@@ -788,10 +801,11 @@ desk::toolbar ()
         button = action->active ? gtk_toggle_button_new_with_label (label)
                                 : gtk_button_new_with_label (label);
       gtk_widget_set_focus_on_click (button, false);
-      if (!action->keys.empty ())
+      gtk::attach<shortcut_target> (button, action->name);
+      if (const auto key = commands.first_key (action->name, current))
         {
-          g_autofree char *keys = gtk_accelerator_get_label (
-              action->keys[0].key, action->keys[0].modifiers);
+          g_autofree char *keys
+              = gtk_accelerator_get_label (key->key, key->modifiers);
           gtk_widget_set_tooltip_text (
               button,
               (std::string (_ (action->label.c_str ())) + " (" + keys + ")")

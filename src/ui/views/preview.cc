@@ -610,7 +610,8 @@ _actions ()
   add (board_layout::preview, "preview", N_ ("full preview"), 42,
        { { GDK_KEY_f } });
   const auto key = [&] (const char *name, const char *label, guint key,
-                        GdkModifierType mods, std::function<void (desk &)> run)
+                        GdkModifierType mods, std::function<void (desk &)> run,
+                        std::function<void (desk &)> release = {})
     {
       list.push_back ({ name,
                         label,
@@ -618,13 +619,19 @@ _actions ()
                           { run (c.host); },
                         { "lighttable" },
                         { { key, mods } } });
+      list.back ().release = std::move (release);
     };
-  key ("layout/info", N_ ("show infos"), GDK_KEY_i, {},
-       [] (desk &d) { d.table ()->show_info (true); });
-  key ("preview/hold", N_ ("preview"), GDK_KEY_w, {},
-       [] (desk &d) { _show (d, board_layout::preview, false, true); });
-  key ("preview/focus", N_ ("focus detection"), GDK_KEY_w, GDK_CONTROL_MASK,
-       [] (desk &d) { _show (d, board_layout::preview, false, true, true); });
+  key (
+      "layout/info", N_ ("show infos"), GDK_KEY_i, {},
+      [] (desk &d) { d.table ()->show_info (true); },
+      [] (desk &d) { d.table ()->show_info (false); });
+  key (
+      "preview/hold", N_ ("preview"), GDK_KEY_w, {}, [] (desk &d)
+        { _show (d, board_layout::preview, false, true); }, release_preview);
+  key (
+      "preview/focus", N_ ("focus detection"), GDK_KEY_w, GDK_CONTROL_MASK,
+      [] (desk &d) { _show (d, board_layout::preview, false, true, true); },
+      release_preview);
   key ("preview/unrestricted", N_ ("preview without restriction"), GDK_KEY_f,
        GDK_SHIFT_MASK,
        [] (desk &d) { _show (d, board_layout::preview, true); });

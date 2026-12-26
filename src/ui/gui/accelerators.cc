@@ -6,6 +6,7 @@
 */
 
 #include "ui/gui/accelerators.hpp"
+#include "ui/gtk_ffi.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -68,6 +69,17 @@ _key (exposure_field field)
   g_assert_not_reached ();
 }
 
+std::optional<exposure_field>
+exposure_key (std::string_view key)
+{
+  using enum exposure_field;
+  for (const auto field : { ev, black, percentile, target, deflicker,
+                            compensate_bias, compensate_highlights })
+    if (_key (field) == key)
+      return field;
+  return {};
+}
+
 static double
 _stepped (const field_spec &field, double x, int steps)
 {
@@ -104,6 +116,7 @@ exposure_control (exposure_target target, edit_session &editor,
         label += " " + std::to_string (target.instance.value);
     }
   auto *widget = bauhaus::slider (label.c_str (), bounds, bounds.reset, {});
+  gtk::attach<field_address> (widget, target.instance, field.key);
   bind_exposure (widget, editor, actions, events, target.instance,
                  target.field);
   return widget;

@@ -376,6 +376,15 @@ bind_input (GtkWidget *widget, input_handlers handlers)
       add (keys);
     }
 
+  if (state->handlers.event)
+    {
+      auto *events = gtk_event_controller_legacy_new ();
+      link (events, "event",
+            [widget] (GtkEventControllerLegacy *, GdkEvent *event)
+              { return _binding (widget)->handlers.event (event); });
+      add (events);
+    }
+
   // notify only after replacement. the callback can itself rebind this widget.
   if (previous)
     previous->cancel ();

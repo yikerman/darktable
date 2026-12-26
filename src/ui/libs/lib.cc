@@ -570,12 +570,14 @@ struct panel_stack::state : std::enable_shared_from_this<state>
     const auto &spec = operation (item.params.name);
     gtk_widget_set_sensitive (enabled, spec.reads == spec.gives);
     const auto title = label (item);
+    gtk::attach<field_address> (enabled, id, "");
     const auto description = title + " - " + _ ("enabled");
     gtk_accessible_update_property (GTK_ACCESSIBLE (enabled),
                                     GTK_ACCESSIBLE_PROPERTY_LABEL,
                                     description.c_str (), -1);
     const frame f (title.c_str (), enabled, def ? def->name : nullptr,
                    run ([id] (state &s) { s.menu (id); }));
+    gtk::attach<field_address> (f.heading, id, "");
     if (hooks.header)
       hooks.header (GTK_BOX (f.header), id);
     auto content
@@ -755,6 +757,52 @@ panel_stack::panel_stack (GtkBox *parent, catalog_store &store,
 }
 
 panel_stack::~panel_stack () { binding->detach (); }
+
+GtkWidget *
+panel_stack::field (instance_id id, std::string_view key) const
+{
+  const auto *r = binding->find (id);
+  if (!r)
+    return nullptr;
+  const auto find = [&] (this const auto &self, GtkWidget *w) -> GtkWidget *
+    {
+      if (!w)
+        return nullptr;
+      if (const auto *field = gtk::attached<field_address> (w))
+        return field->key == key ? w : nullptr;
+      for (auto *child = gtk_widget_get_first_child (w); child;
+           child = gtk_widget_get_next_sibling (child))
+        if (auto *field = self (child))
+          return field;
+      return nullptr;
+    };
+  return find (r->content.widget);
+}
+
+std::optional<instance_id>
+panel_stack::focused () const
+{
+  auto *root = gtk_widget_get_root (GTK_WIDGET (binding->modules));
+  auto *focus = root ? gtk_root_get_focus (root) : nullptr;
+  if (focus)
+    for (const auto &r : binding->rows)
+      if (gtk_widget_is_ancestor (focus, gtk_widget_get_parent (r.heading))
+          || (r.content.widget
+              && (focus == r.content.widget
+                  || gtk_widget_is_ancestor (focus, r.content.widget)))
+          || (r.quick.widget
+              && (focus == r.quick.widget
+                  || gtk_widget_is_ancestor (focus, r.quick.widget))))
+        return r.id;
+  return {};
+}
+
+bool
+panel_stack::expanded (instance_id id) const
+{
+  const auto *r = binding->find (id);
+  return r && gtk_toggle_button_get_active (GTK_TOGGLE_BUTTON (r->heading));
+}
 
 GtkWidget *
 panel_stack::control (instance_id id) const

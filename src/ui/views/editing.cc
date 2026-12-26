@@ -444,6 +444,18 @@ struct editing : std::enable_shared_from_this<editing>
               },
             .shortcut = [&d] (guint key, GdkModifierType modifiers)
               { return d.shortcut (key, modifiers); },
+            .shortcut_event =
+                [&d] (GdkEvent *event)
+              {
+                const auto capture = d.actions ().capture;
+                return capture && capture (event);
+              },
+            .cancel_shortcut =
+                [&d]
+              {
+                if (d.actions ().cancel)
+                  d.actions ().cancel ();
+              },
             .unavailable = [&d] { d.show ("lighttable"); } },
         d.store (), d.events (), d.workers (), d.engine ());
     room->set_monitor (d.monitor ());

@@ -18,6 +18,14 @@ const field_spec &slider_spec (std::string_view name, std::string_view key);
 double display_value (const field_spec &field, double authored);
 bauhaus::limits field_limits (const field_spec &field);
 
+std::optional<exposure_field> exposure_key (std::string_view key);
+
+struct field_address
+{
+  instance_id id;
+  std::string key;
+};
+
 struct exposure_target
 {
   instance_id instance;

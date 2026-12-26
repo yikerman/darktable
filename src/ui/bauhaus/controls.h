@@ -70,6 +70,8 @@ void set_gradient (GtkWidget *control, std::vector<stop> gradient);
 void set_hue_gradient (GtkWidget *slider);
 GtkWidget *track (GtkWidget *control);
 GtkSpinButton *entry (GtkWidget *control);
+void open_editor (GtkWidget *control);
+limits visible_limits (GtkWidget *control);
 
 // return false if there is no matching automatic preset for this field
 void set_preset (GtkWidget *control, std::function<bool ()> apply);

@@ -515,29 +515,39 @@ darkroom::bind (screen &s)
 void
 darkroom::add_exposure ()
 {
-  if (!current () || last_id == std::numeric_limits<std::int64_t>::max ())
-    return;
-  const auto &image = shown->edit;
-  const auto root = image->document.editor.current ();
+  if (current ())
+    add_operation (new_settings (exposure_settings::name));
+}
+
+settings
+darkroom::new_settings (std::string_view name) const
+{
+  if (name != exposure_settings::name)
+    return defaults (name);
+  const auto root = shown->edit->document.editor.current ();
   const bool first
       = std::ranges::none_of (root->stack, [] (const instance &i)
                                 { return i.params.is<exposure_settings> (); });
-  const auto e = default_exposure (first, root->input.kind != input_kind::rgb,
-                                   root->input.kind == input_kind::monochrome,
-                                   shown->source ().facts.baseline_exposure);
-  image->actions.send (image->document.editor.id (),
-                       add_default{ { instance_id{ ++last_id }, e } });
+  return default_exposure (first, root->input.kind != input_kind::rgb,
+                           root->input.kind == input_kind::monochrome,
+                           shown->source ().facts.baseline_exposure);
 }
 
 bool
 darkroom::add_operation (std::string_view name)
+{
+  return current () && add_operation (defaults (name));
+}
+
+bool
+darkroom::add_operation (settings params)
 {
   const auto image = current ();
   if (!image || last_id == std::numeric_limits<std::int64_t>::max ())
     return false;
   const auto result = image->actions.send (
       image->document.editor.id (),
-      add_default{ { instance_id{ ++last_id }, defaults (name) } });
+      add_default{ { instance_id{ ++last_id }, std::move (params) } });
   return result == action_result::changed;
 }
 
@@ -644,7 +654,16 @@ darkroom::show_reference (std::optional<edit_session::snapshot> reference)
       gtk_window_set_hide_on_close (window, true);
       follow_display (second);
       if (host.shortcut)
-        bind_input (GTK_WIDGET (window), { .key = host.shortcut });
+        bind_input (GTK_WIDGET (window),
+                    { .key = host.shortcut, .event = host.shortcut_event });
+      if (host.cancel_shortcut)
+        links.push_back (
+            gtk::connect (window, "notify::is-active",
+                          [cancel = host.cancel_shortcut] (GtkWindow *w)
+                            {
+                              if (!gtk_window_is_active (w))
+                                cancel ();
+                            }));
       if (host.display_changed)
         links.push_back (
             gtk::connect (window, "notify::visible", host.display_changed));
