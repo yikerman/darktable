@@ -358,6 +358,8 @@ window > box:not(.workspace) > box:last-child {
   font-size: 1.1em;
   color: var(--dt-text);
   padding-left: 29px;
+  /* GTK 4.24.2 leaks a CSS value per frame when interpolating each calc() position */
+  transition-property: color, outline;
   background: linear-gradient(150deg, currentColor 49%, transparent 50%) no-repeat 6px calc(50% + 3px) / 10px 6px,
               linear-gradient(30deg, currentColor 49%, transparent 50%) no-repeat 6px calc(50% - 3px) / 10px 6px;
 }
