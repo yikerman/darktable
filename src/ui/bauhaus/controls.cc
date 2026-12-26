@@ -726,6 +726,7 @@ struct choices
   std::vector<int> ids;
   std::function<void (int)> changed;
   guint selected, reset;
+  bool deferred = false;
 
   guint
   index (int id) const
@@ -791,7 +792,8 @@ _chosen (GtkDropDown *drop)
 {
   auto &state = *gtk::attached<choices> (drop);
   guint pos = gtk_drop_down_get_selected (drop);
-  if (pos == state.selected || pos == GTK_INVALID_LIST_POSITION)
+  if (state.deferred || pos == state.selected
+      || pos == GTK_INVALID_LIST_POSITION)
     return;
   state.selected = pos;
   if (state.changed)
@@ -1311,6 +1313,28 @@ chooser (const char *label, const std::vector<option> &options, int selected,
                 .capture = true,
                 .discrete = true });
   return drop;
+}
+
+void
+mute_scrolling (GtkWidget *widget)
+{
+  auto *popup = _child (widget, GTK_TYPE_POPOVER);
+  auto weak = gtk::weak (widget);
+  gtk::on (popup, "map",
+           [weak]
+             {
+               if (weak)
+                 gtk::attached<choices> (weak.get ())->deferred = true;
+             });
+  gtk::on (popup, "closed",
+           [weak]
+             {
+               if (weak)
+                 {
+                   gtk::attached<choices> (weak.get ())->deferred = false;
+                   _chosen (GTK_DROP_DOWN (weak.get ()));
+                 }
+             });
 }
 
 void

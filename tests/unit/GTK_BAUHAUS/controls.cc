@@ -316,6 +316,38 @@ main ()
   gtk_box_remove (box, drop);
   _send ("mouseup 1");
 
+  for (bool muted : { false, true })
+    {
+      std::vector<int> applied;
+      auto *choice
+          = chooser ("mode", { { 0, "zero" }, { 1, "one" }, { 2, "two" } }, 0,
+                     [&] (int id) { applied.push_back (id); });
+      if (muted)
+        mute_scrolling (choice);
+      gtk_box_append (box, choice);
+      gtk_test_widget_wait_for_draw (choice);
+      auto *child = gtk_widget_get_first_child (choice);
+      while (child && !GTK_IS_POPOVER (child))
+        child = gtk_widget_get_next_sibling (child);
+      if (!child)
+        return 26;
+      gtk_popover_popup (GTK_POPOVER (child));
+      _wait ([&] { return gtk_widget_get_mapped (child); });
+      _send ("key Down Down");
+      _wait (
+          [&]
+            {
+              return gtk_drop_down_get_selected (GTK_DROP_DOWN (choice)) == 2;
+            });
+      if (muted ? !applied.empty () : applied != std::vector{ 1, 2 })
+        return 27;
+      _send ("key Escape");
+      _wait ([&] { return !gtk_widget_get_mapped (child); });
+      if (muted && applied != std::vector{ 2 })
+        return 28;
+      gtk_box_remove (box, choice);
+    }
+
   auto *peak = slider (
       "peak", { .min = 203, .max = 10000, .reset = 203, .logarithmic = true },
       203, {});

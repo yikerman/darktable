@@ -85,4 +85,6 @@ GtkWidget *chooser (const char *label, const std::vector<option> &options,
                     int selected, std::function<void (int)> changed,
                     std::optional<int> reset = {});
 void set_choice (GtkWidget *chooser, int selected);
+// while the list is open only its final choice changes the collection
+void mute_scrolling (GtkWidget *chooser);
 }
