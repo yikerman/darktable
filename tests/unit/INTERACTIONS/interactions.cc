@@ -238,6 +238,12 @@ _files (desk &d, const cases::profile &paths)
   check (d.open (page.cell (0).id));
   _wait (d);
   check (d.editor ()->view ()->accepted ()->frame->pixels (0, 0, 0) == 1.5f);
+  fs::rename (folder, paths.home / "earlier-exports");
+  send ("key ctrl+e");
+  wait ([&] { return !d.busy () && posted (d, "0 / 1 delivered"); });
+  check (!fs::exists (folder)
+         && posted (
+             d, "target peak above 203 nits needs a floating point format"));
 }
 
 static GtkWidget *

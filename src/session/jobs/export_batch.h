@@ -103,6 +103,7 @@ struct photo_batch
   std::vector<photo_export> items;
   photo_delivery delivery;
   std::shared_ptr<render_dispatch> execution{};
+  bool create_directories = false;
 };
 
 struct batch_outcome

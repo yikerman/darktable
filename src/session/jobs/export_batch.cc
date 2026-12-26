@@ -283,6 +283,13 @@ run_batch (const photo_batch &batch, std::stop_token stop,
               = delivery_options (delivery, image, *decoded, target.model);
           auto job = pin_export (item.root, resources, options, item.output,
                                  target);
+          if (batch.create_directories)
+            {
+              validate_export (job);
+              check_canceled (stop);
+              std::filesystem::create_directories (
+                  job.output.path.parent_path ());
+            }
           job.execution = batch.execution;
           return batch_item{ item.version, std::move (job) };
         });

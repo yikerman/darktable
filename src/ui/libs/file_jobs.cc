@@ -93,8 +93,6 @@ _deliver (photo_export item, const photo_batch &batch, bool beside_original,
           std::stop_token stop)
 {
   const auto path = item.output.path;
-  if (beside_original && !stop.stop_requested ())
-    std::filesystem::create_directory (path.parent_path ());
   for (unsigned number = 0;; ++number)
     {
       if (stop.stop_requested ())
@@ -105,10 +103,12 @@ _deliver (photo_export item, const photo_batch &batch, bool beside_original,
                                           number, path.extension ().string ());
       if (beside_original && std::filesystem::exists (item.output.path))
         continue;
-      auto result
-          = run_batch (
-                photo_batch{ { item }, batch.delivery, batch.execution }, stop)
-                .front ();
+      auto result = run_batch (photo_batch{ { item },
+                                            batch.delivery,
+                                            batch.execution,
+                                            beside_original },
+                               stop)
+                        .front ();
       // publication can lose the name to a concurrent export
       if (!beside_original || !result.file
           || result.file->status != file_status::skipped)

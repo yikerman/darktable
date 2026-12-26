@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <fcntl.h>
 #include <glib.h>
+#include <glib/gi18n.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -114,6 +115,17 @@ _check (const pinned_export &job)
         || !_text (value))
       throw std::invalid_argument ("invalid export metadata");
   codec->validate ({ out, request.delivery, options.region, options.depth });
+
+  const auto &target = request.delivery.settings;
+  if (dt_colorspaces_hdr_transfer (target.type))
+    {
+      if (sample_bits (options.depth) < 10)
+        throw std::invalid_argument (_ ("PQ and HLG need at least 10 bits"));
+    }
+  else if (target.peak > DT_HDR_REFERENCE_WHITE_NITS
+           && !floating_point (options.depth))
+    throw std::invalid_argument (
+        _ ("target peak above 203 nits needs a floating point format"));
   return codec;
 }
 

@@ -280,7 +280,8 @@ main ()
   available.originals.emplace (source.id (), source);
   auto job = [&] (export_format format, precision depth, const char *name,
                   dt_colorspaces_color_profile_type_t profile_type
-                  = DT_COLORSPACE_LIN_REC2020)
+                  = DT_COLORSPACE_LIN_REC2020,
+                  float peak = 0)
     {
       render_options options{ { 0, 0, 5, 3 } };
       options.depth = depth;
@@ -290,13 +291,16 @@ main ()
       return pin_export (
           root, available, options, output,
           bind_target (
-              { profile_type, "", DT_INTENT_RELATIVE_COLORIMETRIC, 0, 1000 }));
+              { profile_type, "", DT_INTENT_RELATIVE_COLORIMETRIC, 0, peak }));
     };
   auto png = job (export_format::png, precision::u10, "invalid.png");
   auto tiff = job (export_format::tiff, precision::f16, "invalid.tif");
   png.output.quality.reset ();
   tiff.output.quality.reset ();
   CHECK (_rejected (png) && _rejected (tiff));
+  for (auto format : { export_format::avif, export_format::jxl })
+    CHECK (_rejected (job (format, precision::u8, "linear-hdr",
+                           DT_COLORSPACE_LIN_REC2020, 1000)));
   auto avif = job (export_format::avif, precision::u10, "test.avif",
                    DT_COLORSPACE_PQ_REC2020);
 #ifdef DT_TEST_AVIF

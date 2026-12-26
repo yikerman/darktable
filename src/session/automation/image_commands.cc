@@ -752,9 +752,7 @@ export_images (context &c, const record &a)
       item.outcome.path = item.output.path;
       job.items.push_back (std::move (item));
     }
-  if (!job.folder && !out_path && !out_dir)
-    for (const auto &item : job.items)
-      fs::create_directories (item.output.path.parent_path ());
+  const bool create_directories = !job.folder && !out_path && !out_dir;
 
   std::vector<bool> done;
   for (const auto &item : job.items)
@@ -778,7 +776,8 @@ export_images (context &c, const record &a)
                 const photo_batch batch{ { { item.outcome.version, p.root,
                                              p.resources, item.output } },
                                          next->delivery,
-                                         next->engine };
+                                         next->engine,
+                                         create_directories };
                 item.outcome = run_batch (batch, stop).front ();
               }
             catch (const job_canceled &)
