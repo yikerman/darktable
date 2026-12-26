@@ -13,6 +13,7 @@
 #include <OpenEXR/ImfInputFile.h>
 #include <OpenEXR/ImfOpaqueAttribute.h>
 #include <OpenEXR/ImfStandardAttributes.h>
+#include <algorithm>
 #include <cstring>
 
 namespace dt
@@ -110,24 +111,33 @@ _read (const decode_context &ctx)
   const auto &area = header.dataWindow ();
   auto facts = ctx.facts (image_decoder::exr, area.max.x - area.min.x + 1,
                           area.max.y - area.min.y + 1);
-  const auto n = std::size_t (facts.full.width) * facts.full.height * 4;
-  ctx.admit_rgb (facts.full, n * sizeof (float));
-  _metadata (facts, header);
   const auto &channels = header.channels ();
-  if (!channels.findChannel ("R") || !channels.findChannel ("G")
-      || !channels.findChannel ("B"))
-    throw std::invalid_argument ("expected RGB EXR channels");
-  std::vector<float> samples (n);
-  Imf::FrameBuffer frame;
   const char *names[]{ "R", "G", "B", "A" };
-  for (int c = 0; c < 4; ++c)
-    frame.insert (names[c],
-                  Imf::Slice::Make (Imf::FLOAT, samples.data () + c, area,
-                                    4 * sizeof (float), 0, 1, 1, 1));
-  file.setFrameBuffer (frame);
-  file.readPixels (area.min.y, area.max.y);
-  auto pixels = unpack_samples<float> (facts.full, samples, 4, 1,
-                                       { .premultiplied = true });
+  const auto stored
+      = [&] (const char *name) { return channels.findChannel (name); };
+  if (!stored ("R") || !stored ("G") || !stored ("B"))
+    throw std::invalid_argument ("expected RGB EXR channels");
+  const bool half = std::ranges::all_of (
+      names, [&] (const char *name)
+        { return !stored (name) || stored (name)->type == Imf::HALF; });
+  const auto n = std::size_t (facts.full.width) * facts.full.height * 4;
+  const auto read = [&]<typename T> (T)
+    {
+      ctx.admit_rgb (facts.full, n * sizeof (T));
+      _metadata (facts, header);
+      std::vector<T> samples (n);
+      Imf::FrameBuffer frame;
+      for (int c = 0; c < 4; ++c)
+        frame.insert (names[c],
+                      Imf::Slice::Make (half ? Imf::HALF : Imf::FLOAT,
+                                        samples.data () + c, area,
+                                        4 * sizeof (T), 0, 1, 1, 1));
+      file.setFrameBuffer (frame);
+      file.readPixels (area.min.y, area.max.y);
+      return unpack_samples<T> (facts.full, samples, 4, 1,
+                                { .premultiplied = true, .half = half });
+    };
+  auto pixels = half ? read (std::uint16_t{}) : read (0.f);
   return ctx.finish_rgb (std::move (facts), std::move (pixels));
 }
 }

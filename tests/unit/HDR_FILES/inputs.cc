@@ -325,8 +325,8 @@ _exr (const std::filesystem::path &path)
       header.insert (
           "exif", Imf::OpaqueAttribute ("blob", blob.size (), blob.data ()));
     }
-  const T samples[]{ -.25f, .5f, 1.f, .25f, 0, 0, 0, 0, 1, 2, 3, 1,
-                     2,     3,   4,   1,    3, 4, 5, 1, 4, 5, 6, 1 };
+  const T samples[]{ -.25f, .5f,      1.f, .25f, 0, 0, 0, 0, 1, 2, 3, 1,
+                     NAN,   INFINITY, 4,   1,    3, 4, 5, 1, 4, 5, 6, 1 };
   Imf::FrameBuffer frame;
   const char *names[]{ "R", "G", "B", "A" };
   for (int c = 0; c < 4; ++c)
@@ -438,10 +438,13 @@ main ()
   _require (_near (half.rgb () (0, 0, 0), -1, .001f)
             && _near (half.rgb () (0, 0, 2), 4, .001f));
   _require (half.rgb () (0, 0, 3) == .25f && half.rgb () (1, 0, 0) == 0);
+  // the largest half float in place of infinity
+  _require (_near (half.rgb () (0, 1, 1), 65504, 100));
   const auto exr = _decode (_exr<float> (paths.home / "float.exr"),
                             image_decoder::exr, DT_COLORSPACE_LIN_REC709);
   _require (exr.facts.exif_orientation == 3 && exr.rgb () (2, 1, 0) == -1
-            && exr.rgb () (0, 0, 2) == 6);
+            && exr.rgb () (0, 0, 2) == 6 && exr.rgb () (2, 0, 0) == 0
+            && exr.rgb () (2, 0, 1) == 1e9f);
 #else
   _require (_fails ([] { select_decoder (bytes{ 0x76, 0x2f, 0x31, 0x01 }); }));
 #endif

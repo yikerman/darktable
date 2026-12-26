@@ -53,10 +53,13 @@ void
 put_float (std::vector<std::uint8_t> &row, float value, int mantissa, int bias)
 {
   const auto bits = std::bit_cast<std::uint32_t> (value);
+  const int exponent = bits >> 23 & 255, last = 2 * bias + 1;
   T code = 0;
-  if (bits)
-    code = T ((((bits >> 23) - 127 + bias) << mantissa)
+  if (exponent)
+    code = T (((exponent == 255 ? last : exponent - 127 + bias) << mantissa)
               | ((bits & 0x7fffff) >> (23 - mantissa)));
+  if (bits >> 31)
+    code |= T ((last + 1) << mantissa);
   for (std::size_t i = 0; i < sizeof (T); ++i)
     row.push_back (std::uint8_t (code >> 8 * i));
 }

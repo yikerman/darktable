@@ -8,7 +8,7 @@ add_library(dt_input_image STATIC input.cc)
 target_link_libraries(dt_input_image PUBLIC dt_grid dt_source
   PRIVATE PkgConfig::LCMS2 PkgConfig::EXIV2 dt_hl_reorient_cpu dt_hl_hdr_to_hdr_cpu
           dt_hl_restore_alpha_cpu dt_hl_unpack_f16_cpu dt_hl_unpack_f16_plane_cpu dt_hl_unpack_f32_cpu
-          dt_hl_unpack_u8_cpu dt_hl_unpack_u16_cpu)
+          dt_hl_unpack_u8_cpu dt_hl_unpack_u16_cpu dt_hl_bound_samples_cpu)
 
 add_library(dt_output_tags STATIC output_tags.cc)
 target_link_libraries(dt_output_tags PUBLIC dt_buffer dt_target PRIVATE dt_input_image)

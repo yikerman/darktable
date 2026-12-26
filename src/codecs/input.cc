@@ -8,6 +8,7 @@
 #include "codecs/decoders/decoder.h"
 #include "codecs/icc.h"
 
+#include "dt_hl_bound_samples_cpu.h"
 #include "dt_hl_hdr_to_hdr_cpu.h"
 #include "dt_hl_restore_alpha_cpu.h"
 
@@ -301,6 +302,20 @@ template image_buffer unpack_samples (pixel_rect,
                                       std::span<const std::uint8_t>, int,
                                       float, unpack_options);
 
+// NaN becomes 0, and infinity as bright as light can be. everything after the
+// decoder relies on it
+static void
+_bound (const image_buffer &image)
+{
+  const auto r = image.bounds ();
+  const halide_dimension_t rows[]{ { 0, r.width * image.channels (), 1, 0 },
+                                   { 0, r.height, image.row_stride (), 0 } };
+  Halide::Runtime::Buffer<float, 2> samples (
+      reinterpret_cast<float *> (image.raw ()->host), 2, rows);
+  if (dt_hl_bound_samples_cpu (samples))
+    throw std::runtime_error ("sample check failed");
+}
+
 static image_buffer
 _to_working (const image_buffer &image, const pinned_asset &source,
              const pinned_asset &target, const decode_admission &admit)
@@ -414,6 +429,8 @@ decode_context::finish_rgb (input_facts f, image_buffer pixels,
       || pixels.format ()
              != sample_format{ color_model::rgb, channel_role::alpha })
     throw std::invalid_argument ("invalid decoded RGB frame");
+  // before a matrix mixes the channels
+  _bound (pixels);
   const auto &assigned = color.assigned;
   const bool replaced = assigned.type != DT_COLORSPACE_NONE;
   if (replaced && fallback == DT_COLORSPACE_LAB)
@@ -475,6 +492,9 @@ decode_source (const pinned_source &source, decode_quality quality,
   const auto &codec = select_decoder (source.bytes ());
   auto image = codec.read ({ source, quality, color, admit });
   image.facts.assigned = color.assigned;
+  // a sensor, or a curve of the input profile
+  if (const auto *samples = std::get_if<image_buffer> (&image.pixels))
+    _bound (*samples);
   return image;
 }
 }

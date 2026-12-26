@@ -11,6 +11,18 @@ namespace
 {
 using namespace Halide;
 
+// infinity is light that was too bright for a half float, so it becomes the
+// largest one. Halide takes for granted that no value exceeds it, and would
+// drop a comparison of the values
+Expr
+_from_half (const Expr &code)
+{
+  const Expr size = code & 0x7fff;
+  const Expr bounded = min (size, 0x7bff) | (code & 0x8000);
+  return select (size > 0x7c00, 0.f,
+                 cast<float> (reinterpret (Float (16), bounded)));
+}
+
 template <typename T, bool Half = false>
 class Unpack : public Generator<Unpack<T, Half>>
 {
@@ -28,10 +40,8 @@ public:
     const Expr channels = input.dim (2).extent ();
     auto read = [&] (Expr index)
       {
-        Expr v = input (x, y, min (channels - 1, index));
-        if constexpr (Half)
-          v = reinterpret (Float (16), v);
-        return cast<float> (v) * scale;
+        const Expr v = input (x, y, min (channels - 1, index));
+        return (Half ? _from_half (v) : cast<float> (v)) * scale;
       };
     const Expr alpha = select ((channels & 1) == 0, read (channels - 1), 1.f);
     const Expr v = read (select (channels <= 2, 0, min (c, 2)));
@@ -82,7 +92,7 @@ public:
   generate ()
   {
     Var x, y, c;
-    output (x, y, c) = cast<float> (reinterpret (Float (16), input (x, y, c)));
+    output (x, y, c) = _from_half (input (x, y, c));
     input.dim (2).set_bounds (0, 1).set_stride (1);
     output.dim (2).set_bounds (0, 1).set_stride (1);
     if (get_target ().has_gpu_feature ())
@@ -95,6 +105,26 @@ public:
           .vectorize (x, get_target ().natural_vector_size<float> (),
                       TailStrategy::GuardWithIf)
           .parallel (y);
+  }
+};
+
+// changes rows of any samples in place
+class BoundSamples : public Generator<BoundSamples>
+{
+public:
+  Output<Buffer<float, 2>> output{ "output" };
+
+  void
+  generate ()
+  {
+    Var i, y;
+    output (i, y) = undef<float> ();
+    const Expr value = output (i, y);
+    output (i, y) = select (is_nan (value), 0.f, clamp (value, -1e9f, 1e9f));
+    output.update ()
+        .vectorize (i, get_target ().natural_vector_size<float> (),
+                    TailStrategy::GuardWithIf)
+        .parallel (y);
   }
 };
 
@@ -119,6 +149,7 @@ public:
 
 HALIDE_REGISTER_GENERATOR (UnpackHalf, dt_unpack_f16)
 HALIDE_REGISTER_GENERATOR (HalfPlane, dt_unpack_f16_plane)
+HALIDE_REGISTER_GENERATOR (BoundSamples, dt_bound_samples)
 HALIDE_REGISTER_GENERATOR (Unpack<float>, dt_unpack_f32)
 HALIDE_REGISTER_GENERATOR (Unpack<uint8_t>, dt_unpack_u8)
 HALIDE_REGISTER_GENERATOR (Unpack<uint16_t>, dt_unpack_u16)

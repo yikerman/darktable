@@ -82,6 +82,9 @@ that cannot work, such as a preset out of range, ends the program when it starts
 Alpha is the fourth channel of a picture. Keep it, and keep negative values and values above one, unless
 the operation says otherwise.
 
+Every sample that `decode_source()` gives is finite and within +-1e9, whatever the file holds. An operation gives finite
+samples for these with any valid settings, so no kernel has to look for NaN.
+
 ## Color
 
 The picture between two operations is linear light in the working space, without an upper or a lower limit. How it
