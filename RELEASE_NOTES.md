@@ -134,6 +134,9 @@ changes (where available).
 - Fixed the colorize picker so the saturation saved from a sample
   outside the sRGB gamut stays within the displayed 100% limit.
 
+- Fixed color shifts in DNG and DCP profiles with custom calibration
+  illuminants or HDR hue and saturation tables.
+
 - Fixed the brightness of DNG and DCP profiles whose hue and saturation
   tables have a single value plane. The sRGB encoding flag applies only
   to tables with multiple value planes.
