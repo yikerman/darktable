@@ -251,16 +251,24 @@ browse_session::select (browse_cell cell, selection_mode mode,
   const bool editing = context == browse_mode::editing;
   if (mode == selection_mode::toggle)
     {
-      if (!selected.erase (cell.id))
-        selected.insert (cell.id);
-      pivot = cell.id;
+      if (selected.erase (cell.id))
+        pivot.reset ();
+      else
+        {
+          selected.insert (cell.id);
+          pivot = cell.id;
+        }
     }
-  else if (mode == selection_mode::extend && pivot
-           && (!editing || !selected.empty ()))
+  else if (mode == selection_mode::extend && !selected.empty ())
     {
-      selected.clear ();
+      // only an explicit pivot stays fixed across successive ranges
+      const auto start
+          = pivot ? *pivot
+                  : std::ranges::max (selected, {}, [&] (version_id id)
+                                        { return positions.at (id); });
       const auto [first, last]
-          = std::minmax (positions.at (*pivot), positions.at (cell.id));
+          = std::minmax (positions.at (start), positions.at (cell.id));
+      selected.clear ();
       for (auto i = first; i <= last; ++i)
         selected.insert (ordered[visible[i]].id);
     }
