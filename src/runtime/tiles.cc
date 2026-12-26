@@ -273,6 +273,15 @@ evaluate_tiled (request_ptr request, const decoded_image &original,
       // complete in their original order. never restart a scan at a tile
       // boundary.
       stats.whole_frame = true;
+      constexpr std::size_t column
+          = scope_counts::bins * 4 * sizeof (std::uint32_t);
+      const auto table = [] (const measurement_request &m) -> std::size_t
+        {
+          return m.kind == measurement_kind::picker ? 0
+                 : m.kind == measurement_kind::histogram
+                     ? column
+                     : m.region.width * column;
+        };
       std::size_t host = 0, device = 0;
       for (const auto &s : photo.plan.stages)
         {
@@ -285,6 +294,9 @@ evaluate_tiled (request_ptr request, const decoded_image &original,
             device
                 += f.on_device (bytes, photo.source (s), f.frames ()[f.start]);
         }
+      if (options.device != backend::cpu)
+        for (const auto &m : settings.measurements)
+          device += table (m);
       try
         {
           if (options.device != backend::cpu)
@@ -307,13 +319,9 @@ evaluate_tiled (request_ptr request, const decoded_image &original,
             admit (height * 3 * 4 * sizeof (float));
           else
             {
-              constexpr std::size_t column
-                  = scope_counts::bins * 4 * sizeof (std::uint32_t);
-              const auto histogram = m.kind == measurement_kind::histogram;
-              if (histogram)
+              if (m.kind == measurement_kind::histogram)
                 admit ((height + 63) / 64 * column);
-              readings.push_back (budget.reserve (
-                  (histogram ? 1 : m.region.width) * column, stop));
+              readings.push_back (budget.reserve (table (m), stop));
             }
         }
       auto rendered = evaluate_photo (
