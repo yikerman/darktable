@@ -16,7 +16,8 @@ namespace dt
 enum class browse_sort
 {
   imported,
-  rating
+  rating,
+  custom
 };
 enum class browse_mode
 {
@@ -52,6 +53,10 @@ struct browse_row
   std::size_t group_size = 1;
   bool expanded = false;
   std::string filename{};
+  std::filesystem::path path{};
+  std::set<int> labels{};
+  std::int64_t group{};
+  version_id leader{};
 };
 
 struct browse_cell
@@ -144,7 +149,8 @@ public:
 
   // hovering an unselected image targets only that row. without a selection
   // or hover the keyboard anchor supplies the current version.
-  browse_targets freeze (bool include_group = true) const;
+  browse_targets freeze (bool include_group = true,
+                         bool use_hover = true) const;
 
 private:
   void project (std::vector<browse_row> rows, bool grouped);
@@ -154,7 +160,7 @@ private:
   std::vector<browse_row> ordered;
   std::vector<std::size_t> visible;
   std::map<version_id, std::size_t> positions;
-  std::set<source_id> expanded;
+  std::set<std::int64_t> expanded;
   std::set<version_id> selected;
   std::optional<version_id> active, pivot, hovered;
   std::function<void ()> notify;
