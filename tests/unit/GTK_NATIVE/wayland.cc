@@ -78,6 +78,33 @@ struct view
     check (present_canvas (canvas));
   }
 
+  void
+  wait_managed () const
+  {
+    auto *clock = gtk_widget_get_frame_clock (canvas);
+    g_autoptr (GdkPaintable) scene = gtk_widget_paintable_new (canvas);
+    // only a presented hole in GTK's surface exposes the synchronized layer
+    // beneath it (presenter_wayland.cc:608)
+    wait (
+        [&]
+          {
+            auto *frame = gdk_frame_clock_get_current_timings (clock);
+            if (!frame || !gdk_frame_timings_get_presentation_time (frame))
+              return false;
+            auto *snapshot = gtk_snapshot_new ();
+            gdk_paintable_snapshot (scene, GDK_SNAPSHOT (snapshot),
+                                    gtk_widget_get_width (canvas),
+                                    gtk_widget_get_height (canvas));
+            g_autoptr (GskRenderNode) node
+                = gtk_snapshot_free_to_node (snapshot);
+            return node
+                   && gsk_render_node_get_node_type (node)
+                          == GSK_COMPOSITE_NODE
+                   && gsk_composite_node_get_operator (node)
+                          == GSK_PORTER_DUFF_DEST_OUT_SOURCE;
+          });
+  }
+
   std::array<int, 2>
   device (point_in<space::shown> sample) const
   {
@@ -176,7 +203,8 @@ main ()
     };
   for (auto *v : { &plain, &dense })
     v->show (request, 64, 64, quadrants);
-  cases::pause (500);
+  plain.wait_managed ();
+  dense.wait_managed ();
   check (verify (plain, codes));
   check (verify (dense, codes));
 
