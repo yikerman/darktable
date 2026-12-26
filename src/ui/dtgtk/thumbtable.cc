@@ -1011,7 +1011,8 @@ void
 thumb_table::filmstrip (std::size_t count, int height, std::size_t first)
 {
   if (data->strip && data->strip_height == height && data->culling == count
-      && data->strip_start == first)
+      && data->strip_start == first
+      && data->page.generation == data->session.generation ())
     return;
   data->strip_start = first;
   data->strip = true;

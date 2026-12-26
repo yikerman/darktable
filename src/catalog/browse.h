@@ -62,7 +62,18 @@ public:
   }
   void refresh (catalog_store &store, browse_query query);
   void accept (browse_query next, std::vector<browse_row> rows,
-               std::optional<version_id> anchor = {});
+               std::optional<version_id> anchor = {},
+               browse_mode mode = browse_mode::collection);
+  std::optional<version_id>
+  edit_target () const
+  {
+    return filtered ? std::optional (filtered->id) : active;
+  }
+  void
+  leave_editor ()
+  {
+    filtered.reset ();
+  }
   bool back (catalog_store &store, std::size_t index = 0);
   struct visit
   {
@@ -95,6 +106,13 @@ public:
   {
     return serial;
   }
+  // expanding a group invalidates page bindings but leaves a pending query
+  // valid
+  std::uint64_t
+  query_revision () const
+  {
+    return revision;
+  }
   browse_page page (std::size_t offset, std::size_t count) const;
   bool current (browse_cell cell) const;
 
@@ -114,7 +132,8 @@ public:
   {
     return hovered;
   }
-  bool expand (browse_cell cell, bool expanded);
+  bool expand (browse_cell cell, bool expanded,
+               browse_mode mode = browse_mode::collection);
   bool select (browse_cell cell, selection_mode mode = selection_mode::replace,
                browse_mode context = browse_mode::collection);
   const std::set<version_id> &
@@ -143,12 +162,21 @@ private:
   browse_targets targets (std::optional<version_id> single,
                           bool include_group) const;
   void project (std::vector<browse_row> rows, bool grouped,
-                std::optional<version_id> anchor = {});
+                std::optional<version_id> anchor = {},
+                browse_mode mode = browse_mode::collection);
+
+  // the last visible row of a filtered edit is the next image's slot
+  struct former_row
+  {
+    version_id id;
+    std::size_t slot;
+  };
+  std::optional<former_row> filtered;
 
   edit_reader reader = nullptr;
   std::vector<visit> recent;
   browse_query query;
-  std::uint64_t serial = 0;
+  std::uint64_t serial = 0, revision = 0;
   std::vector<browse_row> ordered;
   std::vector<std::size_t> visible;
   std::map<version_id, std::size_t> positions;

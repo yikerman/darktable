@@ -427,7 +427,7 @@ struct editing : std::enable_shared_from_this<editing>
             .sync_focus =
                 [this]
               {
-                if (owner.browse ().anchor ())
+                if (owner.browse ().edit_target ())
                   update ();
               },
             .reveal = [&d] (panel_page page)
@@ -461,7 +461,7 @@ struct editing : std::enable_shared_from_this<editing>
   focus (version_id id)
   {
     auto &browse = owner.browse ();
-    if (browse.anchor () != id && browse.position (id))
+    if (browse.edit_target () != id && browse.position (id))
       browse.focus ({ browse.generation (), id });
   }
 
@@ -475,7 +475,7 @@ struct editing : std::enable_shared_from_this<editing>
     const auto previous = bound;
     bound
         = image ? std::optional (image->document.version ().id) : std::nullopt;
-    if (bound && replace && owner.browse ().anchor () == replace)
+    if (bound && replace && owner.browse ().edit_target () == replace)
       focus (*bound);
     if (auto *tiles = owner.table (); tiles && previous && previous != bound)
       tiles->reload (*previous);
@@ -485,7 +485,7 @@ struct editing : std::enable_shared_from_this<editing>
   void
   update ()
   {
-    const auto next = owner.browse ().anchor ();
+    const auto next = owner.browse ().edit_target ();
     if (!next)
       {
         owner.show ("lighttable");

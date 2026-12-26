@@ -22,7 +22,7 @@ browse_session::refresh (catalog_store &store, browse_query next)
 
 void
 browse_session::accept (browse_query next, std::vector<browse_row> rows,
-                        std::optional<version_id> anchor)
+                        std::optional<version_id> anchor, browse_mode mode)
 {
   if (serial && next != query)
     {
@@ -32,8 +32,9 @@ browse_session::accept (browse_query next, std::vector<browse_row> rows,
       if (recent.size () > 10)
         recent.pop_back ();
     }
+  ++revision;
   query = std::move (next);
-  project (std::move (rows), query.group_sources, anchor);
+  project (std::move (rows), query.group_sources, anchor, mode);
 }
 
 void
@@ -50,6 +51,7 @@ browse_session::back (catalog_store &store, std::size_t index)
   const auto entry = recent[index];
   auto rows = collect (store, entry.query, reader);
   recent.erase (recent.begin (), recent.begin () + index + 1);
+  ++revision;
   query = entry.query;
   project (std::move (rows), query.group_sources, entry.anchor);
   return true;
@@ -57,7 +59,7 @@ browse_session::back (catalog_store &store, std::size_t index)
 
 void
 browse_session::project (std::vector<browse_row> rows, bool grouped,
-                         std::optional<version_id> anchor)
+                         std::optional<version_id> anchor, browse_mode mode)
 {
   std::vector<std::size_t> display;
   std::map<version_id, std::size_t> index;
@@ -97,6 +99,25 @@ browse_session::project (std::vector<browse_row> rows, bool grouped,
       if (!row.expanded && row.group_size > 1)
         index.emplace (row.id,
                        index.at (groups.at (row.group).representative));
+
+  if (mode == browse_mode::editing && !anchor)
+    {
+      const auto edit = edit_target ();
+      if (edit
+          && (!index.contains (*edit)
+              || rows[display[index.at (*edit)]].id != *edit))
+        {
+          if (!filtered)
+            filtered = former_row{ *edit, positions.at (*edit) };
+        }
+      else if (filtered)
+        {
+          anchor = filtered->id;
+          filtered.reset ();
+        }
+    }
+  else
+    filtered.reset ();
 
   // if several rows disappear together their old positions are meaningless.
   // prefer the next surviving identity, then the preceding one at the end.
@@ -184,8 +205,9 @@ browse_session::focus (browse_cell cell)
 {
   if (!current (cell))
     return false;
-  if (active == cell.id)
+  if (!filtered && active == cell.id)
     return true;
+  filtered.reset ();
   active = cell.id;
   if (notify)
     notify ();
@@ -197,7 +219,9 @@ browse_session::step (int delta, browse_mode mode)
 {
   if (!active)
     return false;
-  auto next = static_cast<std::int64_t> (positions.at (*active)) + delta;
+  const bool detached = mode == browse_mode::editing && filtered;
+  const auto at = detached ? filtered->slot : positions.at (*active);
+  auto next = static_cast<std::int64_t> (at) + delta - (detached && delta > 0);
   if (next < 0 || std::size_t (next) >= size ())
     {
       if (mode == browse_mode::collection)
@@ -205,7 +229,7 @@ browse_session::step (int delta, browse_mode mode)
       next = delta < 0 ? size () - 1 : 0;
     }
   const browse_cell cell{ serial, ordered[visible[next]].id };
-  if (mode == browse_mode::editing && selected.size () == 1
+  if (mode == browse_mode::editing && !filtered && selected.size () == 1
       && selected.contains (*active))
     return activate (cell);
   return focus (cell);
@@ -217,8 +241,9 @@ browse_session::activate (browse_cell cell)
   if (!current (cell))
     return false;
   selected.insert (cell.id);
-  if (*active != cell.id)
+  if (!filtered && *active != cell.id)
     selected.erase (*active);
+  filtered.reset ();
   active = pivot = cell.id;
   if (notify)
     notify ();
@@ -235,7 +260,7 @@ browse_session::hover (std::optional<browse_cell> cell)
 }
 
 bool
-browse_session::expand (browse_cell cell, bool open)
+browse_session::expand (browse_cell cell, bool open, browse_mode mode)
 {
   if (!query.group_sources || !current (cell))
     return false;
@@ -246,7 +271,7 @@ browse_session::expand (browse_cell cell, bool open)
     expanded.insert (row.group);
   else
     expanded.erase (row.group);
-  project (ordered, true);
+  project (ordered, true, {}, mode);
   return true;
 }
 
@@ -283,12 +308,15 @@ browse_session::select (browse_cell cell, selection_mode mode,
   else
     {
       selected = { cell.id };
-      if (editing && mode == selection_mode::replace)
+      if (editing && !filtered && mode == selection_mode::replace)
         selected.insert (*active);
       pivot = cell.id;
     }
   if (!editing)
-    active = cell.id;
+    {
+      filtered.reset ();
+      active = cell.id;
+    }
   if (notify)
     notify ();
   return true;

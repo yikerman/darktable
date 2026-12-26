@@ -102,8 +102,9 @@ main ()
   browse.refresh (store);
   auto *window = GTK_WINDOW (gtk_window_new ());
   std::string error;
-  auto *panel = metadata_panel (store, events, browse, [&] (std::string text)
-                                  { error = std::move (text); });
+  auto *panel = metadata_panel (
+      store, events, browse, [&] { return browse.freeze (); },
+      [&] (std::string text) { error = std::move (text); });
   gtk_window_set_child (window, panel);
   gtk_window_present (window);
   gtk_test_widget_wait_for_draw (panel);

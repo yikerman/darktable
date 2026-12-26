@@ -61,4 +61,39 @@ main ()
   browse.clear_selection ();
   if (browse.freeze (true, false).versions != std::vector{ a })
     return 6;
+
+  const auto filter = [&] (const browse_query &q)
+    { browse.accept (q, collect (store, q, {}), {}, browse_mode::editing); };
+  for (int direction : { -1, 1 })
+    {
+      filter ({});
+      if (!browse.focus ({ browse.generation (), b }))
+        return 7;
+      filter ({ .hide_rejected = true });
+      if (browse.edit_target () != b || browse.position (b)
+          || browse.anchor () != c)
+        return 8;
+      if (!browse.step (direction, browse_mode::editing)
+          || browse.edit_target () != (direction > 0 ? c : a))
+        return 9;
+    }
+  filter ({});
+  browse.focus ({ browse.generation (), b });
+  filter ({ .minimum_rating = 5 });
+  if (browse.anchor () || browse.edit_target () != b
+      || browse.step (1, browse_mode::editing))
+    return 10;
+  filter ({ .hide_rejected = true, .descending = true });
+  if (!browse.step (1, browse_mode::editing) || browse.edit_target () != c)
+    return 11;
+  filter ({});
+  browse.focus ({ browse.generation (), b });
+  filter ({ .hide_rejected = true });
+  filter ({});
+  if (browse.edit_target () != b || browse.anchor () != b)
+    return 12;
+  filter ({ .hide_rejected = true });
+  browse.leave_editor ();
+  if (browse.edit_target () != c)
+    return 13;
 }

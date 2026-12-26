@@ -191,6 +191,7 @@ desk::desk (GtkApplication *app, options options)
           else if (const auto *saved = std::get_if<saved_edit> (&event))
             {
               collection.revise (saved->version, saved->revision);
+              refresh_collection (true);
               // the tile of the photograph being edited waits until the editor
               // lets go
               const auto edited = editor () ? editor ()->current () : nullptr;
@@ -490,10 +491,16 @@ desk::mount (view_instance next, const view_spec &view)
 {
   cancel_dialog (GTK_WIDGET (host.get ()));
   remember_sizes ();
+  const bool left_editor = shown.editor != nullptr;
   unmount ();
   spec = &view;
   current = view.name;
   shown = std::move (next);
+  if (left_editor)
+    {
+      collection.leave_editor ();
+      refresh_collection (true);
+    }
   gtk_widget_set_vexpand (shown.widget, true);
   gtk_box_append (middle, shown.widget);
   const auto group = "layout/" + current;
@@ -867,7 +874,21 @@ desk::changed ()
 void
 desk::filter (browse_query next)
 {
-  collection.refresh (database, std::move (next));
+  auto rows = collect (database, next, decode_edit);
+  filter (std::move (next), std::move (rows), {});
+}
+
+void
+desk::filter (browse_query next, std::vector<browse_row> rows,
+              std::optional<version_id> anchor)
+{
+  auto mode = browse_mode::collection;
+  if (const auto target = collection.edit_target ();
+      editor () && target && !anchor
+      && (std::ranges::find (rows, *target, &browse_row::id) != rows.end ()
+          || find_version (database, *target)))
+    mode = browse_mode::editing;
+  collection.accept (std::move (next), std::move (rows), anchor, mode);
   if (auto *tiles = table ())
     tiles->refresh ();
   if (strip && shown.table)
@@ -875,9 +896,12 @@ desk::filter (browse_query next)
 }
 
 void
-desk::refresh_collection ()
+desk::refresh_collection (bool saved)
 {
-  filter (collection.filter ());
+  if (requery && requery (saved))
+    return;
+  if (!saved)
+    filter (collection.filter ());
 }
 
 thumb_table::loader

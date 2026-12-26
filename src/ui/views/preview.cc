@@ -292,19 +292,21 @@ _mark (desk &d, thumb_table &table, GtkWidget *box, const browse_row &row,
     return _play (d, table, overlay->details.voice);
   if (name == "group")
     {
+      const auto mode
+          = d.editor () ? browse_mode::editing : browse_mode::collection;
       if (mods & (GDK_CONTROL_MASK | GDK_SHIFT_MASK))
         {
           const auto page = b.page (0, b.size ());
           for (const auto &member : page.rows)
             if (row.group == member.group
                 && !b.selection ().contains (member.id))
-              b.select ({ page.generation, member.id },
-                        selection_mode::toggle);
+              b.select ({ page.generation, member.id }, selection_mode::toggle,
+                        mode);
         }
       else if (!b.filter ().group_sources
                || (row.expanded && row.id != row.leader))
         lead_group (d.store (), d.events (), row.id);
-      else if (b.expand ({ b.generation (), row.id }, !row.expanded))
+      else if (b.expand ({ b.generation (), row.id }, !row.expanded, mode))
         d.table ()->refresh ();
       return;
     }

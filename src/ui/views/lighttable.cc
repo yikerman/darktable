@@ -9,6 +9,7 @@
 #include "ui/gui/desktop/transfer.h"
 #include "ui/gui/preferences_dialogs.hpp"
 #include "ui/gui/view_router.hpp"
+#include "ui/libs/collect.hpp"
 #include "ui/libs/file_jobs.hpp"
 #include "ui/views/preview.hpp"
 
@@ -169,11 +170,7 @@ _filter (const char *name, const char *label, bool browse_query::*field,
   return { name,
            label,
            [field] (const action_call &c)
-             {
-               auto next = c.host.browse ().filter ();
-               next.*field = !(next.*field);
-               c.host.filter (std::move (next));
-             },
+             { collections::session (c.host)->toggle (field); },
            { "lighttable" },
            {},
            place,

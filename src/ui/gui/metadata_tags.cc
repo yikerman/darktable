@@ -93,6 +93,7 @@ struct panel : std::enable_shared_from_this<panel>
   edit_events &events;
   browse_session &browse;
   std::function<void (std::string)> report;
+  std::function<browse_targets ()> resolve;
   edit_events::subscription listener;
   GtkWidget *root = gtk_box_new (GTK_ORIENTATION_VERTICAL, 8);
   GtkBox *controls = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 6));
@@ -109,9 +110,10 @@ struct panel : std::enable_shared_from_this<panel>
   bool mapped = false, busy = false, tagging = false;
 
   panel (catalog_store &store, edit_events &events, browse_session &browse,
-         std::function<void (std::string)> report)
+         std::function<void (std::string)> report,
+         std::function<browse_targets ()> resolve)
       : store (store), events (events), browse (browse),
-        report (std::move (report))
+        report (std::move (report)), resolve (std::move (resolve))
   {
   }
 
@@ -150,16 +152,24 @@ struct panel : std::enable_shared_from_this<panel>
   browse_targets
   targets ()
   {
-    auto ids = browse.freeze ();
+    auto ids = resolve ();
     if (ids.versions.empty ())
       throw std::invalid_argument (_ ("select a photograph"));
+    return ids;
+  }
+
+  browse_targets
+  visible (browse_targets ids) const
+  {
+    std::erase_if (ids.versions,
+                   [this] (version_id id) { return !browse.position (id); });
     return ids;
   }
 
   version_id
   single ()
   {
-    const auto ids = browse.freeze (false);
+    const auto ids = visible (resolve ());
     if (ids.versions.size () != 1)
       throw std::invalid_argument (_ ("select one version"));
     return ids.versions.front ();
@@ -170,7 +180,7 @@ struct panel : std::enable_shared_from_this<panel>
   {
     if (!mapped || submit)
       return;
-    const auto ids = browse.freeze ();
+    auto ids = resolve ();
     std::string text;
     if (ids.versions.size () == 1)
       {
@@ -203,7 +213,7 @@ struct panel : std::enable_shared_from_this<panel>
     gtk_label_set_text (summary, text.c_str ());
     gtk_widget_set_sensitive (GTK_WIDGET (controls), !ids.versions.empty ());
     gtk_widget_set_sensitive (versions,
-                              browse.freeze (false).versions.size () == 1);
+                              visible (std::move (ids)).versions.size () == 1);
     gtk_widget_set_sensitive (undo, !history.empty ());
     gtk_widget_set_sensitive (paste, bool (copied));
   }
@@ -410,7 +420,7 @@ struct panel : std::enable_shared_from_this<panel>
   confirm (const std::string &question,
            std::shared_ptr<const edit_style> style)
   {
-    auto frozen = freeze_style_targets (store, targets ());
+    auto frozen = freeze_style_targets (store, visible (targets ()));
     ask (root, question.c_str (),
          { { _ ("apply"),
              run (
@@ -605,9 +615,11 @@ struct panel : std::enable_shared_from_this<panel>
 GtkWidget *
 metadata_panel (catalog_store &store, edit_events &events,
                 browse_session &browse,
+                std::function<browse_targets ()> targets,
                 std::function<void (std::string)> report)
 {
-  auto s = std::make_shared<panel> (store, events, browse, std::move (report));
+  auto s = std::make_shared<panel> (store, events, browse, std::move (report),
+                                    std::move (targets));
   gtk::attach<std::shared_ptr<panel>> (s->root, s);
   s->mount ();
   return s->root;

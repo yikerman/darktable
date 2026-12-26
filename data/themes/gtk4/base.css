@@ -309,6 +309,39 @@ window > box:not(.workspace) > box:last-child {
   padding: 0;
 }
 
+.workspace .collection-list, .workspace .collection-list row {
+  color: var(--dt-accent);
+  background: var(--dt-field);
+}
+
+.workspace .collection-list row {
+  padding: .22em .3em;
+}
+
+.workspace .collection-list row:hover, .workspace .collection-list row:selected {
+  background: var(--dt-board, var(--dt-selected));
+}
+
+.workspace .collection-filter {
+  color: var(--dt-accent);
+  background: var(--dt-selected);
+  border-radius: var(--dt-radius);
+  padding: .12em .24em;
+}
+
+.workspace .collection-filter button.image-button {
+  color: var(--dt-text);
+  min-width: 1.18em;
+  min-height: 1.18em;
+  padding: .05em;
+  -gtk-icon-size: 1em;
+}
+
+.workspace #header-toolbar .collection-tools button.image-button {
+  min-width: 1.85em;
+  min-height: 1.85em;
+}
+
 .workspace .sidebar scrollbar, .workspace .sidebar scrollbar > range > trough {
   background: var(--dt-panel);
   padding: 0;

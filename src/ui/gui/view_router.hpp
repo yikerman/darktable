@@ -171,6 +171,15 @@ public:
   run (std::string_view action); // false if it is unknown or not available now
   bool run (const action_spec &action, std::optional<instance_id> module = {});
   void filter (browse_query next);
+  void filter (browse_query next, std::vector<browse_row> rows,
+               std::optional<version_id> anchor);
+  // a collection service can reissue an in-flight query or defer changes until
+  // editor exit
+  void
+  on_refresh (std::function<bool (bool saved)> refresh)
+  {
+    requery = std::move (refresh);
+  }
   void show_options (std::string_view action);
   bool shortcut (guint key, GdkModifierType modifiers);
   void changed (); // refresh panels and view once, soon
@@ -235,7 +244,7 @@ private:
   void clear_toolbar ();
   void toolbar ();
   void toolbar_state ();
-  void refresh_collection ();
+  void refresh_collection (bool saved = false);
   void refresh_display ();
   void remember_sizes ();
   void apply_settings ();
@@ -250,6 +259,7 @@ private:
                             { report (text, severity::error); } };
   work_queue queue{ 3 };
   browse_session collection;
+  std::function<bool (bool)> requery;
   job_board board{ queue, log };
   action_list commands;
   std::shared_ptr<render_dispatch> execution;
