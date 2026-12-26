@@ -117,7 +117,7 @@ main ()
             || gtk_widget_get_width (track) < 200)
           return 2;
         auto *title
-            = gtk_widget_get_first_child (gtk_widget_get_first_child (slider));
+            = gtk_widget_get_first_child (gtk_widget_get_prev_sibling (track));
         if (!pango_layout_is_ellipsized (
                 gtk_label_get_layout (GTK_LABEL (title))))
           return 3;

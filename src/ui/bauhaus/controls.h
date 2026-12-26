@@ -21,8 +21,16 @@ struct limits
   unsigned digits = 0;
   double soft_min = min, soft_max = max;
   std::string suffix{};
-  bool automatic_step = false;
+
+  // zero step follows the displayed range, including after zooming
+  double increment (double lo, double hi) const;
+  double stepped (double value, double steps, double lo, double hi,
+                  GdkModifierType mods = {}) const;
+  double quantize (double value) const;
 };
+
+GtkWidget *picker_button (const char *label);
+GtkWidget *add_picker (GtkWidget *slider, const char *label);
 
 enum class marker
 {

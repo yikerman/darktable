@@ -109,6 +109,18 @@ main ()
     return 1;
   const auto read = [&] { return editor.current ()->stack.front ().params; };
   sample_receiver pending;
+  {
+    auto def
+        = std::ranges::find (editor_panels (), std::string_view ("monochrome"),
+                             &panel_definition::name);
+    auto quick = def->quick ({ editor, actions, events, {} }, id);
+    g_object_ref_sink (quick.widget);
+    auto *pick = gtk_widget_get_last_child (quick.primary);
+    if (!GTK_IS_BUTTON (pick) || gtk_widget_get_sensitive (pick))
+      return 16;
+    quick.unbind ();
+    g_object_unref (quick.widget);
+  }
   auto *window = GTK_WINDOW (gtk_window_new ());
   gtk_window_set_title (window, "dt-grid");
   auto *host = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 0));
@@ -127,15 +139,16 @@ main ()
     if (!panels.focus (id))
       return 2;
     auto *area = panels.control (id);
-    auto *picker = gtk_widget_get_next_sibling (area);
-    auto *highlight = gtk_widget_get_next_sibling (picker);
-    auto *presets = GTK_DROP_DOWN (
-        gtk_widget_get_last_child (gtk_widget_get_parent (area)));
+    auto *highlight = gtk_widget_get_next_sibling (area);
+    auto *picker = gtk_widget_get_last_child (highlight);
+    if (!GTK_IS_BUTTON (picker) || gtk_widget_get_next_sibling (highlight))
+      return 15;
     gtk_test_widget_wait_for_draw (area);
     gtk_test_accessible_assert_property (GTK_ACCESSIBLE (area),
                                          GTK_ACCESSIBLE_PROPERTY_LABEL,
                                          "virtual color filter");
-    gtk_drop_down_set_selected (presets, 1);
+    gtk_widget_activate_action (GTK_WIDGET (panels.menu (id)),
+                                "prompt.activate", "u", 1u);
     if (read ()
         != preset ("monochrome", operation ("monochrome").presets.at (0)))
       return 3;

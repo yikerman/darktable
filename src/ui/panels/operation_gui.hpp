@@ -20,5 +20,5 @@ GtkWidget *field_control (const panel_content &panel, const char *key);
 GdkRGBA tint_color (float hue, float saturation = 1);
 void add_tint_picker (const panel_content &panel, const char *hue,
                       const char *saturation, const char *label,
-                      bool dialog = false);
+                      const char *section = nullptr);
 }

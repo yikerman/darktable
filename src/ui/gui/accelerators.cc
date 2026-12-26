@@ -14,35 +14,68 @@
 
 namespace dt
 {
-struct field_view
+const field_spec &
+slider_spec (std::string_view name, std::string_view key)
 {
-  const char *label;
-  bauhaus::limits limits;
-};
+  const auto &fields = operation (name).fields;
+  const auto field = std::ranges::find (fields, key, &field_spec::key);
+  pre (field != fields.end ());
+  return *field;
+}
 
-static field_view
-_field (exposure_field field)
+double
+display_value (const field_spec &field, double authored)
+{
+  // valid_fields admits float (max), which can exceed the double bound
+  return std::clamp (authored, field.min, field.max) * field.display_scale;
+}
+
+bauhaus::limits
+field_limits (const field_spec &field)
+{
+  if (auto *b = std::get_if<bool> (&field.initial))
+    return { 0, 1, 1, double (*b), 0 };
+  const auto scale = field.display_scale;
+  const auto *f = std::get_if<float> (&field.initial);
+  const double reset
+      = f ? double (*f) : std::get<std::int32_t> (field.initial);
+  return { field.min * scale,      field.max * scale,
+           field.step * scale,     display_value (field, reset),
+           field.digits,           field.soft_min * scale,
+           field.soft_max * scale, field.suffix ? field.suffix : "" };
+}
+
+static const char *
+_key (exposure_field field)
 {
   switch (field)
     {
     case exposure_field::ev:
-      return { _ ("exposure"),
-               { -18, 18, .05, 0, 3, -3, 4, _ (" EV"), true } };
+      return "ev";
     case exposure_field::black:
-      return { _ ("black level correction"),
-               { -1, 1, .001, 0, 4, -.1, .1, {}, true } };
+      return "black";
     case exposure_field::percentile:
-      return { _ ("percentile"), { 0, 100, .1, 50, 2 } };
+      return "percentile";
     case exposure_field::target:
-      return { _ ("target level"), { -18, 18, .1, -4, 2 } };
+      return "target";
     case exposure_field::deflicker:
-      return { _ ("automatic"), { 0, 1, 1, 0, 0 } };
+      return "deflicker";
     case exposure_field::compensate_bias:
-      return { _ ("compensate exposure bias"), { 0, 1, 1, 0, 0 } };
+      return "compensate_bias";
     case exposure_field::compensate_highlights:
-      return { _ ("compensate highlight preservation"), { 0, 1, 1, 1, 0 } };
+      return "compensate_highlights";
     }
   g_assert_not_reached ();
+}
+
+static double
+_stepped (const field_spec &field, double x, int steps)
+{
+  const auto bounds = field_limits (field);
+  const double value = display_value (field, x);
+  return bounds.stepped (value, steps, std::min (bounds.soft_min, value),
+                         std::max (bounds.soft_max, value))
+         / field.display_scale;
 }
 
 GtkWidget *
@@ -50,13 +83,16 @@ exposure_control (exposure_target target, edit_session &editor,
                   edit_actions &actions, edit_events &events,
                   std::optional<exposure_settings> defaults)
 {
-  auto field = _field (target.field);
+  const auto &field
+      = slider_spec (exposure_settings::name, _key (target.field));
+  auto bounds = field_limits (field);
   if (defaults)
-    field.limits.reset = exposure_value (*defaults, target.field);
+    bounds.reset
+        = display_value (field, exposure_value (*defaults, target.field));
   const auto root = editor.current ();
   const auto item
       = std::ranges::find (root->stack, target.instance, &instance::id);
-  std::string label = field.label;
+  std::string label = _ (field.label);
   if (item != root->stack.end ())
     {
       if (!item->name.empty ())
@@ -67,8 +103,7 @@ exposure_control (exposure_target target, edit_session &editor,
                > 1)
         label += " " + std::to_string (target.instance.value);
     }
-  auto *widget
-      = bauhaus::slider (label.c_str (), field.limits, field.limits.reset, {});
+  auto *widget = bauhaus::slider (label.c_str (), bounds, bounds.reset, {});
   bind_exposure (widget, editor, actions, events, target.instance,
                  target.field);
   return widget;
@@ -91,8 +126,9 @@ activate_shortcut (std::span<const exposure_shortcut> shortcuts, guint key,
       const auto e = item->params.find<exposure_settings> ();
       if (!e)
         return false;
-      const auto value = exposure_value (*e, field)
-                         + shortcut.steps * _field (field).limits.step;
+      const auto &spec = slider_spec (exposure_settings::name, _key (field));
+      const auto value
+          = _stepped (spec, exposure_value (*e, field), shortcut.steps);
       return actions.send (editor.id (),
                            set_exposure{ id, field, float (value) })
              != action_result::rejected;
@@ -119,19 +155,15 @@ activate_shortcut (std::span<const operation_shortcut> shortcuts, guint key,
       const auto &fields = operation (item->params.name).fields;
       const auto field
           = std::ranges::find (fields, shortcut.field, &field_spec::key);
-      if (field == fields.end ())
+      if (field == fields.end () || field->hidden)
         return false;
-      const auto adjust = [&] (double x)
-        {
-          return std::clamp (x + shortcut.steps * field->step, field->min,
-                             field->max);
-        };
       auto next = item->params;
       auto &value = next.fields.at (shortcut.field);
       if (auto *f = std::get_if<float> (&value))
-        *f = float (adjust (*f));
+        *f = float (_stepped (*field, *f, shortcut.steps));
       else if (auto *i = std::get_if<std::int32_t> (&value))
-        *i = std::int32_t (std::lround (adjust (*i)));
+        *i = std::int32_t (
+            std::lround (_stepped (*field, *i, shortcut.steps)));
       else
         return false;
       return actions.send (editor.id (),

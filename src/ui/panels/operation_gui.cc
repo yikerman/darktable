@@ -26,7 +26,7 @@ struct tint_picker
 {
   fields &owner;
   const char *hue, *saturation;
-  GtkWidget *slider, *button;
+  GtkWidget *slider;
   GtkColorDialogButton *swatch;
   GdkRGBA shown{};
   gtk::connections links{};
@@ -37,8 +37,9 @@ struct tint_picker
   refresh (const operation_values &values)
   {
     const float h = values.get (hue);
-    bauhaus::set_gradient (
-        slider, { { 0, { .5f, .5f, .5f, 1 } }, { 1, tint_color (h) } });
+    if (slider)
+      bauhaus::set_gradient (
+          slider, { { 0, { .2f, .2f, .2f, 1 } }, { 1, tint_color (h) } });
     if (swatch)
       {
         shown = tint_color (h, values.get (saturation));
@@ -54,7 +55,6 @@ struct fields
   std::optional<gesture> active;
   bool attached = true;
   std::vector<std::pair<const field_spec *, GtkWidget *>> widgets;
-  GtkWidget *presets = nullptr;
   std::list<tint_picker> tints{};
   // a second picker supersedes the first even when the edit stays the same
   std::shared_ptr<const edit_session::snapshot> pending{};
@@ -113,10 +113,10 @@ struct fields
         else if (auto *b = std::get_if<bool> (&v))
           bauhaus::set_choice (widget, int (*b));
         else if (auto *i = std::get_if<std::int32_t> (&v))
-          bauhaus::set_value (widget, *i * spec->display_scale);
+          bauhaus::set_value (widget, display_value (*spec, *i));
         else
           bauhaus::set_value (widget,
-                              std::get<float> (v) * spec->display_scale);
+                              display_value (*spec, std::get<float> (v)));
       }
   }
 
@@ -216,16 +216,17 @@ tint_color (float hue, float saturation)
 
 void
 add_tint_picker (const panel_content &panel, const char *hue,
-                 const char *saturation, const char *label, bool dialog)
+                 const char *saturation, const char *label,
+                 const char *section)
 {
   auto &owner = _fields (panel);
   auto *h = field_control (panel, hue);
   auto *s = field_control (panel, saturation);
   bauhaus::set_hue_gradient (h);
-  auto *button = gtk_button_new_with_label (label);
+  auto *button = bauhaus::add_picker (h, label);
   gtk_widget_set_sensitive (button, bool (owner.context.pick));
   GtkColorDialogButton *swatch = nullptr;
-  if (dialog)
+  if (section)
     {
       auto *chooser = gtk_color_dialog_new ();
       gtk_color_dialog_set_title (chooser, _ ("select tone color"));
@@ -234,15 +235,21 @@ add_tint_picker (const panel_content &panel, const char *hue,
       gtk_accessible_update_property (
           GTK_ACCESSIBLE (swatch), GTK_ACCESSIBLE_PROPERTY_LABEL, label, -1);
       auto *row = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 4);
-      gtk_widget_set_hexpand (button, true);
-      gtk_box_append (GTK_BOX (row), button);
+      auto *sliders = gtk_box_new (GTK_ORIENTATION_VERTICAL, 4);
+      auto *title = gtk_label_new (section);
+      gtk_label_set_xalign (GTK_LABEL (title), 0);
+      gtk_box_insert_child_after (GTK_BOX (panel.widget), title, s);
+      gtk_box_insert_child_after (GTK_BOX (panel.widget), row, title);
+      for (auto *widget : { h, s })
+        {
+          auto keep = gtk::hold (widget);
+          gtk_box_remove (GTK_BOX (panel.widget), widget);
+          gtk_box_append (GTK_BOX (sliders), widget);
+        }
+      gtk_box_append (GTK_BOX (row), sliders);
       gtk_box_append (GTK_BOX (row), GTK_WIDGET (swatch));
-      gtk_box_insert_child_after (GTK_BOX (panel.widget), row, s);
     }
-  else
-    gtk_box_append (GTK_BOX (panel.widget), button);
-  auto &picker
-      = owner.tints.emplace_back (owner, hue, saturation, s, button, swatch);
+  auto &picker = owner.tints.emplace_back (owner, hue, saturation, s, swatch);
   picker.refresh (present (owner.context.find<operation_values> (owner.id)));
   if (owner.context.pick)
     picker.links.push_back (
@@ -258,21 +265,13 @@ field_panel (const panel_context &context, instance_id id, bool quick)
 {
   const auto &params = present (context.find<operation_values> (id));
   const auto &spec = operation (params.name);
-  if (quick
-      && std::ranges::none_of (
-          spec.fields,
-          [] (const field_spec &field)
-            {
-              return std::holds_alternative<float> (field.initial)
-                     || std::holds_alternative<std::int32_t> (field.initial)
-                     || std::holds_alternative<bool> (field.initial);
-            }))
-    return {};
   auto owner = std::make_shared<fields> (fields{ context, id, {}, true, {} });
   auto *box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 4);
   gtk::attach<std::shared_ptr<fields>> (box, owner);
   for (const auto &field : spec.fields)
     {
+      if (field.hidden)
+        continue;
       GtkWidget *widget;
       const bool flag = std::holds_alternative<bool> (field.initial);
       if (flag || !field.choices.empty ())
@@ -302,19 +301,13 @@ field_panel (const panel_context &context, instance_id id, bool quick)
           const auto *i = std::get_if<std::int32_t> (&field.initial);
           if (!f && !i)
             continue;
-          const double reset = f ? double (*f) : *i;
           const double value = f ? double (params.get (field.key))
                                  : params.get<std::int32_t> (field.key);
-          const auto scale = field.display_scale;
-          const bauhaus::limits range{
-            field.min * scale,     field.max * scale, field.step * scale,
-            reset * scale,         field.digits,      field.soft_min * scale,
-            field.soft_max * scale
-          };
-          widget
-              = bauhaus::slider (_ (field.label), range, value * scale,
-                                 [owner, &field] (drag_phase phase, double v)
-                                   { owner->drag (field, phase, v); });
+          const auto range = field_limits (field);
+          widget = bauhaus::slider (
+              _ (field.label), range, display_value (field, value),
+              [owner, &field] (drag_phase phase, double v)
+                { owner->drag (field, phase, v); });
         }
       if (field.tooltip)
         gtk_widget_set_tooltip_text (widget, _ (field.tooltip));
@@ -323,24 +316,10 @@ field_panel (const panel_context &context, instance_id id, bool quick)
       if (quick)
         break;
     }
-  if (!quick && !spec.presets.empty ())
+  if (quick && owner->widgets.empty ())
     {
-      std::vector<bauhaus::option> choices{ { 0, _ ("apply preset") } };
-      for (const auto &choice : spec.presets)
-        choices.push_back ({ int (choices.size ()), _ (choice.label) });
-      owner->presets = bauhaus::chooser (
-          _ ("apply preset"), choices, 0,
-          [owner, &spec] (int index)
-            {
-              if (!owner->attached || !index)
-                return;
-              bauhaus::set_choice (owner->presets, 0);
-              auto params = preset (spec.name, spec.presets[index - 1]);
-              owner->context.actions.send (
-                  owner->context.editor.id (),
-                  replace_settings{ owner->id, std::move (params) });
-            });
-      gtk_box_append (GTK_BOX (box), owner->presets);
+      auto discard = gtk::hold (box);
+      return {};
     }
   return { box,
            [owner, box]

@@ -576,7 +576,7 @@ _tools (const std::shared_ptr<controls> &s)
     {
       const auto &edge = edges[i];
       s->margins[i] = bauhaus::slider (
-          _ (edge.label), { 0, 100, .1, 0, 3 }, 0,
+          _ (edge.label), { 0, 100, 0, 0, 2, 0, 100, "%" }, 0,
           [weak = std::weak_ptr (s), &edge] (drag_phase phase, double value)
             {
               if (const auto s = weak.lock ())

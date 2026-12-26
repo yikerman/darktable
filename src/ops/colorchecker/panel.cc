@@ -216,7 +216,7 @@ struct checker : std::enable_shared_from_this<checker>
           }
         const bauhaus::limits bounds{ std::min (low[i], values[i]),
                                       std::max (high[i], values[i]),
-                                      .01,
+                                      0,
                                       0,
                                       2,
                                       low[i],
@@ -475,7 +475,7 @@ colorchecker_panel (const panel_context &context, instance_id id)
                if (!s->updating)
                  s->select (gtk_drop_down_get_selected (d));
              });
-  s->pick = gtk_button_new_with_label (_ ("pick"));
+  s->pick = bauhaus::picker_button (_ ("pick"));
   gtk_widget_set_sensitive (s->pick, bool (context.pick_area));
   if (context.pick_area)
     connect (s->pick, "clicked", [s = s.get ()] { s->request (); });

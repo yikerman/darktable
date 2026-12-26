@@ -752,7 +752,7 @@ struct retoucher : std::enable_shared_from_this<retoucher>
     const int kind = s.colored;
     bauhaus::set_choice (fill_mode, kind);
     gtk_widget_set_visible (color, kind == 1);
-    bauhaus::set_value (brightness, s.brightness);
+    bauhaus::set_value (brightness, 100. * s.brightness);
     shown = _displayed (s.color, context.editor.current ()->working);
     gtk_color_dialog_button_set_rgba (GTK_COLOR_DIALOG_BUTTON (swatch),
                                       &shown);
@@ -950,7 +950,8 @@ retoucher::build (GtkWidget *root)
           [] (retoucher &s) { s.shift (-1); });
   button (list_tools, _ ("down"), _ ("move down"),
           [] (retoucher &s) { s.shift (1); });
-  opacity = bauhaus::slider (_ ("mask opacity"), { 0, 100, 1, 100, 0 }, 100,
+  opacity = bauhaus::slider (_ ("mask opacity"),
+                             { 0, 100, 0, 100, 1, 0, 100, "%" }, 100,
                              slide (&retouch_stroke::opacity, 100));
   gtk_box_append (GTK_BOX (box), opacity);
 
@@ -972,7 +973,8 @@ retoucher::build (GtkWidget *root)
   blur_type = choose (_ ("blur type"),
                       { { 0, _ ("gaussian") }, { 1, _ ("bilateral") } },
                       &retouch_stroke::bilateral);
-  radius = bauhaus::slider (_ ("blur radius"), { .1, 200, .1, 10, 1 }, 10,
+  radius = bauhaus::slider (_ ("blur radius"),
+                            { .1, 200, 0, 10, 2, .1, 200, N_ (" px") }, 10,
                             slide (&retouch_stroke::radius));
   gtk_box_append (GTK_BOX (blur), blur_type);
   gtk_box_append (GTK_BOX (blur), radius);
@@ -1009,8 +1011,9 @@ retoucher::build (GtkWidget *root)
   auto *picker = button (color, _ ("pick"), _ ("pick fill color from image"),
                          [] (retoucher &s) { s.pick (); });
   gtk_widget_set_sensitive (picker, bool (context.pick));
-  brightness = bauhaus::slider (_ ("brightness"), { -1, 1, .01, 0, 2 }, 0,
-                                slide (&retouch_stroke::brightness));
+  brightness = bauhaus::slider (_ ("brightness"),
+                                { -100, 100, 0, 0, 2, -100, 100, "%" }, 0,
+                                slide (&retouch_stroke::brightness, 100));
   gtk_box_append (GTK_BOX (fill), brightness);
   sync ();
 }

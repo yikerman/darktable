@@ -1,1 +1,1 @@
-dt_operation(colorize PANEL KERNELS colorize LIBRARIES dt_point)
+dt_operation(colorize PANEL QUICK KERNELS colorize LIBRARIES dt_point)

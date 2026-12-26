@@ -60,10 +60,27 @@ main ()
         });
 
   auto *hue = panel.primary;
-  auto *sat = gtk_widget_get_next_sibling (hue);
+  auto *sat = field_control (panel, "saturation");
   auto *lightness = gtk_widget_get_next_sibling (sat);
   auto *mix = gtk_widget_get_next_sibling (lightness);
-  auto *button = gtk_widget_get_last_child (panel.widget);
+  const auto check_text = [] (GtkWidget *slider, const char *expected)
+    {
+      gtk_test_accessible_assert_property (bauhaus::track (slider),
+                                           GTK_ACCESSIBLE_PROPERTY_VALUE_TEXT,
+                                           expected);
+    };
+  for (auto *slider : { hue, quick.primary })
+    {
+      gtk_test_accessible_assert_property (
+          bauhaus::track (slider), GTK_ACCESSIBLE_PROPERTY_LABEL, "hue");
+      check_text (slider, "0.00°");
+    }
+  check_text (sat, "50%");
+  for (auto *slider : { lightness, mix })
+    check_text (slider, "50.00%");
+  auto *button = gtk_widget_get_last_child (hue);
+  if (!GTK_IS_BUTTON (button) || gtk_widget_get_next_sibling (mix))
+    return 11;
   gtk_spin_button_set_value (bauhaus::entry (hue), 180);
   auto values = [&] { return editor.current ()->stack.front ().params; };
   if (values ().get ("hue") != .5f

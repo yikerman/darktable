@@ -71,8 +71,7 @@ _build (const panel_context &context, instance_id id, bool quick)
   GtkWidget *greens = nullptr, *threshold = nullptr, *refine = nullptr,
             *iso = nullptr;
   if (xtrans)
-    iso = panel.slider (_ ("FDC crossover ISO"), &demosaic_settings::fdc_iso,
-                        { 0, 10000000, 100, 1600, 0, 0, 12800 });
+    iso = panel.slider ("fdc_iso", &demosaic_settings::fdc_iso);
   else
     {
       greens = panel.choose (_ ("match greens"), &demosaic_settings::greens,
@@ -80,9 +79,7 @@ _build (const panel_context &context, instance_id id, bool quick)
                                { 1, _ ("local average") },
                                { 2, _ ("full average") },
                                { 3, _ ("full and local average") } });
-      threshold
-          = panel.slider (_ ("edge threshold"), &demosaic_settings::median,
-                          { 0, 1, .001, 0, 3 });
+      threshold = panel.slider ("median", &demosaic_settings::median);
       refine = panel.choose (_ ("LMMSE refine"), &demosaic_settings::refine,
                              { { 0, _ ("basic") },
                                { 1, _ ("median") },
@@ -91,24 +88,17 @@ _build (const panel_context &context, instance_id id, bool quick)
                                { 4, _ ("2x refine and medians") } });
     }
   auto *dual
-      = panel.slider (_ ("dual threshold"), &demosaic_settings::dual_threshold,
-                      { 0, 1, .01, .2, 2 });
-  auto *smooth = panel.slider (_ ("color smoothing"),
-                               &demosaic_settings::smooth, { 0, 5, 1, 0, 0 });
+      = panel.slider ("dual_threshold", &demosaic_settings::dual_threshold);
+  auto *smooth = panel.slider ("smooth", &demosaic_settings::smooth);
   auto *sharpen = panel.choose (_ ("capture sharpening"),
                                 &demosaic_settings::sharpen, toggle);
-  auto *radius
-      = panel.slider (_ ("radius (0 for automatic)"),
-                      &demosaic_settings::radius, { 0, 1.5, .01, .5, 2 });
-  auto *sensitivity = panel.slider (_ ("contrast sensitivity"),
-                                    &demosaic_settings::sensitivity,
-                                    { 0, 1, .01, defaults.sensitivity, 3 });
-  auto *boost = panel.slider (_ ("corner boost"), &demosaic_settings::boost,
-                              { 0, 1.5, .01, 0, 2 });
-  auto *center = panel.slider (_ ("sharp center"), &demosaic_settings::center,
-                               { 0, 1, .01, 0, 2 });
-  auto *iterations = panel.slider (
-      _ ("iterations"), &demosaic_settings::iterations, { 1, 25, 1, 8, 0 });
+  auto *radius = panel.slider ("radius", &demosaic_settings::radius);
+  auto *sensitivity = panel.slider (
+      "sensitivity", &demosaic_settings::sensitivity, defaults.sensitivity);
+  auto *boost = panel.slider ("boost", &demosaic_settings::boost);
+  auto *center = panel.slider ("center", &demosaic_settings::center);
+  auto *iterations
+      = panel.slider ("iterations", &demosaic_settings::iterations);
   correct ();
   return panel.content (
       [=] (const demosaic_settings &p)

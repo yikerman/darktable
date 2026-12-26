@@ -10,6 +10,7 @@
 #include "ui/libs/modulegroups.hpp"
 #include <algorithm>
 #include <cmath>
+#include <glib/gi18n.h>
 #include <utility>
 
 namespace dt
@@ -110,25 +111,33 @@ public:
 
   template <typename V>
   GtkWidget *
-  slider (const char *label, V T::*field, bauhaus::limits limits)
+  slider (std::string_view key, V T::*field, std::optional<double> reset = {})
   {
+    const auto &spec = slider_spec (T::name, key);
+    auto limits = field_limits (spec);
+    const auto scale = spec.display_scale;
+    if (reset)
+      limits.reset = display_value (spec, *reset);
     auto *w = bauhaus::slider (
-        label, limits, present (owner->current ()).*field,
-        [weak = std::weak_ptr (owner), field] (drag_phase phase, double value)
+        _ (spec.label), limits,
+        display_value (spec, present (owner->current ()).*field),
+        [weak = std::weak_ptr (owner), field, scale] (drag_phase phase,
+                                                      double value)
           {
             if (auto s = weak.lock ())
               s->change (phase,
                          [=] (T &p)
                            {
                              if constexpr (std::is_integral_v<V>)
-                               p.*field = V (std::lround (value));
+                               p.*field = V (std::lround (value / scale));
                              else
-                               p.*field = V (value);
+                               p.*field = V (value / scale);
                            });
           });
     owner->sliders.push_back (w);
-    owner->refresh.emplace_back ([field, w] (const T &p)
-                                   { bauhaus::set_value (w, p.*field); });
+    owner->refresh.emplace_back (
+        [field, w, &spec] (const T &p)
+          { bauhaus::set_value (w, display_value (spec, p.*field)); });
     return append (w);
   }
 

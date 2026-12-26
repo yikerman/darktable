@@ -44,8 +44,7 @@ main ()
       return 2;
     sharpness = panels.control (id);
     auto *contrast = gtk_widget_get_next_sibling (sharpness);
-    const char *label
-        = "contrast boost (%)"; // GTK makes a format of a literal
+    const char *label = "contrast boost";
     gtk_test_accessible_assert_property (
         GTK_ACCESSIBLE (bauhaus::track (contrast)),
         GTK_ACCESSIBLE_PROPERTY_LABEL, label);

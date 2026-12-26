@@ -49,7 +49,8 @@ struct filter
     a = p.a;
     b = p.b;
     size = p.size;
-    gtk_widget_queue_draw (area);
+    if (area)
+      gtk_widget_queue_draw (area);
   }
 
   void
@@ -194,18 +195,15 @@ struct filter
           });
   }
 };
-}
 
-panel_content
-monochrome_panel (const panel_context &context, instance_id id)
+void
+_add_grid (panel_content &panel, const std::shared_ptr<filter> &state)
 {
-  auto panel = field_panel (context, id);
-  auto state = std::make_shared<filter> (filter{ context, id });
   auto *area = drawing_area (_ ("virtual color filter"), 140, 180,
                              [state] (const paint_context &ctx)
                                { state->draw (ctx); });
   state->area = area;
-  state->refresh (present (context.find<monochrome_settings> (id)));
+  panel.primary = area;
   gtk_widget_set_focusable (area, true);
   gtk_widget_set_vexpand (area, true);
   gtk_widget_set_tooltip_text (area,
@@ -227,13 +225,22 @@ monochrome_panel (const panel_context &context, instance_id id)
                   { return state->key (key, mods); },
                 .double_click
                 = [state] (pointer_sample) { state->change (0, 0, 2); } });
-  auto *pick = gtk_button_new_with_label (_ ("pick filter from image"));
+}
+
+panel_content
+_panel (const panel_context &context, instance_id id, bool quick)
+{
+  auto panel = field_panel (context, id, quick);
+  auto state = std::make_shared<filter> (filter{ context, id });
+  auto *pick
+      = bauhaus::add_picker (panel.primary, _ ("pick filter from image"));
   gtk_widget_set_sensitive (pick, bool (context.pick_area));
-  gtk_box_insert_child_after (GTK_BOX (panel.widget), pick, area);
   if (context.pick_area)
     state->picking
         = gtk::connect (pick, "clicked", [s = state.get ()] { s->pick (); });
-  panel.primary = area;
+  if (!quick)
+    _add_grid (panel, state);
+  state->refresh (present (context.find<monochrome_settings> (id)));
   panel.refresh
       = [refresh = std::move (panel.refresh), state] (const instance &item)
     {
@@ -244,9 +251,23 @@ monochrome_panel (const panel_context &context, instance_id id)
     {
       state->pending.reset ();
       state->picking = {};
-      unbind_input (state->area);
+      if (state->area)
+        unbind_input (state->area);
       unbind ();
     };
   return panel;
+}
+}
+
+panel_content
+monochrome_panel (const panel_context &context, instance_id id)
+{
+  return _panel (context, id, false);
+}
+
+panel_content
+monochrome_quick (const panel_context &context, instance_id id)
+{
+  return _panel (context, id, true);
 }
 }

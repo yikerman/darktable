@@ -1,1 +1,1 @@
-dt_operation(splittoning PANEL KERNELS splittoning)
+dt_operation(splittoning PANEL QUICK KERNELS splittoning)

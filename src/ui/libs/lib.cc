@@ -414,7 +414,25 @@ struct panel_stack::state : std::enable_shared_from_this<state>
     if (r->definition && r->definition->defaults)
       choices.push_back (
           { _ ("reset"), run ([id] (state &s) { s.reset (id); }) });
-    for (const auto &name : preset_names (store, item->params.name))
+    const auto names = preset_names (store, item->params.name);
+    const auto &spec = operation (item->params.name);
+    for (const auto &choice : spec.presets)
+      {
+        std::string label = _ (choice.label);
+        if (std::ranges::contains (names, label))
+          label += _ (" (built-in)");
+        choices.push_back (
+            { std::move (label),
+              run (
+                  [id, &spec, &choice] (state &s)
+                    {
+                      if (const auto *now = s.context.find (id);
+                          now && now->params.name == spec.name)
+                        s.send (replace_settings{
+                            id, dt::preset (spec.name, choice) });
+                    }) });
+      }
+    for (const auto &name : names)
       choices.push_back (
           { name, run ([id, name] (state &s) { s.preset (id, name); }) });
     if (item != &root->stack.front ())

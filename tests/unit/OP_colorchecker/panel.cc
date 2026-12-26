@@ -110,7 +110,6 @@ main ()
     auto *controls = gtk_widget_get_next_sibling (GTK_WIDGET (mode));
     auto *grid = gtk_widget_get_prev_sibling (row);
     auto *load = gtk_widget_get_prev_sibling (grid);
-    auto *preset_list = GTK_DROP_DOWN (gtk_widget_get_prev_sibling (load));
     auto *lightness = gtk_widget_get_first_child (controls);
     offset = gtk_widget_get_next_sibling (lightness);
     auto *b = gtk_widget_get_next_sibling (offset);
@@ -218,7 +217,8 @@ main ()
 
     for (guint i = 1; i <= 8; ++i)
       {
-        gtk_drop_down_set_selected (preset_list, i);
+        gtk_widget_activate_action (GTK_WIDGET (panels.menu (id)),
+                                    "prompt.activate", "u", i);
         if (values ()
             != preset ("colorchecker",
                        operation ("colorchecker").presets.at (i - 1)))
@@ -237,6 +237,7 @@ main ()
       std::ofstream output (file);
       chart::write_csv (output, fitted);
     }
+    gtk_test_widget_wait_for_draw (load);
     send_at (load, .5, .5, "click 1");
     _wait ([] { return _chooser (); });
     auto *dialog = _chooser ();
@@ -274,6 +275,7 @@ main ()
     if (editor.current () != loaded)
       return 24;
     g_signal_emit_by_name (pick, "clicked");
+    gtk_test_widget_wait_for_draw (load);
     send_at (load, .5, .5, "click 1");
     _wait ([] { return _chooser (); });
     g_object_ref (offset);

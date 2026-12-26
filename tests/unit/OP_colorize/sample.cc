@@ -47,7 +47,7 @@ main ()
     const auto original = editor.current ();
     const auto id = original->stack.back ().id;
     auto *hue = room.panels ()->control (id);
-    auto *button = gtk_widget_get_last_child (gtk_widget_get_parent (hue));
+    auto *button = gtk_widget_get_last_child (hue);
     if (!gtk_widget_get_sensitive (button))
       return 4;
     g_signal_emit_by_name (button, "clicked");

@@ -127,12 +127,14 @@ struct field_spec
 {
   const char *key, *label;
   field_value initial;
-  double min = 0, max = 1, step = .01;
+  double min = 0, max = 1, step = 0;
   unsigned digits = 2;
   std::vector<const char *> choices{};
   double display_scale = 1; // min, max and step are in authored units
   const char *tooltip = nullptr;
   double soft_min = min, soft_max = max;
+  const char *suffix = nullptr;
+  bool hidden = false;
   // the fields of each entry in a list of records. entries hold no lists of
   // records, assets or layers, so all of these are found at the top level
   std::vector<field_spec> record{};

@@ -60,12 +60,10 @@ main ()
               quick.refresh (change->root->stack.front ());
             }
         });
-  auto *shadow = gtk_widget_get_next_sibling (
-      field_control (panel, "shadow_saturation"));
-  auto *highlight = gtk_widget_get_next_sibling (
-      field_control (panel, "highlight_saturation"));
-  auto *swatch = GTK_COLOR_DIALOG_BUTTON (gtk_widget_get_last_child (shadow));
-  auto *presets = GTK_DROP_DOWN (gtk_widget_get_last_child (panel.widget));
+  auto *shadow = field_control (panel, "shadow_hue");
+  auto *highlight = field_control (panel, "highlight_hue");
+  auto *swatch = GTK_COLOR_DIALOG_BUTTON (
+      gtk_widget_get_next_sibling (gtk_widget_get_parent (shadow)));
   auto *balance = field_control (panel, "balance");
   if (gtk_widget_get_next_sibling (quick.primary)
       || !gtk_widget_get_focusable (bauhaus::track (balance)))
@@ -88,11 +86,11 @@ main ()
     return 4;
   actions.send (editor.id (), redo{});
 
-  g_signal_emit_by_name (gtk_widget_get_first_child (shadow), "clicked");
+  g_signal_emit_by_name (gtk_widget_get_last_child (shadow), "clicked");
   if (!sample)
     return 5;
   auto stale = sample;
-  g_signal_emit_by_name (gtk_widget_get_first_child (highlight), "clicked");
+  g_signal_emit_by_name (gtk_widget_get_last_child (highlight), "clicked");
   const auto before = editor.current ();
   stale ({ 1, 0, 0 });
   if (editor.current () != before)
@@ -120,23 +118,10 @@ main ()
     return 10;
 
   const auto edited = editor.current ();
-  for (guint index : { 1, 1, 2, 3, 4 })
-    {
-      gtk_drop_down_set_selected (presets, index);
-      if (gtk_drop_down_get_selected (presets)
-          || values ()
-                 != preset ("splittoning",
-                            operation ("splittoning").presets[index - 1]))
-        return 11;
-      actions.send (editor.id (), undo{});
-      if (editor.current () != edited)
-        return 12;
-    }
-  g_signal_emit_by_name (gtk_widget_get_first_child (shadow), "clicked");
+  g_signal_emit_by_name (gtk_widget_get_last_child (shadow), "clicked");
   connection.reset ();
   quick.unbind ();
   panel.unbind ();
-  gtk_drop_down_set_selected (presets, 2);
   gtk_spin_button_set_value (bauhaus::entry (balance), 99);
   const GdkRGBA red{ 1, 0, 0, 1 };
   gtk_color_dialog_button_set_rgba (swatch, &red);

@@ -19,7 +19,9 @@ extern const operation_spec blurs_spec = operation_definition<blurs_settings>{
                 .min = 1,
                 .max = 128,
                 .step = 1,
-                .digits = 0 } },
+                .digits = 0,
+                .soft_max = 64,
+                .suffix = " px" } },
   .needs = [] (const blurs_settings &p, const operation_frame &frame,
                output_area window)
     { return around (window, p.reach (frame.scale), frame); },

@@ -106,12 +106,14 @@ template <class T> struct field
   const char *key;
   member_of<T> value;
   const char *label;
-  double min = 0, max = 1, step = .01; // choices have a range of their own
+  double min = 0, max = 1, step = 0; // zero step follows the displayed range
   unsigned digits = 2;
   std::vector<const char *> choices{};
   double display_scale = 1; // min, max and step are in authored units
   const char *tooltip = nullptr;
   double soft_min = min, soft_max = max;
+  const char *suffix = nullptr;
+  bool hidden = false;
 };
 
 namespace detail
@@ -125,10 +127,11 @@ describe (const std::vector<field<T>> &fields)
   for (const auto &f : fields)
     {
       pre (!f.value.enumerated || !f.choices.empty ());
+      pre (f.display_scale > 0 && f.step >= 0);
       auto &spec = result.emplace_back (
           f.key, f.label, f.value.write (initial), f.min, f.max, f.step,
           f.digits, f.choices, f.display_scale, f.tooltip, f.soft_min,
-          f.soft_max, f.value.record);
+          f.soft_max, f.suffix, f.hidden, f.value.record);
       if (!f.choices.empty ())
         {
           spec.min = spec.soft_min = 0;

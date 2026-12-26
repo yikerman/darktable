@@ -10,9 +10,14 @@
 #include "ui/panels/imageop_gui.hpp"
 #include <span>
 #include <string>
+#include <string_view>
 
 namespace dt
 {
+const field_spec &slider_spec (std::string_view name, std::string_view key);
+double display_value (const field_spec &field, double authored);
+bauhaus::limits field_limits (const field_spec &field);
+
 struct exposure_target
 {
   instance_id instance;

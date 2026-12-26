@@ -40,7 +40,7 @@ main ()
   gtk_test_widget_wait_for_draw (track);
   gtk_test_accessible_assert_role (GTK_ACCESSIBLE (track),
                                    GTK_ACCESSIBLE_ROLE_SLIDER);
-  const char *label = "threshold (%)"; // GTK makes a format of a literal
+  const char *label = "threshold";
   gtk_test_accessible_assert_property (GTK_ACCESSIBLE (track),
                                        GTK_ACCESSIBLE_PROPERTY_LABEL, label);
   if (gtk_spin_button_get_value (bauhaus::entry (size)) != 20

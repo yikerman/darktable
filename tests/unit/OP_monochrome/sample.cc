@@ -89,7 +89,8 @@ main ()
     auto &editor = room.current ()->document.editor;
     const auto original = editor.current ();
     auto *area = room.panels ()->control (id);
-    auto *button = gtk_widget_get_next_sibling (area);
+    auto *button
+        = gtk_widget_get_last_child (gtk_widget_get_next_sibling (area));
     auto *canvas = room.canvas ();
     auto request = [&]
       {

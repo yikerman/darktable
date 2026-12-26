@@ -11,11 +11,15 @@
 namespace dt::ops
 {
 using s = velvia_settings;
-extern const operation_spec velvia_spec = operation_definition<s>{
-  .label = "velvia",
-  .model = color_model::rgb,
-  .fields = { { "strength", &s::strength, "strength (%)", 0, 100, 1 },
-              { "bias", &s::bias, "mid-tones bias" } },
-  .order = 57
-};
+extern const operation_spec velvia_spec
+    = operation_definition<s>{ .label = "velvia",
+                               .model = color_model::rgb,
+                               .fields
+                               = { { .key = "strength",
+                                     .value = &s::strength,
+                                     .label = "strength",
+                                     .max = 100,
+                                     .suffix = "%" },
+                                   { "bias", &s::bias, "mid-tones bias" } },
+                               .order = 57 };
 }

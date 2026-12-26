@@ -11,6 +11,7 @@
 #include "ui/gtk_ffi.hpp"
 
 #include <algorithm>
+#include <clocale>
 #include <cmath>
 #include <glib/gi18n.h>
 #include <memory>
@@ -22,6 +23,7 @@ namespace dt::bauhaus
 namespace
 {
 constexpr double margin = 7;
+constexpr int picker_width = 26;
 
 static int
 _click_time (GtkWidget *widget)
@@ -57,7 +59,7 @@ struct control : std::enable_shared_from_this<control>
   std::size_t selected = 0;
   double start_x = 0;
   bool syncing = false;
-  bool moved = false, relative = false, editing = false, hue = false;
+  bool moved = false, relative = false, editing = false;
   double minimum, maximum, anchor;
   GtkPopover *popup;
   GtkLabel *title, *value;
@@ -186,13 +188,6 @@ struct control : std::enable_shared_from_this<control>
       finish (click ? drag_phase::end : drag_phase::cancel);
   }
 
-  double
-  quantize (double x) const
-  {
-    const auto base = std::pow (10., bounds.digits);
-    return std::round (x * base) / base;
-  }
-
   void
   zoom (double delta)
   {
@@ -227,13 +222,8 @@ struct control : std::enable_shared_from_this<control>
   double
   step () const
   {
-    if (!bounds.automatic_step)
-      return bounds.step;
     const auto [lo, hi] = track_limits ();
-    const double order = std::log10 (
-        std::min (hi - lo, std::max (std::abs (lo), std::abs (hi))) / 100.);
-    const auto power = std::floor (order + .1);
-    return std::pow (10., power) * (order - power > .5 ? 5 : 1);
+    return bounds.increment (lo, hi);
   }
 
   void
@@ -242,15 +232,7 @@ struct control : std::enable_shared_from_this<control>
     if (!steps)
       return;
     const auto [lo, hi] = track_limits ();
-    const bool shift = mods & GDK_SHIFT_MASK, ctrl = mods & GDK_CONTROL_MASK;
-    const auto delta = steps * step () * (shift ? 10. : ctrl ? .1 : 1.);
-    auto x = quantize (
-        values[selected]
-        + std::copysign (std::max (std::abs (delta), resolution ()), steps));
-    if (circle () && (x < lo || x > hi))
-      x += x < lo ? 360 : -360;
-    else if (!(shift && ctrl))
-      x = std::clamp (x, lo, hi);
+    const auto x = bounds.stepped (values[selected], steps, lo, hi, mods);
     if (initial.empty ())
       commit (adjusted (x));
     else
@@ -307,7 +289,8 @@ struct control : std::enable_shared_from_this<control>
       }
     else
       update (adjusted (std::clamp (
-          quantize (lo + (sample.x - margin) * (hi - lo) / width), lo, hi)));
+          bounds.quantize (lo + (sample.x - margin) * (hi - lo) / width), lo,
+          hi)));
     if (phase != drag_phase::end || initial.empty ())
       return;
     if (moved || sample.source != GDK_SOURCE_MOUSE)
@@ -399,7 +382,7 @@ struct control : std::enable_shared_from_this<control>
               {
                 const auto x = calculate (values[selected], text);
                 if (std::isfinite (x))
-                  update (adjusted (quantize (x)));
+                  update (adjusted (bounds.quantize (x)));
               }
             close (true);
           }
@@ -413,17 +396,22 @@ struct control : std::enable_shared_from_this<control>
   std::string
   format (double x) const
   {
-    return std::format (
-        "{}{:.{}f}{}",
+    auto number = std::format (
+        "{}{:.{}f}",
         bounds.min < 0 && bounds.max > 0 && !std::signbit (x) ? "+" : "", x,
-        bounds.digits, bounds.suffix);
+        bounds.digits);
+    if (bounds.digits)
+      number.replace (number.find ('.'), 1, std::localeconv ()->decimal_point);
+    if (!bounds.suffix.empty ())
+      number += _ (bounds.suffix.c_str ());
+    return number;
   }
 
   bool
   circle () const
   {
     const auto [lo, hi] = track_limits ();
-    return (hue || bounds.suffix == "°") && hi - lo == 360;
+    return bounds.suffix == "°" && hi - lo == 360;
   }
 
   void
@@ -492,7 +480,7 @@ struct control : std::enable_shared_from_this<control>
       }
     const auto [lo, hi] = track_limits ();
     update (adjusted (
-        std::clamp (quantize (std::lerp (lo, hi, position)), lo, hi)));
+        std::clamp (bounds.quantize (std::lerp (lo, hi, position)), lo, hi)));
   }
 
   double
@@ -805,6 +793,85 @@ _chosen (GtkDropDown *drop)
 }
 }
 
+double
+limits::increment (double lo, double hi) const
+{
+  if (step)
+    return step;
+  const double order = std::log10 (
+      std::min (hi - lo, std::max (std::abs (lo), std::abs (hi))) / 100.);
+  const auto power = std::floor (order + .1);
+  return std::pow (10., power) * (order - power > .5 ? 5 : 1);
+}
+
+double
+limits::quantize (double value) const
+{
+  const auto base = std::pow (10., digits);
+  return std::round (value * base) / base;
+}
+
+double
+limits::stepped (double value, double steps, double lo, double hi,
+                 GdkModifierType mods) const
+{
+  if (!steps)
+    return value;
+  const bool shift = mods & GDK_SHIFT_MASK, ctrl = mods & GDK_CONTROL_MASK;
+  const auto delta = steps * increment (lo, hi)
+                     * (shift  ? 10.
+                        : ctrl ? .1
+                               : 1.);
+  auto x
+      = quantize (value
+                  + std::copysign (std::max (std::abs (delta),
+                                             std::pow (10., -double (digits))),
+                                   steps));
+  if (suffix == "°" && hi - lo == 360 && (x < lo || x > hi))
+    x += x < lo ? 360 : -360;
+  else if (!(shift && ctrl))
+    x = std::clamp (x, lo, hi);
+  return std::clamp (x, min, max);
+}
+
+GtkWidget *
+picker_button (const char *label)
+{
+  auto *button
+      = icon_button (label,
+                     [] (const paint_context &ctx)
+                       {
+                         auto *cr = ctx.cr;
+                         cairo_scale (cr, ctx.width, ctx.height);
+                         cairo_arc (cr, .12, .88, .09, 0, 2 * G_PI);
+                         cairo_fill (cr);
+                         cairo_set_line_cap (cr, CAIRO_LINE_CAP_ROUND);
+                         cairo_set_line_width (cr, .13);
+                         cairo_move_to (cr, .48, .17);
+                         cairo_line_to (cr, .74, .52);
+                         cairo_move_to (cr, .12, .70);
+                         cairo_line_to (cr, .82, .19);
+                         cairo_stroke (cr);
+                         cairo_set_line_width (cr, .34);
+                         cairo_move_to (cr, .82, .19);
+                         cairo_line_to (cr, .65, .32);
+                         cairo_stroke (cr);
+                       });
+  gtk_widget_add_css_class (button, "flat");
+  gtk_widget_set_size_request (button, picker_width, -1);
+  gtk_widget_set_valign (button, GTK_ALIGN_CENTER);
+  return button;
+}
+
+GtkWidget *
+add_picker (GtkWidget *slider, const char *label)
+{
+  auto *button = picker_button (label);
+  gtk_widget_set_margin_end (gtk_widget_get_first_child (slider), 0);
+  gtk_box_append (GTK_BOX (slider), button);
+  return button;
+}
+
 GtkWidget *
 range (const char *label, limits bounds, std::vector<double> reset,
        std::vector<double> values, range_change changed,
@@ -813,7 +880,7 @@ range (const char *label, limits bounds, std::vector<double> reset,
   if (!std::isfinite (bounds.max - bounds.min) || !std::isfinite (bounds.step)
       || !(bounds.min <= bounds.soft_min && bounds.soft_min < bounds.soft_max
            && bounds.soft_max <= bounds.max)
-      || !(bounds.step > 0) || bounds.digits > 20)
+      || bounds.step < 0 || bounds.digits > 20)
     throw std::invalid_argument ("invalid slider limits");
   auto state = std::make_shared<control> ();
   state->bounds = bounds;
@@ -824,7 +891,11 @@ range (const char *label, limits bounds, std::vector<double> reset,
   state->check (state->reset);
   state->check (state->values);
 
-  auto *box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
+  auto *box = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0);
+  auto *body = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
+  gtk_box_append (GTK_BOX (box), body);
+  // align the tracks of rows with and without a picker
+  gtk_widget_set_margin_end (body, picker_width);
   gtk_widget_add_css_class (box, "bauhaus-slider");
   gtk::attach<owner> (box, state);
 
@@ -840,7 +911,7 @@ range (const char *label, limits bounds, std::vector<double> reset,
   gtk_widget_set_margin_end (header, int (margin));
   gtk_box_append (GTK_BOX (header), GTK_WIDGET (state->title));
   gtk_box_append (GTK_BOX (header), GTK_WIDGET (state->value));
-  gtk_box_append (GTK_BOX (box), header);
+  gtk_box_append (GTK_BOX (body), header);
   state->track = drawing_area (
       label, 32, 14, [state] (const paint_context &ctx)
         { state->paint (ctx); }, GTK_ACCESSIBLE_ROLE_SLIDER);
@@ -848,7 +919,7 @@ range (const char *label, limits bounds, std::vector<double> reset,
   gtk_widget_set_focusable (state->track, true);
   gtk_widget_set_hexpand (state->track, true);
   gtk::on (state->track, "state-flags-changed", _state_changed);
-  gtk_box_append (GTK_BOX (box), state->track);
+  gtk_box_append (GTK_BOX (body), state->track);
 
   state->popup = GTK_POPOVER (gtk_popover_new ());
   gtk_popover_set_has_arrow (state->popup, false);
@@ -859,7 +930,7 @@ range (const char *label, limits bounds, std::vector<double> reset,
                         { state->loupe (ctx); });
   gtk_overlay_set_child (overlay, state->canvas);
   state->spin = GTK_SPIN_BUTTON (
-      gtk_spin_button_new_with_range (bounds.min, bounds.max, bounds.step));
+      gtk_spin_button_new_with_range (bounds.min, bounds.max, state->step ()));
   gtk_spin_button_set_digits (state->spin, bounds.digits);
   gtk_spin_button_set_numeric (state->spin, false);
   gtk_spin_button_set_update_policy (state->spin, GTK_UPDATE_IF_VALID);
@@ -874,7 +945,7 @@ range (const char *label, limits bounds, std::vector<double> reset,
       GTK_TEXT (gtk_editable_get_delegate (GTK_EDITABLE (spin))), 128);
   gtk_overlay_add_overlay (overlay, spin);
   gtk_popover_set_child (state->popup, GTK_WIDGET (overlay));
-  gtk_box_append (GTK_BOX (box), GTK_WIDGET (state->popup));
+  gtk_box_append (GTK_BOX (body), GTK_WIDGET (state->popup));
   state->refresh ();
 
   gtk::on (box, "unmap", [] (GtkWidget *self) { _control (self)->detach (); });
@@ -1018,13 +1089,12 @@ set_gradient (GtkWidget *widget, std::vector<stop> gradient)
 void
 set_hue_gradient (GtkWidget *widget)
 {
-  _control (widget)->hue = true;
   set_gradient (widget, { { 0, { 1, 0, 0, 1 } },
-                          { 1. / 6, { 1, 1, 0, 1 } },
-                          { 2. / 6, { 0, 1, 0, 1 } },
-                          { .5, { 0, 1, 1, 1 } },
-                          { 4. / 6, { 0, 0, 1, 1 } },
-                          { 5. / 6, { 1, 0, 1, 1 } },
+                          { .166, { 1, 1, 0, 1 } },
+                          { .322, { 0, 1, 0, 1 } },
+                          { .498, { 0, 1, 1, 1 } },
+                          { .664, { 0, 0, 1, 1 } },
+                          { .830, { 1, 0, 1, 1 } },
                           { 1, { 1, 0, 0, 1 } } });
 }
 
