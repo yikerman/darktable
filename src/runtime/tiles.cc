@@ -200,12 +200,11 @@ _copy (const image_buffer &tile, image_buffer &target)
   if (dt_hl_copy_window_cpu (tile.raw (), 0, 0, destination.raw ()))
     throw std::runtime_error ("tile assembly failed");
 }
-}
 
 evaluated_image
-evaluate_tiled (request_ptr request, const decoded_image &original,
-                const memory_budget &budget, tile_options options,
-                std::stop_token stop)
+_evaluate_tiled (const request_ptr &request, const decoded_image &original,
+                 const memory_budget &budget, tile_options options,
+                 std::stop_token stop)
 {
   check_canceled (stop);
   if (options.width <= 0 || options.height <= 0)
@@ -406,5 +405,17 @@ evaluate_tiled (request_ptr request, const decoded_image &original,
   if (options.stats)
     *options.stats = stats;
   return result;
+}
+}
+
+evaluated_image
+evaluate_tiled (request_ptr request, const decoded_image &original,
+                const memory_budget &budget, tile_options options,
+                std::stop_token stop)
+{
+  return budget.evaluate (
+      [&] (const memory_budget &work)
+        { return _evaluate_tiled (request, original, work, options, stop); },
+      stop);
 }
 }

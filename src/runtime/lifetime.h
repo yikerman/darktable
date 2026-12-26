@@ -10,6 +10,10 @@
 #include "core/buffer.h"
 #include "core/work_queue.h"
 
+#include <memory>
+#include <new>
+#include <utility>
+
 namespace dt
 {
 // copies refer to one pool. reserve before admission so a worker never
@@ -18,14 +22,29 @@ class memory_budget
 {
   struct pool;
   std::shared_ptr<pool> state;
+  std::shared_ptr<std::size_t> account;
+
+  struct contention final : std::bad_alloc
+  {
+  };
+
+  struct evaluation
+  {
+    const memory_budget &budget;
+    evaluation (memory_budget &budget, std::stop_token stop);
+    evaluation (const evaluation &) = delete;
+    ~evaluation ();
+    void replay (std::stop_token stop);
+  };
 
 public:
   class reservation
   {
     friend class memory_budget;
     std::shared_ptr<pool> state;
+    std::shared_ptr<std::size_t> account;
     std::size_t bytes;
-    reservation (std::shared_ptr<pool> owner, std::size_t count);
+    reservation (const memory_budget &budget, std::size_t count);
 
   public:
     reservation (const reservation &) = delete;
@@ -39,6 +58,26 @@ public:
   std::size_t peak () const;
   [[nodiscard]] claim reserve (std::size_t bytes,
                                std::stop_token stop = {}) const;
+
+  // run must finish independently, use the supplied pool and unwind its
+  // claims on failure. it may return images that keep their claims.
+  // only a refusal caused by other active work permits one exclusive replay
+  template <typename F>
+  auto
+  evaluate (const F &run, std::stop_token stop = {}) const
+  {
+    auto local = *this;
+    evaluation turn (local, stop);
+    try
+      {
+        return run (std::as_const (local));
+      }
+    catch (const contention &)
+      {
+        turn.replay (stop);
+      }
+    return run (std::as_const (local));
+  }
 
   // the last crop or asynchronous reader releases the underlying allocation
   template <typename T = float>

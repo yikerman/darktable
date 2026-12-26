@@ -1,2 +1,10 @@
 dt_test(LOAD concurrent.cc dt_dispatch dt_file dt_document dt_thumbnails TIFF::TIFF)
 dt_device_tests(LOAD)
+
+if(BUILD_DESKTOP AND (DT_RAWSPEED OR DT_LIBRAW)
+   AND EXISTS "${DT_RAW_FIXTURES}/hlrecovery.arw" AND EXISTS "${DT_RAW_FIXTURES}/mire1.cr2")
+  add_executable(test_LOAD_RAW darkroom.cc)
+  dt_desktop(test_LOAD_RAW)
+  dt_gtk_run(LOAD_RAW $<TARGET_FILE:test_LOAD_RAW> "${DT_RAW_FIXTURES}")
+  set_tests_properties(LOAD_RAW PROPERTIES TIMEOUT 90)
+endif()
