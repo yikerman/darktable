@@ -292,9 +292,17 @@ write_dng_profile (TIFF *t, const dng_tags &tags, const triple &neutral)
     }
 }
 
+struct calibration_tags
+{
+  std::array<unsigned, 3> light{ 17, 21, 0 };
+  std::array<std::vector<std::uint8_t>, 3> data{};
+  std::optional<hue_sat> third{};
+};
+
 // the same as a file of its own
 inline std::vector<std::uint8_t>
-dcp_file (const dng_tags &tags, bool little = true)
+dcp_file (const dng_tags &tags, bool little = true,
+          const calibration_tags &extra = {})
 {
   const std::uint8_t order = little ? 'I' : 'M';
   std::vector<std::uint8_t> file{ order, order };
@@ -347,8 +355,8 @@ dcp_file (const dng_tags &tags, bool little = true)
   // in ascending order
   rationals (50721, tags.color_a);
   rationals (50722, tags.color_d65);
-  shorts (50778, 17);
-  shorts (50779, 21);
+  shorts (50778, extra.light[0]);
+  shorts (50779, extra.light[1]);
   text (50932, tags.signature);
   text (50936, "a look");
   if (const auto &map = tags.map)
@@ -366,6 +374,21 @@ dcp_file (const dng_tags &tags, bool little = true)
   if (tags.map)
     longs (51107, { tags.map->encoded });
 
+  if (extra.light[2])
+    {
+      shorts (52529, extra.light[2]);
+      rationals (52531, tags.color_a);
+    }
+  const auto block
+      = [&] (std::uint16_t tag, const std::vector<std::uint8_t> &bytes)
+    {
+      if (!bytes.empty ())
+        entries.push_back ({ tag, 7, std::uint32_t (bytes.size ()), bytes });
+    };
+  for (std::size_t i = 0; i < extra.data.size (); ++i)
+    block (52533 + i, extra.data[i]);
+  if (extra.third)
+    floats (52537, extra.third->entries);
   put (file, std::uint32_t (entries.size ()), 2);
   auto offset = std::uint32_t (file.size () + 12 * entries.size () + 4);
   std::vector<std::uint8_t> values;

@@ -469,7 +469,7 @@ _read ([[maybe_unused]] const decode_context &ctx)
       !facts.fourth
       && tags.findKey (Exiv2::ExifKey ("Exif.Image.DNGVersion"))
              != tags.end ())
-    read_calibration (facts, tags);
+    read_calibration (facts, *file);
   return decoded;
 #else
   throw std::invalid_argument ("camera decoders disabled");

@@ -434,7 +434,7 @@ _read (const decode_context &ctx)
           const auto tags
               = Exiv2::ImageFactory::open (bytes.data (), bytes.size ());
           tags->readMetadata ();
-          read_calibration (facts, tags->exifData ());
+          read_calibration (facts, *tags);
         }
       std::uint32_t size = 0;
       std::uint8_t *data = nullptr;

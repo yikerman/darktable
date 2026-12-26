@@ -52,21 +52,18 @@ struct chromaticity
 {
   double x, y;
 
+  double
+  temperature () const
+  {
+    return dng_temperature (x, y);
+  }
+
   cmsVEC3
   xyz () const
   {
     return { { x / y, 1, (1 - x - y) / y } };
   }
 };
-
-// McCamy's approximation. it only weighs the lights of a profile
-double
-_temperature (chromaticity light)
-{
-  const double n = (light.x - .3320) / (.1858 - light.y);
-  const double t = 449 * n * n * n + 3525 * n * n + 6823.3 * n + 5520.33;
-  return std::isfinite (t) ? std::clamp (t, 1000., 50000.) : 50000;
-}
 
 // the values that a profile has for a light of this temperature: between the
 // two nearest of its own, linear in the inverse temperature, and those of the
@@ -142,7 +139,7 @@ struct dng_colors
     for (int i = 0; i < 30; ++i)
       {
         const auto xyz
-            = applied (inverse (from_xyz (_temperature (light))), neutral);
+            = applied (inverse (from_xyz (light.temperature ())), neutral);
         const auto sum = xyz.n[0] + xyz.n[1] + xyz.n[2];
         const chromaticity next{ xyz.n[0] / sum, xyz.n[1] / sum };
         if (!usable_light (next.x, next.y))
@@ -219,7 +216,7 @@ _bind_dng (camera_profile &result, const dng_profile &profile,
       xy && usable_light ((*xy)[0], (*xy)[1]))
     {
       recorded = { (*xy)[0], (*xy)[1] };
-      neutral = applied (colors.from_xyz (_temperature (*recorded)),
+      neutral = applied (colors.from_xyz (recorded->temperature ()),
                          recorded->xyz ());
     }
   else if (const auto &n = facts.as_shot_neutral)
@@ -228,7 +225,7 @@ _bind_dng (camera_profile &result, const dng_profile &profile,
       recorded = colors.light_of (neutral);
     }
   else
-    neutral = applied (colors.from_xyz (_temperature (standard)), d65);
+    neutral = applied (colors.from_xyz (standard.temperature ()), d65);
   const auto light = recorded.value_or (standard);
   if (recorded)
     {
@@ -242,7 +239,7 @@ _bind_dng (camera_profile &result, const dng_profile &profile,
   // the profile shows the scene as if its light was D50. put the light back,
   // because adapting it is up to channelmixerrgb. both use the same cones, so
   // that together they give what the profile says
-  const auto temperature = _temperature (light);
+  const auto temperature = light.temperature ();
   auto to_pcs = colors.to_pcs (temperature, neutral, light.xyz ());
   to_pcs = _scaled (to_pcs, n[1] / applied (to_pcs, neutral).n[1]);
   to_pcs = product (to_pcs, unbalanced);

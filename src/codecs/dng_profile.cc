@@ -16,6 +16,15 @@
 
 namespace dt
 {
+// McCamy's approximation, as in common/exif.cc:1160
+double
+dng_temperature (double x, double y)
+{
+  const double n = (x - .3320) / (.1858 - y);
+  const double t = 449 * n * n * n + 3525 * n * n + 6823.3 * n + 5520.33;
+  return std::isfinite (t) ? std::clamp (t, 1000., 50000.) : 50000;
+}
+
 namespace
 {
 using matrix = std::array<float, 9>;
@@ -24,12 +33,23 @@ constexpr double d65_temperature = 6500;
 struct directory
 {
   const Exiv2::ExifData &tags;
+  Exiv2::ByteOrder order;
 
   const Exiv2::Exifdatum *
   find (std::uint16_t id) const
   {
     const auto it = tags.findKey (Exiv2::ExifKey (id, "Image"));
     return it == tags.end () || !it->count () ? nullptr : &*it;
+  }
+  std::vector<Exiv2::byte>
+  data (std::uint16_t id) const
+  {
+    const auto *tag = find (id);
+    if (!tag || tag->typeId () != Exiv2::undefined)
+      throw std::invalid_argument ("invalid DNG profile data");
+    std::vector<Exiv2::byte> bytes (tag->size ());
+    tag->copy (bytes.data (), order);
+    return bytes;
   }
   std::int64_t
   integer (std::uint16_t id) const
@@ -78,6 +98,7 @@ struct directory
 
 // the tags of the three calibration illuminants
 constexpr std::uint16_t illuminants[]{ 50778, 50779, 52529 },
+    illuminant_data[]{ 52533, 52534, 52535 },
     color_matrices[]{ 50721, 50722, 52531 },
     camera_calibrations[]{ 50723, 50724, 52530 },
     forward_matrices[]{ 50964, 50965, 52532 },
@@ -86,49 +107,121 @@ constexpr std::uint16_t analog_balance = 50727, map_dimensions = 50937,
                         map_encoding = 51107, profile_name = 50936,
                         camera_signature = 50931, profile_signature = 50932;
 
-// of the light sources of EXIF, 0 for unknown ones. another light than those
-// counts as D65
-double
-_temperature (std::int64_t light)
+// DNG 1.7.1 pp. 84-85. Rational values inside UNDEFINED tags retain
+// the byte order of the original file
+std::array<double, 2>
+_custom_light (const directory &tags, std::size_t index)
 {
-  switch (light)
+  const auto data = tags.data (illuminant_data[index]);
+  if (data.size () < 2)
+    throw std::invalid_argument ("missing DNG illuminant data");
+  const auto value = [&] (std::size_t offset)
     {
-    case 1: // daylight
-    case 4: // flash
-    case 9: // fine weather
+      const auto [num, den]
+          = Exiv2::getURational (data.data () + offset, tags.order);
+      if (!den)
+        throw std::invalid_argument ("invalid DNG illuminant rational");
+      return double (num) / den;
+    };
+  const auto type = Exiv2::getUShort (data.data (), tags.order);
+  if (type == 0 && data.size () == 18)
+    {
+      const auto x = value (2), y = value (10);
+      if (!(x > 0 && y > 0 && x + y <= 1))
+        throw std::invalid_argument ("invalid DNG illuminant coordinates");
+      return { x, y };
+    }
+  if (type != 1 || data.size () < 22)
+    throw std::invalid_argument ("unsupported DNG illuminant data");
+  const std::size_t count = Exiv2::getULong (data.data () + 2, tags.order);
+  if (count < 2 || data.size () != 22 + 8ULL * count)
+    throw std::invalid_argument ("invalid DNG illuminant spectrum");
+  const auto start = value (6), step = value (14);
+  if (start <= 0 || step <= 0)
+    throw std::invalid_argument ("invalid DNG illuminant wavelengths");
+  std::vector<double> samples (count);
+  for (std::size_t i = 0; i < count; ++i)
+    samples[i] = value (22 + 8 * i);
+
+  static constexpr std::array<std::array<double, 3>, 471> observer{ {
+#include "external/cie_xyz_1931_2deg.inc"
+  } };
+  std::array<double, 3> xyz{};
+  for (std::size_t i = 0; i < observer.size (); ++i)
+    {
+      const auto wavelength = 360. + double (i);
+      const auto position
+          = std::clamp ((wavelength - start) / step, 0., double (count - 1));
+      const auto lo = std::min (std::size_t (position), count - 2);
+      const auto power
+          = std::lerp (samples[lo], samples[lo + 1], position - lo);
+      for (std::size_t k = 0; k < 3; ++k)
+        xyz[k] += power * observer[i][k];
+    }
+  const auto sum = xyz[0] + xyz[1] + xyz[2];
+  if (!(sum > 0))
+    throw std::invalid_argument ("empty DNG illuminant spectrum");
+  return { xyz[0] / sum, xyz[1] / sum };
+}
+
+struct lamp
+{
+  double temperature;
+  std::array<double, 2> xy;
+};
+
+// EXIF light sources in common/exif.cc:237-263
+lamp
+_illuminant (const directory &tags, std::size_t index)
+{
+  const auto *tag = tags.find (illuminants[index]);
+  if (!tag)
+    return {};
+  if (tag->typeId () != Exiv2::unsignedShort || tag->count () != 1)
+    throw std::invalid_argument ("invalid DNG calibration illuminant");
+  switch (tag->toInt64 ())
+    {
+    case 1:
+    case 4:
+    case 9:
     case 20:
-      return 5500;
+      return { 5500, { .3324, .3474 } };
     case 2:
-      return 4230;
+      return { 4230, { .37208, .37529 } };
     case 3:
     case 17:
-      return 2850;
+      return { 2850, { .4476, .4074 } };
     case 10:
     case 21:
-    case 255:
-      return d65_temperature;
+      return { d65_temperature, { .3127, .3290 } };
     case 11:
     case 22:
-      return 7500;
+      return { 7500, { .2990, .3149 } };
     case 12:
-      return 6430;
+      return { 6430, { .31310, .33727 } };
     case 13:
-    case 23:
-      return 5000;
+      return { 5000, { .34588, .35875 } };
     case 14:
-      return 4150;
+      return { 4150, { .37417, .37281 } };
     case 15:
-      return 3450;
+      return { 3450, { .40910, .39430 } };
     case 16:
-      return 2940;
+      return { 2940, { .44018, .40329 } };
     case 18:
-      return 4871;
+      return { 4871, { .348483, .351747 } };
     case 19:
-      return 6774;
+      return { 6774, { .310061, .316150 } };
+    case 23:
+      return { 5000, { .3457, .3585 } };
     case 24:
-      return 3200;
+      return { 3200, { .40910, .39430 } };
+    case 255:
+      {
+        const auto xy = _custom_light (tags, index);
+        return { dng_temperature (xy[0], xy[1]), xy };
+      }
     default:
-      return 0;
+      return {};
     }
 }
 
@@ -195,11 +288,17 @@ dng_profile
 _read (const directory &tags)
 {
   dng_profile profile;
-  for (std::size_t i = 0; i < 3; ++i)
-    if (const auto color = tags.invertible (color_matrices[i]))
-      profile.lights.push_back (
-          { i, _temperature (tags.integer (illuminants[i])), *color,
-            _normalized_forward (tags.invertible (forward_matrices[i])) });
+  std::array<lamp, 3> lamps{};
+  for (std::size_t i = 0; i < lamps.size (); ++i)
+    {
+      lamps[i] = _illuminant (tags, i);
+      if (const auto color = tags.invertible (color_matrices[i]))
+        profile.lights.push_back (
+            { i, lamps[i].temperature, *color,
+              _normalized_forward (tags.invertible (forward_matrices[i])) });
+      else if (tags.integer (illuminants[i]) == 255)
+        throw std::invalid_argument ("missing DNG custom calibration matrix");
+    }
   // a matrix of an unknown light helps only if there is no other
   if (std::ranges::any_of (profile.lights, [] (const auto &light)
                              { return light.temperature > 0; }))
@@ -211,6 +310,22 @@ _read (const directory &tags)
       profile.lights.front ().temperature = d65_temperature;
     }
   _read_maps (tags, profile);
+  if (tags.find (illuminants[2]))
+    {
+      // DNG 1.7.1 p. 101 requires a complete triple with distinct whites
+      if (profile.lights.size () != 3)
+        throw std::invalid_argument ("incomplete DNG calibration");
+      for (std::size_t i = 0; i < 3; ++i)
+        {
+          const auto &a = profile.lights[i], &b = profile.lights[(i + 1) % 3];
+          if (lamps[a.index].xy == lamps[b.index].xy
+              || 1 / a.temperature == 1 / b.temperature)
+            throw std::invalid_argument ("indistinguishable DNG illuminants");
+          if (bool (a.forward) != bool (b.forward)
+              || a.map.empty () != b.map.empty ())
+            throw std::invalid_argument ("incomplete DNG calibration");
+        }
+    }
   profile.name = tags.text (profile_name);
   profile.signature = tags.text (profile_signature);
   return profile;
@@ -225,9 +340,9 @@ _normalize (dng_profile &profile)
 }
 
 void
-read_calibration (input_facts &facts, const Exiv2::ExifData &data)
+read_calibration (input_facts &facts, const Exiv2::Image &file)
 {
-  const directory tags{ data };
+  const directory tags{ file.exifData (), file.byteOrder () };
   auto profile = _read (tags);
   if (profile.lights.empty ())
     return;
@@ -320,7 +435,8 @@ read_dcp (std::span<const std::uint8_t> bytes)
     {
       throw std::invalid_argument (error.what ());
     }
-  auto profile = _read ({ data });
+  auto profile
+      = _read ({ data, little ? Exiv2::littleEndian : Exiv2::bigEndian });
   if (profile.lights.empty ())
     throw std::invalid_argument ("the DNG camera profile has no color matrix");
   _normalize (profile);
