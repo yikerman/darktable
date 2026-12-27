@@ -1,0 +1,133 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    SPDX-License-Identifier: GPL-3.0-or-later
+*/
+
+#include "core/work_queue.h"
+#include "session/jobs/derived_images.hpp"
+#include "session/prepare_import.h"
+#include "tests/unit/RAW_LAYOUT/fixtures.h"
+#include "tests/unit/support/profile.h"
+
+#include <csignal>
+#include <fstream>
+#include <source_location>
+#include <sys/resource.h>
+
+namespace
+{
+using namespace dt;
+namespace fs = std::filesystem;
+void
+_require (bool ok,
+          std::source_location where = std::source_location::current ())
+{
+  if (!ok)
+    throw std::runtime_error ("original job failed at "
+                              + std::to_string (where.line ()));
+}
+std::size_t
+_count (const fs::path &folder)
+{
+  return std::size_t (std::ranges::distance (fs::directory_iterator (folder)));
+}
+}
+
+int
+main ()
+{
+  cases::profile paths;
+  catalog_store store (paths.database);
+  edit_events events;
+  auto dir = paths.output;
+  auto a = dir / "a.dng", b = dir / "b.dng";
+  cases::write_sensor (a, { .kind = input_kind::bayer });
+  cases::write_sensor (b, { .kind = input_kind::bayer },
+                       [] (int, int) { return .5f; });
+  auto originals = std::array{ prepare_import (a), prepare_import (b) };
+  auto ids = import_photos (store, events, originals);
+  auto inputs = capture_originals (store, ids);
+  hdr_settings hdr{ .auto_align = false };
+  std::stop_source stop;
+  try
+    {
+      derive_images (store, inputs, hdr, stop.get_token (),
+                     [&] (auto, auto) { stop.request_stop (); });
+      return 1;
+    }
+  catch (const job_canceled &)
+    {
+    }
+  _require (_count (dir) == 2
+            && location_versions (store, dir / "a-hdr.dng").empty ());
+  struct rlimit saved;
+  _require (!getrlimit (RLIMIT_FSIZE, &saved));
+  std::signal (SIGXFSZ, SIG_IGN);
+  struct rlimit full{ 1, saved.rlim_max };
+  _require (!setrlimit (RLIMIT_FSIZE, &full));
+  bool failed = false;
+  try
+    {
+      derive_images (store, inputs, hdr);
+    }
+  catch (const std::exception &)
+    {
+      failed = true;
+    }
+  _require (!setrlimit (RLIMIT_FSIZE, &saved));
+  _require (failed && _count (dir) == 2
+            && location_versions (store, dir / "a-hdr.dng").empty ());
+  std::ofstream (dir / "a-hdr.dng") << "reserved";
+  auto merged = derive_images (store, inputs, hdr);
+  _require (merged.files.front () == dir / "a-hdr_01.dng"
+            && fs::file_size (dir / "a-hdr.dng") == 8);
+  auto doc = read_document (store, merged.imported.at (0));
+  auto parents = derived_from (store, doc.version.source);
+  _require (parents.size () == 2
+            && parents[0].source == originals[0].defaults->source
+            && parents[1].source == originals[1].defaults->source);
+  _require (parents[0].settings.contains ("align=false"));
+  if (!ai::inference_available ())
+    return 0;
+  restore_settings s{ .ai = { .enabled = true,
+                              .folder = paths.home / "models",
+                              .provider = "CPU" } };
+  auto graph = [&] (std::string task, std::string file, std::string name)
+    {
+      auto pack = paths.home / task;
+      fs::create_directory (pack);
+      std::ofstream (pack / "config.json")
+          << "{\"id\":\"" << task << "\",\"task\":\"" << task << "\"}";
+      fs::copy_file (fs::path (DT_NETWORKS) / file, pack / name);
+      return ai::install (s.ai.folder, pack);
+    };
+  auto denoise = graph ("denoise", "blur.onnx", "model.onnx");
+  graph ("upscale", "model_x2.onnx", "model_x2.onnx");
+  graph ("rawdenoise", "model_bayer.onnx", "model_bayer.onnx");
+  cases::write_chart (dir / "chart.tif");
+  auto chart = prepare_import (dir / "chart.tif");
+  auto chart_id = import_photos (store, events, { &chart, 1 });
+  auto rgb = capture_originals (store, chart_id);
+  auto result = derive_images (store, rgb, s);
+  _require (result.files.front () == dir / "chart_denoise.tif");
+  ai::remove (denoise);
+  auto restored = read_document (store, result.imported.at (0));
+  _require (derived_from (store, restored.version.source)
+                .front ()
+                .settings.contains ("model.onnx="));
+  s.parameters.scale = 2;
+  auto large = derive_images (store, rgb, s);
+  auto info = read_item (store, large.imported.front ());
+  _require (info.source_metadata.at ("width") == "10"
+            && info.source_metadata.at ("height") == "6");
+  s.parameters.scale = 1;
+  s.raw = true;
+  s.parameters.tile = 96;
+  auto preview = preview_restoration (store, inputs[0], s);
+  _require (preview.before.bounds () == preview.after.bounds ());
+  auto raw = derive_images (store, inputs, s);
+  _require (raw.files.size () == 2 && raw.imported.size () == 2
+            && raw.files.front () == dir / "a_raw-denoise.dng");
+}

@@ -13,3 +13,6 @@ target_compile_definitions(test_NEURAL_MODELS PRIVATE DT_TEST_AI=$<BOOL:${USE_AI
 
 dt_test(NEURAL_INFERENCE inference.cc dt_restore)
 target_compile_definitions(test_NEURAL_INFERENCE PRIVATE DT_NETWORKS="${CMAKE_CURRENT_SOURCE_DIR}")
+
+dt_test(NEURAL jobs.cc dt_derived TIFF::TIFF)
+target_compile_definitions(test_NEURAL PRIVATE DT_NETWORKS="${CMAKE_CURRENT_SOURCE_DIR}")
