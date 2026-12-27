@@ -120,6 +120,11 @@ _write (int fd, const encoded_image &image, const image_buffer *,
                                           || sampling == jpeg_sampling::yuv440
                                       ? 2
                                       : 1;
+  if (output.selected_metadata && output.selected_metadata->resolution)
+    {
+      p->density_unit = 1;
+      p->X_density = p->Y_density = *output.selected_metadata->resolution;
+    }
   p->optimize_coding = TRUE;
   jpeg_start_compress (p, TRUE);
   const auto profile = image.icc->bytes ();

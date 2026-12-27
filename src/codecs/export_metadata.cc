@@ -213,10 +213,18 @@ _encode (const export_metadata &m, std::optional<pixel_rect> processed)
   const bool include_exif = m.exif || !exif.empty ();
   if (m.location)
     _location (xmp, exif, *m.location);
+  if (m.resolution && (*m.resolution < 72 || *m.resolution > 9600))
+    throw std::invalid_argument (_ ("invalid print resolution"));
   metadata_packets packets;
   if (processed && include_exif)
     {
       exif["Exif.Image.Orientation"] = std::uint16_t (1);
+      if (m.resolution)
+        {
+          exif["Exif.Image.XResolution"] = Exiv2::URational (*m.resolution, 1);
+          exif["Exif.Image.YResolution"] = Exiv2::URational (*m.resolution, 1);
+          exif["Exif.Image.ResolutionUnit"] = std::uint16_t (2);
+        }
       exif["Exif.Photo.PixelXDimension"] = std::uint32_t (processed->width);
       exif["Exif.Photo.PixelYDimension"] = std::uint32_t (processed->height);
       // ExifParser::encode drops large fields to fit a JPEG marker.

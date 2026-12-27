@@ -52,6 +52,13 @@ _page (TIFF *t, const sample_buffer<T> &pixels, precision depth,
   tag (TIFFTAG_SAMPLESPERPIXEL, pixels.channels ());
   tag (TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
   tag (TIFFTAG_ORIENTATION, ORIENTATION_TOPLEFT);
+  if (output.selected_metadata && output.selected_metadata->resolution)
+    {
+      const auto dpi = double (*output.selected_metadata->resolution);
+      tag (TIFFTAG_XRESOLUTION, dpi);
+      tag (TIFFTAG_YRESOLUTION, dpi);
+      tag (TIFFTAG_RESOLUTIONUNIT, RESUNIT_INCH);
+    }
   tag (TIFFTAG_ROWSPERSTRIP, TIFFDefaultStripSize (t, 0));
   if (output.compression.value_or (0))
     {

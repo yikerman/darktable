@@ -12,7 +12,7 @@
 #endif
 #include "codecs/input.h"
 #include "runtime/photo.h"
-#include "session/edited_export.h"
+#include "session/jobs/export_batch.h"
 
 #include <charconv>
 #include <clocale>
@@ -22,8 +22,8 @@
 
 using namespace dt;
 
-static revision_closure
-_load (const char *catalog, std::string_view version)
+static version_id
+_version (std::string_view version)
 {
   version_id id{};
   const auto end = version.data () + version.size ();
@@ -31,6 +31,13 @@ _load (const char *catalog, std::string_view version)
   if (parsed.ec != std::errc{} || parsed.ptr != end || id.value <= 0)
     throw std::invalid_argument (_ ("expected a positive version ID"));
 
+  return id;
+}
+
+static revision_closure
+_load (const char *catalog, std::string_view version)
+{
+  const auto id = _version (version);
   auto store = catalog_store::read_only (catalog);
   const auto info = find_version (store, id);
   if (!info || !info->head)
@@ -81,17 +88,95 @@ _automate (std::string_view mode, const char *catalog,
 #endif
 }
 
+static int
+_export (const char *catalog, std::string_view version,
+         std::span<char *const> args, bool sidecars)
+{
+  auto store = catalog_store::read_only (catalog);
+  const auto id = _version (version);
+  auto config = std::filesystem::path (g_get_user_config_dir ()) / "darktable";
+  std::vector<export_settings> choices;
+  for (std::size_t i = 0; i < args.size (); ++i)
+    {
+      const std::string_view flag = args[i];
+      if (++i == args.size ())
+        throw std::invalid_argument (_ ("missing export option value"));
+      if (flag == "--configdir")
+        config = args[i];
+      else if (flag == "--settings")
+        choices.push_back (decode_export (args[i]));
+      else if (flag == "--preset")
+        {
+          const auto saved = saved_settings (store, "export");
+          auto preset = saved.find (args[i]);
+          if (preset == saved.end ())
+            throw std::invalid_argument (_ ("unknown export preset"));
+          choices.push_back (decode_export (preset->second));
+        }
+      else
+        throw std::invalid_argument (_ ("unknown export option"));
+    }
+  if (choices.empty ())
+    choices.push_back (default_export ());
+  if (sidecars && choices.size () != 1)
+    throw std::invalid_argument (_ ("choose one setting for XMP"));
+  g_autoptr (GKeyFile) profile = g_key_file_new ();
+  g_autoptr (GError) error = nullptr;
+  if (!g_key_file_load_from_file (profile,
+                                  (config / "desktop-gtk4.ini").c_str (),
+                                  G_KEY_FILE_NONE, &error)
+      && !g_error_matches (error, G_FILE_ERROR, G_FILE_ERROR_NOENT))
+    throw std::runtime_error (error->message);
+  g_autofree auto *fields = g_key_file_get_string (
+      profile, "plugins/lighttable/metadata", "fields", nullptr);
+  g_autofree auto *omit = g_key_file_get_string (
+      profile, "tagging", "omit_tag_hierarchy", nullptr);
+  const auto visibility = labels::parse_fields (fields ? fields : "[]");
+  for (auto &s : choices)
+    {
+      if (!sidecars
+          && (s.destination != export_destination::disk || s.clipboard))
+        throw std::invalid_argument (
+            _ ("choose a disk export for the command line"));
+      labels::filter_metadata (visibility, s);
+      if (!s.omit_hierarchy)
+        s.omit_hierarchy = omit
+                           && (std::string_view (omit) == "1"
+                               || std::string_view (omit) == "true");
+    }
+  const auto batches
+      = capture_exports (store, std::array{ id }, choices, nullptr, sidecars);
+  int code = 0;
+  for (const auto &result : run_exports (batches))
+    if (result.file && result.file->status == file_status::delivered)
+      std::puts (result.path.c_str ());
+    else
+      {
+        const auto reason = result.file && !result.file->message.empty ()
+                                ? result.file->message.c_str ()
+                                : _ ("output not delivered");
+        std::fprintf (stderr, "darktable-cli: %s: %s\n", result.path.c_str (),
+                      reason);
+        code = 1;
+      }
+  return code;
+}
+
 int
 main (int argc, char **argv)
 {
   std::setlocale (LC_MESSAGES, "");
   textdomain ("darktable");
   const std::string_view mode = argc > 1 ? argv[1] : "";
-  if ((mode == "--command" && (argc == 4 || argc == 5))
+  if (((mode == "--export" || mode == "--write-xmp") && argc >= 4)
+      || (mode == "--command" && (argc == 4 || argc == 5))
       || (mode == "--lua" && argc >= 4))
     {
       try
         {
+          if (mode == "--export" || mode == "--write-xmp")
+            return _export (argv[2], argv[3], { argv + 4, argv + argc },
+                            mode == "--write-xmp");
           return _automate (mode, argv[2], { argv + 3, argv + argc });
         }
       catch (const std::exception &error)
@@ -107,9 +192,19 @@ main (int argc, char **argv)
                             || std::string_view (argv[1]) == "-h");
       std::fputs (
           _ ("usage: darktable-cli CATALOG VERSION_ID OUTPUT.tif\n"
+             "       darktable-cli --export CATALOG VERSION_ID [--configdir "
+             "DIR] [--preset NAME | --settings JSON] ...\n"
+             "       darktable-cli --write-xmp CATALOG VERSION_ID "
+             "[--configdir DIR] [--preset NAME | --settings JSON]\n"
              "       darktable-cli --command CATALOG NAME [JSON]\n"
              "       darktable-cli --lua CATALOG SCRIPT [ARGUMENT ...]\n"
-             "export the saved edit as a full-resolution float TIFF without "
+             "use --export to render to disk or --write-xmp to write one "
+             "descriptive sidecar, leaving existing XMP untouched\n"
+             "export settings use the desktop preset format, for example "
+             "{\"format\":\"tiff\",\"depth\":\"f16\",\"pattern\":\"out/"
+             "$(FILE_NAME)\"}\n"
+             "without options, export the saved edit as a full-resolution "
+             "float TIFF without "
              "replacing existing files,\n"
              "run one automation command and print its outcome as JSON, or "
              "run a script\n"),

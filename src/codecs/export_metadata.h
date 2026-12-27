@@ -28,6 +28,7 @@ struct export_metadata
   std::optional<geo::point> location{};
   std::multimap<std::string, std::string> custom{};
   bool exif = false, iptc = false;
+  std::optional<int> resolution{};
   bool operator== (const export_metadata &) const = default;
 };
 

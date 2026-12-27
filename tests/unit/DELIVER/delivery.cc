@@ -21,6 +21,11 @@ namespace fs = std::filesystem;
 static void
 _sizes ()
 {
+  const auto print_size
+      = convert_export_size ({ size_unit::pixels, 300, 150 }, size_unit::cm);
+  check (std::abs (print_size.width - 2.54) < 1e-6);
+  const auto pixels = convert_export_size (print_size, size_unit::pixels);
+  check (pixels.width == 300 && pixels.height == 150);
   photo_delivery d;
   set_export_size (d, { size_unit::cm, 2.54, 1.27, 300 });
   check (d.max_width == 300 && d.max_height == 150);
@@ -98,6 +103,18 @@ main ()
          && std::string_view (layer) == "sky");
   check (TIFFReadScanline (tif.get (), row.data (), 0) >= 0
          && std::abs (row[2] - .5f) < .0001f);
+  auto paper = default_export (export_format::tiff);
+  paper.output.path = paths.output;
+  paper.pattern = "print";
+  paper.size = { size_unit::inch, .0125, 0, 320 };
+  const auto print
+      = run_exports (capture_exports (store, ids, std::array{ paper }));
+  check (print.front ().file->status == file_status::delivered);
+  auto printed = _read (paths.output / "print.tif");
+  check (printed->pixelWidth () == 4 && printed->pixelHeight () == 2);
+  check (printed->exifData ()["Exif.Image.XResolution"].toInt64 () == 320
+         && printed->exifData ()["Exif.Image.YResolution"].toInt64 () == 320);
+  check (printed->exifData ()["Exif.Image.ResolutionUnit"].toInt64 () == 2);
   auto base = default_export ();
   for (const auto &f : export_formats ())
     if (format_available (f.format))
@@ -135,6 +152,19 @@ main ()
                .ev
            == 1);
 
+  auto styled_files = run_exports (frozen, {},
+                                   [&] (std::size_t done, std::size_t)
+                                     {
+                                       if (done == 1)
+                                         save (-2, "bright");
+                                     });
+  check (styled_files.size () == 2 && styled_files[0].file
+         && styled_files[1].file
+         && styled_files[0].file->status == file_status::delivered
+         && styled_files[1].file->status == file_status::delivered);
+  check (pinned_source::read (styled_files[0].path)->id ()
+         == pinned_source::read (styled_files[1].path)->id ());
+
   const auto named = capture_exports (store, ids, std::array{ base });
   check (named.front ().items.front ().output.path
          == paths.home / "darktable_exported/pic & me.jpg");
@@ -143,7 +173,13 @@ main ()
   settings.output.path = paths.output;
   settings.pattern
       = R"($(CATEGORY_EACH[0,team])/$(CATEGORY[0,secret]-public)-\$(TITLE)-$(SEQUENCE).JPG)";
-  settings.hidden.insert ("description");
+  const auto visibility
+      = labels::parse_fields ("[('description','description',true,true), "
+                              "('publisher','publisher',false,false)]");
+  settings = decode_export (encode_export (settings));
+  labels::filter_metadata (visibility, settings);
+  check (!settings.metadata.contains ("publisher")
+         && !settings.metadata.contains ("description"));
   settings.hierarchy = true;
   settings.iptc = true;
   settings.formulas.emplace ("Xmp.photoshop.Credit",

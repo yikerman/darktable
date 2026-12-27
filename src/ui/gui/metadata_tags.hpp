@@ -7,26 +7,18 @@
 
 #pragma once
 
-#include "core/metadata.h"
+#include "session/jobs/export_batch.h"
 #include "ui/libs/utility.hpp"
 
 namespace dt
 {
 struct action_call;
 class catalog_store;
-struct export_settings;
 }
 
 namespace dt::labels
 {
 extern const setting<bool> omit_hierarchy, ask_delete, pretty_location;
-struct metadata_field
-{
-  std::string key, label;
-  bool visible = true, is_private = false;
-  bool operator== (const metadata_field &) const = default;
-};
-using field_list = std::vector<metadata_field>;
 field_list editor_fields (desk &d);
 std::map<std::string, metadata_fields> metadata_presets (catalog_store &store);
 std::map<std::string, std::vector<std::string>>

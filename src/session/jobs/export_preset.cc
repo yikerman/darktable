@@ -7,9 +7,11 @@
 
 #include "session/automation/value.h"
 #include "session/jobs/export_batch.h"
+
 #include <algorithm>
 #include <glib/gi18n.h>
 #include <stdexcept>
+
 namespace dt
 {
 namespace
@@ -245,4 +247,39 @@ decode_export (std::string_view json)
   set_export_size (settings.delivery, settings.size);
   return settings;
 }
+}
+
+namespace dt::labels
+{
+field_list
+parse_fields (const std::string &text)
+{
+  g_autoptr (GVariant) data = g_variant_parse (
+      G_VARIANT_TYPE ("a(ssbb)"), text.c_str (), nullptr, nullptr, nullptr);
+  if (!data)
+    throw std::invalid_argument (_ ("invalid metadata preferences"));
+  field_list result;
+  for (std::size_t i = 0; i < g_variant_n_children (data); ++i)
+    {
+      const char *key, *label;
+      gboolean visible, hidden;
+      g_variant_get_child (data, i, "(&s&sbb)", &key, &label, &visible,
+                           &hidden);
+      result.push_back ({ key, label, bool (visible), bool (hidden) });
+    }
+  return result;
+}
+
+void
+filter_metadata (const field_list &fields, export_settings &output)
+{
+  for (const auto &field : fields)
+    if (!field.visible || field.is_private)
+      {
+        output.hidden.insert (field.key);
+        output.metadata.erase (field.key);
+        output.output.metadata.erase (field.key);
+      }
+}
+
 }

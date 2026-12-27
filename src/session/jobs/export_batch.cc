@@ -363,6 +363,31 @@ set_export_size (photo_delivery &delivery, const export_size &size)
   delivery.max_height = pixels (size.height);
 }
 
+export_size
+convert_export_size (export_size size, size_unit unit)
+{
+  if (size.unit == unit)
+    return size;
+  if (size.unit == size_unit::scale)
+    size.unit = size_unit::pixels;
+  photo_delivery d;
+  set_export_size (d, size);
+  const auto length = [&] (int pixels) -> double
+    {
+      if (unit == size_unit::pixels || unit == size_unit::scale)
+        return pixels;
+      const float units = unit == size_unit::cm ? 2.54f : 1.f;
+      auto x = float (pixels) * units / size.dpi;
+      while (std::ceil (x * size.dpi / units) > pixels)
+        x = std::nextafter (x, 0.f);
+      return x;
+    };
+  size.unit = unit;
+  size.width = length (d.max_width);
+  size.height = length (d.max_height);
+  return size;
+}
+
 static const export_format_info &
 _format (export_format format)
 {
@@ -399,6 +424,10 @@ select_metadata (const export_settings &s, const output_variables &v)
 {
   export_metadata chosen;
   chosen.exif = s.exif;
+  chosen.resolution
+      = s.size.unit == size_unit::inch || s.size.unit == size_unit::cm
+            ? s.size.dpi
+            : 300;
   chosen.iptc = s.iptc;
   if (s.rating)
     chosen.rating = v.stars;
@@ -593,8 +622,7 @@ capture_exports (catalog_store &store, std::span<const version_id> ids,
               for (unsigned n = 0;; ++n)
                 {
                   output.path = _numbered (path, n);
-                  if (reserved.insert (fs::weakly_canonical (output.path))
-                          .second)
+                  if (reserved.insert (output.path.lexically_normal ()).second)
                     break;
                 }
               batch.items.push_back (

@@ -97,6 +97,7 @@ struct export_size
   std::string factor = "1";
 };
 
+export_size convert_export_size (export_size size, size_unit unit);
 void set_export_size (photo_delivery &delivery, const export_size &size);
 
 enum class export_conflict
@@ -143,6 +144,19 @@ struct export_settings
   std::multimap<std::string, std::string> formulas{};
   std::set<std::string> hidden{};
 };
+
+namespace labels
+{
+struct metadata_field
+{
+  std::string key, label;
+  bool visible = true, is_private = false;
+  bool operator== (const metadata_field &) const = default;
+};
+using field_list = std::vector<metadata_field>;
+field_list parse_fields (const std::string &text);
+void filter_metadata (const field_list &fields, export_settings &output);
+}
 
 std::string encode_export (export_settings settings);
 export_settings decode_export (std::string_view json);

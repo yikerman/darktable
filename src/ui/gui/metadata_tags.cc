@@ -67,28 +67,9 @@ _group (bool editor)
 }
 
 field_list
-_parse (const std::string &text)
-{
-  g_autoptr (GVariant) data = g_variant_parse (
-      G_VARIANT_TYPE ("a(ssbb)"), text.c_str (), nullptr, nullptr, nullptr);
-  if (!data)
-    throw std::invalid_argument (_ ("invalid metadata preferences"));
-  field_list result;
-  for (std::size_t i = 0; i < g_variant_n_children (data); ++i)
-    {
-      const char *key, *label;
-      gboolean visible, hidden;
-      g_variant_get_child (data, i, "(&s&sbb)", &key, &label, &visible,
-                           &hidden);
-      result.push_back ({ key, label, bool (visible), bool (hidden) });
-    }
-  return result;
-}
-
-field_list
 _saved (const settings_store &settings, bool editor)
 {
-  return _parse (settings.text (_group (editor), "fields", "[]"));
+  return parse_fields (settings.text (_group (editor), "fields", "[]"));
 }
 
 std::string
@@ -170,12 +151,7 @@ editor_fields (desk &d)
 void
 filter_metadata (const settings_store &settings, export_settings &output)
 {
-  for (const auto &field : _saved (settings, true))
-    if (!field.visible || field.is_private)
-      {
-        output.metadata.erase (field.key);
-        output.output.metadata.erase (field.key);
-      }
+  filter_metadata (_saved (settings, true), output);
 }
 
 panel_presets
@@ -191,7 +167,7 @@ information_presets (desk &d)
                return _encode (fields);
              },
            [&d] (const std::string &text)
-             { _save (d, false, _parse (text)); } };
+             { _save (d, false, parse_fields (text)); } };
 }
 
 void
