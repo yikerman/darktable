@@ -18,6 +18,38 @@ namespace
 using namespace Halide;
 using dt::RGB;
 
+void
+_schedule (bool filtered, Func result, const Target &target,
+           GeneratorInput<Buffer<float, 3>> &input,
+           GeneratorOutput<Buffer<float, 3>> &output, Var x, Var y, Var c)
+{
+  if (filtered || target.has_gpu_feature ())
+    {
+      output (x, y, c) = result (x, y, c);
+      return dt::schedule_rgba (target, input, output, x, y, c);
+    }
+  // keep the same vector arithmetic at the end of short windows.
+  // a scalar tail can amplify rounding near the UCS white limit
+  Func stage;
+  stage (x, y, c) = result (min (x, input.dim (0).max ()), y, c);
+  output (x, y, c) = stage (x, y, c);
+  dt::interleaved_rgba (input);
+  dt::interleaved_rgba (output);
+  Var xi;
+  const int lanes = target.natural_vector_size<float> ();
+  output.bound (c, 0, 4)
+      .reorder (c, x, y)
+      .unroll (c)
+      .split (x, x, xi, lanes, TailStrategy::PredicateStores)
+      .vectorize (xi)
+      .parallel (y);
+  stage.compute_at (output, x)
+      .bound (c, 0, 4)
+      .reorder (c, x, y)
+      .unroll (c)
+      .vectorize (x, lanes, TailStrategy::RoundUp);
+}
+
 struct Weights
 {
   GeneratorInput<Buffer<float, 1>> weights{ "weights" };
@@ -165,18 +197,19 @@ public:
     const Func sat = saturation.blur (device_target, input, raw, 1);
     Func source;
     source (x, y, c) = mux (c, { luv[0], luv[1], luv[2], sat (x, y, 0) });
+    Func result;
     if constexpr (Filtered)
       {
         dt::schedule_channels (device_target, source, x, y, c, 4);
         const Expr w = weight (source (x, y, 3) - weight.threshold);
         const auto uv = guide.fit (device_target, input, x, y, source);
-        output (x, y, c)
+        result (x, y, c)
             = mux (c, { source (x, y, 0), lerp (uv.u, uv.first, w),
                         lerp (uv.v, uv.second, w), source (x, y, 3) });
       }
     else
-      output (x, y, c) = source (x, y, c);
-    dt::schedule_rgba (device_target, input, output, x, y, c);
+      result = source;
+    _schedule (Filtered, result, device_target, input, output, x, y, c);
   }
 };
 
@@ -203,16 +236,119 @@ class Readout : public Generator<Readout>
 {
 public:
   HSB source;
-  Output<Buffer<float, 3>> output{ "output" };
+  Input<int> col{ "col" }, row{ "row" };
+  Output<Buffer<float, 1>> output{ "output" };
 
   void
   generate ()
   {
     Var x, y, c;
-    output (x, y, c) = source.values (x, y, c) (x, y, c);
-    output.dim (0).set_stride (3);
-    output.dim (2).set_bounds (0, 3).set_stride (1);
-    dt::schedule_channels (get_target (), output, x, y, c, 3);
+    output (c) = source.values (x, y, c) (col, row, c);
+    output.dim (0).set_bounds (0, 3);
+    output.bound (c, 0, 3).unroll (c);
+    if (get_target ().has_gpu_feature ())
+      output.gpu_single_thread ();
+  }
+};
+
+class HueRange : public Generator<HueRange>
+{
+public:
+  Input<Buffer<float, 3>> rows{ "rows" };
+  Output<Buffer<float, 1>> output{ "output" };
+
+  void
+  generate ()
+  {
+    Var c;
+    RDom y (rows.dim (2).min (), rows.dim (2).extent ());
+    Func stats;
+    stats (c) = Tuple (0.f, 1.f, 0.f, 0.f);
+    stats (c) = Tuple (
+        stats (c)[0] + rows (c, 0, y), min (stats (c)[1], rows (c, 1, y)),
+        max (stats (c)[2], rows (c, 2, y)), stats (c)[3] + rows (c, 3, y));
+    const auto mean = [&] (int i) { return stats (i)[0] / stats (i)[3]; };
+    // use the shorter arc when a selection crosses the hue seam
+    const Expr shifted
+        = stats (2)[2] - stats (2)[1] > stats (3)[2] - stats (3)[1];
+    const auto turn = [&] (Expr h, Expr alt)
+      {
+        const Expr t = select (shifted, alt + .5f, h) - 20.f / 360;
+        return t - floor (t);
+      };
+    output (c) = mux (
+        c, { turn (mean (2), mean (3)), turn (stats (2)[1], stats (3)[1]),
+             turn (stats (2)[2], stats (3)[2]), min (mean (0), mean (1)) });
+    output.dim (0).set_bounds (0, 4);
+    output.bound (c, 0, 4).unroll (c);
+    stats.compute_root ().bound (c, 0, 4).unroll (c);
+    stats.update ().reorder (c, y).unroll (c);
+    if (get_target ().has_gpu_feature ())
+      {
+        output.gpu_single_thread ();
+        stats.gpu_single_thread ();
+        stats.update ().gpu_single_thread ();
+      }
+  }
+};
+
+RGB
+_mapped_xyz (Expr h, Expr s, Expr b, Expr white,
+             const GeneratorInput<Buffer<float, 1>> &gamut)
+{
+  const Expr j = dt::ucs_lightness (b, s * b);
+  const Expr boundary
+      = dt::ucs_chroma (j * white, dt::lookup_gamut (gamut, h), white);
+  const Expr limit
+      = dt::ucs_saturation (boundary, dt::ucs_brightness (j, boundary));
+  const Expr chroma = b * dt::soft_clip (s, .8f * limit, limit);
+  const RGB xyz
+      = dt::ucs_to_xyz ({ dt::ucs_lightness (b, chroma), chroma, h }, white);
+  return xyz;
+}
+
+class Gradient : public Generator<Gradient>
+{
+public:
+  Input<Buffer<float, 1>> gamut{ "gamut" };
+  Input<float[9]> matrix{ "matrix" };
+  Input<int> channel{ "channel" };
+  Input<float> node{ "node" };
+  Output<Buffer<uint32_t, 2>> output{ "output" };
+  void
+  generate ()
+  {
+    Var x, y;
+    constexpr float pi = 3.141592653589793f;
+    RDom i (0, gamut.dim (0).extent ());
+    Func boundary;
+    boundary () = minimum (gamut (i));
+    boundary.compute_root ();
+    const Expr c = dt::ucs_chroma (.2f, boundary (), 1.f);
+    const Expr sat = dt::ucs_saturation (c, dt::ucs_brightness (.2f, c));
+    const Expr w = output.dim (0).extent (), height = output.dim (1).extent ();
+    const Expr t = cast<float> (x) / max (w - 1, 1),
+               u = 1.f - cast<float> (y) / max (height - 1, 1);
+    const Expr graph = height > 1;
+    // the reference paints a reversed hue ramp into Cairo's BGR bytes
+    const Expr angle = select (graph, 290.f - 360.f * t, channel == 3,
+                               20.f + 360.f * t, node + 20.f);
+    const Expr h = angle * (pi / 180.f)
+                   + select (channel == 0,
+                             select (graph, .5f - u, t - .5f) * 2.f * pi, 0.f);
+    const Expr s = sat * select (channel == 1, select (graph, u, t), 1.f);
+    const Expr b = select (
+        channel == 2, select (graph, .8125f * u, .001f + .999f * t), .65f);
+    const RGB rgb = dt::transform (matrix, _mapped_xyz (h, s, b, 1.f, gamut));
+    const auto byte = [&] (Expr v)
+      {
+        return cast<uint32_t> (
+            round (255.f * clamp (dt::encode_srgb (v), 0.f, 1.f)));
+      };
+    output (x, y) = (byte (select (graph, rgb[2], rgb[0])) << 16)
+                    | (byte (rgb[1]) << 8)
+                    | byte (select (graph, rgb[0], rgb[2]));
+    output.vectorize (x, 8, TailStrategy::GuardWithIf);
   }
 };
 
@@ -241,15 +377,7 @@ public:
     const Expr h = hsb (x, y, 0) + correction[0];
     const Expr s = max (0.f, hsb (x, y, 1) * (1.f + correction[1]));
     const Expr b = max (0.f, hsb (x, y, 2) * (1.f + correction[2]));
-    const Expr j = dt::ucs_lightness (b, s * b);
-    const Expr boundary = dt::ucs_chroma (
-        j * source.white, dt::lookup_gamut (gamut, h), source.white);
-    const Expr limit
-        = dt::ucs_saturation (boundary, dt::ucs_brightness (j, boundary));
-    const Expr chroma = b * dt::soft_clip (s, .8f * limit, limit);
-    const RGB xyz = dt::ucs_to_xyz (
-        { dt::ucs_lightness (b, chroma), chroma, h }, source.white);
-    return dt::transform (to_pipe, xyz);
+    return dt::transform (to_pipe, _mapped_xyz (h, s, b, source.white, gamut));
   }
 
   RGB
@@ -346,8 +474,9 @@ public:
     const Expr result
         = select (display == 0, mux (c, { rgb[0], rgb[1], rgb[2] }),
                   mux (c, { visual[0], visual[1], visual[2] }));
-    output (x, y, c) = select (c == 3, input (x, y, 3), result);
-    dt::schedule_rgba (device_target, input, output, x, y, c);
+    Func rgba;
+    rgba (x, y, c) = select (c == 3, input (x, y, 3), result);
+    _schedule (Filtered, rgba, device_target, input, output, x, y, c);
     output.specialize (display == 0);
   }
 };
@@ -356,6 +485,8 @@ public:
 HALIDE_REGISTER_GENERATOR (Prepare<false>, dt_colorequal_input)
 HALIDE_REGISTER_GENERATOR (Prepare<true>, dt_colorequal_prefilter)
 HALIDE_REGISTER_GENERATOR (Readout, dt_colorequal_hsb)
+HALIDE_REGISTER_GENERATOR (HueRange, dt_colorequal_range)
+HALIDE_REGISTER_GENERATOR (Gradient, dt_colorequal_gradient)
 HALIDE_REGISTER_GENERATOR (ColorEqual<false>, dt_colorequal)
 HALIDE_REGISTER_GENERATOR (ColorEqual<true>, dt_colorequal_guided)
 // clang-format off

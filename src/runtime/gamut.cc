@@ -32,6 +32,16 @@ working_from_d65 (dt_colorspaces_color_profile_type_t working)
                   inverse (d65));
 }
 
+std::array<float, 9>
+working_to_lms (dt_colorspaces_color_profile_type_t working)
+{
+  // CIE 2006, common/colorspaces_inline_conversions.h:989
+  constexpr cmsMAT3 lms{ { { { .257085, .859943, -.031061 } },
+                           { { -.394427, 1.1758, .106423 } },
+                           { { .064856, -.07625, .559067 } } } };
+  return columns (product (lms, working_to_d65 (working)));
+}
+
 static gamut_table
 _gamut (dt_colorspaces_color_profile_type_t working, bool jz)
 {

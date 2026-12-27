@@ -13,8 +13,6 @@
 
 namespace dt::ops
 {
-std::array<float, 9>
-balance_to_lms (dt_colorspaces_color_profile_type_t working);
 struct colorbalancergb_settings
 {
   static constexpr auto name = "colorbalancergb";

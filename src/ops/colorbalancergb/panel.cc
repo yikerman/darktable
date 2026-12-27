@@ -10,6 +10,7 @@
 #include "dt_hl_colorbalancergb_pick_cpu.h"
 #include "ops/colorbalancergb/settings.h"
 #include "runtime/analysis.h"
+#include "runtime/gamut.h"
 #include "runtime/matrix.h"
 #include "ui/dtgtk/paint.hpp"
 #include "ui/gtk_ffi.hpp"
@@ -44,7 +45,7 @@ std::vector<bauhaus::stop>
 _gradient (float hue)
 {
   const auto m = columns (
-      inverse (matrix_of (balance_to_lms (DT_COLORSPACE_LIN_REC709))));
+      inverse (matrix_of (working_to_lms (DT_COLORSPACE_LIN_REC709))));
   constexpr int n = 24;
   Halide::Runtime::Buffer<float, 2> colors (n, 3);
   if (dt_hl_colorbalancergb_gradient_cpu (m[0], m[1], m[2], m[3], m[4], m[5],
@@ -205,7 +206,7 @@ struct controls
             auto values = *now;
             const bool white = std::string_view (key) == "white_fulcrum";
             const auto &v = white ? sample.maximum : sample.mean;
-            const auto m = balance_to_lms (context.editor.current ()->working);
+            const auto m = working_to_lms (context.editor.current ()->working);
             rgb picked{};
             Halide::Runtime::Buffer<float, 1> output (picked.data (), 3);
             if (dt_hl_colorbalancergb_pick_cpu (m[0], m[1], m[2], m[3], m[4],

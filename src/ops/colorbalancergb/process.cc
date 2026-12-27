@@ -18,27 +18,12 @@
 
 namespace dt::ops
 {
-namespace
-{
-// CIE 2006, common/colorspaces_inline_conversions.h:989
-constexpr cmsMAT3 lms{ { { { .257085, .859943, -.031061 } },
-                         { { -.394427, 1.1758, .106423 } },
-                         { { .064856, -.07625, .559067 } } } };
-
-}
-
-std::array<float, 9>
-balance_to_lms (dt_colorspaces_color_profile_type_t working)
-{
-  return columns (product (lms, working_to_d65 (working)));
-}
-
 image_buffer
 colorbalancergb (device_chain &chain, const image_buffer &input,
                  const colorbalancergb_settings &p,
                  const operation_context &context)
 {
-  const auto a = balance_to_lms (context.working);
+  const auto a = working_to_lms (context.working);
   const auto b = columns (working_from_d65 (context.working));
   const bool jz = p.formula == saturation_formula::jzazbz;
   const auto &gamut = gamut_boundary (context.working, p.formula);
