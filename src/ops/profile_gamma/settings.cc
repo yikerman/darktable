@@ -36,11 +36,15 @@ _rebase (s &p)
   p.original_range = p.original_black = p.original_safety = 0;
 }
 
+static float
+_gain (float safety, float original)
+{
+  return (100 + safety) / (100 + original);
+}
+
 static void
 _scale (s &p, float safety)
 {
-  if (safety == p.security_factor)
-    return;
   if (p.original_range == 0)
     {
       p.original_black = p.shadows_range;
@@ -49,7 +53,7 @@ _scale (s &p, float safety)
       p.original_safety
           = p.security_factor == -safety_limit ? 0 : p.security_factor;
     }
-  const auto gain = (100 + safety) / (100 + p.original_safety);
+  const auto gain = _gain (safety, p.original_safety);
   p.shadows_range = _black (p.original_black * gain);
   p.dynamic_range = _range (p.original_range * gain);
   p.security_factor = safety;
@@ -66,7 +70,8 @@ _couple (operation_values &values, const operation_fields &changes)
   else if (const auto it = changes.find ("security_factor");
            it != changes.end ())
     {
-      if (const auto *safety = std::get_if<float> (&it->second))
+      if (const auto *safety = std::get_if<float> (&it->second);
+          safety && *safety != p.security_factor)
         _scale (p, *safety);
     }
   values = p;
@@ -86,7 +91,7 @@ pick_levels (s &p, profile_pick target, const picker_values &v)
       const auto signal = std::ranges::max (sample) / (p.grey_point / 100);
       return std::log2 (std::max (signal, 0x1p-16f));
     };
-  const float factor = 1 + p.security_factor / 100;
+  const float factor = _gain (p.security_factor, 0);
   if (target == profile_pick::black)
     p.shadows_range = _black (stops (v.minimum) * factor);
   else if (target == profile_pick::range)
@@ -194,9 +199,14 @@ extern const operation_spec profile_gamma_spec = operation_definition<s>{
   .valid =
       [] (const s &p)
     {
-      return p.original_range == 0
-             || (p.original_range >= float (range_min)
-                 && p.original_safety > -safety_limit);
+      if (p.original_range == 0)
+        return p.original_black == 0 && p.original_safety == 0;
+      if (p.original_range < float (range_min)
+          || p.original_safety == -safety_limit)
+        return false;
+      auto projected = p;
+      _scale (projected, p.security_factor);
+      return projected == p;
     },
   .order = 26,
   .presets = { { N_ ("08 EV dynamic range (generic)"), _generic (8) },

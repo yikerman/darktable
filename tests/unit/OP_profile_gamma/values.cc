@@ -111,6 +111,33 @@ _curves (backend device)
   params.patch ({ { "dynamic_range", 0.f } });
   check (!valid_operation (params));
 
+  profile_gamma_settings stale{ .dynamic_range = 25,
+                                .original_black = -5,
+                                .original_range = 10 };
+  check (!valid_operation (stale));
+  stale.security_factor = 25;
+  stale.shadows_range = -6.25f;
+  check (!valid_operation (stale));
+  stale.dynamic_range = 12.5f;
+  check (valid_operation (stale));
+  stale.original_black = -4;
+  check (!valid_operation (stale));
+  stale.original_range = 0;
+  check (!valid_operation (stale));
+  for (const float start : { -75.f, 0.f, 33.33f, 100.f })
+    {
+      const operation_values interval = profile_gamma_settings{
+        .shadows_range = -15, .dynamic_range = 25, .security_factor = start
+      };
+      auto scaled = interval;
+      for (const float safety : { -100.f, 100.f, -37.1f, start })
+        {
+          scaled.patch ({ { "security_factor", safety } });
+          check (valid_operation (scaled));
+        }
+      check (scaled == interval);
+    }
+
   // the safety factor applies to the measured interval, before slider limits
   profile_gamma_settings picked{ .security_factor = 100 };
   const std::array gray{ .25f, .25f, .25f };
@@ -120,6 +147,15 @@ _curves (backend device)
   params.patch ({ { "security_factor", 0.f } });
   params.patch ({ { "security_factor", 100.f } });
   check (params == operation_values (picked));
+  picked.security_factor = -80.f;
+  pick_levels (picked, ops::profile_pick::levels,
+               { gray, { .0625f, .0625f, .0625f }, { 1, 1, 1 } });
+  params = picked;
+  check (valid_operation (params));
+  params.patch ({ { "security_factor", -100.f } });
+  params.patch ({ { "security_factor", picked.security_factor } });
+  check (params == operation_values (picked));
+  picked.security_factor = 100;
   const auto dark = .25f * std::exp2 (-.003f);
   const auto light = .25f * std::exp2 (.003f);
   pick_levels (picked, ops::profile_pick::levels,
