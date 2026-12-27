@@ -5,7 +5,9 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "codecs/input.h"
 #include "tests/unit/DESK/steps.h"
+#include "tests/unit/OP_demosaic/fixtures.h"
 #include "tests/unit/RAW_LAYOUT/fixtures.h"
 #include "tests/unit/support/profile.h"
 #include "ui/gui/preferences_ai.hpp"
@@ -17,7 +19,7 @@ using namespace dt;
 using namespace dt::cases;
 
 int
-main ()
+main (int argc, char **)
 {
   cases::profile paths;
   g_set_application_name ("darktable");
@@ -28,7 +30,11 @@ main ()
   check (!neural::preferences (d.settings ()).enabled);
   check (neural::alignment (d.settings ()) == hdr_settings{});
   const auto input = paths.output / "frame.dng";
-  write_sensor (input, { .kind = input_kind::bayer });
+  const bool xtrans = argc > 1;
+  if (xtrans)
+    write_mosaic (input, true);
+  else
+    write_sensor (input, { .kind = input_kind::bayer });
   import_files (d, { input });
   wait ([&] { return !d.busy () && d.browse ().size () == 1; }, 15);
   auto source = d.browse ().page (0, 1).cell (0).id;
@@ -75,9 +81,9 @@ main ()
   std::filesystem::create_directory (dir);
   std::ofstream (dir / "config.json")
       << R"({"id":"raw","task":"rawdenoise","version":"1","license":"CC0","attributes":{"input_sizes":[128]}})";
-  std::filesystem::copy_file (std::filesystem::path (DT_NETWORKS)
-                                  / "model_bayer.onnx",
-                              dir / "model_bayer.onnx");
+  const auto graph = xtrans ? "model_xtrans.onnx" : "model_bayer.onnx";
+  std::filesystem::copy_file (std::filesystem::path (DT_NETWORKS) / graph,
+                              dir / graph);
   ai::install (neural::preferences (d.settings ()).folder, dir);
   auto *dialog = preferences ();
   auto *enable = find (dialog,
@@ -131,4 +137,8 @@ main ()
   check (
       !location_versions (d.store (), paths.output / "frame_raw-denoise.dng")
            .empty ());
+  const auto dng = decode_source (
+      pinned_source::read (paths.output / "frame_raw-denoise.dng").value ());
+  check (dng.facts.kind ()
+         == (xtrans ? input_kind::linear_raw : input_kind::bayer));
 }

@@ -368,10 +368,14 @@ apply_defaults (catalog_store &store, const valid_edit &basic,
     pending.insert (rows.text (0));
   for (const auto &name : pending)
     {
-      auto selected = automatic_preset (store, name, facts);
       const auto *spec = find_operation (name);
       if (!spec)
         throw std::invalid_argument ("unknown image operation: " + name);
+      const auto kind = basic->input.kind;
+      if (kind == input_kind::linear_raw
+          && spec->formats (kind).reads == picture::mosaic)
+        continue;
+      auto selected = automatic_preset (store, name, facts);
       if (!selected && !(sensor && spec->workflow == chosen))
         continue;
       const auto &stack = result.root->stack;

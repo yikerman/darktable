@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstring>
 #include <exiv2/exiv2.hpp>
+#include <glib.h>
 #include <stdexcept>
 #include <tiffio.h>
 #include <vector>
@@ -126,7 +127,21 @@ _camera (TIFF *file, input_facts &facts)
     facts.model = value;
   if (TIFFGetField (file, TIFFTAG_UNIQUECAMERAMODEL, &value)
       && !canonical_camera (facts))
-    facts.model = value;
+    {
+      // LibRaw removes a repeated manufacturer (metadata/identify.cpp:983).
+      // preserve an independent UniqueCameraModel when the names differ
+      const std::string_view unique = value;
+      const auto n = facts.make.size ();
+      if (n && unique.size () > n + 1 && unique[n] == ' '
+          && !g_ascii_strncasecmp (value, facts.make.c_str (), n)
+          && (unique == facts.model || unique.substr (n + 1) == facts.model))
+        {
+          facts.make = unique.substr (0, n);
+          facts.model = unique.substr (n + 1);
+        }
+      else
+        facts.model = unique;
+    }
   TIFFGetField (file, TIFFTAG_BASELINEEXPOSURE, &facts.baseline_exposure);
   if (!std::isfinite (facts.baseline_exposure))
     throw std::invalid_argument ("invalid camera exposure");

@@ -6,17 +6,25 @@
 */
 
 #include "session/jobs/derived_images.hpp"
+#include "codecs/decoders/decoder.h"
 #include "codecs/encoders/dng.h"
 #include "codecs/encoders/encoder.h"
 #include "codecs/input.h"
+#include "dt_hl_pack_u16_cpu.h"
 #include "ir/edit_codec.h"
+#include "ops/demosaic/settings.h"
+#include "ops/highlights/settings.h"
+#include "ops/rawdenoise/settings.h"
 #include "ops/rawprepare/settings.h"
+#include "runtime/camera.h"
 #include "runtime/delivery.h"
 #include "runtime/dispatch.h"
+#include "runtime/matrix.h"
 #include "runtime/photo.h"
 #include "runtime/point.h"
 #include "session/prepare_import.h"
 
+#include <algorithm>
 #include <fcntl.h>
 #include <format>
 #include <glib/gi18n.h>
@@ -177,27 +185,181 @@ _rgb (const document_data &doc, const ai::inference &network,
   return { request, src, dst };
 }
 
-sample_buffer<std::uint16_t>
-_bayer (const decoded_image &image, const ai::inference &network,
-        const restore_settings &s, std::stop_token stop)
+std::array<float, 4>
+_balance (const input_facts &f, ai::white_balance mode)
 {
-  auto raw = normalized_mosaic (image);
-  std::array<float, 4> gains{ 1, 1, 1, 1 };
-  const auto &f = image.facts;
-  if (f.xyz_to_camera)
-    gains = sensor_gains ({}, f);
-  else if (f.as_shot_neutral)
+  if (mode != ai::white_balance::none)
     {
-      const auto &n = *f.as_shot_neutral;
-      gains = { n[1] / n[0], 1, n[1] / n[2], 1 };
+      if (f.xyz_to_camera
+          && (mode == ai::white_balance::daylight || !f.as_shot_neutral))
+        return sensor_gains ({}, f);
+      if (f.as_shot_neutral)
+        {
+          const auto &n = *f.as_shot_neutral;
+          return { n[1] / n[0], 1, n[1] / n[2], 1 };
+        }
     }
-  return ai::restore_codes (
-      image, ai::restore_bayer (network, raw, f, gains, s.parameters, stop));
+  return { 1, 1, 1, 1 };
+}
+
+image_buffer
+_sensor (const document_data &doc, decoded_image frame, std::stop_token stop)
+{
+  auto &f = frame.facts;
+  f.exif_orientation = 1;
+  edit input{};
+  input.source = frame.source;
+  input.input = f.traits ();
+  input.working = DT_COLORSPACE_LIN_REC709;
+  // keep camera RGB up to the graph. four-color demosaic itself combines the
+  // four D65-balanced filters into three linear Rec.709 components
+  if (!f.fourth)
+    input.color.profile = input.working;
+  for (const auto &item : doc.root->stack)
+    if (item.enabled)
+      {
+        if (item.params.is<rawprepare_settings> ())
+          {
+            auto p = item.params.as<rawprepare_settings> ();
+            if (!f.fourth)
+              p.reference_gains = std::array{ 1.f, 1.f, 1.f, 1.f };
+            input.stack.push_back ({ item.id, p });
+          }
+        else if (item.params.is<ops::highlights_settings> ()
+                 || item.params.is<demosaic_settings> ())
+          input.stack.push_back ({ item.id, item.params });
+      }
+  const auto root = checked (validate_order (std::move (input)));
+  const auto request
+      = capture_request (root, doc.resources,
+                         { .region = photo_bounds (*root, frame),
+                           .purpose = render_purpose::export_file });
+  return render_dispatch{}.render (request, frame, stop).pixels;
+}
+
+// D65, before the profile connection space
+// (colorspaces_inline_conversions.h:384-400)
+constexpr std::array<float, 9> rec709{ 3.2404542f, -1.5371385f, -.4985314f,
+                                       -.9692660f, 1.8760108f,  .0415560f,
+                                       .0556434f,  -.2040259f,  1.0572252f };
+constexpr std::array<float, 9> rec2020{
+  1.7166511880f, -.3556707838f, -.2533662814f, -.6666843518f, 1.6164812366f,
+  .0157685458f,  .0176398574f,  -.0427706133f, .9421031212f
+};
+
+cmsMAT3
+_rows (const std::array<float, 9> &rows)
+{
+  cmsMAT3 m;
+  for (int i = 0; i < 9; ++i)
+    m.v[i / 3].n[i % 3] = rows[i];
+  return m;
+}
+
+input_facts
+_linear_camera (const decoded_image &frame, pixel_rect area)
+{
+  auto f = frame.facts;
+  if (f.fourth)
+    {
+      const operation_context context{ .frame = original_frame (frame),
+                                       .window = tag<space::output> (area),
+                                       .working = DT_COLORSPACE_LIN_REC709 };
+      const auto matrix = camera_to_working (context);
+      const auto gains = sensor_gains ({}, f);
+      const auto &n = *f.as_shot_neutral;
+      const std::array channels{ n[0], n[1], n[2], f.fourth->neutral };
+      std::array<float, 3> neutral{};
+      for (int c = 0; c < 4; ++c)
+        for (int i = 0; i < 3; ++i)
+          neutral[i] += matrix[c * 3 + i] * gains[c] * channels[c];
+      if (std::ranges::min (neutral) <= 0)
+        throw std::invalid_argument (_ ("invalid four-color white balance"));
+      const float maximum = std::ranges::max (neutral);
+      for (auto &v : neutral)
+        v /= maximum;
+      f.as_shot_neutral = neutral;
+      f.xyz_to_camera = rec709;
+      f.fourth.reset ();
+    }
+  f.decoder = image_decoder::linear_raw;
+  f.full = f.active = area;
+  f.floating_raw = false;
+  f.black = {};
+  f.white = 65535;
+  f.xtrans.reset ();
+  f.pre_gain.reset ();
+  f.post_gain.reset ();
+  return f;
+}
+
+struct raw_result
+{
+  input_facts camera;
+  sample_buffer<std::uint16_t> codes;
+  std::string stem;
+};
+
+raw_result
+_raw (const document_data &doc, const decoded_image &frame,
+      const ai::inference &network, const restore_settings &s,
+      std::stop_token stop)
+{
+  const auto &f = frame.facts;
+  if (!f.traits ().color_sensor () || f.fuji_rotation_pos)
+    throw std::invalid_argument (_ ("unsupported sensor for raw denoise"));
+  const std::string stem
+      = f.kind () == input_kind::bayer ? "model_bayer"
+        : f.xtrans && network.package.available ("model_xtrans")
+            ? "model_xtrans"
+            : "model_linear";
+  if (!network.package.available (stem))
+    throw std::invalid_argument (
+        _ ("selected model does not support this task"));
+  const auto policy = network.package.variant (stem);
+  if (f.kind () == input_kind::bayer)
+    {
+      const auto raw = normalized_mosaic (frame);
+      auto output = ai::restore_bayer (
+          network, raw, f, _balance (f, policy.balance), s.parameters, stop);
+      return { f, ai::restore_codes (frame, output), stem };
+    }
+
+  const auto original = _sensor (doc, frame, stop);
+  auto camera = _linear_camera (frame, original.bounds ());
+  const auto wb = _balance (camera, policy.balance);
+  auto transform = diagonal ({ { wb[0], wb[1], wb[2] } });
+  if (camera.xyz_to_camera && policy.primaries != DT_COLORSPACE_NONE)
+    {
+      const auto from_xyz = _rows (
+          policy.primaries == DT_COLORSPACE_LIN_REC709 ? rec709 : rec2020);
+      transform = product (
+          product (from_xyz, inverse (_rows (*camera.xyz_to_camera))),
+          transform);
+    }
+  const auto convert = [] (const image_buffer &pixels, const cmsMAT3 &matrix)
+    {
+      return on_host (
+          [&] (device_chain &chain)
+            { return apply_matrix (chain, pixels, columns (matrix)); });
+    };
+  auto result = ai::restore_linear (
+      network,
+      s.parameters.strength ? convert (original, transform) : original, stem,
+      s.parameters, stop);
+  if (s.parameters.strength)
+    result = convert (result, inverse (transform));
+  check_canceled (stop);
+  auto codes
+      = sample_buffer<std::uint16_t>::allocate (camera.full, result.format ());
+  if (dt_hl_pack_u16_cpu (result.raw (), 0, 0, 65535, codes.raw ()))
+    throw std::runtime_error (_ ("cannot pack linear DNG"));
+  return { std::move (camera), std::move (codes), stem };
 }
 
 std::string
 _recipe (const ai::inference &network, const restore_settings &s,
-         const std::string &task)
+         const std::string &task, const std::string &stem = {})
 {
   auto &p = network.provider;
   auto &m = network.package;
@@ -205,8 +367,11 @@ _recipe (const ai::inference &network, const restore_settings &s,
       "{} model={} version={} provider={} runtime={} device={} scale={} "
       "strength={} preserve={} tile={} bits={} compression={} profile={}",
       task, m.id, m.version, p.name, p.runtime, p.device, s.parameters.scale,
-      s.parameters.strength, s.parameters.preserve, s.parameters.tile,
+      s.parameters.strength, s.parameters.preserve,
+      stem.empty () ? s.parameters.tile : m.variant (stem).tile,
       sample_bits (s.depth), s.compression, int (s.profile));
+  if (!stem.empty ())
+    text += " graph=" + stem;
   for (auto &[name, file] : m.files)
     text += " " + name + "=" + ai::digest (file.expected);
   return text;
@@ -296,19 +461,24 @@ derive_images (catalog_store &store, std::span<const original_input> sources,
                    merged->metadata);
       else
         {
-          std::string recipe = _recipe (*network, *s, _task (*s));
+          auto doc = _document (store, source);
+          std::string recipe;
           if (s->raw)
             {
-              auto bytes = _original (store, source);
+              const auto &bytes
+                  = doc.resources.originals.at (source.version.source)
+                        .value ();
               auto frame = decode_source (bytes);
-              auto output = _bayer (frame, *network, *s, stop);
-              write_dng (file.fd, frame.facts, output, stop, frame.metadata,
+              const auto output = _raw (doc, frame, *network, *s, stop);
+              write_dng (file.fd, output.camera, output.codes, stop,
+                         frame.metadata,
                          dng_source{ bytes, source.path.filename ().string (),
                                      s->mark_output });
+              recipe = _recipe (*network, *s, _task (*s), output.stem);
             }
           else
             {
-              auto doc = _document (store, source);
+              recipe = _recipe (*network, *s, _task (*s));
               auto rgb = _rgb (doc, *network, *s, stop);
               auto pixels = _convert (rgb.after, DT_COLORSPACE_LIN_REC709,
                                       doc.root->working);
@@ -321,10 +491,9 @@ derive_images (catalog_store &store, std::span<const original_input> sources,
                                               pixels.bounds (), s->depth);
               auto encoded = deliver_pixels (request, { pixels, {} });
               tiff->write (file.fd, encoded, nullptr, job, stop);
-              recipe += " edit="
-                        + ai::digest (
-                            pinned_asset (encode_edit (doc.root)).id ());
             }
+          recipe += " edit="
+                    + ai::digest (pinned_asset (encode_edit (doc.root)).id ());
           inputs.push_back ({ source.version.source, std::move (recipe) });
         }
       check_canceled (stop);
@@ -363,18 +532,46 @@ preview_restoration (catalog_store &store, const original_input &source,
       return { result.before, result.after };
     }
   auto original = decode_original (*doc.root, doc.resources);
-  auto mosaic = _bayer (original, model, settings, stop);
-  auto render = [&] (const decoded_image &frame)
+  auto output = _raw (doc, original, model, settings, stop);
+  auto render = [&] (const decoded_image &frame, const valid_edit &root)
     {
-      auto request
-          = capture_request (doc.root, doc.resources,
-                             { .region = photo_bounds (*doc.root, frame) });
+      auto request = capture_request (
+          root, doc.resources, { .region = photo_bounds (*root, frame) });
       auto evaluated = render_dispatch{}.render (request, frame, stop);
-      return _convert (evaluated.pixels, doc.root->working,
+      return _convert (evaluated.pixels, root->working,
                        DT_COLORSPACE_LIN_REC709);
     };
-  auto before = render (original);
-  original.pixels = mosaic;
-  return { before, render (original) };
+  edit preview = *doc.root;
+  std::erase_if (preview.stack, [] (const instance &item)
+                   { return item.params.is<ops::rawdenoise_settings> (); });
+  auto before = render (original, checked (validate_order (preview)));
+  if (output.camera.kind () == input_kind::linear_raw)
+    {
+      // evaluate the same quantized camera codes and RGB edit as on reopen
+      const auto &codes = output.codes;
+      original.pixels = unpack_samples<std::uint16_t> (
+          output.camera.full,
+          { codes.samples ().data_handle (),
+            std::size_t (codes.row_stride ()) * codes.bounds ().height },
+          4, 1.f, { .padding = true });
+      preview.input = output.camera.traits ();
+      std::erase_if (preview.stack,
+                     [] (const instance &item)
+                       {
+                         return operation (item.params.name)
+                                    .formats (input_kind::linear_raw)
+                                    .reads
+                                == picture::mosaic;
+                       });
+      preview.stack.front ().params = rawprepare_settings{};
+      if (preview.input.color == sensor_color::unknown)
+        preview.stack.front ().params = rawprepare_settings{ _balance (
+            output.camera, ai::white_balance::as_shot) };
+    }
+  else
+    original.pixels = output.codes;
+  original.facts = std::move (output.camera);
+  return { before,
+           render (original, checked (validate_order (std::move (preview)))) };
 }
 }
