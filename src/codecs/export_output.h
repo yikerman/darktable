@@ -7,8 +7,9 @@
 
 #pragma once
 
+#include "codecs/export_metadata.h"
+
 #include <filesystem>
-#include <map>
 #include <optional>
 #include <string>
 
@@ -80,7 +81,7 @@ struct export_output
   std::filesystem::path path;
   export_format format = export_format::tiff;
   collision_policy collision = collision_policy::skip;
-  std::map<std::string, std::string> metadata{};
+  metadata_fields metadata{};
   std::optional<int> quality{}, compression{};
   bool discard_alpha = false;
   std::optional<std::string> mask_name{};
@@ -91,5 +92,6 @@ struct export_output
   std::optional<pdf_page> pdf{};
   webp_hint webp = webp_hint::automatic;
   cinema_preset cinema = cinema_preset::none;
+  std::optional<export_metadata> selected_metadata{};
 };
 }

@@ -14,8 +14,8 @@ target_link_libraries(dt_input_image PUBLIC dt_grid dt_source dt_target
 add_library(dt_output_tags STATIC output_tags.cc)
 target_link_libraries(dt_output_tags PUBLIC dt_buffer dt_target PRIVATE dt_input_image)
 
-add_library(dt_encoders STATIC encoders/encoder.cc encoders/metadata.cc)
-target_link_libraries(dt_encoders PUBLIC dt_buffer dt_target dt_queue PRIVATE dt_output_tags PkgConfig::GLIB
+add_library(dt_encoders STATIC encoders/encoder.cc encoders/metadata.cc export_metadata.cc)
+target_link_libraries(dt_encoders PUBLIC dt_buffer dt_target dt_queue PRIVATE dt_output_tags dt_geo PkgConfig::GLIB PkgConfig::EXIV2
   dt_hl_pq_light_u8_cpu dt_hl_pq_light_u16_cpu dt_hl_pq_light_f32_cpu)
 
 # decoders/NAME.cc with its const decoder NAME_decoder. the lowest priority asks first,

@@ -11,7 +11,6 @@
 #include "dt_hl_pq_light_u8_cpu.h"
 
 #include <HalideBuffer.h>
-#include <glib.h>
 
 namespace dt
 {
@@ -61,25 +60,7 @@ xmp_packet (const export_output &output)
 {
   if (output.metadata.empty ())
     return {};
-  std::string packet
-      = R"(<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/">)";
-  for (const auto &[key, value] : output.metadata)
-    {
-      const std::string field = key == "artist"      ? "creator"
-                                : key == "copyright" ? "rights"
-                                                     : key;
-      const bool author = key == "artist";
-      packet += "<dc:" + field + ">";
-      packet += author ? "<rdf:Seq><rdf:li>"
-                       : "<rdf:Alt><rdf:li xml:lang=\"x-default\">";
-      const std::unique_ptr<char, decltype (&g_free)> escaped (
-          g_markup_escape_text (value.c_str (), value.size ()), g_free);
-      packet += escaped.get ();
-      packet += author ? "</rdf:li></rdf:Seq>" : "</rdf:li></rdf:Alt>";
-      packet += "</dc:" + field + ">";
-    }
-  packet += "</rdf:Description></rdf:RDF></x:xmpmeta>";
-  return packet;
+  return sidecar_packet ({ .text = output.metadata });
 }
 
 light_levels

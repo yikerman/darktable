@@ -83,6 +83,11 @@ _check (const pinned_export &job)
       || (out.cinema != cinema_preset::none
           && out.format != export_format::j2k))
     throw std::invalid_argument ("settings do not match the selected format");
+  if (out.selected_metadata && out.format != export_format::jpeg)
+    throw std::invalid_argument (
+        _ ("format does not support selected metadata"));
+  if (out.selected_metadata && !out.metadata.empty ())
+    throw std::invalid_argument (_ ("conflicting metadata selections"));
   if (out.format == export_format::copy)
     {
       if (!out.metadata.empty () || out.quality || out.compression
@@ -187,6 +192,57 @@ reconcile_file (const std::filesystem::path &path, file_result result)
   return result;
 }
 
+file_result
+detail::publish_file (const std::filesystem::path &path, std::stop_token stop,
+                      const std::function<void (int)> &write,
+                      const revision_resources *replace)
+{
+  const auto parent = path.parent_path ();
+  temporary temp (parent);
+  write (temp.fd);
+  if (fsync (temp.fd))
+    throw std::system_error (errno, std::generic_category ());
+  const auto bytes = pinned_source::read (temp.path);
+  if (!bytes)
+    throw std::runtime_error ("cannot verify encoded file");
+  if (replace && std::filesystem::exists (path))
+    {
+      if (!std::filesystem::is_regular_file (path))
+        throw std::invalid_argument ("expected a regular file");
+      const auto existing = pinned_source::read (path);
+      if (!existing || replace->originals.contains (existing->id ()))
+        throw std::invalid_argument (
+            "cannot replace an original or unreadable file");
+    }
+
+  file_result delivered{ file_status::delivered, bytes->id (),
+                         "directory sync failed" };
+  // rename publishes the file. once it succeeds, cancellation cannot undo
+  // delivery.
+  check_canceled (stop);
+  if (renameat2 (AT_FDCWD, temp.path.c_str (), AT_FDCWD, path.c_str (),
+                 replace ? 0 : RENAME_NOREPLACE))
+    {
+      const int error = errno;
+      if (error == EEXIST)
+        return { file_status::skipped };
+      const auto state
+          = (error == EIO || error == ESTALE || error == ETIMEDOUT)
+                ? file_status::unknown
+                : file_status::failed;
+      return { state, bytes->id (), std::generic_category ().message (error) };
+    }
+  temp.path.clear ();
+  const int directory
+      = open (parent.c_str (), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  const bool durable = directory >= 0 && fsync (directory) == 0;
+  if (directory >= 0)
+    close (directory);
+  if (durable)
+    delivered.message.clear ();
+  return delivered;
+}
+
 static file_result
 _deliver (const pinned_export &job, const decoded_image *input,
           std::stop_token stop)
@@ -196,57 +252,19 @@ _deliver (const pinned_export &job, const decoded_image *input,
   try
     {
       const auto *codec = _check (job);
-      const auto parent = path.parent_path ();
-      temporary temp (parent);
-      if (codec)
-        _encode (temp.fd, *codec, job, input, stop);
-      else
-        write_bytes (temp.fd, job.request->original ().bytes (), stop);
-      if (fsync (temp.fd))
-        throw std::system_error (errno, std::generic_category ());
-      const auto bytes = pinned_source::read (temp.path);
-      if (!bytes)
-        throw std::runtime_error ("cannot verify encoded file");
-      const bool replace = job.output.collision == collision_policy::replace;
-      if (replace && std::filesystem::exists (path))
-        {
-          if (!std::filesystem::is_regular_file (path))
-            throw std::invalid_argument ("expected a regular file");
-          const auto existing = pinned_source::read (path);
-          if (!existing
-              || job.request->closure.resources.originals.contains (
-                  existing->id ()))
-            throw std::invalid_argument (
-                "cannot replace an original or unreadable file");
-        }
-
-      file_result delivered{ file_status::delivered, bytes->id (),
-                             "directory sync failed" };
-      // rename publishes the file. once it succeeds, cancellation cannot undo
-      // delivery.
-      check_canceled (stop);
-      if (renameat2 (AT_FDCWD, temp.path.c_str (), AT_FDCWD, path.c_str (),
-                     replace ? 0 : RENAME_NOREPLACE))
-        {
-          const int error = errno;
-          if (error == EEXIST)
-            return { file_status::skipped };
-          const auto state
-              = (error == EIO || error == ESTALE || error == ETIMEDOUT)
-                    ? file_status::unknown
-                    : file_status::failed;
-          return { state, bytes->id (),
-                   std::generic_category ().message (error) };
-        }
-      temp.path.clear ();
-      const int directory
-          = open (parent.c_str (), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-      const bool durable = directory >= 0 && fsync (directory) == 0;
-      if (directory >= 0)
-        close (directory);
-      if (durable)
-        delivered.message.clear ();
-      return delivered;
+      const auto *replace = job.output.collision == collision_policy::replace
+                                ? &job.request->closure.resources
+                                : nullptr;
+      return detail::publish_file (
+          path, stop,
+          [&] (int fd)
+            {
+              if (codec)
+                _encode (fd, *codec, job, input, stop);
+              else
+                write_bytes (fd, job.request->original ().bytes (), stop);
+            },
+          replace);
     }
   catch (const job_canceled &)
     {

@@ -9,6 +9,8 @@
 
 #include "session/jobs/pinned_export.h"
 
+#include <functional>
+
 namespace dt
 {
 struct decoded_image;
@@ -40,4 +42,13 @@ file_result deliver_decoded (const pinned_export &job,
                              std::stop_token stop = {});
 file_result reconcile_file (const std::filesystem::path &path,
                             file_result result);
+
+namespace detail
+{
+// replacement requires a frozen set of originals to protect
+file_result publish_file (const std::filesystem::path &path,
+                          std::stop_token stop,
+                          const std::function<void (int)> &write,
+                          const revision_resources *replace = nullptr);
+}
 }

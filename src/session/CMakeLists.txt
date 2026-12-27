@@ -19,7 +19,7 @@ target_link_libraries(dt_originals PUBLIC dt_request dt_queue PRIVATE dt_cpu)
 add_library(dt_pin STATIC jobs/pinned_export.cc)
 target_link_libraries(dt_pin PUBLIC dt_queue dt_request dt_session)
 
-add_library(dt_file STATIC edited_export.cc)
+add_library(dt_file STATIC edited_export.cc jobs/sidecar.cc)
 target_link_libraries(dt_file PUBLIC dt_pin dt_cpu dt_dispatch dt_encoders dt_input_image dt_operations
   PRIVATE PkgConfig::GLIB)
 
