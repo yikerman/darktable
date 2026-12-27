@@ -6,6 +6,8 @@
 */
 
 #include "codecs/encoders/encoder.h"
+#include "codecs/output_tags.h"
+#include "dt_hl_layer_f16_cpu.h"
 
 #include <system_error>
 #include <tiffio.h>
@@ -20,17 +22,17 @@ _validate (const encoding_job &job)
   const int level = o.compression.value_or (0);
   const auto depth = job.depth;
   if ((depth != precision::u8 && depth != precision::u16
-       && depth != precision::f32)
+       && !floating_point (depth))
       || o.quality || o.discard_alpha || level < 0 || level > 9
-      || (level && !TIFFIsCODECConfigured (COMPRESSION_ADOBE_DEFLATE))
-      || dt_colorspaces_hdr_transfer (job.delivery.settings.type))
+      || (level && !TIFFIsCODECConfigured (COMPRESSION_ADOBE_DEFLATE)))
     throw std::invalid_argument ("unsupported TIFF output");
 }
 
 template <typename T>
 static void
-_page (TIFF *t, const sample_buffer<T> &pixels, const pinned_asset *icc,
-       const export_output &output, std::stop_token stop)
+_page (TIFF *t, const sample_buffer<T> &pixels, precision depth,
+       const pinned_asset *icc, const export_output &output,
+       std::stop_token stop)
 {
   const auto tag = [&] (ttag_t id, auto... args)
     {
@@ -40,9 +42,9 @@ _page (TIFF *t, const sample_buffer<T> &pixels, const pinned_asset *icc,
   const auto r = pixels.bounds ();
   tag (TIFFTAG_IMAGEWIDTH, r.width);
   tag (TIFFTAG_IMAGELENGTH, r.height);
-  tag (TIFFTAG_BITSPERSAMPLE, int (sizeof (T) * 8));
+  tag (TIFFTAG_BITSPERSAMPLE, sample_bits (depth));
   tag (TIFFTAG_SAMPLEFORMAT,
-       std::is_same_v<T, float> ? SAMPLEFORMAT_IEEEFP : SAMPLEFORMAT_UINT);
+       floating_point (depth) ? SAMPLEFORMAT_IEEEFP : SAMPLEFORMAT_UINT);
   tag (TIFFTAG_SAMPLESPERPIXEL, pixels.channels ());
   tag (TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
   tag (TIFFTAG_ORIENTATION, ORIENTATION_TOPLEFT);
@@ -114,11 +116,22 @@ _write (int fd, const encoded_image &image, const image_buffer *mask,
       close (copy);
       throw std::runtime_error ("cannot open TIFF");
     }
-  std::visit ([&] (const auto &pixels)
-                { _page (file.get (), pixels, &*image.icc, output, stop); },
-              image.pixels);
+  const auto icc = embedded_icc (image);
+  const auto page = [&] (const auto &pixels)
+    { _page (file.get (), pixels, image.depth, &icc, output, stop); };
+  if (image.depth == precision::f16)
+    {
+      const auto &pixels = std::get<image_buffer> (image.pixels);
+      auto half = sample_buffer<std::uint16_t>::allocate (
+          pixels.bounds (), pixels.format (), pixels.grid ());
+      if (dt_hl_layer_f16_cpu (pixels.raw (), 0, half.raw ()))
+        throw std::runtime_error ("TIFF sample packing failed");
+      page (half);
+    }
+  else
+    std::visit (page, image.pixels);
   if (mask)
-    _page (file.get (), *mask, nullptr, output, stop);
+    _page (file.get (), *mask, precision::f32, nullptr, output, stop);
   if (!TIFFFlush (file.get ()))
     throw std::runtime_error ("cannot finish TIFF");
 }

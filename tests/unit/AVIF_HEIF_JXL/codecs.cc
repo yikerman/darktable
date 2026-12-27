@@ -294,7 +294,7 @@ main ()
               { profile_type, "", DT_INTENT_RELATIVE_COLORIMETRIC, 0, peak }));
     };
   auto png = job (export_format::png, precision::u10, "invalid.png");
-  auto tiff = job (export_format::tiff, precision::f16, "invalid.tif");
+  auto tiff = job (export_format::tiff, precision::u12, "invalid.tif");
   png.output.quality.reset ();
   tiff.output.quality.reset ();
   CHECK (_rejected (png) && _rejected (tiff));

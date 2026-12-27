@@ -6,6 +6,7 @@
 */
 
 #include "codecs/output_tags.h"
+#include "codecs/decoders/decoder.h"
 #include "codecs/input.h"
 
 namespace dt
@@ -51,5 +52,14 @@ output_icc (const bound_target &target)
   if (dt_colorspaces_hdr_transfer (type))
     return {};
   return builtin_icc (type);
+}
+
+pinned_asset
+embedded_icc (const encoded_image &image)
+{
+  if (image.icc)
+    return *image.icc;
+  const auto &tags = image.cicp.value ();
+  return builtin_icc (input_cicp (tags.primaries, tags.transfer));
 }
 }

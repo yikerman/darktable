@@ -6,6 +6,7 @@
 */
 
 #include "codecs/encoders/encoder.h"
+#include "codecs/output_tags.h"
 #include "dt_hl_layer_f16_cpu.h"
 #include "dt_hl_layer_f32_cpu.h"
 #include "dt_hl_layer_u16_cpu.h"
@@ -32,7 +33,6 @@ _validate (const encoding_job &job)
   const auto depth = job.depth;
   const int compression = o.compression.value_or (XCF_PROP_COMPRESSION_ZLIB);
   if (job.delivery.model != color_model::rgb
-      || dt_colorspaces_hdr_transfer (job.delivery.settings.type)
       || (depth != precision::u8 && depth != precision::u16
           && !floating_point (depth))
       || o.quality || o.discard_alpha
@@ -114,7 +114,8 @@ _write (int fd, const encoded_image &image, const image_buffer *mask,
 {
   const auto r
       = std::visit ([] (const auto &p) { return p.bounds (); }, image.pixels);
-  const auto profile = image.icc->bytes ();
+  const auto icc = embedded_icc (image);
+  const auto profile = icc.bytes ();
   const auto xmp = output.metadata.empty ()
                        ? std::string{}
                        : "GIMP_XMP_1" + xmp_packet (output);

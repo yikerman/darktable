@@ -326,6 +326,21 @@ _workflow (GtkApplication *app, const cases::profile &paths)
   if (!bytes || bytes->id () != pinned_source::read (direct)->id ()
       || bytes->id () == pinned_source::read (delivered)->id ())
     return 19;
+
+  dialog = export_dialog ();
+  _select (dialog, "format", "TIFF");
+  _select (dialog, "precision", "16-bit float");
+  _select (dialog, "profile", "PQ Rec2020 RGB");
+  gtk_editable_set_text (GTK_EDITABLE (_field (dialog, "filename")), "hdr");
+  _click (GTK_WIDGET (dialog), "export");
+  wait ();
+  std::unique_ptr<TIFF, decltype (&TIFFClose)> hdr (
+      TIFFOpen ((paths.output / "hdr.tif").c_str (), "r"), TIFFClose);
+  std::uint16_t bits, type;
+  if (!hdr || !TIFFGetField (hdr.get (), TIFFTAG_BITSPERSAMPLE, &bits)
+      || bits != 16 || !TIFFGetField (hdr.get (), TIFFTAG_SAMPLEFORMAT, &type)
+      || type != SAMPLEFORMAT_IEEEFP)
+    return 20;
   gtk_window_close (host);
   return 0;
 }

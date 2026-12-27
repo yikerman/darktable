@@ -150,7 +150,7 @@ export_formats ()
                                 DT_HDR_REFERENCE_WHITE_NITS };
     };
   static const export_format_info formats[]{
-    { tiff, "TIFF", ".tif", { u16, u8, f32 } },
+    { tiff, "TIFF", ".tif", { u16, u8, f16, f32 } },
     { png, "PNG", ".png", { u16, u8 } },
     { jpeg, "JPEG", ".jpg", { u8 }, true },
     { ppm, "PPM", ".ppm", { u16 }, true, fixed (DT_COLORSPACE_REC709) },

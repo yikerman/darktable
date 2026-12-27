@@ -40,20 +40,23 @@ namespace dt
 {
 using icc_handle = std::unique_ptr<void, decltype (&cmsCloseProfile)>;
 
+static void
+_profile_text (const icc_handle &icc, cmsTagSignature tag, const char *value)
+{
+  const std::unique_ptr<cmsMLU, decltype (&cmsMLUfree)> text (
+      cmsMLUalloc (nullptr, 1), cmsMLUfree);
+  if (!text || !cmsMLUsetASCII (text.get (), "en", "US", value)
+      || !cmsWriteTag (icc.get (), tag, text.get ()))
+    throw std::runtime_error ("cannot name color profile");
+}
+
 static pinned_asset
 _serialize (const icc_handle &icc, const char *name = nullptr)
 {
   if (!icc)
     throw std::runtime_error ("cannot create color profile");
   if (name)
-    {
-      const std::unique_ptr<cmsMLU, decltype (&cmsMLUfree)> text (
-          cmsMLUalloc (nullptr, 1), cmsMLUfree);
-      if (!text || !cmsMLUsetASCII (text.get (), "en", "US", name)
-          || !cmsWriteTag (icc.get (), cmsSigProfileDescriptionTag,
-                           text.get ()))
-        throw std::runtime_error ("cannot name color profile");
-    }
+    _profile_text (icc, cmsSigProfileDescriptionTag, name);
   cmsUInt32Number length = 0;
   if (!cmsSaveProfileToMem (icc.get (), nullptr, &length))
     throw std::runtime_error ("cannot create working profile");
@@ -70,16 +73,66 @@ _serialize (const icc_handle &icc, const char *name = nullptr)
   return pinned_asset (bytes);
 }
 
+static icc_handle
+_rgb_profile (const cmsCIExyY &white, const cmsCIExyYTRIPLE &primaries,
+              cmsToneCurve *curve)
+{
+  if (!curve)
+    throw std::bad_alloc ();
+  std::array curves{ curve, curve, curve };
+  icc_handle icc (cmsCreateRGBProfile (&white, &primaries, curves.data ()),
+                  cmsCloseProfile);
+  cmsFreeToneCurve (curve);
+  return icc;
+}
+
 static pinned_asset
 _profile (const cmsCIExyY &white, const cmsCIExyYTRIPLE &primaries,
           cmsToneCurve *curve, const char *name = nullptr)
 {
-  if (!curve)
-    throw std::bad_alloc ();
-  cmsToneCurve *curves[]{ curve, curve, curve };
-  const icc_handle icc (cmsCreateRGBProfile (&white, &primaries, curves),
-                        cmsCloseProfile);
-  cmsFreeToneCurve (curve);
+  return _serialize (_rgb_profile (white, primaries, curve), name);
+}
+
+static double
+_pq (double code)
+{
+  const double e = std::pow (code, 1. / DT_HDR_PQ_M2);
+  return std::pow (std::max (e - DT_HDR_PQ_C1, 0.)
+                       / (DT_HDR_PQ_C2 - e * DT_HDR_PQ_C3),
+                   1. / DT_HDR_PQ_M1);
+}
+
+static double
+_hlg (double code)
+{
+  // the ICC shaper in common/colorspaces.c:359-384 includes black lift
+  // and represents scene light, unlike the display transfer for pixels
+  const double e = .96 * code + .04;
+  return e <= .5 ? e * e / 3
+                 : (std::exp ((e - .5599107295) / .17883277) + .28466892) / 12;
+}
+
+static pinned_asset
+_hdr_profile (const cmsCIExyY &white, const cmsCIExyYTRIPLE &primaries,
+              double (*decode) (double), const char *name)
+{
+  std::array<float, 4096> samples;
+  // match the release build of common/colorspaces.c:393, where a
+  // rounded float reciprocal affects the final 16-bit ICC entries
+  constexpr float step = 1.f / (samples.size () - 1);
+  for (std::size_t i = 0; i < samples.size (); ++i)
+    samples[i] = std::min (decode (i * step), 1.);
+  const auto icc
+      = _rgb_profile (white, primaries,
+                      cmsBuildTabulatedToneCurveFloat (
+                          nullptr, samples.size (), samples.data ()));
+  if (!icc)
+    throw std::runtime_error ("cannot create color profile");
+  cmsSetProfileVersion (icc.get (), 2.4);
+  cmsSetHeaderFlags (icc.get (), cmsEmbeddedProfileTrue);
+  _profile_text (icc, cmsSigCopyrightTag, "Public Domain");
+  _profile_text (icc, cmsSigDeviceModelDescTag, name);
+  _profile_text (icc, cmsSigDeviceMfgDescTag, "darktable");
   return _serialize (icc, name);
 }
 
@@ -122,6 +175,12 @@ builtin_icc (dt_colorspaces_color_profile_type_t type)
                       "darktable linear XYZ") },
         { DT_COLORSPACE_SRGB_TRC_REC2020,
           _profile (d65, rec2020, curve (srgb)) },
+        { DT_COLORSPACE_PQ_REC2020,
+          _hdr_profile (d65, rec2020, _pq, "PQ Rec2020 RGB") },
+        { DT_COLORSPACE_HLG_REC2020,
+          _hdr_profile (d65, rec2020, _hlg, "HLG Rec2020 RGB") },
+        { DT_COLORSPACE_PQ_P3, _hdr_profile (d65, p3, _pq, "PQ P3 RGB") },
+        { DT_COLORSPACE_HLG_P3, _hdr_profile (d65, p3, _hlg, "HLG P3 RGB") },
         { DT_COLORSPACE_DISPLAY_P3, _profile (d65, p3, curve (srgb)) },
         { DT_COLORSPACE_REC709, _profile (d65, rec709, curve (video)) },
         { DT_COLORSPACE_ADOBERGB,

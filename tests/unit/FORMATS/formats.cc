@@ -241,16 +241,17 @@ main (int argc, char **argv)
 
   for (bool pq : { true, false })
     {
-      auto hdr
-          = job (export_format::png, pq ? "pq.png" : "hlg.png", precision::u16,
-                 pq ? DT_COLORSPACE_PQ_REC2020 : DT_COLORSPACE_HLG_REC2020);
+      const auto name = pq ? "pq.png" : "hlg.png";
+      const auto type
+          = pq ? DT_COLORSPACE_PQ_REC2020 : DT_COLORSPACE_HLG_REC2020;
+      auto hdr = job (export_format::png, name, precision::u16, type);
       hdr.output.metadata["title"] = "snow & sun";
       if (deliver_file (hdr).status != file_status::delivered
           || !_png (hdr.output.path, pq ? 16 : 18))
         return 3;
-      hdr.output.format = export_format::tiff;
-      hdr.output.collision = collision_policy::replace;
-      if (!_rejected (hdr))
+      auto low = job (export_format::tiff, name, precision::u8, type);
+      low.output.collision = collision_policy::replace;
+      if (!_rejected (low))
         return 4;
     }
   auto jpeg = job (export_format::jpeg, "photo.jpg", precision::u8,

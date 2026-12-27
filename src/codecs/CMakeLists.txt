@@ -40,7 +40,7 @@ dt_decoder(qoi 10)
 dt_decoder(rgbe 10 dt_hl_unpack_rgbe_cpu)
 dt_decoder(tiff 30 TIFF::TIFF)
 
-dt_encoder(tiff TIFF::TIFF)
+dt_encoder(tiff TIFF::TIFF dt_hl_layer_f16_cpu)
 dt_encoder(png PNG::PNG)
 dt_encoder(jpeg JPEG::JPEG)
 dt_encoder(ppm dt_hl_ppm_rgb_cpu)

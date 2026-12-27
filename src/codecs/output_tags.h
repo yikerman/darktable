@@ -14,4 +14,6 @@ namespace dt
 {
 std::optional<cicp_tags> output_cicp (const bound_target &target);
 std::optional<pinned_asset> output_icc (const bound_target &target);
+// for containers that require ICC even when delivery specifies cICP alone
+pinned_asset embedded_icc (const encoded_image &image);
 }

@@ -24,6 +24,7 @@
 #endif
 
 #include <bit>
+#include <cmath>
 #include <csignal>
 #include <cstring>
 #include <sys/resource.h>
@@ -215,9 +216,9 @@ struct xcf_reader
   }
 };
 
-static void
-_xcf (const pinned_export &job, unsigned precision_code, int bytes,
-      unsigned red, unsigned alpha, unsigned half)
+static std::vector<std::uint8_t>
+_layer (const pinned_export &job, unsigned precision_code, int bytes,
+        unsigned half)
 {
   _save (job);
   const auto source = pinned_source::read (job.output.path).value ();
@@ -242,7 +243,20 @@ _xcf (const pinned_export &job, unsigned precision_code, int bytes,
   CHECK (reader.number (8) == 0);
   const auto mask = reader.number (8);
   CHECK (reader.number (8) == 0);
-  const auto rgba = reader.object (layer, mask, true, bytes, compressed);
+  const auto field = reader.object (mask, source.bytes ().size (), false,
+                                    bytes, compressed);
+  xcf_reader coverage{ field };
+  CHECK (coverage.number (bytes) == half && coverage.number (bytes) == 0);
+  coverage.take (2 * bytes);
+  CHECK (coverage.number (bytes) == half && coverage.number (bytes) == 0);
+  return reader.object (layer, mask, true, bytes, compressed);
+}
+
+static void
+_xcf (const pinned_export &job, unsigned precision_code, int bytes,
+      unsigned red, unsigned alpha, unsigned half)
+{
+  const auto rgba = _layer (job, precision_code, bytes, half);
   xcf_reader pixels{ rgba };
   CHECK (pixels.number (bytes) == red);
   if (bytes == 4)
@@ -253,12 +267,6 @@ _xcf (const pinned_export &job, unsigned precision_code, int bytes,
   else
     pixels.take (2 * bytes);
   CHECK (pixels.number (bytes) == alpha);
-  const auto field = reader.object (mask, source.bytes ().size (), false,
-                                    bytes, compressed);
-  xcf_reader coverage{ field };
-  CHECK (coverage.number (bytes) == half && coverage.number (bytes) == 0);
-  coverage.take (2 * bytes);
-  CHECK (coverage.number (bytes) == half && coverage.number (bytes) == 0);
 }
 #endif
 
@@ -281,9 +289,10 @@ main ()
   revision_resources assets;
   assets.originals.emplace (root->source, bytes);
   const auto job
-      = [&] (export_format format, precision depth, const char *name,
+      = [&] (export_format format, precision depth, const std::string &name,
              dt_colorspaces_color_profile_type_t target
-             = DT_COLORSPACE_LIN_REC709)
+             = DT_COLORSPACE_LIN_REC709,
+             float peak = 203)
     {
       render_options options{ { 0, 0, 4, 3 } };
       options.depth = depth;
@@ -293,11 +302,12 @@ main ()
       output.mask_name = "sky_1";
       return pin_export (
           root, assets, options, output,
-          bind_target ({ target, "", DT_INTENT_PERCEPTUAL, 0, 203 }));
+          bind_target ({ target, "", DT_INTENT_PERCEPTUAL, 0, peak }));
     };
 
   const auto exr = job (export_format::exr, precision::f32, "full.exr");
-  const auto xcf = job (export_format::xcf, precision::f32, "full.xcf");
+  const auto xcf = job (export_format::xcf, precision::f32, "full.xcf",
+                        DT_COLORSPACE_LIN_REC709, 406);
 #ifdef DT_TEST_EXR
   CHECK (format_available (export_format::exr));
   _exr (exr);
@@ -333,9 +343,12 @@ main ()
 #endif
 #ifdef DT_TEST_XCF
   CHECK (format_available (export_format::xcf));
+  CHECK (_rejected (job (export_format::xcf, precision::u16, "linear.xcf",
+                         DT_COLORSPACE_LIN_REC709, 406)));
   _xcf (xcf, 600, 4, 0x3ea00000, 0x3f400000, 0x3f000000);
-  _xcf (job (export_format::xcf, precision::f16, "half.xcf"), 500, 2, 0x3500,
-        0x3a00, 0x3800);
+  _xcf (job (export_format::xcf, precision::f16, "half.xcf",
+             DT_COLORSPACE_LIN_REC709, 406),
+        500, 2, 0x3500, 0x3a00, 0x3800);
   _xcf (job (export_format::xcf, precision::u16, "high.xcf"), 200, 2, 20480,
         49151, 32768);
   auto low
@@ -357,8 +370,36 @@ main ()
          == 191);
   _full (xcf);
   CHECK (_rejected (job (export_format::xcf, precision::u10, "invalid.xcf")));
-  CHECK (_rejected (job (export_format::xcf, precision::u16, "hdr.xcf",
-                         DT_COLORSPACE_PQ_REC2020)));
+  for (auto type : { DT_COLORSPACE_PQ_REC2020, DT_COLORSPACE_PQ_P3,
+                     DT_COLORSPACE_HLG_REC2020, DT_COLORSPACE_HLG_P3 })
+    {
+      const auto signal = [&] (precision depth)
+        {
+          return job (export_format::xcf, depth,
+                      "signal-" + std::to_string (type) + "-"
+                          + std::to_string (int (depth)) + ".xcf",
+                      type, 1000);
+        };
+      CHECK (_rejected (signal (precision::u8)));
+      const auto integer = _layer (signal (precision::u16), 250, 2, 32768);
+      const auto half = _layer (signal (precision::f16), 550, 2, 0x3800);
+      const auto real = _layer (signal (precision::f32), 650, 4, 0x3f000000);
+      // fourth pixel is a neutral at 101.5 nits, alpha 0.875
+      const bool pq
+          = type == DT_COLORSPACE_PQ_REC2020 || type == DT_COLORSPACE_PQ_P3;
+      const double gray = pq ? .50957344 : .63226372;
+      xcf_reader u16{ integer, 24 }, f16{ half, 24 }, f32{ real, 48 };
+      for (int c = 0; c < 3; ++c)
+        {
+          CHECK (std::abs (u16.number (2) / 65535. - gray) < .00003);
+          CHECK (f16.number (2) == (pq ? 0x3814 : 0x390f));
+          CHECK (std::abs (std::bit_cast<float> (std::uint32_t (f32.number ()))
+                           - gray)
+                 < .000025);
+        }
+      CHECK (u16.number (2) == 57343 && f16.number (2) == 0x3b00
+             && f32.number () == 0x3f600000);
+    }
 #else
   CHECK (!format_available (export_format::xcf) && _rejected (xcf));
 #endif
