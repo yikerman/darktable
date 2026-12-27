@@ -26,14 +26,6 @@ GtkBox *group (GtkBox *parent, const char *label, bool expanded = false);
 
 void show_import (GtkWindow *parent, const import_options &defaults, bool copy,
                   std::function<void (local_files, import_options)> submit);
-enum class export_destination
-{
-  disk,
-  web,
-  latex,
-  email,
-  piwigo
-};
 void
 show_export (GtkWindow *parent, const export_settings &defaults,
              bool allow_xyz,

@@ -99,6 +99,42 @@ main ()
   check (TIFFReadScanline (tif.get (), row.data (), 0) >= 0
          && std::abs (row[2] - .5f) < .0001f);
   auto base = default_export ();
+  for (const auto &f : export_formats ())
+    if (format_available (f.format))
+      {
+        auto json = encode_export (default_export (f.format));
+        check (encode_export (decode_export (json)) == json);
+      }
+  for (const auto bad :
+       { R"({"format":"unknown"})", R"({"profile":"lab"})",
+         R"({"depth":"f16"})", R"({"private":"1"})",
+         R"({"format":"ppm","tags":true})", R"({"upcale":true})" })
+    check (cases::rejected ([&] { decode_export (bad); }));
+  const auto target = decode_export (
+      R"({"format":"tiff","depth":"f16","profile":"pq_rec2020","peak":1200,"intent":"relative","bpc":true})");
+  auto override_job = capture_exports (store, ids, std::array{ target });
+  const auto &icc = override_job.front ().delivery.profile->settings;
+  check (icc.type == DT_COLORSPACE_PQ_REC2020 && icc.peak == 1200
+         && icc.intent == DT_INTENT_RELATIVE_COLORIMETRIC && icc.bpc);
+  using ops::exposure_settings;
+  const auto save = [&] (float ev, const char *replace)
+    {
+      save_style (store, "bright",
+                  checked (validate_fragment (
+                      { { { { 1 }, exposure_settings{ ev } } }, {} })),
+                  {}, {}, replace);
+    };
+  save (1, "");
+  auto styled = decode_export (R"({"style":"bright","style_mode":"append"})");
+  auto frozen = capture_exports (store, ids, std::array{ styled, styled });
+  save (-1, "bright");
+  for (auto &batch : frozen)
+    check (batch.items.front ()
+               .root->stack.back ()
+               .params.as<exposure_settings> ()
+               .ev
+           == 1);
+
   const auto named = capture_exports (store, ids, std::array{ base });
   check (named.front ().items.front ().output.path
          == paths.home / "darktable_exported/pic & me.jpg");

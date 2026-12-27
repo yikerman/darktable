@@ -107,6 +107,21 @@ enum class export_conflict
   skip
 };
 
+enum class export_destination
+{
+  disk,
+  web,
+  latex,
+  email,
+  piwigo
+};
+inline constexpr std::array format_names{ "tiff", "png",  "jpeg", "ppm",
+                                          "pfm",  "copy", "pdf",  "jxl",
+                                          "heif", "webp", "exr",  "j2k",
+                                          "avif", "xcf" };
+inline constexpr std::array depth_names{ "u8",  "u10", "u12",
+                                         "u16", "f16", "f32" };
+
 struct export_settings
 {
   export_output output{}; // path names the folder
@@ -115,6 +130,11 @@ struct export_settings
   std::set<std::string> metadata{};
   bool clipboard = false;
   export_size size{};
+  export_destination destination = export_destination::disk;
+  dt_color_target_t target{ DT_COLORSPACE_NONE, "", DT_INTENT_PERCEPTUAL, 1,
+                            0 };
+  std::string style{};
+  paste_mode style_mode = paste_mode::overwrite;
   export_conflict conflict = export_conflict::unique;
   bool rating = false, gps = false, tags = false, hierarchy = false,
        synonyms = false, include_private = false;
@@ -123,6 +143,9 @@ struct export_settings
   std::multimap<std::string, std::string> formulas{};
   std::set<std::string> hidden{};
 };
+
+std::string encode_export (export_settings settings);
+export_settings decode_export (std::string_view json);
 
 export_settings default_export (export_format format = export_format::jpeg);
 export_metadata select_metadata (const export_settings &settings,

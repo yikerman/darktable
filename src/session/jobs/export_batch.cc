@@ -384,7 +384,7 @@ default_export (export_format format)
   if (!info.depths.empty ())
     s.delivery.depth = info.depths.front ();
   if (info.profile)
-    s.delivery.profile = bind_target (*info.profile);
+    s.target = *info.profile;
   s.pattern = "$(FILE_FOLDER)/darktable_exported/$(FILE_NAME)";
   s.exif = supports.exif;
   s.tags = s.rating = supports.xmp;
@@ -449,6 +449,7 @@ capture_exports (catalog_store &store, std::span<const version_id> ids,
   namespace fs = std::filesystem;
   original_bindings originals;
   std::map<version_id, live_export> documents;
+  std::map<std::string, edit_style> styles;
   std::set<fs::path> reserved;
   auto environment = capture_environment ();
   std::vector<photo_batch> result;
@@ -458,6 +459,24 @@ capture_exports (catalog_store &store, std::span<const version_id> ids,
       const bool copy = info.format == export_format::copy;
       auto &batch = result.emplace_back ();
       batch.delivery = s.delivery;
+      if (!sidecars && !copy)
+        {
+          if (!s.style.empty () && !styles.contains (s.style))
+            styles.emplace (s.style, load_style (store, s.style));
+          if (s.target.type != DT_COLORSPACE_NONE)
+            {
+              std::optional<pinned_asset> profile;
+              if (s.target.type == DT_COLORSPACE_FILE)
+                {
+                  profile = pinned_asset::read (s.target.filename);
+                  if (!profile)
+                    throw std::invalid_argument (
+                        _ ("cannot read ICC profile"));
+                }
+              batch.delivery.profile
+                  = bind_target (s.target, std::move (profile));
+            }
+        }
       set_export_size (batch.delivery, s.size);
       batch.create_directories = true;
       batch.unique = s.conflict == export_conflict::unique;
@@ -502,7 +521,11 @@ capture_exports (catalog_store &store, std::span<const version_id> ids,
                                                   std::move (doc.resources) });
                 }
             }
-          const auto &doc = documents.at (id);
+          auto doc = documents.at (id);
+          if (!copy && !sidecars && !s.style.empty ())
+            doc.root = checked (preview_styles (
+                store, id, doc.root, std::span (&styles.at (s.style), 1),
+                s.style_mode, doc.resources));
           auto output = s.output;
           const auto needs_size = [] (std::string_view text)
             { return text.contains ("WIDTH") || text.contains ("HEIGHT"); };

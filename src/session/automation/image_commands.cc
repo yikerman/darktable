@@ -424,10 +424,6 @@ apply_style (context &c, const record &a)
   return _changed (dt::apply_style (c.store, c.events, versions, style), true);
 }
 
-constexpr const char *format_names[]{ "tiff", "png", "jpeg", "ppm",  "pfm",
-                                      "copy", "pdf", "jxl",  "heif", "webp",
-                                      "exr",  "j2k", "avif", "xcf" };
-
 const char *
 format_name (export_format format)
 {
@@ -436,8 +432,6 @@ format_name (export_format format)
 
 namespace
 {
-constexpr const char *depth_names[]{ "u8", "u10", "u12", "u16", "f16", "f32" };
-
 int
 choice (std::span<const char *const> names, std::string_view text,
         const char *what)

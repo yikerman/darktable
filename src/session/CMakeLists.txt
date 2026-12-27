@@ -23,8 +23,8 @@ add_library(dt_file STATIC edited_export.cc jobs/sidecar.cc)
 target_link_libraries(dt_file PUBLIC dt_pin dt_cpu dt_dispatch dt_encoders dt_input_image dt_operations
   PRIVATE PkgConfig::GLIB)
 
-add_library(dt_batch STATIC jobs/export_batch.cc)
-target_link_libraries(dt_batch PUBLIC dt_file dt_library dt_handoff PRIVATE PkgConfig::GLIB)
+add_library(dt_batch STATIC jobs/export_batch.cc jobs/export_preset.cc)
+target_link_libraries(dt_batch PUBLIC dt_file dt_library dt_handoff PRIVATE dt_values PkgConfig::GLIB)
 
 add_library(dt_import STATIC prepare_import.cc jobs/film_jobs.cc)
 target_link_libraries(dt_import PUBLIC dt_library dt_queue PRIVATE dt_cpu dt_input_image dt_operations)
