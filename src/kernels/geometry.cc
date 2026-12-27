@@ -67,6 +67,7 @@ public:
   Input<Buffer<float, 3>> input{ "input" };
   Input<int> left{ "left" }, top{ "top" }, width{ "width" },
       height{ "height" };
+  Input<int> src_x{ "src_x" }, src_y{ "src_y" };
   Input<int> gap{ "gap" }, outer{ "outer" }, right{ "right" },
       bottom{ "bottom" };
   Input<float[3]> color{ "color" }, frame{ "frame" };
@@ -85,8 +86,12 @@ public:
     const Expr border = mux (c, { color[0], color[1], color[2], 1.f });
     const Expr line = mux (c, { frame[0], frame[1], frame[2], 1.f });
     // a tile in the padding can have no visible source pixels
-    const Expr sx = clamp (u, input.dim (0).min (), input.dim (0).max ());
-    const Expr sy = clamp (v, input.dim (1).min (), input.dim (1).max ());
+    const Expr sx = src_x
+                    + clamp (u, input.dim (0).min () - src_x,
+                             input.dim (0).max () - src_x);
+    const Expr sy = src_y
+                    + clamp (v, input.dim (1).min () - src_y,
+                             input.dim (1).max () - src_y);
     output (x, y, c)
         = select (image, input (sx, sy, c), output.dim (2).extent () == 1, 0.f,
                   ring, line, border);
