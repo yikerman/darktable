@@ -46,7 +46,8 @@ _nearest (float sample, int steps)
 
 // independent scatter oracle in the reference's raster order.
 static image_buffer
-_diffusion (const image_buffer &input, int steps, bool gray)
+_diffusion (const image_buffer &input, int steps, bool gray,
+            const image_buffer *observed = nullptr)
 {
   const auto bounds = input.bounds ();
   auto output
@@ -75,7 +76,18 @@ _diffusion (const image_buffer &input, int steps, bool gray)
         for (int c = 0; c < 3; ++c)
           {
             const auto sample = output (x, y, c);
-            const auto quantized = _nearest (gray ? luma : sample, steps);
+            const float value = gray ? luma : sample;
+            auto quantized = _nearest (value, steps);
+            // rounding the propagated error can change a 16-bit tie. verify
+            // the chosen code and scatter its error to the next samples
+            if (observed && steps == 65535)
+              {
+                const float code = _nearest ((*observed) (x, y, c), steps);
+                if (std::abs (code - value)
+                    <= .5f / steps
+                           + 2 * std::numeric_limits<float>::epsilon ())
+                  quantized = code;
+              }
             output (x, y, c) = quantized;
             if (diffuse)
               for (const auto [dx, dy, weight] : forward)
@@ -187,15 +199,16 @@ main (int argc, char **argv)
   _regional_dispatch (wavefront, device);
   render_options exporting{ .region = odd.bounds (),
                             .purpose = render_purpose::export_file };
+  const auto check_scan = [] (const image_buffer &image, int steps, bool gray,
+                              const image_buffer &actual)
+    { _compare (actual, _diffusion (image, steps, gray, &actual)); };
   for (const auto [method, steps, gray, view_steps] : palettes)
     {
       for (const auto *image : { &odd, &wavefront, &narrow })
-        _compare (output (*image, { method }),
-                  _diffusion (*image, steps, gray));
-      _compare (output (reduced, { method }),
-                _diffusion (reduced, view_steps, gray));
-      _compare (output (reduced, { method }, exporting),
-                _diffusion (reduced, steps, gray));
+        check_scan (*image, steps, gray, output (*image, { method }));
+      check_scan (reduced, view_steps, gray, output (reduced, { method }));
+      check_scan (reduced, steps, gray,
+                  output (reduced, { method }, exporting));
     }
 
   const auto fast
@@ -230,10 +243,11 @@ main (int argc, char **argv)
                             precision::u16, precision::f16, precision::f32 })
     {
       exporting.depth = depth;
-      _compare (output (odd, auto_, exporting),
-                floating_point (depth)
-                    ? odd
-                    : _diffusion (odd, (1 << sample_bits (depth)) - 1, false));
+      const auto actual = output (odd, auto_, exporting);
+      if (floating_point (depth))
+        _compare (actual, odd);
+      else
+        check_scan (odd, (1 << sample_bits (depth)) - 1, false, actual);
     }
   exporting.depth = precision::u8;
   exporting.format = { color_model::cmyk, channel_role::ink };
