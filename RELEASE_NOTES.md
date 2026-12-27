@@ -89,6 +89,10 @@ changes (where available).
 
 ## Other Changes
 
+- See measured exposure, corrected hot pixels and module histograms
+  update with the preview. Resize a graph by dragging its lower edge
+  or scrolling over it while holding Shift and Alt.
+
 - Correct camera times and match photographs to a GPX track in
   the lighttable or map view.
 
