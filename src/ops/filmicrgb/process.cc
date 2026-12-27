@@ -53,7 +53,14 @@ _reconstruct (device_chain &chain, const image_buffer &input,
       int (std::log2 (
           std::max (1.f, std::max (bounds.width, bounds.height) / 10.f - 1))),
       1, 10);
-  for (int pass = 0; pass <= p.high_quality_reconstruction; ++pass)
+  // at full texture, color and detail the RGB bands telescope to the input.
+  // summing them numerically leaves roundoff in black pixels that the
+  // following ratio passes amplify
+  const bool preserve_rgb = p.reconstruct_structure_vs_texture == 100
+                            && p.reconstruct_grey_vs_color == 100
+                            && p.reconstruct_bloom_vs_details == 100;
+  for (int pass = preserve_rgb ? 1 : 0; pass <= p.high_quality_reconstruction;
+       ++pass)
     {
       auto detail = pass == 0
                         ? result

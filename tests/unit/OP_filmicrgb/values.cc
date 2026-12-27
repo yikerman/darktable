@@ -65,7 +65,7 @@ main (int argc, char **argv)
                       : std::string_view (argv[1]) == "vulkan"
                           ? backend::vulkan
                           : backend::opencl;
-  const auto input = _chart ();
+  auto input = _chart ();
   auto context = cases::context_of (input, {}, DT_COLORSPACE_LIN_REC2020);
   const auto srgb
       = bind_target ({ DT_COLORSPACE_SRGB, "", DT_INTENT_PERCEPTUAL, 0, 203 });
@@ -134,12 +134,24 @@ main (int argc, char **argv)
           = 1 / (1 + std::exp2 (feather * (1 - std::sqrt (sum) / threshold)));
       _check (mask, i, { weight, weight, weight });
     }
+  const auto steep = apply ({ .reconstruct_feather = .25f });
+  _check (steep, 0, { 0, 0, 0 });
+  _check (steep, 3, { 1, 1, 1 });
   context.view = nullptr;
   const auto normal = apply ({});
   _check (normal, 0, { .00015176f, .00015176f, .00015176f });
   _check (normal, 2, { .70630288f, .70630288f, .70630288f });
   _check (normal, 5, { .68826675f, .21472636f, .22898008f });
   _check (normal, 6, { .84931493f, .98234665f, .85244983f });
+  const auto identity = apply ({ .enable_highlight_reconstruction = true,
+                                 .reconstruct_feather = .25f,
+                                 .reconstruct_structure_vs_texture = 100,
+                                 .high_quality_reconstruction = 0,
+                                 .noise_level = 0 });
+  for (int i = 0; i < 64; ++i)
+    for (int c = 0; c < 4; ++c)
+      if (identity (i % 16, i / 16, c) != normal (i % 16, i / 16, c))
+        return 12;
   for (auto shape :
        { filmic_curve::hard, filmic_curve::soft, filmic_curve::safe })
     {
@@ -221,4 +233,17 @@ main (int argc, char **argv)
   if (std::abs (converted (wide) - 1) > 1e-5f
       || std::abs (converted (high) - 2) > 1e-5f)
     return 11;
+
+  for (int x = 0; x < 16; ++x)
+    input (x, 0, 0) = 1e9f;
+  const auto noisy
+      = apply ({ .grey_point_source = .1f,
+                 .enable_highlight_reconstruction = true,
+                 .custom_grey = true,
+                 .noise_level = 6,
+                 .noise_distribution = filmic_noise::poissonian });
+  for (int i = 0; i < 64; ++i)
+    for (int c = 0; c < 3; ++c)
+      if (!std::isfinite (noisy (i % 16, i / 16, c)))
+        return 13;
 }

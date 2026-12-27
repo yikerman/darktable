@@ -352,7 +352,11 @@ struct HighlightMask
   Expr
   weight (Expr x, Expr y) const
   {
-    return 1.f / (1.f + exp (.6931471805599453f * argument (x, y)));
+    // a 0.25 EV transition gives 2^48 at black, beyond the range of
+    // the integer exponent in Halide's vector exp
+    const Expr a = argument (x, y);
+    const Expr e = exp (.6931471805599453f * clamp (a, -126.f, 126.f));
+    return select (a > 126.f, 0.f, 1.f / (1.f + e));
   }
 };
 
@@ -467,7 +471,14 @@ public:
   {
     Var x, y, c;
     const RGB rgb = { input (x, y, 0), input (x, y, 1), input (x, y, 2) };
-    const Expr norm = max (sqrt (_sum_squares (rgb)), norm_min);
+    // Poisson reconstruction can produce finite samples whose squares
+    // overflow. normalize these before forming the sum of squares
+    const Expr peak = max (abs (rgb[0]), abs (rgb[1]), abs (rgb[2]));
+    const Expr scale = select (peak > 0x1p63f, peak, 1.f);
+    RGB scaled;
+    for (int i = 0; i < 3; ++i)
+      scaled[i] = strict_float (rgb[i] / scale);
+    const Expr norm = max (sqrt (_sum_squares (scaled)) * scale, norm_min);
     // carry the norm unchanged through the scales, alpha stays with the
     // reconstruction
     output (x, y, c) = select (c == 3, norm, input (x, y, c) / norm);
