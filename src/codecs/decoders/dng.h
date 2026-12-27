@@ -14,6 +14,15 @@
 
 namespace dt
 {
+// preserve the unrotated JPEG and describe its actual sampling in the DNG
+struct dng_preview
+{
+  int width, height;
+  std::array<int, 2> subsampling;
+  std::vector<std::uint8_t> rgb;
+};
+dng_preview decode_dng_preview (encoded_bytes jpeg);
+
 enum class gain_stage
 {
   sensor,

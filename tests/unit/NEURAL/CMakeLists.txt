@@ -14,7 +14,7 @@ target_compile_definitions(test_NEURAL_MODELS PRIVATE DT_TEST_AI=$<BOOL:${USE_AI
 dt_test(NEURAL_INFERENCE inference.cc dt_restore)
 target_compile_definitions(test_NEURAL_INFERENCE PRIVATE DT_NETWORKS="${CMAKE_CURRENT_SOURCE_DIR}")
 
-dt_test(NEURAL jobs.cc dt_derived TIFF::TIFF)
+dt_test(NEURAL jobs.cc dt_derived dt_library_jobs TIFF::TIFF)
 target_compile_definitions(test_NEURAL PRIVATE DT_NETWORKS="${CMAKE_CURRENT_SOURCE_DIR}")
 
 if(BUILD_DESKTOP)
@@ -31,4 +31,10 @@ if(BUILD_DESKTOP)
   dt_desktop(test_NEURAL_OBJECT)
   target_compile_definitions(test_NEURAL_OBJECT PRIVATE DT_NETWORKS="${CMAKE_CURRENT_SOURCE_DIR}")
   dt_gtk_run(NEURAL_OBJECT_2X env GDK_SCALE=2 $<TARGET_FILE:test_NEURAL_OBJECT>)
+endif()
+
+dt_test(NEURAL_DNG dng.cc dt_dng dt_input_image PkgConfig::EXIV2 TIFF::TIFF)
+target_compile_definitions(test_NEURAL_DNG PRIVATE DT_TEST_CAMERA=$<OR:$<BOOL:${DT_RAWSPEED}>,$<BOOL:${DT_LIBRAW}>>)
+if(EXISTS "${DT_RAW_FIXTURES}/mire1-xtrans.raf")
+  add_test(NAME NEURAL_DNG_camera COMMAND test_NEURAL_DNG "${DT_RAW_FIXTURES}/mire1-xtrans.raf")
 endif()

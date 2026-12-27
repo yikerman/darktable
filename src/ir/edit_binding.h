@@ -321,6 +321,7 @@ struct operation_spec : parameter_spec
   bool input_transfer = false; // a manual transfer before the camera profile
   bool unsafe_copy = false;
   bool scene_default = false;
+  bool sensor_denoise = false;
   std::optional<pixel_workflow> workflow{};
   std::function<operation_fields (const preset_context &)> preferred{};
   color_model model = color_model::none;

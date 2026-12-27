@@ -253,6 +253,11 @@ std::optional<owned_preset>
 automatic_preset (catalog_store &store, std::string_view operation,
                   const metadata_fields &facts)
 {
+  if (const auto marker = facts.find ("neural_restore");
+      marker != facts.end () && marker->second == "raw-denoise")
+    if (const auto *spec = find_operation (operation);
+        spec && spec->sensor_denoise)
+      return {};
   statement rows (store,
                   "SELECT id,name FROM styles WHERE automatic AND operation=? "
                   "ORDER BY rank DESC,id DESC",

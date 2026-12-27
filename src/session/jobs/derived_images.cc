@@ -302,8 +302,9 @@ derive_images (catalog_store &store, std::span<const original_input> sources,
               auto bytes = _original (store, source);
               auto frame = decode_source (bytes);
               auto output = _bayer (frame, *network, *s, stop);
-              write_dng (file.fd, frame.facts, output, stop,
-                         read_camera (bytes.bytes ()), s->mark_output);
+              write_dng (file.fd, frame.facts, output, stop, frame.metadata,
+                         dng_source{ bytes, source.path.filename ().string (),
+                                     s->mark_output });
             }
           else
             {

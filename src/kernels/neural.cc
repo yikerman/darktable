@@ -419,6 +419,39 @@ public:
   }
 };
 
+// average the camera JPEG codes in the source boxes (imageio_dng.c:210-234)
+class Thumbnail : public Generator<Thumbnail>
+{
+public:
+  Input<Buffer<uint8_t, 3>> image{ "image" };
+  Output<Buffer<uint8_t, 3>> thumbnail{ "thumbnail" };
+  Var x, y, c;
+  void
+  generate ()
+  {
+    image.dim (0).set_stride (3);
+    image.dim (2).set_bounds (0, 3).set_stride (1);
+    thumbnail.dim (0).set_stride (3);
+    thumbnail.dim (2).set_bounds (0, 3).set_stride (1);
+    Expr w = image.dim (0).extent (), h = image.dim (1).extent ();
+    Expr tw = thumbnail.dim (0).extent (), th = thumbnail.dim (1).extent ();
+    Expr x0 = x * w / tw, y0 = y * h / th, dx = (x + 1) * w / tw - x0,
+         dy = (y + 1) * h / th - y0;
+    RDom r (0, (w + tw - 1) / tw, 0, (h + th - 1) / th);
+    Expr value
+        = image (clamp (x0 + r.x, 0, w - 1), clamp (y0 + r.y, 0, h - 1), c);
+    Expr code = cast<uint32_t> (value);
+    Expr total = sum (select (r.x < dx && r.y < dy, code, cast<uint32_t> (0)));
+    thumbnail (x, y, c)
+        = cast<uint8_t> (total / cast<uint32_t> (max (1, dx * dy)));
+  }
+  void
+  schedule ()
+  {
+    thumbnail.parallel (y);
+  }
+};
+
 class Encode : public Generator<Encode>
 {
 public:
@@ -502,6 +535,7 @@ HALIDE_REGISTER_GENERATOR (LinearPack, dt_ai_linear_pack)
 HALIDE_REGISTER_GENERATOR (LinearUnpack, dt_ai_linear_unpack)
 HALIDE_REGISTER_GENERATOR (BayerPack, dt_ai_bayer_pack)
 HALIDE_REGISTER_GENERATOR (BayerUnpack, dt_ai_bayer_unpack)
+HALIDE_REGISTER_GENERATOR (Thumbnail, dt_ai_thumbnail)
 HALIDE_REGISTER_GENERATOR (Encode, dt_ai_encode)
 HALIDE_REGISTER_GENERATOR (Decode, dt_ai_decode)
 

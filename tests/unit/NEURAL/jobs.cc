@@ -5,13 +5,18 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "catalog/edit_presets.h"
 #include "codecs/input.h"
 #include "core/work_queue.h"
+#include "ops/denoiseprofile/settings.h"
+#include "ops/rawdenoise/settings.h"
 #include "session/jobs/derived_images.hpp"
+#include "session/jobs/library_jobs.hpp"
 #include "session/prepare_import.h"
 #include "tests/unit/RAW_LAYOUT/fixtures.h"
 #include "tests/unit/support/profile.h"
 
+#include <algorithm>
 #include <csignal>
 #include <fstream>
 #include <source_location>
@@ -130,6 +135,26 @@ main ()
   auto preview = preview_restoration (store, inputs[0], s);
   _require (preview.before.bounds () == preview.after.bounds ());
   s.parameters.strength = 0;
+  const recipe_options camera{ .automatic = true,
+                               .matching_only = true,
+                               .conditions = { { "make", "test" },
+                                               { "model", "*camera" },
+                                               { "kind", "raw" } } };
+  save_preset (
+      store, "camera",
+      { ops::denoiseprofile_settings{ .strength = .7f }, { "strength" } }, {},
+      camera);
+  save_preset (
+      store, "camera",
+      { ops::rawdenoise_settings{ .threshold = .04f }, { "threshold" } }, {},
+      camera);
+  const auto count_denoisers = [&] (version_id id)
+    {
+      auto saved = read_document (store, id);
+      return std::ranges::count_if (
+          saved.root->stack, [] (const instance &i)
+            { return operation (i.params.name).sensor_denoise; });
+    };
   auto raw = derive_images (store, inputs, s);
   _require (raw.files.size () == 2 && raw.imported.size () == 2
             && raw.files.front () == dir / "a_raw-denoise.dng");
@@ -145,4 +170,27 @@ main ()
   for (int y = 0; y < sensor.facts.full.height; ++y)
     for (int x = 0; x < sensor.facts.full.width; ++x)
       _require (decoded.raw () (x, y) == sensor.raw () (x, y));
+
+  _require (decoded.metadata.at ("neural_restore") == "raw-denoise");
+  _require (count_denoisers (raw.imported.front ()) == 0);
+  const auto marked = prepare_import (raw.files.front ());
+  _require (matching_presets (store, "denoiseprofile", marked.metadata)
+            == std::vector<std::string>{ "camera" });
+  const auto manual = checked (insert_default (
+      *marked.defaults, { { 500 }, ops::denoiseprofile_settings{} }));
+  auto preset = load_preset (store, "denoiseprofile", "camera");
+  auto applied = checked (apply_preset (*manual, { 500 }, preset));
+  _require (find_instance (*applied, { 500 })
+                ->params.as<ops::denoiseprofile_settings> ()
+                .strength
+            == .7f);
+  s.mark_output = false;
+  auto plain = derive_images (store, inputs, s);
+  _require (!prepare_import (plain.files.front ())
+                 .metadata.contains ("neural_restore"));
+  _require (count_denoisers (plain.imported.front ()) == 2);
+  transfer_metadata (store, events, plain.imported, raw.imported.front (),
+                     { .metadata = true }, true);
+  _require (!effective_metadata (store, plain.imported.front ())
+                 .contains ("neural_restore"));
 }

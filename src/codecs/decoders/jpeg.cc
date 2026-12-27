@@ -5,7 +5,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
-#include "codecs/decoders/decoder.h"
+#include "codecs/decoders/dng.h"
 
 #include <csetjmp>
 #include <cstdlib>
@@ -116,6 +116,33 @@ _read (const decode_context &ctx)
   return ctx.finish_rgb (std::move (facts), std::move (pixels),
                          DT_COLORSPACE_SRGB);
 }
+}
+
+dng_preview
+decode_dng_preview (encoded_bytes bytes)
+{
+  jpeg_reader reader;
+  reader.open (bytes);
+  const auto &file = reader.file;
+  if (file.jpeg_color_space != JCS_YCbCr)
+    throw std::invalid_argument ("unsupported preview colors");
+  const auto &y = file.comp_info[0], &cb = file.comp_info[1],
+             &cr = file.comp_info[2];
+  if (!cb.h_samp_factor || !cb.v_samp_factor
+      || cb.h_samp_factor != cr.h_samp_factor
+      || cb.v_samp_factor != cr.v_samp_factor
+      || y.h_samp_factor % cb.h_samp_factor
+      || y.v_samp_factor % cb.v_samp_factor)
+    throw std::invalid_argument ("unsupported preview sampling");
+  const int w = int (file.image_width), h = int (file.image_height);
+  admit_rgb_samples ({ 0, 0, w, h });
+  dng_preview result{ w,
+                      h,
+                      { y.h_samp_factor / cb.h_samp_factor,
+                        y.v_samp_factor / cb.v_samp_factor },
+                      std::vector<std::uint8_t> (std::size_t (w) * h * 3) };
+  reader.read (result.rgb.data (), 3);
+  return result;
 }
 
 extern const decoder jpeg_decoder{ _matches, _read };

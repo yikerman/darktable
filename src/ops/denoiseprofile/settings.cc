@@ -236,6 +236,7 @@ extern const operation_spec denoiseprofile_spec = operation_definition<s>{
   .valid = _valid,
   .order = 9,
   .presets = { { N_ ("wavelets: chroma only"), _chroma () } },
+  .sensor_denoise = true,
   .purpose_variant = [] (const s &p, render_purpose)
     { return !p.wavelets () && p.mode != denoise_mode::variance; }
 };

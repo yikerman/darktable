@@ -14,8 +14,16 @@
 
 namespace dt
 {
+struct dng_source
+{
+  const pinned_source &original;
+  std::string name;
+  bool mark;
+};
+
 void write_dng (int fd, const input_facts &camera,
-                const decltype (decoded_image::pixels) &mosaic,
+                const decltype (decoded_image::pixels) &samples,
                 std::stop_token stop = {},
-                const metadata_fields &metadata = {}, bool mark = false);
+                const metadata_fields &metadata = {},
+                std::optional<dng_source> source = {});
 }

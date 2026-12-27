@@ -44,6 +44,7 @@ camera_fields ()
                                           { "gps", false },
                                           { "kind", false },
                                           { "monochrome", true },
+                                          { "neural_restore", false },
                                           { "width", true },
                                           { "height", true },
                                           { "full_width", true },
@@ -497,6 +498,12 @@ read_camera (std::span<const std::uint8_t> original, input_facts *facts)
           = Exiv2::ImageFactory::open (original.data (), original.size ());
       file->readMetadata ();
       reader r{ file->exifData () };
+      for (const auto &tag : file->xmpData ())
+        if (tag.tagName () == "neural_restore"
+            && Exiv2::XmpProperties::ns (tag.groupName ())
+                   == "http://darktable.sf.net/"
+            && tag.toString () == "raw-denoise")
+          r.put ("neural_restore", "raw-denoise");
       r.put ("make", r.text (r.find (
                          { "Exif.Image.Make", "Exif.PanasonicRaw.Make" })));
       r.put ("model", r.text (r.find (
