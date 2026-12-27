@@ -89,6 +89,26 @@ changes (where available).
 
 ## Other Changes
 
+- Save presets for a camera or lens, apply styles and copy selected
+  edits between photos. The history filter distinguishes basic,
+  automatically applied and manually altered edits after reopening
+  the library.
+
+- Adjust detail with *contrast equalizer*, *contrast & texture* and
+  *diffuse or sharpen*. The darkroom also includes *raw chromatic
+  aberrations*, *haze removal*, *tone equalizer*, *color equalizer*
+  and *color harmonizer*.
+
+- *Spektrafilm* keeps the film and paper data used by an edit, so
+  updating a data pack leaves existing photos unchanged.
+
+- Changing a control on a disabled module enables it. Undo restores
+  both the previous settings and the disabled state.
+
+- Adding blur before color calibration now gives the same default
+  processing order as adding the modules in the opposite sequence.
+  Existing edits keep their saved order.
+
 - Use RGB, tone, saturation and base curves, RGB levels and color
   balance RGB in the darkroom. Edits using *LUT 3D* keep the selected
   table when the original file moves. G'MIC support adds compressed
