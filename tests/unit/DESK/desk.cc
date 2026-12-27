@@ -243,18 +243,20 @@ _layout (GtkApplication *app, const cases::profile &paths)
     wait ([&] { return _sidebar (d, "metadata") == initial - 24; });
     width = _sidebar (d, "metadata");
 
-    // an idle window draws nothing, once the transitions of the theme have
-    // ended
-    run_for (.4);
-    int frames = 0;
+    // the resize can start a hover transition on the newly exposed button
+    auto last = g_get_monotonic_time ();
     auto *clock = gtk_widget_get_frame_clock (GTK_WIDGET (d.window ()));
-    const auto painting = g_signal_connect (
-        clock, "paint", G_CALLBACK (+[] (GdkFrameClock *, int *n) { ++*n; }),
-        &frames);
+    const auto painting
+        = g_signal_connect (clock, "paint",
+                            G_CALLBACK (+[] (GdkFrameClock *, gint64 *at)
+                                          { *at = g_get_monotonic_time (); }),
+                            &last);
+    constexpr auto quiet = 400 * G_TIME_SPAN_MILLISECOND;
+    wait ([&] { return g_get_monotonic_time () - last >= quiet; });
+    const auto settled = last;
     run_for (.5);
     g_signal_handler_disconnect (clock, painting);
-    if (frames)
-      g_error ("%d frames while idle", frames);
+    check (last == settled);
 
     check (d.open (*d.browse ().anchor ()));
     wait ([&] { return !d.busy (); });
