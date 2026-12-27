@@ -103,6 +103,14 @@ _channel (mask_channel c)
   return names[std::size_t (c)];
 }
 
+bool
+_drawn (const mask &part)
+{
+  return std::holds_alternative<ellipse> (part.value)
+         || std::holds_alternative<gradient> (part.value)
+         || std::holds_alternative<stroke> (part.value);
+}
+
 std::string
 _name (mask_id id, const mask &part)
 {
@@ -650,14 +658,8 @@ mask_editor::refresh ()
       const bool editable
           = !op.mask_locked && op.params.name != "retouch"
             && std::ranges::any_of (
-                masks::rows (*doc, op.coverage),
-                [&] (const masks::entry &node)
-                  {
-                    const auto &v = doc->masks.at (node.at.id).value;
-                    return std::holds_alternative<ellipse> (v)
-                           || std::holds_alternative<gradient> (v)
-                           || std::holds_alternative<stroke> (v);
-                  });
+                masks::rows (*doc, op.coverage), [&] (const masks::entry &node)
+                  { return _drawn (doc->masks.at (node.at.id)); });
       gtk_widget_set_sensitive (h.edit, editable);
       gtk_widget_set_sensitive (h.solo, editable);
     }
@@ -1891,6 +1893,11 @@ mask_editor::sources (GtkWidget *receiver)
 {
   std::vector<menu_action> choices;
   const auto doc = editor.current ();
+  // a vectorized path belongs to its producer even before it is used
+  std::map<instance_id, std::set<mask_id>> shapes;
+  for (const auto &[id, part] : doc->masks)
+    if (_drawn (part))
+      shapes[part.producer].insert (id);
   for (const auto &op : doc->stack)
     {
       const auto caption
@@ -1910,11 +1917,17 @@ mask_editor::sources (GtkWidget *receiver)
                           });
                   } });
         }
-      for (const auto &node : masks::rows (*doc, op.coverage))
+      auto rows = masks::rows (*doc, op.coverage);
+      auto &other = shapes[op.id];
+      for (const auto &node : rows)
+        other.erase (node.at.id);
+      for (auto id : other)
+        rows.push_back ({ { id }, 0 });
+      for (const auto &node : rows)
         {
           const auto at = node.at;
           const auto &part = doc->masks.at (at.id);
-          const bool shape = bool (dt::drawing (part));
+          const bool shape = _drawn (part);
           if (!shape && !std::holds_alternative<parametric> (part.value))
             continue;
           if (shape && item ()->params.name == "retouch")

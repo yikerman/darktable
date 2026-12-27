@@ -129,7 +129,7 @@ main (int argc, char **argv)
   cases::profile profile;
   gtk_init ();
   const std::string_view scenario = argc > 1 ? argv[1] : "drop";
-  if (scenario == "activate" || scenario == "layout")
+  if (scenario == "activate" || scenario == "layout" || scenario == "sources")
     g_log_set_writer_func (cases::popup_log, nullptr, nullptr);
   catalog_store store (profile.database);
   edit_events events;
@@ -229,6 +229,55 @@ main (int argc, char **argv)
         _check (!session.current ()->stack.front ().mask_locked
                 && !session.current ()->stack.front ().blend_enabled);
         _check (!gtk_widget_is_sensitive (button ("lock mask")));
+      }
+    else if (scenario == "sources")
+      {
+        constexpr mask_id loose{ 5 }, later{ 6 };
+        mask form{ .producer = first,
+                   .value = ellipse{ { .6f, .4f }, .15f, .1f },
+                   .name = "unlinked" };
+        _check (send (set_masks{ first, group, { { loose, form } } })
+                == action_result::changed);
+        form.producer = second;
+        form.name = "later";
+        _check (send (set_masks{ second, {}, { { later, form } } })
+                == action_result::changed);
+        settle ();
+        for (bool copy : { false, true })
+          {
+            const auto before = session.current ();
+            click ("import mask");
+            auto *popup = _popover (button ("import mask"));
+            _check (popup);
+            auto *model
+                = gtk_popover_menu_get_menu_model (GTK_POPOVER_MENU (popup));
+            std::optional<unsigned> choice;
+            for (int i = 0; i < g_menu_model_get_n_items (model); ++i)
+              {
+                g_autofree char *label = nullptr;
+                _check (g_menu_model_get_item_attribute (
+                    model, i, G_MENU_ATTRIBUTE_LABEL, "s", &label));
+                const std::string_view name (label);
+                _check (!name.contains ("later"));
+                if (name.starts_with (copy ? "copy unlinked ("
+                                           : "link unlinked ("))
+                  {
+                    _check (!choice);
+                    choice = i;
+                  }
+              }
+            _check (choice.has_value ());
+            _check (gtk_widget_activate_action (popup, "prompt.activate", "u",
+                                                *choice));
+            settle ();
+            const auto child = members ().back ().child;
+            _check ((child != loose) == copy
+                    && session.current ()->masks.at (child)
+                           == before->masks.at (loose));
+            _check (send (undo{}) == action_result::changed
+                    && session.current () == before);
+            settle ();
+          }
       }
     else if (scenario == "layout")
       {
