@@ -5,69 +5,165 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "catalog/portable.h"
 #include "codecs/input.h"
 #include "runtime/photo.h"
 #include "ui/gui/presets.hpp"
 #include "ui/gui/view_router.hpp"
 
+#include <format>
 #include <glib/gi18n.h>
 
 namespace dt
 {
 namespace
 {
+const setting<bool> ask_discard{ "storage", "ask_before_discard",
+                                 N_ ("ask before discarding history stack"),
+                                 true };
+
 struct clipboard
 {
-  version_id origin{};
-  std::optional<edit_style> copy{};
-};
-
-clipboard &
-_copied (desk &d)
-{
-  auto *existing = gtk::attached<clipboard> (d.window ());
-  return existing ? *existing : gtk::attach<clipboard> (d.window ());
-}
-
-const setting<int> paste{
-  "plugins/lighttable/copy_history", "pastemode", N_ ("mode"), 0, 0, 1
+  version_id origin;
+  edit_style source;
+  std::set<instance_id> selection;
 };
 
 void
 _copy (const action_call &call, bool selective)
 {
-  auto &d = call.host;
-  auto source = source_parts (d, call.photos);
-  auto done = [&d, id = call.photos.versions.front ()] (edit_style style)
+  auto *window = call.host.window ();
+  auto source = source_parts (call.host, call.photos);
+  auto done = [&d = call.host, id = call.photos.versions.front (),
+               source] (const std::set<instance_id> &chosen, paste_mode)
     {
-      _copied (d) = { id, std::move (style) };
+      choose_parts (source, chosen);
+      gtk::attach<clipboard> (d.window (), id, source, chosen);
       d.changed ();
     };
   if (selective)
-    return select_parts (GTK_WIDGET (d.window ()), _ ("selective copy"),
-                         std::move (source), true, done);
+    return select_parts (GTK_WIDGET (window), source, {}, false, done);
   std::set<instance_id> chosen;
   for (const auto &item : source.fragment->stack)
     if (!operation (item.params.name).unsafe_copy)
       chosen.insert (item.id);
-  done (choose_parts (source, chosen));
+  done (chosen, paste_mode::append);
 }
 
 void
 _paste (const action_call &call, bool selective)
 {
   auto &d = call.host;
+  const auto &copy = present (gtk::attached<clipboard> (d.window ()));
   auto photos = call.photos;
-  std::erase (photos.versions, _copied (d).origin);
+  std::erase (photos.versions, copy.origin);
   const auto targets = freeze_style_targets (d.store (), photos);
-  const auto mode = paste_mode (d.settings ().get (paste));
-  const auto &copy = _copied (d).copy.value ();
   if (selective)
-    select_parts (GTK_WIDGET (d.window ()), _ ("selective paste"), copy, false,
-                  [&d, targets, mode] (edit_style style)
-                    { apply_parts (d, targets, style, mode); });
+    select_parts (GTK_WIDGET (d.window ()), copy.source, copy.selection, true,
+                  [&d, targets, copy] (const auto &chosen, paste_mode mode)
+                    {
+                      apply_parts (
+                          d, targets,
+                          std::array{ choose_parts (copy.source, chosen) },
+                          mode);
+                      gtk::attach<clipboard> (d.window (), copy.origin,
+                                              copy.source, chosen);
+                    });
   else
-    apply_parts (d, targets, copy, mode);
+    apply_parts (d, targets,
+                 std::array{ choose_parts (copy.source, copy.selection) },
+                 paste_mode::append);
+}
+
+void
+_compress (const action_call &call)
+{
+  auto &d = call.host;
+  auto change = compress_history (
+      d.store (), d.events (), freeze_style_targets (d.store (), call.photos));
+  if (!change)
+    throw std::invalid_argument (
+        _ ("a photograph changed before compression"));
+  d.history ().record (std::move (*change));
+}
+
+void
+_load (const action_call &call)
+{
+  auto &d = call.host;
+  choose_files (
+      GTK_WIDGET (d.window ()), file_choice::open,
+      _ ("import snapshot as a new version"),
+      [&d] (file_reply reply)
+        {
+          if (!reply.error.empty ())
+            throw std::invalid_argument (reply.error);
+          if (reply.paths.empty ())
+            return;
+          d.jobs ().start (
+              _ ("import snapshot"),
+              [file = d.store ().file (), path = reply.paths.front ()] (
+                  std::stop_token stop, job_progress &)
+                {
+                  auto store = catalog_store::existing (file);
+                  edit_events events;
+                  check_canceled (stop);
+                  return import_portable (store, events, path);
+                },
+              [&d] (std::optional<portable_import> imported,
+                    bool) -> job_report
+                {
+                  if (!imported)
+                    return { _ ("canceled") };
+                  d.events ().publish (
+                      catalog_change{ { imported->version } });
+                  if (!imported->missing.empty ())
+                    return { _ ("snapshot imported with offline originals"),
+                             severity::warning };
+                  return { _ ("snapshot imported as a new version") };
+                });
+        });
+}
+
+void
+_write (const action_call &call)
+{
+  auto &d = call.host;
+  const auto targets = freeze_style_targets (d.store (), call.photos);
+  choose_files (
+      GTK_WIDGET (d.window ()), file_choice::folder, _ ("write snapshots"),
+      [&d, targets] (file_reply reply)
+        {
+          if (!reply.error.empty ())
+            throw std::invalid_argument (reply.error);
+          if (reply.paths.empty ())
+            return;
+          d.jobs ().start (
+              _ ("write snapshots"),
+              [file = d.store ().file (), folder = reply.paths.front (),
+               targets] (std::stop_token stop, job_progress &progress)
+                {
+                  auto store = catalog_store::read_only (file);
+                  std::size_t count = 0;
+                  for (const auto &target : targets)
+                    {
+                      check_canceled (stop);
+                      const auto source = version_location (store, target.id);
+                      const auto name = std::format (
+                          "{}-{}.dtsnapshot",
+                          source ? source->filename ().string () : "photo",
+                          target.id.value);
+                      export_portable (folder / name, store, target,
+                                       portable_originals::reference);
+                      progress (++count, targets.size ());
+                    }
+                  return count;
+                },
+              [] (std::optional<std::size_t> count, bool) -> job_report
+                {
+                  return { count ? _ ("snapshots written") : _ ("canceled") };
+                });
+        });
 }
 
 void
@@ -75,12 +171,10 @@ _reset (const action_call &call)
 {
   auto &d = call.host;
   const auto targets = freeze_style_targets (d.store (), call.photos);
-  confirm (
-      GTK_WIDGET (d.window ()), _ ("discard history"),
-      _ ("discard the history of the selected images?"),
-      [&d, targets]
-        {
-          d.jobs ().start (
+  auto discard = [&d, targets]
+    {
+      d.jobs ()
+          .start (
               _ ("discard history"),
               [file = d.store ().file (), targets] (std::stop_token stop,
                                                     job_progress &progress)
@@ -113,7 +207,11 @@ _reset (const action_call &call)
                   d.history ().record (std::move (*changed));
                   return { _ ("history discarded") };
                 });
-        });
+    };
+  if (!d.settings ().get (ask_discard))
+    return discard ();
+  confirm (GTK_WIDGET (d.window ()), _ ("discard history"),
+           _ ("discard the history of the selected images?"), discard);
 }
 
 std::vector<action_spec>
@@ -145,12 +243,24 @@ _actions ()
                                  const auto &ids = call.photos.versions;
                                  if (copy)
                                    return ids.size () == 1;
-                                 const auto &source = _copied (call.host);
-                                 return source.copy && !ids.empty ()
+                                 const auto *source
+                                     = gtk::attached<clipboard> (
+                                         call.host.window ());
+                                 return source && !ids.empty ()
                                         && (ids.size () > 1
-                                            || ids.front () != source.origin);
+                                            || ids.front () != source->origin);
                                } });
       }
+  const auto selected = [] (const action_call &call)
+    { return !call.photos.versions.empty (); };
+  actions.push_back ({ "copy_history/compress",
+                       N_ ("compress history"),
+                       _compress,
+                       { "lighttable" },
+                       {},
+                       {},
+                       0,
+                       selected });
   actions.push_back ({ "copy_history/discard",
                        N_ ("discard history"),
                        _reset,
@@ -158,37 +268,55 @@ _actions ()
                        {},
                        {},
                        0,
-                       [] (const action_call &call)
-                         { return !call.photos.versions.empty (); } });
+                       selected });
+  actions.push_back ({ "copy_history/load",
+                       N_ ("load snapshot..."),
+                       _load,
+                       { "lighttable" },
+                       {},
+                       {},
+                       0,
+                       selected });
+  actions.push_back ({ "copy_history/write",
+                       N_ ("write snapshots"),
+                       _write,
+                       { "lighttable" },
+                       {},
+                       {},
+                       0,
+                       selected });
   return actions;
 }
 
 panel_instance
 _build (desk &d)
 {
-  auto *box = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 2));
   auto *grid = GTK_GRID (gtk_grid_new ());
   gtk_grid_set_column_homogeneous (grid, true);
   gtk_grid_set_column_spacing (grid, 2);
   gtk_grid_set_row_spacing (grid, 2);
-  gtk_box_append (box, GTK_WIDGET (grid));
   auto links = std::make_shared<gtk::connections> ();
   std::vector<std::pair<GtkWidget *, action_list::handle>> buttons;
   for (const auto &spec : _actions ())
     {
       auto *button = gtk_button_new_with_label (_ (spec.label.c_str ()));
+      gtk_label_set_ellipsize (
+          GTK_LABEL (gtk_button_get_child (GTK_BUTTON (button))),
+          PANGO_ELLIPSIZE_END);
+      gtk_widget_set_tooltip_text (
+          button,
+          spec.name == "copy_history/load"
+              ? _ ("import a portable snapshot as a new version")
+          : spec.name == "copy_history/write"
+              ? _ ("write edits and metadata without embedding the originals")
+              : _ (spec.label.c_str ()));
       links->push_back (gtk::connect (button, "clicked", [&d, name = spec.name]
                                         { d.run (name); }));
       gtk_grid_attach (grid, button, buttons.size () % 2, buttons.size () / 2,
-                       buttons.size () == 4 ? 2 : 1, 1);
+                       1, 1);
       buttons.emplace_back (button, d.actions ().find (spec.name));
     }
-  auto *mode = bauhaus::chooser (
-      _ ("mode"), { { 0, _ ("append") }, { 1, _ ("overwrite") } },
-      d.settings ().get (paste),
-      [&d] (int value) { d.settings ().set (paste, value); });
-  gtk_box_append (box, mode);
-  return { GTK_WIDGET (box), links,
+  return { GTK_WIDGET (grid), links,
            [&d, buttons]
              {
                const action_call call{ d, d.targets () };
@@ -197,7 +325,7 @@ _build (desk &d)
              },
            [&d]
              {
-               _copied (d).copy.reset ();
+               gtk::detach<clipboard> (d.window ());
                d.changed ();
              } };
 }
@@ -215,7 +343,8 @@ extern const part copy_history{
         .expanded = false,
         .help
         = "module-reference/utility-modules/lighttable/history-stack/" } },
-  .actions = _actions ()
+  .actions = _actions (),
+  .settings = { { "copy_history", N_ ("history stack"), { &ask_discard } } }
 };
 }
 }

@@ -1,0 +1,5 @@
+if(BUILD_DESKTOP)
+  dt_gtk_test(STYLE_CONTROLS controls.cc TIFF::TIFF)
+  dt_desktop(test_STYLE_CONTROLS)
+  dt_gtk_run(STYLE_CONTROLS_2X env GDK_SCALE=2 $<TARGET_FILE:test_STYLE_CONTROLS>)
+endif()

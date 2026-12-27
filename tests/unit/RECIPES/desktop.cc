@@ -100,18 +100,8 @@ main ()
       find (styles, [] (GtkWidget *w) { return GTK_IS_LIST_BOX (w); }));
   wait ([&] { return gtk_list_box_get_row_at_index (list, 0); });
   gtk_list_box_select_row (list, gtk_list_box_get_row_at_index (list, 0));
-  wait (
-      [&]
-        {
-          return find (styles,
-                       [] (GtkWidget *w)
-                         {
-                           return GTK_IS_PICTURE (w)
-                                  && gtk_picture_get_paintable (
-                                      GTK_PICTURE (w));
-                         });
-        },
-      12);
+  check (gtk_widget_get_has_tooltip (
+      GTK_WIDGET (gtk_list_box_get_row_at_index (list, 0))));
   click (styles, "apply");
   check (read ()->stack.size () == 2);
   check (d.run ("catalog/undo") && read ()->stack.size () == 1);
@@ -136,7 +126,9 @@ main ()
   auto &doc = image->document;
   const auto before = doc.editor.current ();
   const auto apply = [&]
-    { apply_parts (d, { doc.version () }, style, paste_mode::append); };
+    {
+      apply_parts (d, { doc.version () }, { &style, 1 }, paste_mode::append);
+    };
   const auto untouched = [&]
     {
       check (doc.editor.current () == before

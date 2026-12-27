@@ -16,9 +16,13 @@ namespace dt
 {
 namespace
 {
+constexpr int preview_size = 250;
 const setting<int> mode{
   "plugins/lighttable/style", "applymode", N_ ("mode"), 0, 0, 1
 };
+const setting<bool> ask_delete{ "plugins/lighttable/style",
+                                "ask_before_delete_style",
+                                N_ ("ask before deleting a style"), true };
 const setting<bool> hide_preview{ "ui_last", "styles_hide_preview",
                                   N_ ("hide preview") };
 const setting<bool> duplicate{ "ui_last", "styles_create_duplicate",
@@ -29,10 +33,17 @@ struct style_panel
   desk &d;
   GtkBox *box = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 4));
   GtkListBox *list = GTK_LIST_BOX (gtk_list_box_new ());
-  GtkPicture *preview = GTK_PICTURE (gtk_picture_new ());
+  GtkWidget *search = gtk_search_entry_new ();
+  gtk::owned<GtkWidget> tip;
+  GtkWidget *frame = nullptr;
+  GtkPicture *preview = nullptr;
+  std::string hovered;
   GtkCheckButton *hide, *copy;
   GtkWidget *apply, *create, *change, *remove, *send;
-  gtk::connections links;
+  gtk::connections links, rows;
+  gtk::connection dialog, mapped, dismiss;
+  std::string filter;
+  std::set<std::string> expanded;
   std::vector<std::string> names;
   gtk::source next_dialog;
   std::optional<job<thumbnail_result>> task;
@@ -49,68 +60,204 @@ struct style_panel
   };
 
   explicit style_panel (desk &owner) : d (owner) {}
-  ~style_panel ()
+  ~style_panel () { cancel (); }
+
+  void
+  cancel ()
   {
     if (task)
       task->cancel ();
+    task.reset ();
   }
 
-  std::string
+  std::vector<std::string>
   selected () const
   {
-    auto *row = gtk_list_box_get_selected_row (list);
-    if (!row)
-      return {};
-    return names.at (gtk_list_box_row_get_index (row));
-  }
-
-  void
-  refresh ()
-  {
-    const auto name = selected ();
-    auto next = style_names (d.store ());
-    if (next != names)
-      {
-        gtk_list_box_remove_all (list);
-        names = std::move (next);
-        for (const auto &entry : names)
-          {
-            auto *label = gtk_label_new (entry.c_str ());
-            gtk_label_set_ellipsize (GTK_LABEL (label), PANGO_ELLIPSIZE_END);
-            gtk_label_set_xalign (GTK_LABEL (label), 0);
-            gtk_list_box_append (list, label);
-            if (name == entry)
-              gtk_list_box_select_row (
-                  list, GTK_LIST_BOX_ROW (gtk_widget_get_parent (label)));
-          }
-      }
-    show ();
+    std::vector<std::string> result;
+    for (auto *row = gtk_widget_get_first_child (GTK_WIDGET (list)); row;
+         row = gtk_widget_get_next_sibling (row))
+      if (const auto *name = gtk::attached<std::string> (row);
+          name && gtk_list_box_row_is_selected (GTK_LIST_BOX_ROW (row)))
+        result.push_back (*name);
+    return result;
   }
 
   void
   show ()
   {
-    const auto name = selected ();
-    const auto targets = d.targets (false);
-    gtk_widget_set_sensitive (apply,
-                              !name.empty () && !targets.versions.empty ());
-    gtk_widget_set_sensitive (create, !targets.versions.empty ());
+    const auto any = !selected ().empty ();
+    const bool photos = !d.targets (false).versions.empty ();
+    gtk_widget_set_sensitive (apply, any && photos);
+    gtk_widget_set_sensitive (create, photos);
     for (auto *w : { remove, send, change })
-      gtk_widget_set_sensitive (w, !name.empty ());
-    if (task)
-      task->cancel ();
-    task.reset ();
+      gtk_widget_set_sensitive (w, any);
+  }
+
+  void
+  rebuild (const std::vector<std::string> &selection)
+  {
+    rows.clear ();
+    gtk_list_box_remove_all (list);
+    std::set<std::string> groups;
+    for (const auto &name : names)
+      {
+        std::size_t start = 0;
+        int indent = 0;
+        bool visible = true;
+        for (;;)
+          {
+            const auto end = name.find ('|', start);
+            if (end == std::string::npos)
+              break;
+            const auto path = name.substr (0, end);
+            if (groups.insert (path).second)
+              {
+                if (std::ranges::any_of (
+                        selection, [&] (const auto &n)
+                          { return n.starts_with (path + "|"); }))
+                  expanded.insert (path);
+                auto *button = gtk_button_new ();
+                auto *line
+                    = GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 4));
+                gtk_box_append (line, gtk_image_new_from_icon_name (
+                                          expanded.contains (path)
+                                              ? "pan-down-symbolic"
+                                              : "pan-end-symbolic"));
+                gtk_box_append (
+                    line,
+                    gtk_label_new (name.substr (start, end - start).c_str ()));
+                gtk_button_set_child (GTK_BUTTON (button), GTK_WIDGET (line));
+                gtk_widget_add_css_class (button, "flat");
+                gtk_widget_set_margin_start (button, indent);
+                auto *row = GTK_LIST_BOX_ROW (gtk_list_box_row_new ());
+                gtk_list_box_row_set_selectable (row, false);
+                gtk_list_box_row_set_activatable (row, false);
+                gtk_list_box_row_set_child (row, button);
+                gtk_widget_set_visible (GTK_WIDGET (row), visible);
+                gtk_list_box_append (list, GTK_WIDGET (row));
+                rows.push_back (gtk::connect (
+                    button, "clicked",
+                    [this, path]
+                      {
+                        if (!expanded.erase (path))
+                          expanded.insert (path);
+                        auto keep = selected ();
+                        if (!expanded.contains (path))
+                          std::erase_if (
+                              keep, [&] (const auto &n)
+                                { return n.starts_with (path + "|"); });
+                        rebuild (keep);
+                      }));
+              }
+            visible &= expanded.contains (path);
+            indent += 16;
+            start = end + 1;
+          }
+        auto *row = GTK_LIST_BOX_ROW (gtk_list_box_row_new ());
+        auto *label = gtk_label_new (name.substr (start).c_str ());
+        gtk_label_set_ellipsize (GTK_LABEL (label), PANGO_ELLIPSIZE_MIDDLE);
+        gtk_label_set_xalign (GTK_LABEL (label), 0);
+        gtk_widget_set_margin_start (label, indent + 16);
+        gtk_list_box_row_set_child (row, label);
+        gtk_widget_set_visible (GTK_WIDGET (row), visible);
+        gtk_list_box_append (list, GTK_WIDGET (row));
+        gtk::attach<std::string> (row, name);
+        if (std::ranges::contains (selection, name))
+          gtk_list_box_select_row (list, row);
+        gtk_widget_set_has_tooltip (GTK_WIDGET (row), true);
+        rows.push_back (gtk::connect (
+            row, "query-tooltip",
+            [this, name] (GtkWidget *, int, int, bool, GtkTooltip *tooltip)
+              {
+                if (hovered != name || !tip
+                    || !gtk_widget_get_mapped (tip.get ()))
+                  tooltip_for (name);
+                gtk_tooltip_set_custom (tooltip, tip.get ());
+                return true;
+              }));
+      }
+    show ();
+  }
+
+  void
+  refresh ()
+  {
+    auto next = style_names (d.store (), filter);
+    if (next != names)
+      {
+        names = std::move (next);
+        rebuild (selected ());
+      }
+    else
+      show ();
+    if (tip && gtk_widget_get_mapped (tip.get ())
+        && std::ranges::contains (names, hovered))
+      render ();
+  }
+
+  void
+  tooltip_for (const std::string &name)
+  {
+    cancel ();
+    const auto style = load_style (d.store (), name);
+    const auto description
+        = recipe_settings (d.store (), {}, name).description;
+    hovered = name;
+    tip = gtk::hold (gtk_box_new (GTK_ORIENTATION_VERTICAL, 3));
+    auto *body = GTK_BOX (tip.get ());
+    const auto label = [body] (const std::string &text, bool title)
+      {
+        auto *w = gtk_label_new (text.c_str ());
+        gtk_label_set_max_width_chars (GTK_LABEL (w), 35);
+        gtk_label_set_wrap (GTK_LABEL (w), true);
+        if (title)
+          gtk_widget_add_css_class (w, "heading");
+        else
+          gtk_label_set_xalign (GTK_LABEL (w), 0);
+        gtk_box_append (body, w);
+      };
+    label (name, true);
+    if (!description.empty ())
+      label (description, true);
+    gtk_box_append (body, gtk_separator_new (GTK_ORIENTATION_HORIZONTAL));
+    for (const auto &item : style.fragment->stack)
+      {
+        auto text = std::string (item.enabled ? "● " : "○ ")
+                    + _ (operation (item.params.name).label);
+        if (!item.name.empty ())
+          text += " (" + item.name + ")";
+        label (text, false);
+      }
+    frame = gtk_overlay_new ();
+    gtk_widget_set_size_request (frame, preview_size, preview_size);
+    gtk_widget_set_halign (frame, GTK_ALIGN_CENTER);
+    preview = GTK_PICTURE (gtk_picture_new ());
+    gtk_overlay_add_overlay (GTK_OVERLAY (frame), GTK_WIDGET (preview));
+    gtk_box_append (body, frame);
+    dismiss = gtk::connect (body, "unmap", [this] { cancel (); });
+    mapped = gtk::connect (body, "map", [this] { render (); });
+  }
+
+  void
+  render ()
+  {
+    cancel ();
     gtk_picture_set_paintable (preview, nullptr);
-    const bool visible = !gtk_check_button_get_active (hide);
-    gtk_widget_set_visible (GTK_WIDGET (preview), visible);
-    if (!visible || name.empty () || targets.versions.empty ())
+    const auto targets = d.targets (false);
+    const bool visible
+        = !gtk_check_button_get_active (hide) && !targets.versions.empty ();
+    gtk_widget_set_visible (frame, visible);
+    if (!visible)
       return;
     const auto version = find_version (d.store (), targets.versions.front ());
     if (!version || !version->head)
       return;
-    const auto style = load_style (d.store (), name);
-    const auto how = paste_mode (d.settings ().get (mode));
-    const auto extent = 220 * gtk_widget_get_scale_factor (GTK_WIDGET (box));
+    const auto how = d.editor () ? paste_mode::append
+                                 : paste_mode (d.settings ().get (mode));
+    // the reference preview has a fixed pixel extent inside a logical square
+    const auto scale = gtk_widget_get_scale_factor (frame);
+    gtk_widget_set_margin_end (GTK_WIDGET (preview),
+                               preview_size - preview_size / scale);
     std::optional<document_data> live;
     if (auto *room = d.editor (); room && room->current ())
       {
@@ -119,41 +266,71 @@ struct style_panel
       }
     task = d.workers ().submit (
         [version = *version, path = d.store ().file (), live,
-         monitor = d.monitor (), engine = d.engine (), style, how,
-         extent] (std::stop_token stop)
+         monitor = d.monitor (), engine = d.engine (), name = hovered,
+         how] (std::stop_token stop)
           {
             auto store = catalog_store::read_only (path);
             auto document = live ? *live : read_document (store, version.id);
-            const auto result
-                = checked (preview_style (document.root, style.fragment, how));
             auto &resources = document.resources;
-            resources.assets.insert_range (style.resources.assets);
-            resources.revisions.insert_range (style.resources.revisions);
-            for (const auto &[id, binding] : style.resources.originals)
-              if (!resources.originals.contains (id))
+            const auto style = load_style (store, name);
+            const auto result = checked (
+                preview_styles (document.root, { &style, 1 }, how, resources));
+            for (auto &[id, binding] : resources.originals)
+              if (!binding)
                 {
+                  check_canceled (stop);
                   auto file = resolve_source (store, id);
                   if (auto *source = std::get_if<resolved_source> (&file))
-                    resources.originals.emplace (id, source->source);
+                    binding = source->source;
                 }
             if (!resources.originals.at (document.version.source))
               throw unavailable_original ();
             return render_thumbnail (
                 std::make_shared<const thumbnail_request> (
                     browse_cell{}, document.version, thumbnail_kind::edited,
-                    extent, monitor, result, std::move (resources)),
+                    preview_size, monitor, result, std::move (resources)),
                 stop, engine);
           },
         complete.remote ());
   }
 
   void
-  use ()
+  use (const std::vector<std::string> &selection)
   {
     const auto targets = freeze_style_targets (d.store (), d.targets (false));
-    apply_parts (d, targets, load_style (d.store (), selected ()),
-                 paste_mode (d.settings ().get (mode)),
+    if (targets.empty ())
+      return d.report (_ ("no images selected"));
+    std::vector<edit_style> styles;
+    for (const auto &name : selection)
+      styles.push_back (load_style (d.store (), name));
+    apply_parts (d, targets, styles,
+                 d.editor () ? paste_mode::append
+                             : paste_mode (d.settings ().get (mode)),
                  !d.editor () && gtk_check_button_get_active (copy));
+  }
+
+  void
+  edit_selected (std::vector<std::string> remaining)
+  {
+    const auto name = remaining.front ();
+    remaining.erase (remaining.begin ());
+    auto *window = edit_style_dialog (
+        d, GTK_WIDGET (box), load_style (d.store (), name), name,
+        [this, name] (const std::string &next)
+          {
+            auto keep = selected ();
+            std::ranges::replace (keep, name, next);
+            names = style_names (d.store (), filter);
+            rebuild (keep);
+          });
+    if (!remaining.empty ())
+      dialog = gtk::connect (window, "unmap",
+                             [this, remaining]
+                               {
+                                 next_dialog = gtk::idle (
+                                     [this, remaining]
+                                       { edit_selected (remaining); });
+                               });
   }
 
   void
@@ -164,7 +341,7 @@ struct style_panel
     auto source = source_parts (d, { targets.generation, { id } });
     edit_style_dialog (
         d, GTK_WIDGET (box), std::move (source), {},
-        [this, remaining = std::move (targets)] () mutable
+        [this, remaining = std::move (targets)] (const std::string &) mutable
           {
             if (!remaining.versions.empty ())
               next_dialog = gtk::idle (
@@ -177,20 +354,20 @@ struct style_panel
   build ()
   {
     auto *root = GTK_WIDGET (box);
-    auto *search = gtk_search_entry_new ();
     gtk_search_entry_set_placeholder_text (GTK_SEARCH_ENTRY (search),
                                            _ ("filter style names"));
     gtk_box_append (box, search);
     auto *scroll = gtk_scrolled_window_new ();
-    gtk_widget_set_size_request (scroll, -1, 110);
+    gtk_widget_set_size_request (scroll, -1, 250);
     gtk_scrolled_window_set_child (GTK_SCROLLED_WINDOW (scroll),
                                    GTK_WIDGET (list));
     gtk_box_append (box, scroll);
+    gtk_list_box_set_selection_mode (list, GTK_SELECTION_MULTIPLE);
     gtk_list_box_set_activate_on_single_click (list, false);
     hide = recipe_check (box, _ (hide_preview.label),
                          d.settings ().get (hide_preview));
-    gtk_widget_set_size_request (GTK_WIDGET (preview), -1, 125);
-    gtk_box_append (box, GTK_WIDGET (preview));
+    gtk_widget_set_tooltip_text (GTK_WIDGET (hide),
+                                 _ ("hide preview of style on tooltip"));
     copy = recipe_check (box, _ (duplicate.label),
                          d.settings ().get (duplicate));
     gtk_widget_set_visible (GTK_WIDGET (copy), !d.editor ());
@@ -207,7 +384,7 @@ struct style_panel
         [this] (int value)
           {
             d.settings ().set (mode, value);
-            show ();
+            refresh ();
           });
     gtk_box_append (box, chooser);
     const auto line = [&]
@@ -235,39 +412,57 @@ struct style_panel
                          std::ranges::reverse (targets.versions);
                          create_from (std::move (targets));
                        });
-    change = button (_ ("edit..."),
-                     [this, root]
-                       {
-                         edit_style_dialog (
-                             d, root, load_style (d.store (), selected ()),
-                             selected ());
-                       });
+    change = button (_ ("edit..."), [this] { edit_selected (selected ()); });
     remove = button (_ ("remove"),
                      [this, root]
                        {
-                         auto name = selected ();
-                         confirm (root, _ ("delete style?"), name.c_str (),
-                                  [this, name]
-                                    {
-                                      remove_style (d.store (), name);
-                                      d.events ().publish (catalog_change{});
-                                    });
+                         const auto selected_names = selected ();
+                         const auto erase = [this, selected_names]
+                           {
+                             remove_styles (d.store (), selected_names);
+                             d.events ().publish (catalog_change{});
+                           };
+                         if (!d.settings ().get (ask_delete))
+                           return erase ();
+                         std::string question;
+                         for (const auto &name : selected_names)
+                           question += name + "\n";
+                         confirm (root, _ ("delete style?"), question.c_str (),
+                                  erase);
                        });
     row = line ();
     button (_ ("import..."),
             [this, root]
               {
                 import_recipe_dialog (
-                    root, d.store (), {},
+                    root, d.store (), "",
                     [this] { d.events ().publish (catalog_change{}); });
               });
-    send = button (
-        _ ("export..."), [this, root]
-          { export_recipe_dialog (root, d.store (), { {}, selected () }); });
+    send = button (_ ("export..."),
+                   [this, root]
+                     {
+                       std::vector<recipe_name> styles;
+                       for (const auto &name : selected ())
+                         styles.push_back ({ {}, name });
+                       export_recipes_dialog (root, d.store (),
+                                              std::move (styles));
+                     });
     row = line ();
-    apply = button (_ ("apply"), [this] { use (); });
-    links.push_back (gtk::connect (list, "row-activated", [this] { use (); }));
-    links.push_back (gtk::connect (list, "row-selected", [this] { show (); }));
+    apply = button (_ ("apply"), [this] { use (selected ()); });
+    links.push_back (gtk::connect (list, "row-activated",
+                                   [this] (GtkListBox *, GtkListBoxRow *row)
+                                     {
+                                       if (const auto *name
+                                           = gtk::attached<std::string> (row))
+                                         use ({ *name });
+                                     }));
+    links.push_back (
+        gtk::connect (list, "selected-rows-changed",
+                      [this]
+                        {
+                          if (gtk_widget_get_root (GTK_WIDGET (list)))
+                            show ();
+                        }));
     links.push_back (gtk::connect (
         hide, "toggled",
         [this]
@@ -278,27 +473,35 @@ struct style_panel
           }));
     links.push_back (gtk::connect (
         search, "activate",
-        [this, search]
+        [this]
           {
-            const auto name = gtk_editable_get_text (GTK_EDITABLE (search));
-            const auto it = std::ranges::find (names, name);
-            if (it != names.end ())
-              {
-                gtk_list_box_select_row (list, gtk_list_box_get_row_at_index (
-                                                   list, it - names.begin ()));
-                use ();
-              }
+            const auto *text = gtk_editable_get_text (GTK_EDITABLE (search));
+            if (std::ranges::contains (names, text))
+              use ({ text });
           }));
     links.push_back (gtk::connect (
         search, "search-changed",
-        [this, search]
+        [this]
           {
-            const auto *query = gtk_editable_get_text (GTK_EDITABLE (search));
-            for (int i = 0;
-                 auto *item = gtk_list_box_get_row_at_index (list, i); ++i)
-              gtk_widget_set_visible (
-                  GTK_WIDGET (item),
-                  g_str_match_string (query, names.at (i).c_str (), true));
+            auto *entry = GTK_EDITABLE (search);
+            const std::string text = gtk_editable_get_text (entry);
+            const bool completing = text.size () > filter.size ();
+            filter = text;
+            auto matches = style_names (d.store (), text);
+            if (!text.empty ())
+              for (const auto &name : matches)
+                for (auto i = name.find ('|'); i != name.npos;
+                     i = name.find ('|', i + 1))
+                  expanded.insert (name.substr (0, i));
+            names = std::move (matches);
+            rebuild ({});
+            if (completing && names.size () == 1
+                && names.front ().starts_with (text) && text != names.front ())
+              {
+                gtk_editable_set_text (entry, names.front ().c_str ());
+                gtk_editable_select_region (
+                    entry, g_utf8_strlen (text.c_str (), -1), -1);
+              }
           }));
   }
 };
@@ -315,15 +518,22 @@ _styles (desk &d)
 namespace parts
 {
 extern const part recipes{
-  .panels
-  = { { .name = "styles",
-        .label = N_ ("styles"),
-        .views = { "lighttable", "darkroom" },
-        .side = panel_side::right,
-        .position = 25,
-        .build = _styles,
-        .expanded = false,
-        .help = "module-reference/utility-modules/shared/styles/" } }
+  .panels = { { .name = "styles",
+                .label = N_ ("styles"),
+                .views = { "lighttable", "darkroom" },
+                .side = panel_side::right,
+                .position = 25,
+                .build = _styles,
+                .expanded = false,
+                .help = "module-reference/utility-modules/shared/styles/" } },
+  .settings
+  = { { "styles", N_ ("styles"), { &ask_delete } },
+      { "presets",
+        N_ ("presets"),
+        { &builtins_first, &hide_builtins, &ask_delete_preset },
+        {},
+        [] (desk &d, GtkBox *box)
+          { preset_preferences (box, d.store (), d.settings ()); } } }
 };
 }
 }
