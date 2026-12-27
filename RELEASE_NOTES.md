@@ -89,6 +89,19 @@ changes (where available).
 
 ## Other Changes
 
+- Use RGB, tone, saturation and base curves, RGB levels and color
+  balance RGB in the darkroom. Edits using *LUT 3D* keep the selected
+  table when the original file moves. G'MIC support adds compressed
+  GMZ tables.
+
+- Raw denoise and highlight reconstruction can work on sensor samples
+  before demosaicing. Use *chromatic aberrations* to correct color
+  fringes in RGB.
+
+- *Unbreak input profile* restores the exposure range after you return
+  the safety factor to its original setting. Its picks and those in
+  *negadoctor* stay within the limits shown by their controls.
+
 - Opening a library now fails if its database has multiple hard links
   or the lock file cannot be opened. Symbolic links still work. You
   can restore backups from read-only media without a lock file.
