@@ -67,7 +67,7 @@ struct fields
     if (!now)
       return;
     auto params = *now;
-    params.fields.at (key) = std::move (value);
+    params.patch ({ { key, std::move (value) } });
     if (!valid_operation (params)
         || context.actions.send (
                context.editor.id (),

@@ -22,7 +22,8 @@ the settings of its instances parsed. `*valid` is the edit.
 - `insert_instance()`, `move_instance()` and the others give a `valid_edit` or the error. `insert_default()` finds the
   place by `operation_spec::order`.
 - A style holds a `valid_fragment`: instances with their masks, but no original. `detach()` takes one from an edit
-  and `append_fragment()` puts it behind another. That fails if the settings follow a fact that the original lacks,
+  and `append_fragment()` adds it to another. A manual input transfer and the operations before it go at the
+  existing transfer or its default position. That fails if the settings follow a fact that the original lacks,
   such as the histogram of a raw file. A batch leaves this photograph as it is, says why, and goes on.
   `replace_operations()` is for a new edit. The operations of the style take the place of its defaults.
 - In a test, `cases::valid()` from `tests/unit/support/edits.h` does it for an edit that is known to be right.
@@ -87,8 +88,8 @@ samples for these with any valid settings, so no kernel has to look for NaN.
 
 ## Color
 
-The picture between two operations is linear light in the working space, without an upper or a lower limit. How it
-gets there and how it leaves belongs to the document. No instance can move, mask or disable it:
+The working space holds linear light without an upper or a lower limit. The document owns the input and output
+conversions. Neither takes a mask or an enable switch.
 
 - `edit::color` says how the colors of the original are read. Without a profile it is what the file says, and the
   camera matrix for a sensor. A gamut moves only colors outside of it to its edge. Light above white stays.
@@ -100,6 +101,14 @@ depend on is a `decode_binding`: the file, and for rgb also the profile and the 
 are read after demosaic, so its original fits every edit. `decoded_originals` in `src/session` keeps the originals that
 the screens need. `edit::input` is what the edit knows of the file, so validation needs no pixels. Rendering refuses an
 original that differs.
+
+`valid_edit::working_start()` gives the first step in working RGB. A JPEG enters it on decode. A sensor
+normally enters it at demosaic. Enabling unbreak input profile keeps camera RGB through that transfer
+and its blend (568e41788a src/common/iop_order.c:344-346,569-594). Four-color and monochrome sensors supply
+linear Rec.709 for this transfer (src/iop/colorin.c:2347-2350). An earlier active Lab operation, operation
+normally ordered after the transfer, or layer from another revision requires working RGB there instead.
+`measurement_space::input_rgb` samples the channels of the operation itself. A working measurement or a render
+ending before the conversion still applies the document profile.
 
 `set_colors` changes these properties. The bytes of a profile belong to the document before the edit names them, see
 `document_session::own()`.

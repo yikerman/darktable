@@ -44,6 +44,16 @@ defaults (std::string_view name)
   return { std::string (name), defaults (operation (name).fields) };
 }
 
+void
+operation_values::patch (const operation_fields &changes)
+{
+  if (const auto couple = operation (name).couple;
+      couple && changes.size () < fields.size ())
+    couple (*this, changes);
+  for (const auto &[key, value] : changes)
+    fields.at (key) = value;
+}
+
 operation_values
 preset (std::string_view name, const operation_preset &choice)
 {

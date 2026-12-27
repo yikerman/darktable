@@ -80,6 +80,11 @@ public:
   {
     return &data->image;
   }
+  // stack index of the first operation in working RGB, or stack.size ()
+  std::size_t working_start () const;
+  // whether an RGB instance requires a working-space input even when its
+  // only reader is a mask or channel preview
+  bool needs_working (std::size_t index) const;
   // one for each instance of the stack
   std::span<const bound_operation>
   operations () const
@@ -169,9 +174,9 @@ insert_instance (edit image, instance item,
                                          std::optional<instance_id> before
                                          = {});
 
-// at the end of the stack, under identities that the edit does not use. an
-// instance for the whole picture whose settings are unique takes the place and
-// the identity of such a one in the edit, the first that of the first
+// append under fresh identities. unique settings replace their match in
+// place. the prefix through an input transfer goes at the existing transfer
+// or at its default position
 [[nodiscard]] edit_change append_fragment (edit image,
                                            const valid_fragment &added);
 

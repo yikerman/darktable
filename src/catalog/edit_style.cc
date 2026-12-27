@@ -109,8 +109,10 @@ apply_preset (edit image, instance_id target, const partial_settings &preset)
   if (item == image.stack.end () || item->params.name != preset.values.name)
     return std::unexpected (edit_error{
         edit_problem::missing_instance, target, {}, preset.values.name });
+  operation_fields changes;
   for (const auto &key : preset.keys)
-    item->params.fields.at (key) = preset.values.fields.at (key);
+    changes.emplace (key, preset.values.fields.at (key));
+  item->params.patch (changes);
   return validate_order (std::move (image));
 }
 

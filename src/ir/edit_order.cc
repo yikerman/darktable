@@ -342,6 +342,41 @@ assignable (dt_colorspaces_color_profile_type_t type,
     }
 }
 
+bool
+valid_edit::needs_working (std::size_t index) const
+{
+  const auto &spec = *operations ()[index].spec;
+  const auto *layer = layer_of (data->image.stack[index].params);
+  return spec.model != color_model::rgb || (layer && layer->revision)
+         || std::ranges::any_of (
+             dt::operations (), [&] (const operation_spec *op)
+               { return op->input_transfer && spec.order > op->order; });
+}
+
+std::size_t
+valid_edit::working_start () const
+{
+  const auto &image = **this;
+  if (image.input.kind == input_kind::rgb)
+    return 0;
+  const auto ops = operations ();
+  std::size_t first = 0;
+  while (first < ops.size () && ops[first].spec->reads != picture::rgb)
+    ++first;
+
+  // only an enabled manual transfer requests a camera RGB prefix. a layer
+  // from another photograph or an earlier working-space edit ends it
+  for (std::size_t i = first; i < ops.size (); ++i)
+    if (ops[i].spec->input_transfer && image.stack[i].enabled)
+      {
+        for (std::size_t j = first; j < i; ++j)
+          if (image.stack[j].enabled && needs_working (j))
+            return j;
+        return i + 1;
+      }
+  return first;
+}
+
 std::expected<valid_edit, edit_error>
 validate_order (edit image)
 {
@@ -408,19 +443,22 @@ insert_instance (edit image, instance item, std::optional<instance_id> before,
   return validate_order (std::move (image));
 }
 
-edit_change
-insert_default (edit image, instance item)
+static std::optional<instance_id>
+_default_place (const edit &image, const instance &item)
 {
-  std::optional<instance_id> place;
   if (const auto *added = find_operation (item.params.name))
     for (const auto &other : image.stack)
       if (const auto *spec = find_operation (other.params.name);
           spec && spec->reads == added->reads
           && (spec->gives != spec->reads || spec->order > added->order))
-        {
-          place = other.id;
-          break;
-        }
+        return other.id;
+  return {};
+}
+
+edit_change
+insert_default (edit image, instance item)
+{
+  const auto place = _default_place (image, item);
   return insert_instance (std::move (image), std::move (item), place);
 }
 
@@ -512,6 +550,7 @@ _copy (edit image, const std::vector<instance> &copies,
           renew (*masks, member.child);
     }
   std::vector<instance> added;
+  std::size_t after = 0;
   for (auto item : copies)
     {
       const bool replaces = taken.contains (item.id);
@@ -522,6 +561,13 @@ _copy (edit image, const std::vector<instance> &copies,
       if (auto *layer = layer_of (item.params);
           layer && !layer->revision && layer->through)
         renew (*instances, *layer->through);
+      // the style prefix through its transfer belongs before the profile.
+      // do not move an existing transfer or precede an earlier matched item
+      const auto *spec = find_operation (item.params.name);
+      const bool transfer = spec && spec->input_transfer;
+      const auto before = transfer ? (replaces ? std::optional{ item.id }
+                                               : _default_place (image, item))
+                                   : std::nullopt;
       if (replaces)
         {
           auto &target
@@ -532,10 +578,22 @@ _copy (edit image, const std::vector<instance> &copies,
               item.blend_enabled = target.blend_enabled;
               item.mask_locked = true;
             }
+          if (!transfer)
+            after = std::max (after,
+                              std::size_t (&target - image.stack.data () + 1));
           target = std::move (item);
         }
       else
         added.push_back (std::move (item));
+      if (before)
+        {
+          const auto slot
+              = std::ranges::find (image.stack, *before, &instance::id);
+          const auto place = std::max (slot, image.stack.begin () + after);
+          image.stack.insert (place, added.begin (), added.end ());
+          position += added.size ();
+          added.clear ();
+        }
     }
   image.stack.insert (image.stack.begin () + position, added.begin (),
                       added.end ());
@@ -625,7 +683,8 @@ _merge (edit image, const valid_fragment &added, bool replace,
       if (const auto *target = existing.take (item);
           target
           && (target->mask_locked || retain.contains (target->id)
-              || (!replace && operation (item.params.name).single_instance)))
+              || (!replace && operation (item.params.name).single_instance)
+              || operation (item.params.name).input_transfer))
         {
           taken.emplace (item.id, target->id);
           replaced.insert (target->id);
@@ -645,7 +704,8 @@ _merge (edit image, const valid_fragment &added, bool replace,
       std::erase_if (image.stack,
                      [&] (const instance &item)
                        {
-                         if (item.mask_locked || retain.contains (item.id)
+                         if (replaced.contains (item.id) || item.mask_locked
+                             || retain.contains (item.id)
                              || !operations.contains (item.params.name))
                            return false;
                          removed.insert (item.id);

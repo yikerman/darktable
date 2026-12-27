@@ -180,7 +180,7 @@ activate_shortcut (std::span<const operation_shortcut> shortcuts, guint key,
       if (field == fields.end () || field->hidden)
         return false;
       auto next = item->params;
-      auto &value = next.fields.at (shortcut.field);
+      auto value = next.fields.at (shortcut.field);
       if (auto *f = std::get_if<float> (&value))
         *f = float (_stepped (*field, *f, shortcut.steps));
       else if (auto *i = std::get_if<std::int32_t> (&value))
@@ -188,6 +188,7 @@ activate_shortcut (std::span<const operation_shortcut> shortcuts, guint key,
             std::lround (_stepped (*field, *i, shortcut.steps)));
       else
         return false;
+      next.patch ({ { shortcut.field, value } });
       return actions.send (editor.id (),
                            replace_settings{ item->id, std::move (next) })
              != action_result::rejected;

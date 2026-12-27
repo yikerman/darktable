@@ -139,8 +139,8 @@ struct instance
   bool operator== (const instance &) const = default;
 };
 
-// how the colors of the original enter the edit, before the first operation
-// that reads rgb
+// how the colors of the original enter working RGB at the boundary given
+// by valid_edit::working_start()
 struct input_color
 {
   // DT_COLORSPACE_NONE takes what the file says, and the camera matrix of a

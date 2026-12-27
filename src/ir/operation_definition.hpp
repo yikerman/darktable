@@ -243,6 +243,8 @@ template <operation_settings T> struct operation_definition
   std::optional<parameter_spec> view{};
   bool single_instance = false;
   bool (*preview_variant) (const T &) = nullptr;
+  bool input_transfer = false;
+  void (*couple) (operation_values &, const operation_fields &) = nullptr;
 
   operator operation_spec () const
   {
@@ -257,6 +259,8 @@ template <operation_settings T> struct operation_definition
     if constexpr (requires { T::aliases; })
       spec.aliases = T::aliases;
     spec.single_instance = single_instance;
+    spec.input_transfer = input_transfer;
+    spec.couple = couple;
     spec.model = model;
     spec.reads = reads.value_or (model == color_model::none ? picture::mosaic
                                                             : picture::rgb);

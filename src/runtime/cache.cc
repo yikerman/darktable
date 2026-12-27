@@ -42,6 +42,7 @@ struct branch
   input_color color;
   dt_colorspaces_color_profile_type_t working;
   std::vector<instance> stack;
+  std::size_t camera_steps = 0;
   std::map<mask_id, mask> masks;
   bool operator== (const branch &) const = default;
 };
@@ -126,6 +127,9 @@ make_cache_key (const render_request &request, const decoded_image &original,
                             : closure.root;
       const auto &image = *bound;
       const auto ops = bound.operations ();
+      const auto start = bound.working_start ();
+      const bool deferred
+          = start && ops[start - 1].spec->reads == picture::rgb;
       const auto &needed = closure.inputs.at (prefix);
       auto &part = key->upstream.emplace_back ();
       part.source = image.source;
@@ -149,9 +153,10 @@ make_cache_key (const render_request &request, const decoded_image &original,
           const bool candidate
               = needed.candidates.contains (item.id) && !bypass;
           const auto &binding = ops[i];
-          if (root && binding.spec->output_effect
-              && (candidate || producers.contains (item.id)
-                  || (o.channel && o.channel->id == item.id)))
+          const bool observed
+              = producers.contains (item.id)
+                || (root && o.channel && o.channel->id == item.id);
+          if (root && binding.spec->output_effect && (candidate || observed))
             {
               key->purpose = o.purpose;
               key->depth = o.depth;
@@ -180,8 +185,17 @@ make_cache_key (const render_request &request, const decoded_image &original,
                   && binding.spec->preview_variant (binding.settings))
                 key->preview_variant = true;
             }
-          else if (producers.contains (item.id))
-            part.stack.push_back ({ item.id, {}, false });
+          else if (observed)
+            {
+              // an input probe needs its position and color space even
+              // when the operation and its settings are bypassed
+              part.stack.push_back ({ item.id, {}, false });
+              if (deferred && i < start && bound.needs_working (i))
+                part.stack.back ().params.name = item.params.name;
+            }
+          // a transfer outside the prefix can even change a mask at demosaic
+          if (deferred && i < start)
+            part.camera_steps = part.stack.size ();
           if (item.id == prefix.through)
             break;
         }

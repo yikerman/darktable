@@ -129,8 +129,11 @@ _band (device_chain &chain, const parametric &band, const image_buffer &input,
   auto full = _fill (chain, input, 1.f);
   if (!flags)
     return full;
-  const auto &first = band.bands[0].enabled ? input : *candidate;
-  const auto &second = band.bands[1].enabled ? *candidate : first;
+  const auto &first = domain.samples (
+      band.bands[0].enabled ? input : *candidate, band.component);
+  const auto &second = band.bands[1].enabled
+                           ? domain.samples (*candidate, band.component)
+                           : first;
   if (band.component >= mask_channel::lab_l)
     {
       const auto lab = rgb_to_lab (chain, first, domain.working);

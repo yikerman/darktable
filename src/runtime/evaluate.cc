@@ -58,6 +58,8 @@ _observe (device_chain &chain, const render_request &request,
     };
   switch (measurement.space)
     {
+    case measurement_space::input_rgb:
+      return measure (chain, image, measurement);
     case measurement_space::working:
       return measure (chain, part (), measurement);
     case measurement_space::lab:
@@ -84,7 +86,31 @@ _observe (device_chain &chain, const render_request &request,
   return measure (chain, delivery_channels (request, sample), measurement);
 }
 
-using layer_pictures = std::map<std::size_t, image_buffer>;
+static image_buffer
+_from_camera (device_chain &chain, image_buffer rgb,
+              const operation_context &context, const edit &image)
+{
+  if (context.camera)
+    rgb = apply_profile (chain, rgb, *context.camera);
+  else if (combined_colors (context.frame.facts->kind ()))
+    rgb = change_space (chain, rgb, context.working, image.working);
+  else
+    {
+      const auto matrix = camera_to_working (context);
+      std::array<float, 9> columns;
+      std::copy_n (matrix.begin (), columns.size (), columns.begin ());
+      rgb = apply_matrix (chain, rgb, columns);
+    }
+  return clip_gamut (chain, rgb, image.color.gamut, image.working);
+}
+
+// a local layer can have readers on both sides of the camera profile
+struct layer_picture
+{
+  image_buffer pixels;
+  std::optional<operation_context> camera;
+};
+using layer_pictures = std::map<std::size_t, layer_picture>;
 
 // the pictures of one stage while its steps run
 struct stage_run
@@ -104,6 +130,15 @@ struct stage_run
   const std::vector<measurement_request> &wanted
       = request.options.measurements;
   const edit &image = *stage.image;
+  const std::size_t working_start = stage.image.working_start ();
+  std::optional<operation_context> camera{};
+
+  void
+  enter_working ()
+  {
+    current = _from_camera (chain, current, *camera, image);
+    camera.reset ();
+  }
 
   image_buffer
   run (const image_buffer &in, const prepared_step &step,
@@ -113,15 +148,22 @@ struct stage_run
   }
 
   void
-  observe (const prepared_step &step, bool before)
+  observe (const prepared_step &step, bool before,
+           const std::optional<layer_picture> &saved)
   {
     for (const auto index : step.measurements)
       if (wanted[index].before == before)
-        readings[index]
-            = _observe (chain, request, current, wanted[index], output);
+        {
+          const auto &m = wanted[index];
+          const auto sample
+              = m.space == measurement_space::input_rgb ? current
+                : camera ? _from_camera (chain, current, *camera, image)
+                : output && saved ? saved->pixels
+                                  : current;
+          readings[index] = _observe (chain, request, sample, m, output);
+        }
   }
 
-  // the picture of the camera becomes one in the working space
   void
   enter_rgb (const prepared_step &step, const operation_context &context)
   {
@@ -139,22 +181,9 @@ struct stage_run
                                current.grid (), kernels::scharr, current,
                                1 / g[0], 1 / g[1], 1 / g[2]);
       }
-    if (context.camera)
-      current = apply_profile (chain, current, *context.camera);
-    else if (!combined)
-      {
-        const auto matrix = camera_to_working (context);
-        std::array<float, 9> columns;
-        std::copy_n (matrix.begin (), columns.size (), columns.begin ());
-        current = apply_matrix (chain, current, columns);
-      }
-    limit_colors ();
-  }
-
-  void
-  limit_colors ()
-  {
-    current = clip_gamut (chain, current, image.color.gamut, image.working);
+    camera = context;
+    if (step.index + 1 == working_start)
+      enter_working ();
   }
 
   // the step takes the place of the picture and of all that follows it
@@ -179,9 +208,13 @@ struct stage_run
     std::optional<image_buffer> layer;
     if (step.layer)
       {
-        layer = change_space (chain, layers.at (*step.layer),
-                              plan.stages[*step.layer].image->working,
-                              image.working);
+        const auto &[pixels, pending] = layers.at (*step.layer);
+        const auto &source = *plan.stages[*step.layer].image;
+        layer = pending && !camera
+                    ? _from_camera (chain, pixels, *pending, source)
+                    : pixels;
+        if (!camera)
+          layer = change_space (chain, *layer, source.working, image.working);
         if (layer->grid () != current.grid ())
           throw std::invalid_argument ("incompatible overlay samples");
         context.layer = &*layer;
@@ -234,8 +267,17 @@ struct stage_run
   void
   cover (const prepared_step &step, const image_buffer *result)
   {
-    const mask_domain frame{ step.change.bounds, image.working,
-                             detail ? &*detail : nullptr };
+    mask_domain frame{ step.change.bounds, image.working,
+                       detail ? &*detail : nullptr };
+    std::array<std::optional<image_buffer>, 2> projected;
+    if (camera)
+      frame.profile = [&] (const image_buffer &rgb) -> const image_buffer &
+        {
+          auto &side = projected[&rgb != &current];
+          if (!side)
+            side = _from_camera (chain, rgb, *camera, image);
+          return *side;
+        };
     for (const auto id : step.produce)
       {
         const auto &part = image.masks.at (id);
@@ -244,20 +286,31 @@ struct stage_run
             asset && part.enabled)
           raster = sampled_raster (
               request.closure.resources.assets.at (*asset), step);
-        auto input = current;
-        std::optional<image_buffer> converted;
+        std::optional<image_buffer> input, converted;
         const auto *band = std::get_if<parametric> (&part.value);
         if (output && step.op.spec->output_effect && part.enabled && band
             && band->component >= mask_channel::jz)
           {
-            input = _working (chain, request, input);
+            input = _working (chain, request, current);
             if (part.reads (guide::candidate))
               converted = _working (chain, request, *result);
           }
-        planes.emplace (id, make_coverage (chain, part, input,
-                                           converted ? &*converted : result,
-                                           planes, raster ? &*raster : nullptr,
-                                           frame));
+        planes.emplace (
+            id, make_coverage (chain, part, input ? *input : current,
+                               converted ? &*converted : result, planes,
+                               raster ? &*raster : nullptr, frame));
+      }
+    if (const auto &probe = request.options.channel;
+        probe && probe->id == image.stack[step.index].id
+        && &stage == &plan.stages.back ())
+      {
+        const auto &rgb = probe->from == guide::candidate ? *result : current;
+        auto source = frame.samples (rgb, probe->component);
+        if (output && step.op.spec->output_effect
+            && probe->component >= mask_channel::jz)
+          source = _working (chain, request, source);
+        channel
+            = channel_values (chain, source, probe->component, image.working);
       }
   }
 
@@ -267,15 +320,25 @@ struct stage_run
     if (current.format () != step.input)
       throw std::invalid_argument ("wrong input sample format");
     const instance &item = image.stack[step.index];
-    observe (step, true);
-    const auto context = context_of (plan, stage, step, window);
+    auto context = context_of (plan, stage, step, window);
+    // combined sensors enter linear Rec.709 before a manual transfer
+    // (iop/colorin.c:2347-2350). otherwise demosaic goes straight to working
+    if (step.input.model != step.output.model && step.index + 1 < working_start
+        && combined_colors (image.input.kind))
+      context.working = DT_COLORSPACE_LIN_REC709;
     // a disabled working operation can still supply a candidate or a mask
-    std::optional<image_buffer> saved;
-    if (output && !step.op.spec->output_effect)
+    std::optional<layer_picture> saved;
+    if (camera && !step.apply && stage.image.needs_working (step.index))
       {
-        saved = current;
+        saved.emplace (current, camera);
+        enter_working ();
+      }
+    else if (output && !step.op.spec->output_effect)
+      {
+        saved.emplace (current, camera);
         current = _working (chain, request, current);
       }
+    observe (step, true, saved);
     std::optional<image_buffer> result;
     if (step.replaces ())
       replace (step, context);
@@ -284,18 +347,6 @@ struct stage_run
     if (step.op.spec->geometry || step.replaces ())
       result = current; // what a mask of a bypassed one can compare
     cover (step, result ? &*result : nullptr);
-    if (const auto &probe = request.options.channel;
-        probe && probe->id == item.id && &stage == &plan.stages.back ())
-      {
-        auto source = probe->from == guide::candidate ? *result : current;
-        if (output && step.op.spec->output_effect
-            && probe->component >= mask_channel::jz)
-          source = _working (chain, request, source);
-        channel
-            = channel_values (chain, source, probe->component, image.working);
-      }
-    if (saved)
-      current = *saved;
     if (step.apply && !step.replaces ())
       current = context.view || !item.blend_enabled
                         || (!item.coverage && item.opacity == 1
@@ -304,7 +355,12 @@ struct stage_run
                     : blend_scene (chain, current, *result, item, planes);
     for (const auto id : step.release)
       planes.erase (id);
-    observe (step, false);
+    observe (step, false, saved);
+    if (saved)
+      {
+        current = std::move (saved->pixels);
+        camera = saved->camera;
+      }
   }
 
   void
@@ -326,11 +382,13 @@ struct stage_run
   steps (const render_input &input)
   {
     if (image.input.kind == input_kind::rgb)
-      limit_colors ();
+      current = clip_gamut (chain, current, image.color.gamut, image.working);
     for (std::size_t i = input.first_step; i < stage.steps.size (); ++i)
       {
         check_canceled (plan.stop);
         const auto &step = stage.steps[i];
+        if (camera && step.index >= working_start)
+          enter_working ();
         if (i == stage.output)
           {
             if (stage.resize)
@@ -354,6 +412,8 @@ struct stage_run
   evaluated_image
   deliver (pixel_rect region)
   {
+    if (camera)
+      enter_working ();
     const auto &options = request.options;
     if (!options.detail)
       detail.reset ();
@@ -407,7 +467,8 @@ evaluate (const prepared_render &plan,
             };
           for (std::size_t i = 0; i + 1 < plan.stages.size (); ++i)
             {
-              layers.emplace (i, run (plan.stages[i]).current);
+              const auto now = run (plan.stages[i]);
+              layers.emplace (i, layer_picture{ now.current, now.camera });
               std::erase_if (
                   layers, [&] (const auto &entry)
                     { return plan.stages[entry.first].last_reader == i; });

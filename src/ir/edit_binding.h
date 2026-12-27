@@ -102,6 +102,9 @@ struct operation_values
   }
   template <operation_settings T> operation_values (const T &settings);
 
+  // change named fields of valid settings, including any coupled fields.
+  // a complete replacement is always literal
+  void patch (const operation_fields &changes);
   bool operator== (const operation_values &) const = default;
 
   template <operation_settings T>
@@ -248,6 +251,8 @@ struct operation_spec : parameter_spec
 {
   const char *name = nullptr, *label = nullptr, *aliases = nullptr;
   bool single_instance = false;
+  void (*couple) (operation_values &, const operation_fields &) = nullptr;
+  bool input_transfer = false; // a manual transfer before the camera profile
   color_model model = color_model::none;
   // an operation that gives another picture than it reads is never disabled
   // or blended. neither is one before rgb

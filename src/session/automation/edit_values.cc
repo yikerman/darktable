@@ -398,7 +398,12 @@ settings
 patch (settings params, const record &changes)
 {
   auto remaining = changes;
-  set_fields (operation (params.name).fields, remaining, params.fields);
+  operation_fields patch;
+  for (const auto &[key, value] : changes)
+    if (const auto it = params.fields.find (key); it != params.fields.end ())
+      patch.insert (*it);
+  set_fields (operation (params.name).fields, remaining, patch);
+  params.patch (patch);
   if (!remaining.empty ())
     reject (params.name + " has no field " + remaining.begin ()->first);
   if (!valid_operation (params))

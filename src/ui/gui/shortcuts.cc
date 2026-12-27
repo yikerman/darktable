@@ -243,13 +243,14 @@ struct controller::edit
   set (double displayed)
   {
     const auto authored = displayed / spec.display_scale;
-    auto &v = params.fields.at (spec.key);
+    auto v = params.fields.at (spec.key);
     if (std::holds_alternative<float> (v))
       v = float (authored);
     else if (std::holds_alternative<bool> (v))
       v = bool (authored);
     else
       v = std::int32_t (std::lround (authored));
+    params.patch ({ { spec.key, v } });
     changed = true;
     if (!id)
       return;

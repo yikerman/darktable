@@ -80,7 +80,9 @@ enum class measurement_space
   delivery,
   proof,
   linear_rec709,
-  lab
+  lab,
+  input_rgb // native RGB at the selected step, before color conversion if
+            // pending
 };
 
 struct measurement_request

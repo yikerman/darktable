@@ -10,6 +10,8 @@
 #include "core/buffer.h"
 #include "ir/edit.h"
 
+#include <functional>
+
 namespace dt
 {
 class device_chain;
@@ -22,6 +24,19 @@ struct mask_domain
   pixel_rect bounds;
   dt_colorspaces_color_profile_type_t working;
   const image_buffer *detail = nullptr;
+  std::function<const image_buffer &(const image_buffer &)> profile{};
+
+  // RGB and HSL refer to the native channels. luminance, Jz and Lab need
+  // the current profile (develop/blend.c:231-245)
+  const image_buffer &
+  samples (const image_buffer &rgb, mask_channel component) const
+  {
+    return profile
+                   && (component == mask_channel::gray
+                       || component >= mask_channel::jz)
+               ? profile (rgb)
+               : rgb;
+  }
 };
 
 image_buffer channel_values (device_chain &chain, const image_buffer &source,

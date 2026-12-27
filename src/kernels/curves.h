@@ -40,29 +40,31 @@ curve (const Table &table, const Coefficients &coeff, Halide::Expr value,
   return select (value < end, table (index), eval_exp (coeff, value));
 }
 
-// colisa and lowpass quantize twice. evaluate the selected bins and the four
-// samples for each highlight fit without materializing two 65536-entry tables
+// sample the quantized curve at the selected bin and four highlight
+// anchors without materializing a 65536-entry table
+inline Halide::Expr
+fitted_curve (Halide::Expr value, const auto &sample)
+{
+  using namespace Halide;
+  const Expr white = sample (65535);
+  Expr exponent = 0.f;
+  for (const float x : { .7f, .8f, .9f })
+    exponent += log (sample (int (x * 65536)) / white) / log (Expr (x));
+  const std::array<Expr, 3> fit{ 1.f, white, exponent / 3.f };
+  return curve (sample, fit, value);
+}
+
 inline Halide::Expr
 adjust_lightness (Halide::Expr lightness, Halide::Expr contrast,
                   Halide::Expr brightness, float boost)
 {
   using namespace Halide;
-  const auto apply = [] (Expr value, const auto &sample)
-    {
-      const Expr white = sample (65535);
-      Expr exponent = 0.f;
-      for (const float x : { .7f, .8f, .9f })
-        exponent += log (sample (int (x * 65536)) / white) / log (Expr (x));
-      const std::array<Expr, 3> fit{ 1.f, white, exponent / 3.f };
-      return curve (sample, fit, strict_float (value / 100.f));
-    };
-
   const Expr excess = abs (contrast) - 1.f;
   const Expr strength = boost * excess * excess;
   const Expr scale
       = select (contrast < 0.f, -1.f, 1.f) * sqrt (1.f + strength);
-  const Expr adjusted = apply (
-      lightness,
+  const Expr adjusted = fitted_curve (
+      strict_float (lightness / 100.f),
       [&] (Expr index)
         {
           const Expr x = cast<float> (index) / 65536.f;
@@ -73,8 +75,8 @@ adjust_lightness (Halide::Expr lightness, Halide::Expr contrast,
         });
   const Expr gamma
       = select (brightness >= 0.f, 1.f / (1.f + brightness), 1.f - brightness);
-  return apply (
-      adjusted, [&] (Expr index)
+  return fitted_curve (
+      strict_float (adjusted / 100.f), [&] (Expr index)
         { return 100.f * pow (cast<float> (index) / 65536.f, gamma); });
 }
 

@@ -607,20 +607,23 @@ struct panel_stack::state : std::enable_shared_from_this<state>
                                 &instance::id))
       {
         unbind ();
-        // the input is read once there is rgb
-        const auto rgb = std::ranges::find_if (
-            root->stack, [] (const instance &item)
-              { return operation (item.params.name).reads == picture::rgb; });
-        for (auto it = root->stack.begin ();; ++it)
-          {
-            if (it == rgb && document)
-              add (input_colors);
-            if (it == root->stack.end ())
-              break;
-            add (*it);
-          }
+        if (document)
+          add (input_colors);
+        for (const auto &item : root->stack)
+          add (item);
         if (document)
           add (output_colors);
+      }
+    if (document)
+      {
+        // enabling a manual transfer can move the profile without changing
+        // the rows. keep the controls and their current gestures bound
+        const auto module = [] (GtkWidget *heading)
+          { return gtk_widget_get_parent (gtk_widget_get_parent (heading)); };
+        const auto first = root.working_start ();
+        gtk_box_reorder_child_after (modules, module (colors.front ().heading),
+                                     first ? module (rows[first - 1].heading)
+                                           : nullptr);
       }
     for (auto &r : colors)
       r.content.refresh (false);
