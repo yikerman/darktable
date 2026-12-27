@@ -46,12 +46,14 @@ public:
   }
 };
 
+constexpr float ceiling = 4.f;
+
 Expr
 _quantize (Expr value, Expr step)
 {
   const Expr spacing = select (step == 0.f, 1.f, std::log (2.f) * step);
   const Expr quantized = exp (floor (log (value) / spacing) * spacing);
-  return select (step == 0.f, value, clamp (quantized, 0x1p-14f, 4.f));
+  return select (step == 0.f, value, clamp (quantized, 0x1p-14f, ceiling));
 }
 
 Expr
@@ -78,15 +80,20 @@ public:
     const Target device_target = get_target ();
     const Func signal = dt::resize_grid (input, input, grid);
     const Expr s = signal (x, y, 0), g = _quantize (s, quantization);
+    // shifting one factor preserves variance and makes the moment zero
+    // when the entire box clips to 4. even a tiny spurious slope
+    // there is multiplied by the unbounded signal at every pass
+    const Expr shift = select (quantization == 0.f, 0.f, ceiling);
     Func moments, model;
-    moments (x, y, c) = mux (c, { g, s, g * g, g * s });
+    moments (x, y, c) = mux (c, { g, s, g * (g - shift), g * s });
     dt::schedule_channels (device_target, moments, x, y, c, 4);
     const Func mean
         = dt::box_mean (device_target, grid, moments, radius, 4, 1);
     const Expr G = mean (x, y, 0), S = mean (x, y, 1);
-    const Expr variance = mean (x, y, 2) - G * G,
+    const Expr second = mean (x, y, 2), variance = second - G * (G - shift),
                covariance = mean (x, y, 3) - G * S;
-    const Expr a = covariance / max (variance + feathering, 1e-15f);
+    const Expr a = select (second == 0.f, 0.f,
+                           covariance / max (variance + feathering, 1e-15f));
     model (x, y, c) = select (c == 0, a, S - a * G);
     dt::schedule_channels (device_target, model, x, y, c, 2);
     const Func smooth

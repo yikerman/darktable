@@ -178,6 +178,25 @@ _filters (backend target)
   _check (std::abs (smooth (-3, 2, 0)
                     - (avg + (.03125 - avg) * variance / (variance + 1)))
           < 1e-6);
+  auto bright = image_buffer::allocate ({ 0, 0, 20, 20 }, rgba);
+  for (int y = 0; y < 20; ++y)
+    for (int x = 0; x < 20; ++x)
+      for (int c = 0; c < 4; ++c)
+        bright (x, y, c) = 1;
+  const toneequal_settings clipped{ .method = toneequal_method::value,
+                                    .details = toneequal_filter::guided,
+                                    .iterations = 2,
+                                    .quantization = 1,
+                                    .exposure_boost = 16 };
+  const auto flat
+      = run_device (target, memory_budget (SIZE_MAX), {},
+                    [&] (device_chain &chain)
+                      {
+                        return toneequal_guide (chain, bright, clipped,
+                                                cases::context_of (bright));
+                      });
+  _check (flat.stats.target == target
+          && std::abs (flat.pixels (8, 8, 0) / 65536 - 1) < 1e-5f);
   p.details = toneequal_filter::none;
   auto result = run_device (
       target, memory_budget (SIZE_MAX), {},
