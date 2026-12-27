@@ -128,6 +128,27 @@ main ()
   _check (send (undo{}) == action_result::changed
           && editor.current () == before);
   _check (!get ().enabled);
+  auto *point
+      = _find (panel.widget,
+               [] (auto *w)
+                 {
+                   return g_strcmp0 (gtk_widget_get_tooltip_text (w),
+                                     "pick medium gray point from image")
+                          == 0;
+                 });
+  _check (point);
+  for (const float red : { 1.3f, -.1f, .5f })
+    {
+      g_signal_emit_by_name (point, "clicked");
+      _check (bool (receive));
+      const observation rejected{ request,
+                                  { color_model::rgb, channel_role::alpha },
+                                  {},
+                                  picker_values{
+                                      { red, .45f, .7f }, {}, {} } };
+      std::exchange (receive, {}) (&rejected);
+      _check (editor.current () == before && !get ().enabled);
+    }
   _check (send (redo{}) == action_result::changed
           && editor.current () == adjusted);
   _check (image->document.save (store, events));
@@ -144,15 +165,6 @@ main ()
     }
   panel.input_histogram (nullptr);
 
-  auto *point
-      = _find (panel.widget,
-               [] (auto *w)
-                 {
-                   return g_strcmp0 (gtk_widget_get_tooltip_text (w),
-                                     "pick medium gray point from image")
-                          == 0;
-                 });
-  _check (point);
   g_signal_emit_by_name (point, "clicked");
   _check (receive && extent == sample_extent::point
           && request.kind == measurement_kind::picker);

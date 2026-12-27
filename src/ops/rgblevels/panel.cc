@@ -247,7 +247,10 @@ struct levels_panel : std::enable_shared_from_this<levels_panel>
                 // the point pickers in rgblevels.c:778 read the first RGB lane
                 const auto value
                     = std::get<picker_values> (reading->values).mean[0];
-                points = pick_level (points, *point, value);
+                const auto adjusted = pick_level (points, *point, value);
+                if (adjusted == points)
+                  return;
+                points = adjusted;
               }
             else
               {
