@@ -89,6 +89,12 @@ changes (where available).
 
 ## Other Changes
 
+- Save export settings as presets and run several in one batch.
+  Use the same settings for command-line exports. Choose the output
+  size, style, metadata and mask, or write a separate XMP sidecar.
+- Choose interpolation filters for warping and resizing in processing
+  preferences. The defaults are bicubic and Lanczos3, respectively.
+
 - Save presets for the metadata editor, image information and
   tagging panels. Apply a Creative Commons license to selected
   photos from the metadata editor's preset menu.
