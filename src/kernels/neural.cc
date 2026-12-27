@@ -202,11 +202,112 @@ public:
   }
 };
 
+class LinearBoost : public Generator<LinearBoost>
+{
+public:
+  Input<Buffer<float, 3>> image{ "image" };
+  Input<float> goal{ "goal" };
+  Output<Buffer<float, 1>> boost{ "boost" };
+  void
+  generate ()
+  {
+    _rgba (image);
+    Var i;
+    Expr w = image.dim (0).extent (), h = image.dim (1).extent ();
+    RDom p (image.dim (0).min (), w, image.dim (1).min (), h, 0, 3);
+    Expr mean = cast<float> (sum (cast<double> (image (p.x, p.y, p.z)))
+                             / (w * h * 3));
+    boost (i) = select (mean > 1e-4f, clamp (goal / mean, 1.f, 100.f), 1.f);
+  }
+};
+
+class LinearPack : public Generator<LinearPack>
+{
+public:
+  Input<Buffer<float, 3>> image{ "image" };
+  Input<int> left{ "left" }, top{ "top" };
+  Input<float> boost{ "boost" };
+  Output<Buffer<float, 3>> tensor{ "tensor" };
+  Var x, y, c;
+  void
+  generate ()
+  {
+    _rgba (image);
+    const Expr u
+        = image.dim (0).min () + _mirror (x + left, image.dim (0).extent ());
+    const Expr v
+        = image.dim (1).min () + _mirror (y + top, image.dim (1).extent ());
+    tensor (x, y, c) = image (u, v, c) * boost;
+  }
+  void
+  schedule ()
+  {
+    tensor.parallel (y).vectorize (x, 8, TailStrategy::GuardWithIf);
+  }
+};
+
+// neighboring ramps sum to one, including at the four-way seam
+Expr
+_weight (Expr index, Expr start, Expr size, Expr extent, Expr overlap)
+{
+  Expr d = index - start;
+  Expr span = 2.f * overlap;
+  return select (start > 0 && d < 2 * overlap, (d + .5f) / span,
+                 start + size - overlap < extent && d >= size - 2 * overlap,
+                 (size - d - .5f) / span, 1.f);
+}
+
+class LinearUnpack : public Generator<LinearUnpack>
+{
+public:
+  Input<Buffer<float, 3>> image{ "image" }, packed{ "packed" },
+      prediction{ "prediction" }, prior{ "prior" };
+  Input<int> left{ "left" }, top{ "top" }, overlap{ "overlap" };
+  Input<float> boost{ "boost" }, strength{ "strength" };
+  Input<bool> match{ "match" };
+  Output<Buffer<float, 3>> result{ "result" };
+  Var x, y, c;
+  Func gain;
+  void
+  generate ()
+  {
+    _rgba (image);
+    _rgba (prior);
+    _rgba (result);
+    Expr size = packed.dim (0).extent ();
+    RDom r (0, size, 0, size, 0, 3);
+    Expr a = sum (cast<double> (packed (r.x, r.y, r.z)));
+    Expr b = sum (cast<double> (prediction (r.x, r.y, r.z)));
+    gain () = select (match && abs (b) > 1e-8f * (size * size * 3),
+                      cast<float> (a / b), 1.f)
+              / boost;
+    Expr u = x - image.dim (0).min (), v = y - image.dim (1).min ();
+    Expr weight = _weight (u, left, size, image.dim (0).extent (), overlap)
+                  * _weight (v, top, size, image.dim (1).extent (), overlap);
+    Expr corrected = prediction (u - left, v - top, min (c, 2)) * gain ();
+    result (x, y, c)
+        = select (c == 3, image (x, y, c),
+                  prior (x, y, c)
+                      + weight * lerp (image (x, y, c), corrected, strength));
+  }
+  void
+  schedule ()
+  {
+    gain.compute_root ();
+    result.bound (c, 0, 4)
+        .reorder (c, x, y)
+        .unroll (c)
+        .parallel (y)
+        .vectorize (x, 8, TailStrategy::GuardWithIf);
+  }
+};
+
 class BayerPack : public Generator<BayerPack>
 {
 public:
   Input<Buffer<float, 3>> raw{ "raw" };
   Input<int> left{ "left" }, top{ "top" };
+  Input<uint32_t> filters{ "filters" };
   Input<float[3]> wb{ "wb" };
   Output<Buffer<float, 3>> tensor{ "tensor" };
   Var x, y, c;
@@ -217,9 +318,11 @@ public:
       {
         return raw.dim (axis).min () + _mirror (p, raw.dim (axis).extent ());
       };
-    tensor (x, y, c) = raw (site (2 * x + left + (c & 1), 0),
-                            site (2 * y + top + (c >> 1), 1), 0)
-                       * mux (c, { wb[0], wb[1], wb[1], wb[2] });
+    Expr u = site (2 * x + left + (c & 1), 0);
+    Expr v = site (2 * y + top + (c >> 1), 1);
+    tensor (x, y, c)
+        = raw (u, v, 0)
+          * mux (dt::bayer_color (u, v, filters), { wb[0], wb[1], wb[2] });
   }
   void
   schedule ()
@@ -231,7 +334,9 @@ public:
 class BayerUnpack : public Generator<BayerUnpack>
 {
 public:
-  Input<Buffer<float, 3>> raw{ "raw" }, packed{ "packed" }, rgb{ "rgb" };
+  Input<Buffer<float, 3>> raw{ "raw" }, packed{ "packed" }, rgb{ "rgb" },
+      prior{ "prior" };
+  Input<int> overlap{ "overlap" };
   Input<int> left{ "left" }, top{ "top" };
   Input<uint32_t> filters{ "filters" };
   Input<float[3]> wb{ "wb" };
@@ -245,10 +350,13 @@ public:
   {
     RDom p (0, packed.dim (0).extent (), 0, packed.dim (1).extent ());
     RDom r (0, rgb.dim (0).extent (), 0, rgb.dim (1).extent (), 0, 3);
-    Expr a = sum (cast<double> (
-                 packed (p.x, p.y, 0)
-                 + .5f * (packed (p.x, p.y, 1) + packed (p.x, p.y, 2))
-                 + packed (p.x, p.y, 3)))
+    Expr greens = dt::bayer_color (raw.dim (0).min () + left,
+                                   raw.dim (1).min () + top, filters)
+                  == 1;
+    Expr diagonal = packed (p.x, p.y, 0) + packed (p.x, p.y, 3);
+    Expr other = packed (p.x, p.y, 1) + packed (p.x, p.y, 2);
+    Expr a = sum (cast<double> (select (greens, .5f * diagonal + other,
+                                        diagonal + .5f * other)))
              * 4;
     Expr b = sum (cast<double> (rgb (r.x, r.y, r.z)));
     gain () = select (match && abs (b) > 1.e-6f * abs (a), cast<float> (a / b),
@@ -257,7 +365,13 @@ public:
     const Expr v = rgb (x - raw.dim (0).min () - left,
                         y - raw.dim (1).min () - top, clamp (ch, 0, 2))
                    * gain () / mux (ch, { wb[0], wb[1], wb[2] });
-    result (x, y, c) = lerp (raw (x, y, c), v, strength);
+    Expr size = rgb.dim (0).extent ();
+    Expr weight = _weight (x - raw.dim (0).min (), left, size,
+                           raw.dim (0).extent (), overlap)
+                  * _weight (y - raw.dim (1).min (), top, size,
+                             raw.dim (1).extent (), overlap);
+    result (x, y, c)
+        = prior (x, y, c) + weight * lerp (raw (x, y, c), v, strength);
   }
   void
   schedule ()
@@ -383,6 +497,9 @@ HALIDE_REGISTER_GENERATOR (Shadows, dt_ai_shadows)
 HALIDE_REGISTER_GENERATOR (Pack, dt_ai_pack)
 HALIDE_REGISTER_GENERATOR (Unpack, dt_ai_unpack)
 HALIDE_REGISTER_GENERATOR (Recover, dt_ai_recover)
+HALIDE_REGISTER_GENERATOR (LinearBoost, dt_ai_linear_boost)
+HALIDE_REGISTER_GENERATOR (LinearPack, dt_ai_linear_pack)
+HALIDE_REGISTER_GENERATOR (LinearUnpack, dt_ai_linear_unpack)
 HALIDE_REGISTER_GENERATOR (BayerPack, dt_ai_bayer_pack)
 HALIDE_REGISTER_GENERATOR (BayerUnpack, dt_ai_bayer_unpack)
 HALIDE_REGISTER_GENERATOR (Encode, dt_ai_encode)

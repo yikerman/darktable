@@ -74,7 +74,7 @@ main ()
   auto dir = paths.home / "package";
   std::filesystem::create_directory (dir);
   std::ofstream (dir / "config.json")
-      << R"({"id":"raw","task":"rawdenoise","version":"1","license":"CC0"})";
+      << R"({"id":"raw","task":"rawdenoise","version":"1","license":"CC0","attributes":{"input_sizes":[128]}})";
   std::filesystem::copy_file (std::filesystem::path (DT_NETWORKS)
                                   / "model_bayer.onnx",
                               dir / "model_bayer.onnx");

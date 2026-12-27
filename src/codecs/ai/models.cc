@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cmath>
 #include <curl/curl.h>
 #include <fcntl.h>
 #include <format>
@@ -90,6 +91,98 @@ _text (JsonObject *object, const char *key, std::string fallback = {})
   return json_node_get_string (value);
 }
 
+int
+_tile (JsonObject *object)
+{
+  auto *sizes = json_object_get_member (object, "input_sizes");
+  if (!sizes)
+    return 0;
+  if (!JSON_NODE_HOLDS_ARRAY (sizes))
+    throw std::invalid_argument (_ ("invalid model dimensions"));
+  auto *array = json_node_get_array (sizes);
+  if (!json_array_get_length (array))
+    return 0;
+  auto *first = json_array_get_element (array, 0);
+  if (json_node_get_value_type (first) != G_TYPE_INT64
+      || json_node_get_int (first) < 1 || json_node_get_int (first) > 8192)
+    throw std::invalid_argument (_ ("invalid model dimensions"));
+  return int (json_node_get_int (first));
+}
+
+float
+_mean (JsonNode *value)
+{
+  if (JSON_NODE_HOLDS_NULL (value))
+    return 0;
+  const auto type = json_node_get_value_type (value);
+  if (type == G_TYPE_DOUBLE || type == G_TYPE_INT64)
+    return float (json_node_get_double (value));
+  if (type == G_TYPE_STRING)
+    {
+      const std::string_view text = json_node_get_string (value);
+      if (text == "null" || text == "none")
+        return 0;
+      const auto end = text.data () + text.size ();
+      float number;
+      const auto result = std::from_chars (text.data (), end, number);
+      if (result.ec == std::errc{} && result.ptr == end
+          && std::isfinite (number))
+        return number;
+    }
+  return raw_variant{}.target_mean;
+}
+
+raw_variant
+_variant (JsonObject *settings, const std::string &kind)
+{
+  const bool bayer = kind == "bayer";
+  raw_variant v;
+  if (bayer)
+    {
+      v.balance = white_balance::daylight;
+      v.primaries = DT_COLORSPACE_NONE;
+      v.target_mean = 0;
+      v.force_rggb = v.mirror_cropped = true;
+    }
+  const auto stem = "model_" + kind;
+  auto *node = json_object_get_member (settings, stem.c_str ());
+  if (node)
+    {
+      auto *raw = _object (node);
+      const auto expected = kind + "_v1";
+      if (_text (raw, "input_kind", expected) != expected)
+        throw std::invalid_argument (_ ("incompatible raw model"));
+      v.tile = _tile (raw);
+      v.match_gain = _text (raw, "output_scale") != "absolute";
+      const auto wb = _text (raw, "wb_norm");
+      if (wb == "none")
+        v.balance = white_balance::none;
+      else if (wb == "as_shot")
+        v.balance = white_balance::as_shot;
+      else if (wb == "daylight")
+        v.balance = white_balance::daylight;
+      if (bayer)
+        {
+          v.force_rggb = _text (raw, "bayer_orientation") != "native";
+          v.mirror_cropped
+              = v.force_rggb && _text (raw, "edge_pad") != "mirror";
+        }
+      else
+        {
+          const auto cs = _text (raw, "input_colorspace");
+          if (cs == "camRGB")
+            v.primaries = DT_COLORSPACE_NONE;
+          else if (cs == "srgb_linear")
+            v.primaries = DT_COLORSPACE_LIN_REC709;
+          if (auto *mean = json_object_get_member (raw, "target_mean"))
+            v.target_mean = _mean (mean);
+        }
+    }
+  if (!v.tile)
+    v.tile = _tile (settings);
+  return v;
+}
+
 model
 _describe (const pinned_asset &data)
 {
@@ -113,13 +206,9 @@ _describe (const pinned_asset &data)
   if (auto *attributes = json_object_get_member (config, "attributes"))
     {
       auto *settings = _object (attributes);
-      if (auto *variant = json_object_get_member (settings, "model_bayer"))
-        {
-          auto *raw = _object (variant);
-          if (_text (raw, "input_kind", "bayer_v1") != "bayer_v1")
-            throw std::invalid_argument (_ ("incompatible Bayer model"));
-          m.match_gain = _text (raw, "output_scale") != "absolute";
-        }
+      if (m.task == "rawdenoise")
+        for (const std::string kind : { "bayer", "linear", "xtrans" })
+          m.raw.emplace ("model_" + kind, _variant (settings, kind));
       auto size = json_object_get_int_member_with_default (settings,
                                                            "input_size", 1024);
       if (size < 1 || size > 8192)
@@ -352,6 +441,15 @@ digest (asset_id id)
   for (auto byte : id.bytes)
     value += std::format ("{:02x}", byte);
   return value;
+}
+
+raw_variant
+model::variant (const std::string &stem) const
+{
+  const auto it = raw.find (stem);
+  if (it == raw.end () || !it->second.tile)
+    throw std::invalid_argument (_ ("missing input sizes in raw model"));
+  return it->second;
 }
 
 bool

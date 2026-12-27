@@ -137,4 +137,32 @@ main ()
   item.digest.bytes[0] ^= 1;
   _reject ([&] { ai::install (root, item, read); });
   _require (fs::is_empty (root));
+
+  fs::copy_file (DT_GRAPH, dir / "model_linear.onnx");
+  std::ofstream (cfg) << R"({"id":"raw","task":"rawdenoise","attributes":{
+    "input_sizes":[192,256],
+    "model_linear":{"input_sizes":[128],"input_kind":"linear_v1","input_colorspace":"srgb_linear","output_scale":"absolute","target_mean":null},
+    "model_bayer":{"wb_norm":"none","bayer_orientation":"native"},
+    "model_xtrans":{"input_kind":"xtrans_v1","target_mean":"0.5","wb_norm":"daylight","input_colorspace":"camRGB"}}})";
+  const auto raw = ai::install (root, dir);
+  const auto linear = raw.variant ("model_linear"),
+             xtrans = raw.variant ("model_xtrans"),
+             bayer = raw.variant ("model_bayer");
+  _require (linear.tile == 128 && !linear.match_gain && linear.target_mean == 0
+            && linear.balance == ai::white_balance::as_shot
+            && linear.primaries == DT_COLORSPACE_LIN_REC709);
+  _require (xtrans.tile == 192 && xtrans.match_gain
+            && xtrans.target_mean == .5f
+            && xtrans.balance == ai::white_balance::daylight
+            && xtrans.primaries == DT_COLORSPACE_NONE);
+  _require (!bayer.force_rggb && !bayer.mirror_cropped
+            && bayer.balance == ai::white_balance::none);
+  std::ofstream (cfg)
+      << R"({"id":"raw","task":"rawdenoise","attributes":{"model_linear":{"input_kind":"xtrans_v1"}}})";
+  _reject ([&] { ai::install (root, dir); });
+  std::ofstream (cfg)
+      << R"({"id":"raw","task":"rawdenoise","attributes":{"model_xtrans":{"input_kind":"linear_v1"}}})";
+  _reject ([&] { ai::install (root, dir); });
+  std::ofstream (cfg) << R"({"id":"raw","task":"rawdenoise","attributes":{}})";
+  _reject ([&] { ai::install (root, dir).variant ("model_linear"); });
 }

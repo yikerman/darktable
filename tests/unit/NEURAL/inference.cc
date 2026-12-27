@@ -57,7 +57,7 @@ main ()
       fs::create_directory (dir);
       std::ofstream (dir / "config.json")
           << "{\"id\":\"" << task << "\",\"task\":\"" << task
-          << R"(","arch":"segnext","attributes":{"input_size":32}})";
+          << R"(","arch":"segnext","attributes":{"input_size":32,"input_sizes":[128]}})";
       for (auto &g : graphs)
         fs::copy_file (fs::path (DT_NETWORKS) / (g + ".onnx"),
                        dir / ((g == "blur" ? "model" : g) + ".onnx"));
@@ -67,7 +67,8 @@ main ()
   auto denoise = model ("denoise", { "blur" });
   auto enlarge = model ("upscale", { "model_x2", "model_x4" });
   auto objects = model ("mask", { "encoder", "decoder" });
-  auto bayer = model ("rawdenoise", { "model_bayer" });
+  auto bayer = model ("rawdenoise",
+                      { "model_bayer", "model_linear", "model_xtrans" });
   constexpr pixel_rect b{ 7, 11, 41, 35 };
   auto image
       = image_buffer::allocate (b, { color_model::rgb, channel_role::alpha });
@@ -101,6 +102,38 @@ main ()
                        .cfa = { { 0, 1, 1, 2 } } };
   _equal (raw,
           ai::restore_bayer (bayer, raw, f, { 1, 1, 1, 1 }, { .tile = 80 }));
+  // signed gain on a graph returning -2x, including all four-way seams
+  const pixel_rect region{ 3, 5, 151, 133 };
+  auto dark = image_buffer::allocate (region, image.format ());
+  for (int y = 5; y < 138; ++y)
+    for (int x = 3; x < 154; ++x)
+      {
+        dark (x, y, 0) = -.02f;
+        dark (x, y, 1) = .04f;
+        dark (x, y, 2) = .07f;
+        dark (x, y, 3) = .8f;
+      }
+  dark (40, 40, 2) = 1.7f;
+  _equal (dark, ai::restore_linear (bayer, dark, "model_linear"));
+  dark (40, 40, 2) = .07f;
+  auto &policy = bayer.package.raw.at ("model_xtrans");
+  policy.match_gain = false;
+  // the scene mean of .03 is lifted to .30, so the graph's +.25 is
+  // +.025 in the scene, half of that at 50% strength
+  auto added
+      = ai::restore_linear (bayer, dark, "model_xtrans", { .strength = .5f });
+  for (int y = 5; y < 138; ++y)
+    for (int x = 3; x < 154; ++x)
+      for (int c = 0; c < 4; ++c)
+        _require (
+            std::abs (added (x, y, c) - dark (x, y, c) - (c == 3 ? 0 : .0125f))
+            < 1e-6f);
+  _equal (dark,
+          ai::restore_linear (bayer, dark, "model_xtrans", { .strength = 0 }));
+  policy.target_mean = 0;
+  _require (
+      std::abs (ai::restore_linear (bayer, dark, "model_xtrans") (3, 5) - .23f)
+      < 1e-6f);
   std::array<ai::prompt, 1> points{ { { { 17, 15 }, true } } };
   auto coverage = ai::segment (objects, image, points);
   _require (coverage (18, 17) > .6f && coverage (18, 17) < 1);

@@ -8,6 +8,7 @@
 #pragma once
 
 #include "codecs/ai/backend.hpp"
+#include "core/color_types.h"
 #include <functional>
 
 namespace dt::ai
@@ -21,12 +22,30 @@ struct preferences
   std::map<std::string, std::string> active{};
 };
 
+enum class white_balance
+{
+  as_shot,
+  daylight,
+  none
+};
+
+struct raw_variant
+{
+  int tile = 0;
+  white_balance balance = white_balance::as_shot;
+  dt_colorspaces_color_profile_type_t primaries = DT_COLORSPACE_LIN_REC2020;
+  float target_mean = .3f;
+  bool match_gain = true, force_rggb = false, mirror_cropped = false;
+};
+
 struct model
 {
   std::string id, name, version, task, license, source, origin, arch;
   asset_manifest files;
-  bool shadow_boost = false, match_gain = true;
+  bool shadow_boost = false;
+  std::map<std::string, raw_variant> raw{};
   int input_size = 1024;
+  raw_variant variant (const std::string &stem) const;
   bool available (std::string_view stem) const;
 };
 

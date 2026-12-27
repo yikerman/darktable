@@ -26,6 +26,11 @@ struct restoration
 image_buffer restore (const inference &network, const image_buffer &rgb,
                       const restoration &options = {},
                       std::stop_token stop = {});
+// linear RGB is already in the graph's white balance and primaries
+image_buffer restore_linear (const inference &network, const image_buffer &rgb,
+                             const std::string &stem,
+                             const restoration &options = {},
+                             std::stop_token stop = {});
 image_buffer restore_bayer (const inference &network, const image_buffer &raw,
                             const input_facts &facts,
                             std::array<float, 4> gains,

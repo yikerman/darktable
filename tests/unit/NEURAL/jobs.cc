@@ -100,7 +100,8 @@ main ()
       auto pack = paths.home / task;
       fs::create_directory (pack);
       std::ofstream (pack / "config.json")
-          << "{\"id\":\"" << task << "\",\"task\":\"" << task << "\"}";
+          << "{\"id\":\"" << task << "\",\"task\":\"" << task
+          << R"(","attributes":{"input_sizes":[128]}})";
       fs::copy_file (fs::path (DT_NETWORKS) / file, pack / name);
       return ai::install (s.ai.folder, pack);
     };
