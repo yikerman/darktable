@@ -30,9 +30,11 @@ main ()
           value = .75f;
         image (x + b.x, y + b.y) = value;
       }
-  auto check = [&] (float threshold, int cleanup, std::size_t count, int holes)
+  auto check = [&] (float threshold, int cleanup, std::size_t count, int holes,
+                    bool below = false)
     {
-      auto paths = masks::trace_coverage (image, threshold, cleanup);
+      auto paths = masks::trace_coverage (image, threshold, cleanup, 0, .0005f,
+                                          below);
       if (paths.size () != count
           || std::ranges::count (paths, true, &masks::contour::hole) != holes)
         throw std::runtime_error ("unexpected mask contours");
@@ -47,4 +49,7 @@ main ()
   check (std::nextafter (.5f, 0.f), 8, 3, 1);
   check (.75f, 8, 1, 0);
   check (std::nextafter (.75f, 1.f), 8, 0, 0);
+  check (.75f, 8, 2, 1, true);
+  check (std::nextafter (.75f, 1.f), 8, 1, 0, true);
+  check (std::nextafter (.75f, 0.f), 8, 2, 1, true);
 }

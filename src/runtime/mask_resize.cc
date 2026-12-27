@@ -171,7 +171,7 @@ _flatten (const potrace_curve_t &curve)
 
 auto
 _vectorize (const image_buffer &plane, float threshold, int cleanup,
-            double smoothing)
+            double smoothing, bool below)
 {
   const auto bounds = plane.bounds ();
   constexpr int bytes = sizeof (potrace_word);
@@ -182,7 +182,7 @@ _vectorize (const image_buffer &plane, float threshold, int cleanup,
       bounds.height);
   const int reverse
       = std::endian::native == std::endian::little ? bytes - 1 : 0;
-  if (dt_hl_mask_bitmap_cpu (plane.raw (), reverse, threshold,
+  if (dt_hl_mask_bitmap_cpu (plane.raw (), reverse, threshold, below,
                              packed.raw_buffer ()))
     throw std::runtime_error ("mask bitmap packing failed");
   potrace_bitmap_t map{ bounds.width, bounds.height, stride, words.data () };
@@ -206,7 +206,7 @@ _vectorize (const image_buffer &plane, float threshold, int cleanup,
 outline
 _trace (const image_buffer &plane, bool smooth)
 {
-  auto result = _vectorize (plane, .5f, 2, smooth ? 1.3 : 0.);
+  auto result = _vectorize (plane, .5f, 2, smooth ? 1.3 : 0., false);
   // after a split keep the most detailed exterior, not the largest area.
   // a corner contributes two nodes (common/ras2vect.c:207-230)
   const potrace_curve_t *best = nullptr;
@@ -230,13 +230,13 @@ _trace (const image_buffer &plane, bool smooth)
 
 std::vector<contour>
 trace_coverage (const image_buffer &plane, float threshold, int cleanup,
-                double smoothing, float feather)
+                double smoothing, float feather, bool below)
 {
   if (!(threshold >= .3f && threshold <= .9f && cleanup >= 0 && cleanup <= 100
         && smoothing >= 0 && smoothing <= 1.3 && feather >= .0005f
         && feather <= 1))
     throw std::invalid_argument ("invalid object mask tracing settings");
-  auto result = _vectorize (plane, threshold, cleanup, smoothing);
+  auto result = _vectorize (plane, threshold, cleanup, smoothing, below);
   const auto bounds = plane.bounds ();
   auto normalize = [&] (potrace_dpoint_t p)
     {

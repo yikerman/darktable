@@ -36,7 +36,8 @@ struct contour
 std::vector<contour> trace_coverage (const image_buffer &plane,
                                      float threshold = .5f, int cleanup = 10,
                                      double smoothing = 0,
-                                     float feather = .0005f);
+                                     float feather = .0005f,
+                                     bool below = false);
 
 struct path_quality
 {

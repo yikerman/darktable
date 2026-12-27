@@ -91,6 +91,7 @@ public:
   Input<Buffer<float, 3>> mask{ "mask" };
   Input<int> reverse{ "reverse" };
   Input<float> threshold{ "threshold" };
+  Input<bool> below{ "below" };
   Output<Buffer<std::uint8_t, 2>> bytes{ "bytes" };
   void
   generate ()
@@ -103,10 +104,10 @@ public:
     for (int i = 0; i < 8; ++i)
       {
         const Expr k = (x ^ reverse) * 8 + i;
-        const Expr on = mask (mask.dim (0).min () + clamp (k, 0, w - 1),
-                              mask.dim (1).min () + y, 0)
-                            >= threshold
-                        && k < w;
+        const Expr value = mask (mask.dim (0).min () + clamp (k, 0, w - 1),
+                                 mask.dim (1).min () + y, 0);
+        const Expr on
+            = select (below, value < threshold, value >= threshold) && k < w;
         bits = bits | select (on, 128 >> i, 0);
       }
     bytes (x, y) = cast<std::uint8_t> (bits);
