@@ -40,6 +40,19 @@ _compress_into_gamut (RGB v)
   return v;
 }
 
+static RGB
+_linear_hsv (RGB v)
+{
+  // a device can flush the reciprocals of high and delta to zero.
+  // a power of two leaves hue and saturation unchanged
+  const Expr large = max (v[0], v[1], v[2]) >= 0x1p125f;
+  for (auto &value : v)
+    value = select (large, .125f * value, value);
+  auto hsv = dt::rgb_to_hsv (v);
+  hsv[2] = select (large, 8.f * hsv[2], hsv[2]);
+  return hsv;
+}
+
 static Expr
 _lerp_hue (Expr original, Expr processed, Expr mix)
 {
@@ -63,6 +76,7 @@ public:
   Input<float[9]> to_base{ "to_base" }, to_rendering{ "to_rendering" },
       to_pipe{ "to_pipe" };
   Input<float[3]> luminance{ "luminance" };
+  Input<int> neutral_axis{ "neutral_axis" };
   Input<float> black_ev{ "black_ev" }, range_ev{ "range_ev" },
       gamma{ "gamma" };
   Input<float> slope{ "slope" }, intercept{ "intercept" }, black{ "black" },
@@ -117,10 +131,19 @@ public:
         = max (0.f, select (toe, toe_coeff, shoulder_coeff)
                         * pow (select (toe, x, 1.f - x),
                                select (toe, toe_exponent, shoulder_exponent)));
-    const Expr end
-        = select (fallback, select (toe, black + rise, white - rise), y);
-    return clamp (select (toe || shoulder, end, slope * x + intercept), black,
-                  white);
+    // a shallow fallback subtracts nearly all of white. expand exp(v) - 1
+    // around the join before a small gamma magnifies the rounding
+    const Expr ratio = select (x < 1.f, (1.f - x) / (1.f - shoulder_x), 1.f);
+    const Expr v = shoulder_exponent * log (ratio);
+    const Expr high = select (
+        x == 1.f, white, v > -.001f && white - shoulder_y > epsilon,
+        shoulder_y - (white - shoulder_y) * v * (1.f + .5f * v), white - rise);
+    const Expr end = select (fallback, select (toe, black + rise, high), y);
+    // at black the tail cancels its asymptote. gamma below one makes
+    // even a few residual bits visible
+    return select (x == 0.f, black,
+                   clamp (select (toe || shoulder, end, slope * x + intercept),
+                          black, white));
   }
 
   RGB
@@ -159,7 +182,7 @@ public:
     for (auto &value : linear)
       value = min (linear_limit, pow (max (value, 0.f), gamma));
 
-    const RGB before = dt::rgb_to_hsv (linear);
+    const RGB before = _linear_hsv (linear);
     RGB after = dt::rgb_to_hsv (
         { darken (linear[0]), darken (linear[1]), darken (linear[2]) });
     after[0] = _lerp_hue (before[0], after[0], 1.f - purity);
@@ -168,7 +191,7 @@ public:
     for (int i = 0; i < 3; i++)
       linear[i] = select (headroom > 1.f, headroom * hdr[i], linear[i]);
 
-    RGB hsv = dt::rgb_to_hsv (linear);
+    RGB hsv = _linear_hsv (linear);
     hsv[0] = _lerp_hue (dt::rgb_to_hsv (v)[0], hsv[0], preserve_hue);
     const RGB restored = dt::hsv_to_rgb (hsv);
     for (int i = 0; i < 3; i++)
@@ -187,8 +210,14 @@ public:
         = { _sanitize (input (sx, y, 0)), _sanitize (input (sx, y, 1)),
             _sanitize (input (sx, y, 2)) };
     const RGB base = _compress_into_gamut (dt::transform (to_base, rgb));
-    const RGB result = dt::transform (
-        to_pipe, tone_map (dt::transform (to_rendering, base)));
+    RGB rendering = dt::transform (to_rendering, base);
+    // matrix roundoff on a negative gray can survive gamut compression
+    // as a positive color and is then amplified by the log curve
+    const Expr neutral
+        = neutral_axis != 0 && rgb[0] == rgb[1] && rgb[0] == rgb[2];
+    for (auto &value : rendering)
+      value = select (neutral, max (rgb[0], 0.f), value);
+    const RGB result = dt::transform (to_pipe, tone_map (rendering));
     output (x, y, c)
         = mux (c, { result[0], result[1], result[2], input (sx, y, 3) });
     if (get_target ().has_gpu_feature ())

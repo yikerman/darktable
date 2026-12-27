@@ -213,9 +213,46 @@ main (int argc, char **argv)
   _check (endpoint (200, 0, 0) == 0);
   run ({ .gamma = 100, .slope = 10, .brightness = 0, .saturation = 10 }, 203);
 
+  for (int c = 0; c < 3; ++c)
+    {
+      input (0, 0, c) = -6.6315f;
+      input (1, 0, c) = 0;
+      input (2, 0, c) = .6f;
+    }
+  const auto neutral = run ({ .black_ev = -20,
+                              .pivot_y = .89f,
+                              .brightness = 2,
+                              .primaries = { .base = agx_base::srgb } },
+                            203);
+  const auto shadows = run ({ .white_ev = 20,
+                              .pivot_x = .49705383f,
+                              .pivot_y = .8990248f,
+                              .contrast = 4.1791697f,
+                              .white = .6114155f,
+                              .below = .33968493f,
+                              .auto_gamma = true },
+                            203);
+  const auto shallow
+      = run ({ .black_ev = -1, .pivot_x = .125f, .gamma = .01f }, 203);
+  for (int c = 0; c < 3; ++c)
+    {
+      _check (neutral (0, 0, c) == neutral (1, 0, c));
+      _check (shadows (1, 0, c) == 0);
+      // (1 - ((1 - x) / .875) ^ (.875 * slope)) ^ .01 in double precision
+      _check (std::abs (shallow (2, 0, c) - .90320672f) < 3e-6f);
+    }
+
   input (0, 0, 0) = 2;
   input (0, 0, 1) = .15f;
   input (0, 0, 2) = -.1f;
+  const auto bright
+      = run ({ .gamma = 50,
+               .slope = 2,
+               .brightness = .15f,
+               .primaries = { .base = agx_base::working, .disabled = true } },
+             203);
+  _check (bright (0, 0, 0) > 1e38f);
+  _check (std::abs (bright (0, 0, 2)) < .01f * bright (0, 0, 0));
   auto diff = [] (const image_buffer &a, const image_buffer &b)
     {
       float maximum = 0;
