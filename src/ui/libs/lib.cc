@@ -1000,6 +1000,8 @@ panel_stack::panel_stack (GtkBox *parent, catalog_store &store,
   binding->context.own_asset
       = [&document = binding->image->document] (pinned_asset asset)
     { return document.own (std::move (asset)); };
+  binding->context.asset = [&document = binding->image->document] (asset_id id)
+    { return document.resources.assets.at (id); };
   binding->hooks = std::move (hooks);
   binding->attach (parent);
 }

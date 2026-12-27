@@ -13,6 +13,8 @@ namespace
 {
 using namespace Halide;
 using dt::RGB;
+using dt::ops::film::SF_GRAIN_MAX_SUBLAYERS;
+using dt::ops::film::SF_NLE;
 using Image = Buffer<float, 3>;
 using Table = Buffer<float, 1>;
 
@@ -718,6 +720,25 @@ public:
   }
 };
 
+class Lightness : public Generator<Lightness>
+{
+public:
+  Input<Image> input{ "input" };
+  Input<float[9]> rgb_to_lms{ "rgb_to_lms" };
+  Input<float[3]> l{ "l" };
+  Output<Buffer<float, 0>> value{ "value" };
+  void
+  generate ()
+  {
+    _rgb (input);
+    auto v = dt::transform (rgb_to_lms, _pixel (input, 0, 0));
+    Expr result = 0.f;
+    for (int c = 0; c < 3; ++c)
+      result += l[c] * select (v[c] < 0.f, -1.f, 1.f)
+                * pow (abs (v[c]), 1.f / 3.f);
+    value () = result;
+  }
+};
 class Finish : public Generator<Finish>
 {
 public:
@@ -754,6 +775,7 @@ HALIDE_REGISTER_GENERATOR (Recover, dt_spektra_recover)
 HALIDE_REGISTER_GENERATOR (Glare, dt_spektra_glare)
 HALIDE_REGISTER_GENERATOR (Scan, dt_spektra_scan)
 HALIDE_REGISTER_GENERATOR (Compress, dt_spektra_compress)
+HALIDE_REGISTER_GENERATOR (Lightness, dt_spektra_lightness)
 HALIDE_REGISTER_GENERATOR (Finish, dt_spektra_finish)
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py

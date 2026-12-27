@@ -57,6 +57,7 @@ struct panel_context
   work_queue *workers = nullptr;
   settings_store *preferences = nullptr;
   std::function<asset_id (pinned_asset)> own_asset{};
+  std::function<pinned_asset (asset_id)> asset{};
   pixel_workflow workflow = pixel_workflow::sigmoid;
   std::function<settings (instance_id)> preferred{};
   std::function<bool (instance_id, const std::string &)> automatic{};
