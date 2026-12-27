@@ -89,6 +89,17 @@ changes (where available).
 
 ## Other Changes
 
+- Opening a library now fails if its database has multiple hard links
+  or the lock file cannot be opened. Symbolic links still work. You
+  can restore backups from read-only media without a lock file.
+
+- New *sigmoid* edits use the per-channel method. Existing RGB ratio
+  edits keep their original rendering method.
+
+- Framing and dithering use the output color profile when placed at
+  the end of the processing order. Moving either before another
+  active image adjustment applies it in working RGB.
+
 - An output profile selected in the export module, in the print view or
   with darktable-cli's `--icc-type` now replaces all settings of *output
   color profile*. `--icc-intent` and `--pq-peak` need `--icc-type`, which
