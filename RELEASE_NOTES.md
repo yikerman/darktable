@@ -89,6 +89,9 @@ changes (where available).
 
 ## Other Changes
 
+- Export PQ and HLG images to TIFF and XCF with embedded color
+  profiles. TIFF also supports 16-bit floating-point samples.
+
 - Edit metadata across a selection, compare camera values with
   corrections and manage tags in a separate panel. Move a tag with
   its children or exchange keyword lists with other applications.
