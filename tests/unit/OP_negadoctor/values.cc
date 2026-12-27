@@ -106,6 +106,17 @@ _picks ()
   for (auto target :
        { film_pick::shadows, film_pick::illuminant, film_pick::exposure })
     _check (sample_film (p, target, clear) == p);
+  auto negative = p;
+  negative.black = -.25f;
+  negative.ev = 0;
+  _check (sample_film (negative, film_pick::exposure, clear) == negative);
+  for (int c = 0; c < 3; ++c)
+    {
+      auto mixed = sample;
+      mixed.minimum[c] = mixed.mean[c] = mixed.maximum[c] = 1;
+      _check (sample_film (negative, film_pick::exposure, mixed) == negative);
+      _check (sample_film (p, film_pick::exposure, mixed) == p);
+    }
   const picker_values dark{};
   _check (sample_film (p, film_pick::dmax, dark).dmax == 6);
   _check (sample_film (p, film_pick::dmax, clear).dmax == .1f);

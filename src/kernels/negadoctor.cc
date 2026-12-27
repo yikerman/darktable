@@ -85,15 +85,15 @@ public:
       };
     Expr ev = min (.96f / exposure[0], .96f / exposure[1], .96f / exposure[2]);
     Var i;
-    result (i) = mux (
-        i, { ratio (low, density[0]), ratio (low, density[1]),
-             ratio (low, density[2]), ratio (high, white[0]),
-             ratio (high, white[1]), ratio (high, white[2]),
-             max (density[0], density[1], density[2]), low / dmax,
-             max (paper[0], paper[1], paper[2]),
-             select (exposure[0] == 0 || exposure[1] == 0 || exposure[2] == 0,
-                     std::numeric_limits<float>::quiet_NaN (),
-                     log (clamp (ev, .5f, 2.f)) / std::log (2.f)) });
+    result (i)
+        = mux (i, { ratio (low, density[0]), ratio (low, density[1]),
+                    ratio (low, density[2]), ratio (high, white[0]),
+                    ratio (high, white[1]), ratio (high, white[2]),
+                    max (density[0], density[1], density[2]), low / dmax,
+                    max (paper[0], paper[1], paper[2]),
+                    select (min (exposure[0], exposure[1], exposure[2]) <= 0,
+                            std::numeric_limits<float>::quiet_NaN (),
+                            log (clamp (ev, .5f, 2.f)) / std::log (2.f)) });
     result.dim (0).set_bounds (0, 10);
     result.bound (i, 0, 10).unroll (i);
   }
