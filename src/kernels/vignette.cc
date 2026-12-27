@@ -41,8 +41,9 @@ public:
         = major
           * pow (1.f + pow (minor / max (major, FLT_MIN), exponent), inverse);
     const Expr t = (distance - radius) / falloff;
+    const Expr feather = sin (1.57079633f * t);
     const Expr weight = select (distance <= radius, 0.f, distance >= limit,
-                                1.f, .5f - .5f * cos (3.14159265f * t));
+                                1.f, feather * feather);
     const Expr noise
         = select (dither != 0.f && distance > radius && distance < limit,
                   dither * dt::tea_noise (x, y), 0.f);
@@ -61,8 +62,10 @@ public:
     const Expr value
         = mux (c, { adjusted[0], adjusted[1], adjusted[2], input (x, y, 3) });
     const Expr result = value + (value - mean) * weight * saturation;
+    // the reference clips only when the float cosine rounds below one
+    // so (1 - cos) / 2 must exceed a quarter of the spacing below one
     output (x, y, c)
-        = select (c < 3 && weight > 0.f,
+        = select (c < 3 && weight > 0x1p-26f,
                   select (unbound != 0, result, clamp (result, 0.f, 1.f)),
                   input (x, y, c));
     dt::schedule_rgba (get_target (), input, output, x, y, c);

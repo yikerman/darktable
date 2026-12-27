@@ -181,6 +181,14 @@ shape_and_color (backend device)
   const auto sharp = run ();
   expect (sharp (64, 32, 2), 2, 0);
   expect (sharp (65, 32, 2), 0, 0);
+
+  // at half radius, straddle the first nonzero weight of the float cosine
+  p.unbound = false;
+  p.falloff_scale = 100;
+  p.scale = 49.995f;
+  expect (run () (96, 32, 2), 2, 0);
+  p.scale = 49.99f;
+  expect (run () (96, 32, 2), 1, 0);
 }
 
 void
