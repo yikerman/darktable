@@ -40,7 +40,7 @@ _rate (const action_call &c, int rating)
   patch.rejected = reject && !toggle;
   if (!reject)
     patch.rating = toggle ? 0 : rating;
-  change_facts (d.store (), d.events (), ids, patch);
+  d.history ().record (change_facts (d.store (), d.events (), ids, patch));
 }
 
 std::vector<action_spec>

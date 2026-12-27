@@ -232,9 +232,9 @@ apply_style (catalog_store &store, edit_events &events,
   return change;
 }
 
-bool
-undo_style (catalog_store &store, edit_events &events,
-            const style_change &change)
+static bool
+_restore (catalog_store &store, edit_events &events,
+          const style_change &change, bool forward)
 {
   catalog_write tx (store);
   catalog_change notice;
@@ -242,11 +242,12 @@ undo_style (catalog_store &store, edit_events &events,
     {
       // revision identities are positive. a version without a previous save
       // returns to a null head
+      const auto earlier = before.head.value_or (revision_id{}).value;
       if (!statement (tx,
                       "UPDATE versions SET head=nullif(?,0) WHERE id=? AND "
-                      "source=? AND head=? AND removed=0",
-                      before.head.value_or (revision_id{}).value,
-                      before.id.value, before.source.bytes, after.value)
+                      "source=? AND head IS nullif(?,0) AND removed=0",
+                      forward ? after.value : earlier, before.id.value,
+                      before.source.bytes, forward ? earlier : after.value)
                .run ())
         return false;
       notice.versions.push_back (before.id);
@@ -255,5 +256,19 @@ undo_style (catalog_store &store, edit_events &events,
   if (!notice.versions.empty ())
     events.publish (std::move (notice));
   return true;
+}
+
+bool
+undo_style (catalog_store &store, edit_events &events,
+            const style_change &change)
+{
+  return _restore (store, events, change, false);
+}
+
+bool
+redo_style (catalog_store &store, edit_events &events,
+            const style_change &change)
+{
+  return _restore (store, events, change, true);
 }
 }

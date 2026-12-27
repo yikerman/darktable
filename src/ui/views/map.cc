@@ -190,7 +190,7 @@ struct map_view::state : std::enable_shared_from_this<state>
   std::optional<gesture_state> drag;
   std::optional<geo::region> draft;
   std::optional<point> pin;
-  std::vector<facts_change> history;
+  catalog_history &history;
   geo::edits preview;
   geo::tile_layer source;
   pictures<geo::tile_id, std::string> tiles;
@@ -214,9 +214,10 @@ struct map_view::state : std::enable_shared_from_this<state>
   GtkSpinButton *offset, *spacing, *minimum, *maximum, *nodes;
 
   state (catalog_store &store, edit_events &events, browse_session &browse,
-         work_queue &workers, thumb_table::loader load)
+         work_queue &workers, thumb_table::loader load,
+         catalog_history &history)
       : store (store), events (events), browse (browse), workers (workers),
-        loader (std::move (load))
+        loader (std::move (load)), history (history)
   {
     root = gtk_box_new (GTK_ORIENTATION_VERTICAL, 4);
     g_object_ref_sink (root);
@@ -453,8 +454,7 @@ struct map_view::state : std::enable_shared_from_this<state>
     auto result = geo::apply (store, events, changes);
     message (std::to_string (result.versions.size ()) + " "
              + _ ("photographs updated"));
-    if (!result.versions.empty ())
-      history.push_back (std::move (result));
+    history.record (std::move (result));
   }
 
   void
@@ -482,14 +482,10 @@ struct map_view::state : std::enable_shared_from_this<state>
   }
 
   void
-  undo ()
+  restore (bool forward)
   {
-    if (history.empty ())
-      return;
-    if (!undo_facts (store, events, history.back ()))
+    if (!(forward ? history.redo () : history.undo ()))
       throw std::invalid_argument (_ ("the photographs changed"));
-    history.pop_back ();
-    message (_ ("geotag edit undone"));
   }
 
   void
@@ -739,7 +735,9 @@ struct map_view::state : std::enable_shared_from_this<state>
     auto area = draft ? *draft : previous->value;
     area.name = files::read (region_name);
     auto saved = geo::save_region (store, events, std::move (area), previous);
-    history.clear ();
+    history.record (geo::region_change{
+        saved.id, previous ? std::optional (previous->value) : std::nullopt,
+        saved.value });
     draft.reset ();
     auto it = std::ranges::find (areas, saved.id, &geo::saved_region::id);
     gtk_drop_down_set_selected (regions, it - areas.begin ());
@@ -781,7 +779,7 @@ struct map_view::state : std::enable_shared_from_this<state>
                 s.change (s.browse.freeze (),
                           [] (geo::observation &o) { o.gps.reset (); });
               });
-    button (bar, _ ("undo"), [] (state &s) { s.undo (); });
+    button (bar, _ ("undo"), [] (state &s) { s.restore (false); });
     places = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 3));
     gtk_box_append (box, GTK_WIDGET (places));
     button (box, _ ("place selection at map center"),
@@ -835,7 +833,11 @@ struct map_view::state : std::enable_shared_from_this<state>
                                                geo::delete_region (now.store,
                                                                    now.events,
                                                                    area);
-                                               now.history.clear ();
+                                               now.history.record (
+                                                   geo::region_change{
+                                                       area.id,
+                                                       area.value,
+                                                       {} });
                                              }) } });
               });
     button (bar, _ ("clear drawing"),
@@ -1003,7 +1005,9 @@ struct map_view::state : std::enable_shared_from_this<state>
   key (guint key, GdkModifierType mods)
   {
     if (key == GDK_KEY_z && mods == GDK_CONTROL_MASK)
-      undo ();
+      restore (false);
+    else if (key == GDK_KEY_y && mods == GDK_CONTROL_MASK)
+      restore (true);
     else if (key == GDK_KEY_s && mods == GDK_CONTROL_MASK)
       gtk_check_button_set_active (filtered, !files::read (filtered));
     else if (key == GDK_KEY_s && mods == GDK_SHIFT_MASK)
@@ -1371,9 +1375,9 @@ struct map_view::state : std::enable_shared_from_this<state>
 
 map_view::map_view (catalog_store &store, edit_events &events,
                     browse_session &browse, work_queue &workers,
-                    thumb_table::loader load)
+                    thumb_table::loader load, catalog_history &history)
     : data (std::make_shared<state> (store, events, browse, workers,
-                                     std::move (load)))
+                                     std::move (load), history))
 {
   data->attach ();
 }

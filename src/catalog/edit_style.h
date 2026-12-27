@@ -77,6 +77,8 @@ struct style_change
 [[nodiscard]] std::optional<style_change>
 apply_style (catalog_store &store, edit_events &events,
              std::span<const version_info> targets, const edit_style &style);
+[[nodiscard]] bool redo_style (catalog_store &store, edit_events &events,
+                               const style_change &change);
 [[nodiscard]] bool undo_style (catalog_store &store, edit_events &events,
                                const style_change &change);
 }

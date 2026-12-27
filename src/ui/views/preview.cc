@@ -305,7 +305,7 @@ _mark (desk &d, thumb_table &table, GtkWidget *box, const browse_row &row,
         }
       else if (!b.filter ().group_sources
                || (row.expanded && row.id != row.leader))
-        lead_group (d.store (), d.events (), row.id);
+        d.history ().record (lead_group (d.store (), d.events (), row.id));
       else if (b.expand ({ b.generation (), row.id }, !row.expanded, mode))
         d.table ()->refresh ();
       return;

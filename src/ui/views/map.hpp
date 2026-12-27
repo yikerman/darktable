@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include "session/catalog_history.hpp"
 #include "session/map_settings.hpp"
 #include "ui/dtgtk/thumbtable.hpp"
 
@@ -16,7 +17,8 @@ class map_view
 {
 public:
   map_view (catalog_store &store, edit_events &events, browse_session &browse,
-            work_queue &workers, thumb_table::loader load);
+            work_queue &workers, thumb_table::loader load,
+            catalog_history &history);
   ~map_view ();
   map_view (const map_view &) = delete;
 

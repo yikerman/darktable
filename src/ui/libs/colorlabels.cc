@@ -39,7 +39,8 @@ color_labels ()
             else
               for (int label = 0; label < 5; ++label)
                 patch.labels[label] = false;
-            change_facts (d.store (), d.events (), ids, patch);
+            d.history ().record (
+                change_facts (d.store (), d.events (), ids, patch));
           }
       };
       if (i < 5)

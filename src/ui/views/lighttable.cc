@@ -90,8 +90,8 @@ struct lighttable
                   }
                 if (std::ranges::contains (order->versions, before))
                   return false;
-                move_versions (d.store (), d.events (), order->versions,
-                               before);
+                d.history ().record (move_versions (d.store (), d.events (),
+                                                    order->versions, before));
                 return true;
               }
             auto *files = std::get_if<local_files> (&payload);
@@ -176,6 +176,22 @@ _select (const char *name, const char *label, guint key, selection_mode mode)
 
 }
 
+static action_spec
+_history (bool redo)
+{
+  return { redo ? "catalog/redo" : "catalog/undo",
+           redo ? N_ ("redo") : N_ ("undo"),
+           [redo] (const action_call &call)
+             {
+               auto &history = call.host.history ();
+               if (!(redo ? history.redo () : history.undo ()))
+                 throw std::invalid_argument (_ ("the photographs changed"));
+             },
+           { "lighttable", "map" },
+           { { redo ? guint (GDK_KEY_y) : guint (GDK_KEY_z),
+               GDK_CONTROL_MASK } } };
+}
+
 namespace parts
 {
 extern const part lighttable{
@@ -186,7 +202,8 @@ extern const part lighttable{
                { { GDK_KEY_l } },
                false,
                "lighttable/overview/" } },
-  .actions = { _select ("select", N_ ("select single image"), GDK_KEY_Return,
+  .actions = { _history (false), _history (true),
+               _select ("select", N_ ("select single image"), GDK_KEY_Return,
                         selection_mode::replace),
                _select ("toggle", N_ ("select toggle image"), GDK_KEY_space,
                         selection_mode::toggle) }

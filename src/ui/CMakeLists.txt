@@ -66,10 +66,10 @@ add_library(dt_files STATIC gui/import_metadata.cc gui/profile_fields.cc
 target_link_libraries(dt_files PUBLIC dt_import dt_batch dt_dialogs dt_transfer dt_theme dt_input)
 
 add_library(dt_metadata STATIC gui/metadata_tags.cc)
-target_link_libraries(dt_metadata PUBLIC dt_library dt_dialogs)
+target_link_libraries(dt_metadata PUBLIC dt_catalog_history dt_library dt_dialogs)
 
 add_library(dt_map STATIC views/map.cc)
-target_link_libraries(dt_map PUBLIC dt_geography dt_input dt_paint dt_transfer dt_dialogs dt_thumbtable dt_files
+target_link_libraries(dt_map PUBLIC dt_catalog_history dt_geography dt_input dt_paint dt_transfer dt_dialogs dt_thumbtable dt_files
   PRIVATE dt_map_tiles)
 
 add_library(dt_slideshow STATIC views/slideshow.cc)
@@ -90,7 +90,7 @@ target_link_libraries(dt_chart_view PUBLIC dt_chart dt_shell dt_theme dt_dialogs
 # the host and the parts that register with it
 add_library(dt_desk STATIC gui/view_router.cc gui/actions.cc gui/messages.cc
   libs/utility.cc libs/backgroundjobs.cc)
-target_link_libraries(dt_desk PUBLIC dt_library dt_thumbtable dt_darkroom dt_files)
+target_link_libraries(dt_desk PUBLIC dt_catalog_history dt_library dt_thumbtable dt_darkroom dt_files)
 execute_process(COMMAND git describe --tags --always --dirty WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
   OUTPUT_VARIABLE version OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
 target_compile_definitions(dt_desk PUBLIC DT_VERSION="${version}")

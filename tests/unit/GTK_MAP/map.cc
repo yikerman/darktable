@@ -159,7 +159,8 @@ main ()
     </trkseg></trk></gpx>)";
 
   {
-    map_view map (store, events, browse, workers, loader);
+    catalog_history history (store, events);
+    map_view map (store, events, browse, workers, loader, history);
     auto *canvas = map.canvas ();
     gtk_window_set_child (window, map.widget ());
     gtk_window_present (window);

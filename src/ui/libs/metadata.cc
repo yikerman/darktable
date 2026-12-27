@@ -16,7 +16,8 @@ static panel_instance
 _metadata (desk &d)
 {
   auto *panel = metadata_panel (
-      d.store (), d.events (), d.browse (), [&d] { return d.targets (); },
+      d.store (), d.events (), d.browse (), d.history (),
+      [&d] { return d.targets (); },
       [&d] (std::string text) { d.report (text); });
   return { .widget = panel, .update = [panel] { refresh_metadata (panel); } };
 }

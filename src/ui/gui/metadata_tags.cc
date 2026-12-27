@@ -7,6 +7,7 @@
 
 #include "ui/gui/metadata_tags.hpp"
 #include "catalog/library.h"
+#include "catalog/photo_groups.h"
 #include "ir/edit_order.h"
 #include "ui/gtk_ffi.hpp"
 #include "ui/gui/desktop/dialogs.h"
@@ -21,7 +22,6 @@ namespace dt
 namespace
 {
 using action = std::function<void ()>;
-using edit_record = std::variant<facts_change, style_change>;
 
 GtkWidget *
 _button (GtkBox *box, const char *label, action run)
@@ -106,14 +106,15 @@ struct panel : std::enable_shared_from_this<panel>
   std::optional<catalog_tag> parent;
   std::shared_ptr<const edit_style> copied;
   std::function<void (std::string)> submit;
-  std::vector<edit_record> history;
+  catalog_history &history;
   bool mapped = false, busy = false, tagging = false;
 
   panel (catalog_store &store, edit_events &events, browse_session &browse,
-         std::function<void (std::string)> report,
+         catalog_history &history, std::function<void (std::string)> report,
          std::function<browse_targets ()> resolve)
       : store (store), events (events), browse (browse),
-        report (std::move (report)), resolve (std::move (resolve))
+        report (std::move (report)), resolve (std::move (resolve)),
+        history (history)
   {
   }
 
@@ -214,35 +215,14 @@ struct panel : std::enable_shared_from_this<panel>
     gtk_widget_set_sensitive (GTK_WIDGET (controls), !ids.versions.empty ());
     gtk_widget_set_sensitive (versions,
                               visible (std::move (ids)).versions.size () == 1);
-    gtk_widget_set_sensitive (undo, !history.empty ());
+    gtk_widget_set_sensitive (undo, history.can_undo ());
     gtk_widget_set_sensitive (paste, bool (copied));
-  }
-
-  void
-  record (facts_change change)
-  {
-    if (!change.versions.empty () || !change.sources.empty ())
-      history.emplace_back (std::move (change));
   }
 
   void
   revert ()
   {
-    if (history.empty ())
-      return;
-    const bool ok = std::visit (
-        [&] (const auto &change)
-          {
-            if constexpr (std::is_same_v<std::decay_t<decltype (change)>,
-                                         style_change>)
-              return undo_style (store, events, change);
-            else
-              return undo_facts (store, events, change);
-          },
-        history.back ());
-    if (ok)
-      history.pop_back ();
-    else
+    if (!history.undo ())
       message (_ ("the selection changed elsewhere"));
     refresh ();
   }
@@ -339,11 +319,12 @@ struct panel : std::enable_shared_from_this<panel>
                 if (name.empty ())
                   throw std::invalid_argument (_ ("enter a tag name"));
                 if (add)
-                  record (attach_tag (store, events, selected.versions, name,
-                                      parent));
+                  history.record (attach_tag (store, events, selected.versions,
+                                              name, parent));
                 else
-                  record (change_facts (store, events, selected.versions,
-                                        { .tags = { { name, false } } }));
+                  history.record (
+                      change_facts (store, events, selected.versions,
+                                    { .tags = { { name, false } } }));
               });
   }
 
@@ -372,7 +353,8 @@ struct panel : std::enable_shared_from_this<panel>
               patch.metadata[name] = std::nullopt;
             else
               patch.metadata[name] = std::move (value);
-            record (change_facts (store, events, selected.versions, patch));
+            history.record (
+                change_facts (store, events, selected.versions, patch));
           },
         mixed);
   }
@@ -432,8 +414,7 @@ struct panel : std::enable_shared_from_this<panel>
                        throw std::invalid_argument (
                            _ ("an edit changed before the style was applied"));
                      const auto refused = _refusals (*change);
-                     if (!change->updates.empty ())
-                       p.history.emplace_back (std::move (*change));
+                     p.history.record (std::move (*change));
                      p.refresh ();
                      if (!refused.empty ())
                        p.message (refused);
@@ -515,7 +496,8 @@ struct panel : std::enable_shared_from_this<panel>
              run (
                  [] (panel &p)
                    {
-                     duplicate_version (p.store, p.events, p.single ());
+                     p.history.record (duplicate_versions (
+                         p.store, p.events, std::array{ p.single () }));
                      p.refresh ();
                    }));
     _button (versions_row, _ ("rename"),
@@ -536,9 +518,8 @@ struct panel : std::enable_shared_from_this<panel>
                          p.run (
                              [id] (panel &s)
                                {
-                                 if (!remove_version (s.store, s.events, id))
-                                   throw std::invalid_argument (
-                                       _ ("version is unavailable"));
+                                 s.history.record (remove_versions (
+                                     s.store, s.events, std::array{ id }));
                                  s.refresh ();
                                }) } });
               }));
@@ -614,12 +595,12 @@ struct panel : std::enable_shared_from_this<panel>
 
 GtkWidget *
 metadata_panel (catalog_store &store, edit_events &events,
-                browse_session &browse,
+                browse_session &browse, catalog_history &history,
                 std::function<browse_targets ()> targets,
                 std::function<void (std::string)> report)
 {
-  auto s = std::make_shared<panel> (store, events, browse, std::move (report),
-                                    std::move (targets));
+  auto s = std::make_shared<panel> (store, events, browse, history,
+                                    std::move (report), std::move (targets));
   gtk::attach<std::shared_ptr<panel>> (s->root, s);
   s->mount ();
   return s->root;

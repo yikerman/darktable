@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include "session/catalog_history.hpp"
 #include "ui/dtgtk/thumbtable.hpp"
 #include "ui/gui/actions.hpp"
 #include "ui/gui/display.hpp"
@@ -112,6 +113,11 @@ public:
   events ()
   {
     return notices;
+  }
+  catalog_history &
+  history ()
+  {
+    return changes;
   }
   work_queue &
   workers ()
@@ -266,6 +272,7 @@ private:
   options setup;
   catalog_store database;
   edit_events notices;
+  catalog_history changes{ database, notices };
   message_log log;
   // of the callbacks of GTK
   gtk::fault_sink faults{ [this] (const std::string &text)

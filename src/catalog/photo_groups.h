@@ -11,9 +11,21 @@
 
 namespace dt
 {
+namespace catalog_detail
+{
+std::set<version_id> group_members (catalog_store &store, std::int64_t group);
+facts_change remove_versions (catalog_write &tx,
+                              std::span<const version_id> targets);
+}
 // every photograph of the library belongs to one group, its own when it is
 // alone. a group keeps its identity while it has members, whoever leads it.
 
+// the first selection starts its own group unless an expanded group was
+// supplied
+facts_change group_selection (catalog_store &store, edit_events &events,
+                              std::span<const version_id> targets,
+                              std::optional<version_id> expanded = {});
+bool grouped (catalog_store &store, version_id id);
 // all join the group of the first target
 facts_change group_versions (catalog_store &store, edit_events &events,
                              std::span<const version_id> targets);

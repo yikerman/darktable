@@ -17,7 +17,8 @@ static view_instance
 _map (desk &d)
 {
   auto view = std::make_shared<map_view> (d.store (), d.events (), d.browse (),
-                                          d.workers (), d.thumbnails ());
+                                          d.workers (), d.thumbnails (),
+                                          d.history ());
   return { .widget = view->widget (),
            .owner = view,
            .busy = [v = view.get ()] { return v->busy (); } };

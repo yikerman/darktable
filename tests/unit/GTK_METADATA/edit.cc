@@ -102,8 +102,9 @@ main ()
   browse.refresh (store);
   auto *window = GTK_WINDOW (gtk_window_new ());
   std::string error;
+  catalog_history history (store, events);
   auto *panel = metadata_panel (
-      store, events, browse, [&] { return browse.freeze (); },
+      store, events, browse, history, [&] { return browse.freeze (); },
       [&] (std::string text) { error = std::move (text); });
   gtk_window_set_child (window, panel);
   gtk_window_present (window);

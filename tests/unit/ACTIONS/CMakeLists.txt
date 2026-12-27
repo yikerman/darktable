@@ -1,0 +1,6 @@
+dt_test(ACTIONS history.cc dt_catalog_history dt_photo_groups dt_operation_specs)
+if(BUILD_DESKTOP)
+  dt_gtk_test(ACTIONS_PANEL panel.cc TIFF::TIFF)
+  dt_desktop(test_ACTIONS_PANEL)
+  dt_gtk_run(ACTIONS_PANEL_2X env GDK_SCALE=2 $<TARGET_FILE:test_ACTIONS_PANEL>)
+endif()

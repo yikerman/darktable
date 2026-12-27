@@ -1,0 +1,2 @@
+add_library(dt_catalog_history STATIC catalog_history.cc)
+target_link_libraries(dt_catalog_history PUBLIC dt_style dt_regions dt_retention PRIVATE dt_photo_groups)

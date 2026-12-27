@@ -13,14 +13,22 @@
 
 namespace dt
 {
+std::set<version_id>
+catalog_detail::group_members (catalog_store &store, std::int64_t group)
+{
+  std::set<version_id> members;
+  statement rows (store, "SELECT id FROM versions WHERE photo_group=?", group);
+  while (rows.step ())
+    members.insert (version_id{ rows.integer (0) });
+  return members;
+}
+
 // a change to one member can change the leader of all others
 static facts_change
-_arrange (catalog_store &store, edit_events &events,
-          std::span<const version_id> targets,
+_arrange (catalog_write &tx, std::span<const version_id> targets,
           const std::function<void (catalog_write &,
                                     catalog_detail::record_scope &)> &action)
 {
-  catalog_write tx (store);
   catalog_detail::record_scope scope;
   for (const auto id : targets)
     {
@@ -33,20 +41,33 @@ _arrange (catalog_store &store, edit_events &events,
       if (!scope.places.contains (id))
         throw std::invalid_argument ("version is unavailable");
     }
-  const auto change
-      = catalog_detail::observe (tx, scope, [&] { action (tx, scope); });
+  return catalog_detail::observe (tx, scope, [&] { action (tx, scope); });
+}
+
+static facts_change
+_arrange (catalog_store &store, edit_events &events,
+          std::span<const version_id> targets,
+          const std::function<void (catalog_write &,
+                                    catalog_detail::record_scope &)> &action)
+{
+  catalog_write tx (store);
+  const auto change = _arrange (tx, targets, action);
   catalog_detail::publish (tx, events, change);
   return change;
 }
 
-facts_change
-group_versions (catalog_store &store, edit_events &events,
-                std::span<const version_id> targets)
+static facts_change
+_group (catalog_store &store, edit_events &events,
+        std::span<const version_id> targets, bool fresh)
 {
   return _arrange (
       store, events, targets,
       [&] (catalog_write &tx, auto &)
         {
+          if (fresh && !targets.empty ())
+            statement (tx, "UPDATE versions SET photo_group=NULL WHERE id=?",
+                       targets.front ().value)
+                .run ();
           for (const auto id : targets)
             statement (tx,
                        "UPDATE versions SET photo_group=(SELECT photo_group "
@@ -54,6 +75,38 @@ group_versions (catalog_store &store, edit_events &events,
                        targets.front ().value, id.value)
                 .run ();
         });
+}
+
+facts_change
+group_versions (catalog_store &store, edit_events &events,
+                std::span<const version_id> targets)
+{
+  return _group (store, events, targets, false);
+}
+
+bool
+grouped (catalog_store &store, version_id id)
+{
+  return statement (store,
+                    "SELECT 1 FROM versions v JOIN versions m ON "
+                    "m.photo_group=v.photo_group"
+                    " WHERE v.id=? AND m.id<>v.id",
+                    id.value)
+      .step ();
+}
+
+facts_change
+group_selection (catalog_store &store, edit_events &events,
+                 std::span<const version_id> targets,
+                 std::optional<version_id> expanded)
+{
+  if (expanded)
+    {
+      std::vector<version_id> members{ *expanded };
+      members.append_range (targets);
+      return group_versions (store, events, members);
+    }
+  return _group (store, events, targets, true);
 }
 
 facts_change
@@ -143,8 +196,18 @@ facts_change
 remove_versions (catalog_store &store, edit_events &events,
                  std::span<const version_id> targets)
 {
-  return _arrange (store, events, targets,
-                   [&] (catalog_write &tx, auto &)
+  catalog_write tx (store);
+  auto change = catalog_detail::remove_versions (tx, targets);
+  catalog_detail::publish (tx, events, change);
+  return change;
+}
+
+facts_change
+catalog_detail::remove_versions (catalog_write &tx,
+                                 std::span<const version_id> targets)
+{
+  return _arrange (tx, targets,
+                   [&] (catalog_write &, auto &)
                      {
                        for (const auto id : targets)
                          catalog_detail::remove (tx, id);

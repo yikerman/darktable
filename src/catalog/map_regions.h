@@ -44,6 +44,14 @@ struct saved_region
   region value;
 };
 
+struct region_change
+{
+  std::int64_t id;
+  std::optional<region> before, after;
+};
+[[nodiscard]] bool restore_region (catalog_store &store, edit_events &events,
+                                   const region_change &change, bool forward);
+
 region decode_region (std::string name, shape kind, std::string_view vertices);
 bool contains (const region &area, point p);
 

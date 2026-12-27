@@ -201,6 +201,37 @@ delete_region (catalog_store &store, edit_events &events,
   events.publish (catalog_change{});
 }
 
+bool
+restore_region (catalog_store &store, edit_events &events,
+                const region_change &change, bool forward)
+{
+  const auto &was = forward ? change.before : change.after;
+  const auto &next = forward ? change.after : change.before;
+  catalog_write tx (store);
+  if (was
+      && !statement (tx,
+                     "DELETE FROM map_regions WHERE id=? AND name=? AND "
+                     "shape=? AND vertices=?",
+                     change.id, was->name, int (was->kind), _vertices (*was))
+              .run ())
+    return false;
+  if (next)
+    {
+      _check_name (next->name);
+      if (!statement (tx,
+                      "INSERT INTO map_regions(id,name,shape,vertices) "
+                      "VALUES(?,?,?,?)"
+                      " ON CONFLICT DO NOTHING",
+                      change.id, next->name, int (next->kind),
+                      _vertices (*next))
+               .run ())
+        return false;
+    }
+  tx.commit ();
+  events.publish (catalog_change{});
+  return true;
+}
+
 facts_change
 apply (catalog_store &store, edit_events &events, const edits &changes,
        std::stop_token stop)
