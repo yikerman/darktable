@@ -292,6 +292,8 @@ struct operation_spec : parameter_spec
   // result. they never belong to an edit. the picture is computed for the
   // whole frame, which it can measure
   std::optional<parameter_spec> view{};
+  // whether the preview draws diagnostics absent from other renders
+  std::function<bool (const typed_settings &)> preview_variant{};
 
   std::uint32_t
   version () const

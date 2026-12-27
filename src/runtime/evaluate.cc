@@ -31,7 +31,8 @@ context_of (const prepared_render &plan, const prepared_stage &stage,
            .assets = &request.closure.resources.assets,
            .histogram = stage.histogram.get (),
            .view = viewed ? &*plan.view : nullptr,
-           .source = stage.image->source };
+           .source = stage.image->source,
+           .purpose = request.options.purpose };
 }
 
 // the encoding for a file or a screen can go through LittleCMS, so these

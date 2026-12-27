@@ -65,6 +65,7 @@ struct cache_key::inputs
   bool show_mask = false, false_color = false;
   float mask_mix = 0;
   bool detail;
+  bool preview_variant = false;
   std::vector<branch> upstream;
   std::optional<target_key> delivery, proof, monitor;
   bool paper = false;
@@ -118,10 +119,11 @@ make_cache_key (const render_request &request, const decoded_image &original,
   key->upstream.reserve (closure.order.size ());
   for (const auto &prefix : closure.order)
     {
-      const auto &image
-          = prefix.revision
-                ? *closure.resources.revisions.at (*prefix.revision)
-                : *closure.root;
+      const auto &bound
+          = prefix.revision ? closure.resources.revisions.at (*prefix.revision)
+                            : closure.root;
+      const auto &image = *bound;
+      const auto ops = bound.operations ();
       const auto &needed = closure.inputs.at (prefix);
       auto &part = key->upstream.emplace_back ();
       part.source = image.source;
@@ -135,8 +137,9 @@ make_cache_key (const render_request &request, const decoded_image &original,
           part.masks.emplace (id, m);
           producers.insert (m.producer);
         }
-      for (const auto &item : image.stack)
+      for (std::size_t i = 0; i < image.stack.size (); ++i)
         {
+          const auto &item = image.stack[i];
           const bool bypass
               = !prefix.revision && o.unframed.contains (item.id);
           if (needed.candidates.contains (item.id) && !bypass)
@@ -151,8 +154,13 @@ make_cache_key (const render_request &request, const decoded_image &original,
                   op.mode = item.mode;
                   op.blend_ev = item.blend_ev;
                 }
-              if (operation (item.params.name).uses_target)
+              const auto &binding = ops[i];
+              if (binding.spec->uses_target)
                 key->delivery = _target (request.delivery);
+              if (o.purpose == render_purpose::preview
+                  && binding.spec->preview_variant
+                  && binding.spec->preview_variant (binding.settings))
+                key->preview_variant = true;
             }
           else if (producers.contains (item.id))
             part.stack.push_back ({ item.id, {}, false });

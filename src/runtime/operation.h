@@ -10,6 +10,7 @@
 #include "core/bound_target.h"
 #include "core/decoded_image.h"
 #include "ir/edit_binding.h"
+#include "ir/request.h"
 #include "runtime/device.h"
 
 namespace dt
@@ -36,6 +37,7 @@ struct operation_context
   const image_buffer *layer = nullptr;
   const typed_settings *view = nullptr; // see operation_spec::view
   source_id source{};
+  render_purpose purpose = render_purpose::preview;
 };
 
 // an operation computes its picture with a function of its own settings:

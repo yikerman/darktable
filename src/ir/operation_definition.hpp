@@ -240,6 +240,7 @@ template <operation_settings T> struct operation_definition
   std::vector<operation_upgrade> upgrades{};
   std::optional<parameter_spec> view{};
   bool single_instance = false;
+  bool (*preview_variant) (const T &) = nullptr;
 
   operator operation_spec () const
   {
@@ -268,6 +269,9 @@ template <operation_settings T> struct operation_definition
     spec.uses_target = uses_target;
     spec.upgrades = upgrades;
     spec.view = view;
+    if (preview_variant)
+      spec.preview_variant = [f = preview_variant] (const typed_settings &x)
+        { return f (x.as<T> ()); };
     if (needs)
       spec.needs
           = [f = needs] (const typed_settings &x, const operation_frame &frame,

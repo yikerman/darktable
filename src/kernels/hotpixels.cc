@@ -124,8 +124,13 @@ public:
                                          && sensor.color (x + dx, y)
                                                 == sensor.color (x, y),
                                      (dx & 1) == 0);
-        const Expr last = maximum (
-            select (same && correction (x + dx, y) >= 0.f, dx, -11));
+        const Expr neighbor = x + dx;
+        const auto row = detector.input.dim (0);
+        const Expr inside = neighbor >= row.min () && neighbor <= row.max ();
+        const Expr repaired
+            = correction (clamp (neighbor, row.min (), row.max ()), y);
+        const Expr last
+            = maximum (select (inside && same && repaired >= 0.f, dx, -11));
         value = select (last > -11 && last != 0, src (x + last, y, 0), value);
       }
     output (x, y, c) = value;
