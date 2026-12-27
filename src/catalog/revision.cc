@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <ranges>
+#include <set>
 #include <utility>
 
 namespace dt
@@ -85,17 +86,31 @@ insert_revision (catalog_write &tx, const valid_edit &root,
 static bool
 _same_development (const edit &a, const edit &b)
 {
-  const auto active = std::views::filter (&instance::enabled);
+  // a disabled stage can still locate a mask input or a layer source
+  std::set<instance_id> anchors;
+  for (const auto &[id, part] : a.masks)
+    anchors.insert (part.producer);
+  for (const auto &item : a.stack)
+    if (const auto *layer = layer_of (item.params);
+        layer && !layer->revision && layer->through && item.enabled)
+      anchors.insert (*layer->through);
+
+  const auto active = std::views::filter (
+      [&] (const instance &item)
+        { return item.enabled || anchors.contains (item.id); });
   return a.source == b.source && a.input == b.input && a.color == b.color
          && a.working == b.working && a.output == b.output
          && a.output_profile == b.output_profile && a.masks == b.masks
          && std::ranges::equal (
              a.stack | active, b.stack | active,
-             [] (const instance &x, const instance &y)
+             [&] (const instance &x, const instance &y)
                {
-                 return x.params == y.params && x.coverage == y.coverage
-                        && x.opacity == y.opacity && x.mode == y.mode
-                        && x.blend_ev == y.blend_ev
+                 return (x.id == y.id
+                         || (!anchors.contains (x.id)
+                             && !anchors.contains (y.id)))
+                        && x.enabled == y.enabled && x.params == y.params
+                        && x.coverage == y.coverage && x.opacity == y.opacity
+                        && x.mode == y.mode && x.blend_ev == y.blend_ev
                         && x.blend_enabled == y.blend_enabled;
                });
 }

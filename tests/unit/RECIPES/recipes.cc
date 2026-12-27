@@ -107,6 +107,36 @@ _old_initial (const cases::profile &paths, edit_events &events)
 }
 
 void
+_stage_reference (const cases::profile &paths, edit_events &events, bool layer)
+{
+  catalog_store store (paths.output / (layer ? "layer" : "producer"));
+  const auto file = paths.output / "mask-photo";
+  std::ofstream (file) << "mask";
+  constexpr instance_id consumer{ 7 };
+  constexpr mask_id threshold_id{ 4 };
+  edit root{};
+  root.source = pinned_source::read (file)->id ();
+  root.stack = { { first, exposure_settings{}, false },
+                 { second, exposure_settings{ 2 } },
+                 { consumer, exposure_settings{ -1 }, true, threshold_id } };
+  if (layer)
+    root.stack.back () = { consumer, overlay_settings{ { {}, first } } };
+  else
+    root.masks.emplace (
+        threshold_id,
+        mask{ first, threshold{ guide::input, channel::red, .5f } });
+  const photo_import photo{ file, cases::valid (root), {} };
+  const auto id = import_photos (store, events, std::array{ photo }).front ();
+  auto doc = document_session::open (store, id);
+  check (!read_activity (store, id).edited);
+  // the mask or layer now reads the exposed pixels
+  doc.editor.apply (checked (move_instance (root, first, consumer)));
+  check (doc.save (store, events) && read_activity (store, id).edited);
+  doc.editor.apply (photo.defaults);
+  check (doc.save (store, events) && !read_activity (store, id).edited);
+}
+
+void
 _history (const cases::profile &paths, edit_events &events)
 {
   const auto db = paths.output / "history";
@@ -548,6 +578,8 @@ main ()
   _workflows (paths);
   _upgrade (paths);
   _old_initial (paths, events);
+  _stage_reference (paths, events, false);
+  _stage_reference (paths, events, true);
   _history (paths, events);
   _instances (store, events, paths);
   _rules (store);
