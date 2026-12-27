@@ -1,0 +1,2 @@
+dt_operation(rasterfile PANEL KERNELS rasterfile_fit rasterfile_raw rasterfile_rgb blend_fill
+  LIBRARIES dt_hl_rasterfile_import_cpu dt_material dt_input_image dt_mask_resize)

@@ -13,45 +13,33 @@ namespace
 {
 using namespace Halide;
 
-template <int Bits> class Import : public Generator<Import<Bits>>
+class Import : public Generator<Import>
 {
 public:
-  using Sample = std::conditional_t<Bits == 32, float, uint8_t>;
-  GeneratorInput<Buffer<Sample, 3>> input{ "input" };
-  GeneratorInput<int> mode{ "mode" };
-  GeneratorOutput<Buffer<float, 3>> output{ "output" };
+  Input<Buffer<float, 3>> input{ "input" };
+  Input<int> mode{ "mode" }, store_pfm{ "store_pfm" };
+  Output<Buffer<float, 3>> output{ "output" };
 
   void
   generate ()
   {
     Var x, y, c;
-    constexpr int stride = Bits == 16 ? 6 : 3;
-    input.dim (0).set_stride (stride);
-    input.dim (2).set_bounds (0, stride).set_stride (1);
     Expr value = 0.f;
-    for (int i = 0; i < 3; i++)
+    for (int i = 0; i < 3; ++i)
       {
-        Expr sample;
-        if constexpr (Bits == 16)
-          sample = (256.f * input (x, y, 2 * i) + input (x, y, 2 * i + 1))
-                   * (1.f / 65535.f);
-        else if constexpr (Bits == 8)
-          sample = input (x, y, i) * (1.f / 255.f);
-        else
-          sample = input (x, y, i);
-        value = max (value, select ((mode & (1 << i)) != 0, sample, 0.f));
+        const Expr sample = input (x, y, i);
+        value = max (value, select ((mode & (1 << i)) != 0 && !is_nan (sample),
+                                    sample, 0.f));
       }
-    output (x, y, c) = min (value, 1.f);
-
-    // the file decoder and the hash of its immutable result both run on the
-    // host
-    const Target device_target = this->get_target ();
+    value = min (value, 1.f);
+    // the sidecar rounds a float import to 16-bit gray
+    // (common/dtdata.c:175-179)
+    output (x, y, c)
+        = select (store_pfm != 0,
+                  floor (value * 65535.f + .5f) * (1.f / 65535.f), value);
+    dt::interleaved_rgba (input);
     output.dim (2).set_bounds (0, 1).set_stride (1);
-    output.bound (c, 0, 1)
-        .unroll (c)
-        .vectorize (x, device_target.natural_vector_size<float> (),
-                    TailStrategy::GuardWithIf)
-        .parallel (y);
+    dt::schedule_channels (get_target (), output, x, y, c, 1);
   }
 };
 
@@ -59,13 +47,16 @@ class Fit : public Generator<Fit>
 {
 public:
   Input<Buffer<float, 3>> input{ "input" };
+  dt::ModelGrid frame;
+  Input<int> left{ "left" }, top{ "top" };
   Output<Buffer<float, 3>> output{ "output" };
 
   void
   generate ()
   {
     Var x, y, c;
-    output (x, y, c) = dt::resize_grid (input, input, output) (x, y, c);
+    output (x, y, c)
+        = dt::resize_grid (input, input, frame) (x - left, y - top, c);
     input.dim (2).set_bounds (0, 1).set_stride (1);
     output.dim (2).set_bounds (0, 1).set_stride (1);
     dt::schedule_channels (get_target (), output, x, y, c, 1);
@@ -115,9 +106,7 @@ public:
 };
 }
 
-HALIDE_REGISTER_GENERATOR (Import<8>, dt_rasterfile_png8)
-HALIDE_REGISTER_GENERATOR (Import<16>, dt_rasterfile_png16)
-HALIDE_REGISTER_GENERATOR (Import<32>, dt_rasterfile_pfm)
+HALIDE_REGISTER_GENERATOR (Import, dt_rasterfile_import)
 HALIDE_REGISTER_GENERATOR (Fit, dt_rasterfile_fit)
 HALIDE_REGISTER_GENERATOR (Display<true>, dt_rasterfile_raw)
 HALIDE_REGISTER_GENERATOR (Display<false>, dt_rasterfile_rgb)
