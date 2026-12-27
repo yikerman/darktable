@@ -18,7 +18,8 @@ class Vignette : public Generator<Vignette>
 {
 public:
   Input<Buffer<float, 3>> input{ "input" };
-  Input<float> xscale{ "xscale" }, yscale{ "yscale" }, cx{ "cx" }, cy{ "cy" };
+  Input<int> left{ "left" }, top{ "top" };
+  Input<float> xaxis{ "xaxis" }, yaxis{ "yaxis" }, cx{ "cx" }, cy{ "cy" };
   Input<float> exponent{ "exponent" }, inverse{ "inverse" },
       radius{ "radius" }, falloff{ "falloff" };
   Input<float> brightness{ "brightness" }, saturation{ "saturation" },
@@ -30,18 +31,25 @@ public:
   generate ()
   {
     Var x, y, c;
-    const Expr dx = abs (x * xscale - cx), dy = abs (y * yscale - cy);
+    // keep the larger base at one so near-rectangular shapes cannot
+    // overflow or underflow their distance through the large exponent
+    const Expr limit = radius + falloff;
+    const Expr dx = min (abs (x - left - cx) / max (xaxis, FLT_MIN), limit);
+    const Expr dy = min (abs (y - top - cy) / max (yaxis, FLT_MIN), limit);
+    const Expr major = max (dx, dy), minor = min (dx, dy);
     const Expr distance
-        = pow (pow (dx, exponent) + pow (dy, exponent), inverse);
+        = major
+          * pow (1.f + pow (minor / max (major, FLT_MIN), exponent), inverse);
     const Expr t = (distance - radius) / falloff;
-    const Expr weight = select (t >= 1.f, 1.f, t <= 0.f, 0.f,
-                                .5f - .5f * cos (3.14159265f * t));
-    const Expr noise = select (dither != 0.f && t > 0.f && t < 1.f,
-                               dither * dt::tea_noise (x, y), 0.f);
+    const Expr weight = select (distance <= radius, 0.f, distance >= limit,
+                                1.f, .5f - .5f * cos (3.14159265f * t));
+    const Expr noise
+        = select (dither != 0.f && distance > radius && distance < limit,
+                  dither * dt::tea_noise (x, y), 0.f);
 
     const Expr change = weight * brightness;
-    std::array<Expr, 4> adjusted;
-    for (int k = 0; k < 4; k++)
+    std::array<Expr, 3> adjusted;
+    for (int k = 0; k < 3; k++)
       {
         const Expr v = input (x, y, k);
         const Expr value
@@ -51,11 +59,12 @@ public:
       }
     const Expr mean = (adjusted[0] + adjusted[1] + adjusted[2]) * (1.f / 3.f);
     const Expr value
-        = mux (c, { adjusted[0], adjusted[1], adjusted[2], adjusted[3] });
+        = mux (c, { adjusted[0], adjusted[1], adjusted[2], input (x, y, 3) });
     const Expr result = value + (value - mean) * weight * saturation;
-    output (x, y, c) = select (
-        weight > 0.f, select (unbound != 0, result, clamp (result, 0.f, 1.f)),
-        input (x, y, c));
+    output (x, y, c)
+        = select (c < 3 && weight > 0.f,
+                  select (unbound != 0, result, clamp (result, 0.f, 1.f)),
+                  input (x, y, c));
     dt::schedule_rgba (get_target (), input, output, x, y, c);
   }
 };
