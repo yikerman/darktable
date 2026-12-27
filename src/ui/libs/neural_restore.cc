@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <expected>
 #include <format>
 
 namespace dt
@@ -31,26 +32,37 @@ void
 _start (desk &d, std::vector<original_input> inputs,
         std::variant<hdr_settings, restore_settings> settings)
 {
+  using outcome = std::expected<derived_result, std::string>;
   const bool hdr = std::holds_alternative<hdr_settings> (settings);
   d.jobs ().start (
       hdr ? _ ("create HDR") : _ ("neural restore"),
       [path = d.store ().file (), inputs = std::move (inputs),
        settings = std::move (settings)] (std::stop_token stop,
-                                         job_progress &progress)
+                                         job_progress &progress) -> outcome
         {
           auto store = catalog_store::existing (path);
-          return derive_images (store, inputs, settings, stop,
-                                std::ref (progress));
+          try
+            {
+              return derive_images (store, inputs, settings, stop,
+                                    std::ref (progress));
+            }
+          catch (const std::invalid_argument &error)
+            {
+              return std::unexpected (error.what ());
+            }
         },
-      [&d, hdr] (std::optional<derived_result> result, bool) -> job_report
+      [&d, hdr] (std::optional<outcome> result, bool) -> job_report
         {
           if (!result)
             return { _ ("canceled") };
-          if (!result->imported.empty ())
-            d.events ().publish (catalog_change{ result->imported });
+          if (!*result)
+            return { result->error (), severity::error };
+          auto &created = result->value ();
+          if (!created.imported.empty ())
+            d.events ().publish (catalog_change{ created.imported });
           return { std::string (hdr ? _ ("wrote merged HDR ")
                                     : _ ("wrote restored image "))
-                   + result->files.front ().filename ().string () };
+                   + created.files.front ().filename ().string () };
         });
 }
 
@@ -95,6 +107,9 @@ const setting<int> profile{
     { DT_COLORSPACE_LIN_REC2020, N_ ("linear Rec2020 RGB") },
     { DT_COLORSPACE_PROPHOTO_RGB, N_ ("linear ProPhoto RGB") } }
 };
+const setting<bool> mark{ group, "mark_output",
+                          N_ ("mark AI raw denoise output as denoised"),
+                          true };
 const setting<bool> preserve{ group, "preserve_wide_gamut",
                               N_ ("preserve wide-gamut colors"), true };
 const setting<bool> add{ group, "add_catalog",
@@ -128,7 +143,7 @@ struct restore_panel : std::enable_shared_from_this<restore_panel>
             *process = gtk_button_new_with_label (_ ("process")),
             *notice = gtk_label_new (""),
             *output = gtk_box_new (GTK_ORIENTATION_VERTICAL, 2),
-            *wide = nullptr, *pattern = gtk_entry_new ();
+            *stamp = nullptr, *wide = nullptr, *pattern = gtk_entry_new ();
   std::array<surface, 2> comparison;
   double split = .5, zoom = 1;
   std::optional<job<restoration_preview>> pending;
@@ -167,7 +182,8 @@ struct restore_panel : std::enable_shared_from_this<restore_panel>
              .profile
              = dt_colorspaces_color_profile_type_t (store.get (profile)),
              .pattern = store.get (patterns[task]),
-             .add_to_catalog = store.get (add) };
+             .add_to_catalog = store.get (add),
+             .mark_output = store.get (mark) };
   }
   void
   message (const char *text)
@@ -188,6 +204,7 @@ struct restore_panel : std::enable_shared_from_this<restore_panel>
     const int task = store.get (page);
     gtk_widget_set_visible (output, task != 0);
     gtk_widget_set_visible (wide, task == 1);
+    gtk_widget_set_visible (stamp, task == 0);
     gtk_editable_set_text (GTK_EDITABLE (pattern),
                            store.get (patterns[task]).c_str ());
     if (!store.get (neural::enabled))
@@ -315,6 +332,7 @@ struct restore_panel : std::enable_shared_from_this<restore_panel>
   void
   build ()
   {
+    gtk_widget_add_css_class (book, "selection-actions");
     append (box, book);
     for (auto [label, widget] :
          { std::pair{ _ ("raw denoise"), strength (raw_amount) },
@@ -322,8 +340,11 @@ struct restore_panel : std::enable_shared_from_this<restore_panel>
            std::pair{ _ ("upscale"), choice (factor) } })
       {
         auto *title = gtk_label_new (label);
-        gtk_label_set_ellipsize (GTK_LABEL (title), PANGO_ELLIPSIZE_END);
+        gtk_widget_set_tooltip_text (title, label);
+        gtk_widget_add_css_class (title, "caption");
         gtk_notebook_append_page (GTK_NOTEBOOK (book), widget, title);
+        auto *tab = gtk_notebook_get_page (GTK_NOTEBOOK (book), widget);
+        g_object_set (tab, "tab-expand", true, "tab-fill", true, nullptr);
       }
     gtk_notebook_set_current_page (GTK_NOTEBOOK (book), store.get (page));
     links.push_back (
@@ -387,6 +408,8 @@ struct restore_panel : std::enable_shared_from_this<restore_panel>
     append (output, choice (profile));
     wide = check (preserve);
     append (output, wide);
+    stamp = check (mark);
+    append (body, stamp);
     append (body, check (add));
     append (body, pattern);
     gtk_widget_set_tooltip_text (pattern,

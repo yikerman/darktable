@@ -102,6 +102,11 @@ main ()
   wait ([&] { return !doc.editor.dragging () && object (); });
   check (doc.editor.current () == original && doc.resources.assets.empty ());
   begin ();
+  pointer ("keydown ctrl keydown shift click 1 keyup shift keyup ctrl");
+  wait ([&] { return !doc.editor.dragging () && !room.busy (); });
+  check (doc.editor.current () == original && doc.resources.assets.empty ());
+  pointer ("click 1");
+  wait ([&] { return doc.editor.dragging () && !room.busy (); });
   pointer ("keydown shift click 1 keyup shift");
   wait ([&] { return doc.editor.dragging () && !room.busy (); });
   pointer ("click 3");

@@ -86,18 +86,33 @@ mask_editor::object_button (GtkBox *bar)
         }));
   if (preferences->get (paths))
     {
-      slider (parent, _ ("smoothing"), { 0, 1.3, .05, 0, 2 },
-              preferences->get (smoothing),
-              [this] (double v) { preferences->set (smoothing, v); });
-      slider (parent, _ ("cleanup"), { 0, 100, 5, 10 },
-              preferences->get (cleanup),
-              [this] (double v) { preferences->set (cleanup, int (v)); });
-      slider (parent, _ ("threshold"), { .3, .9, .01, .5, 2 },
-              preferences->get (cutoff),
-              [this] (double v) { preferences->set (cutoff, v); });
-      slider (parent, _ ("feather"), { .0005, 1, .0005, .0005, 4 },
-              preferences->get (feather),
-              [this] (double v) { preferences->set (feather, v); });
+      const auto parameter
+          = [&] (const char *label, bauhaus::limits limits, double value,
+                 std::function<void (double)> store)
+        {
+          auto *widget = bauhaus::slider (
+              label, limits, value,
+              [this, life = std::weak_ptr (binding),
+               store = std::move (store)] (drag_phase phase, double next)
+                {
+                  if (phase != drag_phase::end || life.expired ())
+                    return;
+                  store (next);
+                  analyze_object ();
+                });
+          gtk_box_append (parent, widget);
+        };
+      parameter (_ ("smoothing"), { 0, 1.3, .05, 0, 2 },
+                 preferences->get (smoothing),
+                 [this] (double v) { preferences->set (smoothing, v); });
+      parameter (_ ("cleanup"), { 0, 100, 5, 10 }, preferences->get (cleanup),
+                 [this] (double v) { preferences->set (cleanup, int (v)); });
+      parameter (_ ("threshold"), { .3, .9, .01, .5, 2 },
+                 preferences->get (cutoff),
+                 [this] (double v) { preferences->set (cutoff, v); });
+      parameter (_ ("feather"), { .0005, 1, .0005, .0005, 4 },
+                 preferences->get (feather),
+                 [this] (double v) { preferences->set (feather, v); });
     }
 }
 
