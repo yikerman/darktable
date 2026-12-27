@@ -6,6 +6,7 @@
 */
 
 #include "ops/negadoctor/pick.h"
+#include "tests/unit/RECIPES/menu.h"
 #include "tests/unit/support/operations.h"
 #include "tests/unit/support/profile.h"
 #include "ui/gtk_ffi.hpp"
@@ -152,13 +153,11 @@ main ()
     check_pick (field ("black"), film_pick::black);
     check_pick (field ("ev"), film_pick::exposure);
     gtk_notebook_set_current_page (tabs, 0);
-    for (unsigned i : { 1, 2 })
+    for (const auto &choice : operation ("negadoctor").presets)
       {
-        gtk_widget_activate_action (GTK_WIDGET (panels.menu (id)),
-                                    "prompt.activate", "u", i);
-        const auto preset_values = preset (
-            "negadoctor", operation ("negadoctor").presets.at (i - 1));
-        if (save () != preset_values
+        const auto preset_values = preset ("negadoctor", choice);
+        if (!cases::activate_preset (panels.menu (id), choice.label)
+            || save () != preset_values
             || read () != preset_values.as<negadoctor_settings> ())
           return 11;
       }

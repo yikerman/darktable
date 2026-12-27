@@ -9,6 +9,7 @@
 #include "ops/demosaic/settings.h"
 #include "ops/exposure/settings.h"
 #include "session/prepare_import.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 #include "ui/views/darkroom.hpp"
 
@@ -76,16 +77,19 @@ main ()
 
     // reset restores the monochrome exposure defaults
     auto &image = *room.current ();
-    const auto last = image.document.editor.current ()->stack.back ();
-    auto changed = last.params.as<exposure_settings> ();
+    const auto exposure = [&] () -> const instance &
+      {
+        return cases::step<exposure_settings> (
+            *image.document.editor.current ());
+      };
+    const auto target = exposure ().id;
+    auto changed = exposure ().params.as<exposure_settings> ();
     changed.ev = 1;
     image.actions.send (image.document.editor.id (),
-                        replace_settings{ last.id, changed });
-    if (!room.panels ()->reset (last.id))
+                        replace_settings{ target, changed });
+    if (!room.panels ()->reset (target))
       return 6;
-    const auto &e = image.document.editor.current ()
-                        ->stack.back ()
-                        .params.as<exposure_settings> ();
+    const auto e = exposure ().params.as<exposure_settings> ();
     if (e.ev != 0 || e.black != 0 || !e.compensate_bias)
       return 7;
     wait ();

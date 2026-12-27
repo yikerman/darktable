@@ -9,6 +9,7 @@
 #include "ops/rgbcurve/settings.h"
 #include "runtime/analysis.h"
 #include "session/chart/calibration.h"
+#include "tests/unit/RECIPES/menu.h"
 #include "tests/unit/support/profile.h"
 #include "tests/unit/support/render.h"
 #include "ui/panels/operation_gui.hpp"
@@ -268,13 +269,10 @@ main ()
     _wait ([&] { return current ().channels[0] == ops::rgb_curve{}; });
     if (current ().channels[1].points.size () != 6)
       return 20;
-    for (guint i = 1; i <= 10; ++i)
+    for (const auto &choice : operation ("rgbcurve").presets)
       {
-        if (!gtk_widget_activate_action (GTK_WIDGET (panels.menu (id)),
-                                         "prompt.activate", "u", i)
-            || values ()
-                   != preset ("rgbcurve",
-                              operation ("rgbcurve").presets.at (i - 1)))
+        if (!cases::activate_preset (panels.menu (id), choice.label)
+            || values () != preset ("rgbcurve", choice))
           return 21;
       }
     if (!panels.reset (id) || *editor.current () != *original

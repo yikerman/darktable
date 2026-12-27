@@ -153,6 +153,7 @@ main ()
         != preset ("monochrome", operation ("monochrome").presets.at (0)))
       return 3;
     gtk_spin_button_set_value (bauhaus::entry (highlight), .6);
+    gtk_test_widget_wait_for_draw (area);
     const auto base = editor.current ();
     _send (area, "mousedown 1 mousemove_relative 30 -20 mouseup 1");
     _wait ([&] { return !editor.dragging () && editor.current () != base; });
