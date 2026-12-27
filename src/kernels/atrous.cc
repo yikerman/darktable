@@ -8,6 +8,8 @@
 #include "bspline.h"
 #include "pointwise.h"
 
+#include <array>
+
 namespace
 {
 using namespace Halide;
@@ -26,8 +28,8 @@ public:
   {
     Var x, y, c;
     const Func src = BoundaryConditions::repeat_edge (input);
-    Expr sum[] = { 0.f, 0.f, 0.f, 0.f };
-    Expr norm[] = { 0.f, 0.f };
+    std::array<Expr, 3> sum{ 0.f, 0.f, 0.f };
+    std::array<Expr, 2> norm{ 0.f, 0.f };
     for (int j = -2; j <= 2; ++j)
       for (int i = -2; i <= 2; ++i)
         {
@@ -44,12 +46,9 @@ public:
           sum[0] += wl * src (u, v, 0);
           sum[1] += wc * src (u, v, 1);
           sum[2] += wc * src (u, v, 2);
-          sum[3] += spatial * src (u, v, 3);
         }
-    // the fourth channel has only spatial weights, but follows the lightness
-    // controls
-    coarse (x, y, c) = mux (
-        c, { sum[0] / norm[0], sum[1] / norm[1], sum[2] / norm[1], sum[3] });
+    coarse (x, y, c) = mux (c, { sum[0] / norm[0], sum[1] / norm[1],
+                                 sum[2] / norm[1], input (x, y, 3) });
     const Expr chroma = c == 1 || c == 2;
     const Expr limit = select (chroma, threshold[1], threshold[0]);
     const Expr gain = select (chroma, boost[1], boost[0]);
