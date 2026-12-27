@@ -29,7 +29,8 @@ exposure_defaults (const panel_context &c, instance_id id)
       = std::ranges::find_if (image->stack, [] (const instance &i)
                                 { return i.params.is<exposure_settings> (); });
   return default_exposure (first != image->stack.end () && first->id == id,
-                           image->input.kind != input_kind::rgb,
+                           image->input.kind != input_kind::rgb
+                               && c.workflow < pixel_workflow::display,
                            image->input.kind == input_kind::monochrome,
                            c.baseline);
 }
@@ -361,14 +362,18 @@ struct controls : std::enable_shared_from_this<controls>
     links.push_back (
         gtk::connect (w, "toggled", [this, field] (GtkCheckButton *b)
                         { set (field, gtk_check_button_get_active (b)); }));
-    bind_input (w, { .double_click =
-                         [weak = weak_from_this (), field] (pointer_sample)
-                       {
-                         if (auto self = weak.lock ())
-                           self->set (field,
-                                      exposure_value (self->defaults, field));
-                       },
-                     .capture = true });
+    bind_input (
+        w,
+        { .double_click =
+              [weak = weak_from_this (), field, key] (pointer_sample point)
+            {
+              if (auto self = weak.lock ();
+                  self && self->bound
+                  && !(point.modifiers == GDK_CONTROL_MASK && self->c.automatic
+                       && self->c.automatic (self->id, key)))
+                self->set (field, exposure_value (self->defaults, field));
+            },
+          .capture = true });
     return w;
   }
 

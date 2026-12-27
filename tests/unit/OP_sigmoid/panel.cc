@@ -7,6 +7,7 @@
 
 #include "ops/sigmoid/settings.h"
 #include "tests/unit/INPUT/fixtures.h"
+#include "tests/unit/RECIPES/menu.h"
 #include "tests/unit/support/profile.h"
 #include "ui/gtk_ffi.hpp"
 #include "ui/gui/desktop/theme.h"
@@ -162,13 +163,10 @@ main ()
     matches ({});
     _check (gtk_spin_button_get_value (red) == 0);
     const auto &spec = operation ("sigmoid");
-    guint index = 1;
     for (const auto &choice : spec.presets)
       {
         auto *menu = panels.menu (id);
-        _check (menu
-                && gtk_widget_activate_action (
-                    GTK_WIDGET (menu), "prompt.activate", "u", index++));
+        _check (menu && cases::activate_preset (menu, choice.label));
         const auto expected
             = preset (spec.name, choice).as<sigmoid_settings> ();
         matches (expected);

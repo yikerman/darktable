@@ -8,6 +8,7 @@
 #include "ops/borders/settings.h"
 #include "tests/unit/INPUT/fixtures.h"
 #include "tests/unit/OP_crop/labels.h"
+#include "tests/unit/RECIPES/menu.h"
 #include "tests/unit/support/gtk_x11.h"
 #include "tests/unit/support/profile.h"
 #include "ui/gtk_ffi.hpp"
@@ -190,18 +191,16 @@ main ()
     check (editor.current ()->stack.front ().params == defaults ("borders"));
     check (gtk_drop_down_get_selected (GTK_DROP_DOWN (aspect)) == 19);
     check (gtk_color_dialog_button_get_rgba (frame_color)->red == 0.f);
-    const auto preset = [&] (guint option)
+    const auto preset = [&] (const char *option)
       {
         auto *menu = panels.menu (id);
-        check (menu
-               && gtk_widget_activate_action (GTK_WIDGET (menu),
-                                              "prompt.activate", "u", option));
+        check (menu && cases::activate_preset (menu, option));
       };
-    preset (2);
+    preset ("15:10 postcard black");
     check (current ().color == std::array{ 0.f, 0.f, 0.f }
            && current ().aspect == 1.5f
            && gtk_color_dialog_button_get_rgba (border_color)->red == 0.f);
-    preset (1);
+    preset ("15:10 postcard white");
     check (current ().color == std::array{ 1.f, 1.f, 1.f }
            && current ().aspect == 1.5f);
     check (actions.send (editor.id (), undo{}) == action_result::changed);

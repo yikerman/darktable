@@ -6,6 +6,7 @@
 */
 
 #include "ops/colorcorrection/settings.h"
+#include "tests/unit/RECIPES/menu.h"
 #include "tests/unit/support/profile.h"
 #include "ui/panels/operation_gui.hpp"
 
@@ -180,9 +181,7 @@ main ()
           { return matches ({}) && gtk_spin_button_get_value (entry) == 1; });
 
     auto *menu = panels.menu (id);
-    if (!menu
-        || !gtk_widget_activate_action (GTK_WIDGET (menu), "prompt.activate",
-                                        "u", 3u)
+    if (!menu || !cases::activate_preset (menu, "cooling filter")
         || !matches (cooling) || !panels.reset (id) || !matches ({})
         || actions.send (editor.id (), undo{}) != action_result::changed
         || !matches (cooling))

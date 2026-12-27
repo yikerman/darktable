@@ -57,6 +57,9 @@ struct panel_context
   work_queue *workers = nullptr;
   settings_store *preferences = nullptr;
   std::function<asset_id (pinned_asset)> own_asset{};
+  pixel_workflow workflow = pixel_workflow::sigmoid;
+  std::function<settings (instance_id)> preferred{};
+  std::function<bool (instance_id, const std::string &)> automatic{};
 
   // null once the instance has left the edit. a change applies before its
   // event reaches the panel, so a callback of a bound panel can find it gone.
@@ -154,6 +157,9 @@ public:
   bool focus (instance_id id);
   bool reset (instance_id id);
   bool preset (instance_id id, const std::string &name);
+  bool apply_recipe (valid_edit next, revision_resources resources);
+  bool loading_recipe () const;
+  void cancel_recipe ();
   GtkPopover *menu (instance_id id);
   // of input_colors and output_colors. a preset that does not fit throws
   bool focus (const color_panel &panel);

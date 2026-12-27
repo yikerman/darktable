@@ -8,6 +8,7 @@
 #include "ops/graduatednd/settings.h"
 #include "tests/unit/DESK/steps.h"
 #include "tests/unit/INPUT/fixtures.h"
+#include "tests/unit/RECIPES/menu.h"
 #include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 #include "ui/gtk_ffi.hpp"
@@ -208,25 +209,18 @@ main ()
   check (d.run ("undo") && editor.current () == before_cancel);
   wait (ready);
 
-  const auto choose = [&] (guint index, const char *caption)
+  const auto choose = [&] (const char *caption)
     {
       auto *menu = panels->menu (target);
-      check (menu);
-      auto *model = gtk_popover_menu_get_menu_model (GTK_POPOVER_MENU (menu));
-      g_autofree char *label = nullptr;
-      check (g_menu_model_get_item_attribute (
-                 model, index, G_MENU_ATTRIBUTE_LABEL, "s", &label)
-             && std::string_view (label) == caption);
-      check (gtk_widget_activate_action (GTK_WIDGET (menu), "prompt.activate",
-                                         "u", index));
+      check (menu && cases::activate_preset (menu, caption));
     };
-  choose (12, "tinted | blue ND2 (soft)");
+  choose ("tinted | blue ND2 (soft)");
   wait ([&] { return current ().hue == .663415f && ready (); });
   check (std::abs (gtk_spin_button_get_value (bauhaus::entry (hue))
                    - 360 * .663415f)
          < .02);
   check (gtk_spin_button_get_value (bauhaus::entry (saturation)) == 50);
-  choose (0, "reset");
+  choose ("reset");
   const auto defaults = operation_values (graduatednd_settings{});
   wait (
       [&]

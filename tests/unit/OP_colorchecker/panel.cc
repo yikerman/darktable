@@ -8,6 +8,7 @@
 #include "ops/colorchecker/settings.h"
 #include "runtime/analysis.h"
 #include "session/chart/calibration.h"
+#include "tests/unit/RECIPES/menu.h"
 #include "tests/unit/support/profile.h"
 #include "ui/panels/operation_gui.hpp"
 
@@ -222,11 +223,12 @@ main ()
 
     for (guint i = 1; i <= 8; ++i)
       {
-        gtk_widget_activate_action (GTK_WIDGET (panels.menu (id)),
-                                    "prompt.activate", "u", i);
-        if (values ()
-            != preset ("colorchecker",
-                       operation ("colorchecker").presets.at (i - 1)))
+        if (!cases::activate_preset (
+                panels.menu (id),
+                operation ("colorchecker").presets.at (i - 1).label)
+            || values ()
+                   != preset ("colorchecker",
+                              operation ("colorchecker").presets.at (i - 1)))
           return 17;
       }
     if (!panels.reset (id) || *editor.current () != *original)

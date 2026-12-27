@@ -9,6 +9,7 @@
 #include "runtime/analysis.h"
 #include "session/prepare_import.h"
 #include "tests/unit/RAW_LAYOUT/fixtures.h"
+#include "tests/unit/RECIPES/menu.h"
 #include "tests/unit/support/profile.h"
 #include "ui/gui/settings.hpp"
 #include "ui/libs/modulegroups.hpp"
@@ -141,16 +142,12 @@ main ()
       undo_one ();
     _check (editor.current () == manual);
     auto *menu = panels.menu (id);
-    _check (menu
-            && gtk_widget_activate_action (GTK_WIDGET (menu),
-                                           "prompt.activate", "u", 2u));
+    _check (menu && cases::activate_preset (menu, "magic lantern defaults"));
     _check (read ()
             == exposure_settings{ .deflicker = true,
                                   .compensate_highlights = false });
     menu = panels.menu (id);
-    _check (menu
-            && gtk_widget_activate_action (GTK_WIDGET (menu),
-                                           "prompt.activate", "u", 1u));
+    _check (menu && cases::activate_preset (menu, "scene-referred default"));
     _check (read () == default_exposure (true, true, false, .25f));
     auto *mapping = GTK_EXPANDER (gtk_widget_get_next_sibling (black));
     gtk_expander_set_expanded (mapping, true);

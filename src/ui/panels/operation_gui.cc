@@ -357,6 +357,8 @@ append_operation_panels (std::vector<panel_definition> &panels)
               {
                 const auto &spec
                     = operation (present (c.find<operation_values> (id)).name);
+                if (spec.preferred && c.preferred)
+                  return c.preferred (id);
                 const auto initial = spec.initial && c.original
                                          ? spec.initial (c.original->facts)
                                          : std::nullopt;

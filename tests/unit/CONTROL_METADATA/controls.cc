@@ -10,8 +10,10 @@
 #include "ui/gtk_ffi.hpp"
 #include "ui/panels/operation_gui.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <fstream>
+#include <glib/gi18n.h>
 #include <source_location>
 
 using namespace dt;
@@ -185,14 +187,23 @@ main ()
       panels.focus (id);
       gtk_test_widget_wait_for_draw (panels.control (id));
       const auto before = editor.current ();
-      const auto &presets = operation (name).presets;
+      auto presets = operation (name).presets;
+      std::ranges::stable_sort (presets,
+                                [] (const auto &a, const auto &b)
+                                  {
+                                    g_autofree char *left
+                                        = g_utf8_casefold (_ (a.label), -1);
+                                    g_autofree char *right
+                                        = g_utf8_casefold (_ (b.label), -1);
+                                    return g_utf8_collate (left, right) < 0;
+                                  });
       for (guint index = 0; index < presets.size (); ++index)
         {
           const auto &p = presets[index];
           _check_menu (panels, id, 1 + index,
                        name == std::string_view ("lowpass")
                            ? "local contrast mask (built-in)"
-                           : p.label);
+                           : _ (p.label));
           if (values () != preset (name, p)
               || actions.send (editor.id (), undo{}) != action_result::changed
               || editor.current () != before)

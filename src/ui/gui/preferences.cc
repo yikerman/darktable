@@ -6,6 +6,7 @@
 */
 
 #include "ui/gui/preferences.hpp"
+#include "catalog/edit_presets.h"
 #include "ui/gui/desktop/theme.h"
 #include "ui/gui/preferences_dialogs.hpp"
 #include "ui/gui/shortcuts.hpp"
@@ -52,6 +53,26 @@ const setting<std::string> metadata[]{
   { "import", "description", N_ ("description") }
 };
 
+const setting<int> workflow_choice{
+  "plugins/darkroom",
+  "workflow",
+  N_ ("auto-apply pixel workflow defaults"),
+  int (pixel_workflow::sigmoid),
+  0,
+  int (pixel_workflow::none),
+  { { int (pixel_workflow::sigmoid), N_ ("scene-referred (sigmoid)") },
+    { int (pixel_workflow::filmic), N_ ("scene-referred (filmic)") },
+    { int (pixel_workflow::agx), N_ ("scene-referred (AgX)") },
+    { int (pixel_workflow::spektrafilm), N_ ("scene-referred (spektrafilm)") },
+    { int (pixel_workflow::display), N_ ("display-referred (legacy)") },
+    { int (pixel_workflow::none), N_ ("none") } },
+  {},
+  true
+};
+const setting<bool> per_camera{ "plugins/darkroom/basecurve",
+                                "auto_apply_percamera_presets",
+                                N_ ("auto-apply per camera basecurve presets"),
+                                false };
 const setting<int> device{ "processing",
                            "device",
                            N_ ("device"),
@@ -146,6 +167,8 @@ _apply_processing (desk &d)
   options.work_bytes = std::size_t (s.get (work)) << 20;
   options.cache_bytes = std::size_t (s.get (cache)) << 20;
   d.set_engine (std::make_shared<render_dispatch> (options));
+  set_workflow (d.store (), pixel_workflow (s.get (workflow_choice)),
+                s.get (per_camera));
 }
 
 void
@@ -320,23 +343,24 @@ extern const part preferences{
                      cairo_arc (cr, 0, 0, .145, 0, 2 * G_PI);
                      cairo_stroke (cr);
                    } } },
-  .settings = { { "import",
-                  N_ ("defaults for new photographs"),
-                  { &output, &recursive, &ignore_jpeg, &metadata[0],
-                    &metadata[1], &metadata[2], &metadata[3] } },
-                { "processing",
-                  N_ ("processing"),
-                  { &device, &tile, &work, &cache },
-                  _apply_processing },
-                { "display",
-                  N_ ("display"),
-                  { &monitor, &monitor_icc, &intent, &bpc, &peak },
-                  _apply_display },
-                { "interface",
-                  N_ ("interface"),
-                  { &colors, &compact, &icons, &rounded, &highlight, &focused,
-                    &expanded, &stylesheet, &tooltips },
-                  _apply_interface } }
+  .settings
+  = { { "import",
+        N_ ("defaults for new photographs"),
+        { &output, &recursive, &ignore_jpeg, &metadata[0], &metadata[1],
+          &metadata[2], &metadata[3] } },
+      { "processing",
+        N_ ("processing"),
+        { &workflow_choice, &per_camera, &device, &tile, &work, &cache },
+        _apply_processing },
+      { "display",
+        N_ ("display"),
+        { &monitor, &monitor_icc, &intent, &bpc, &peak },
+        _apply_display },
+      { "interface",
+        N_ ("interface"),
+        { &colors, &compact, &icons, &rounded, &highlight, &focused, &expanded,
+          &stylesheet, &tooltips },
+        _apply_interface } }
 };
 }
 }

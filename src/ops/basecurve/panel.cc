@@ -70,7 +70,8 @@ struct panel
   {
     if (auto p = context.find<s> (id))
       {
-        const s initial;
+        const s initial
+            = context.preferred ? context.preferred (id).as<s> () : s{};
         p->method = initial.method;
         p->points = initial.points;
         context.actions.send (context.editor.id (),

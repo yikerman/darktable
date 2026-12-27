@@ -6,6 +6,7 @@
 */
 
 #include "ui/views/darkroom.hpp"
+#include "catalog/edit_presets.h"
 #include "runtime/photo.h"
 #include "ui/dtgtk/paint.hpp"
 #include "ui/gui/workspace.hpp"
@@ -395,6 +396,8 @@ darkroom::save_failed (std::string reason)
 void
 darkroom::finish_controls ()
 {
+  if (modules)
+    modules->cancel_recipe ();
   // a released click is pending until GTK rules out a double click
   if (shown && shown->edit->document.editor.dragging ())
     {
@@ -572,13 +575,22 @@ darkroom::add_exposure ()
 settings
 darkroom::new_settings (std::string_view name) const
 {
-  if (name != exposure_settings::name)
-    return defaults (name);
   const auto root = shown->edit->document.editor.current ();
   const bool first
-      = std::ranges::none_of (root->stack, [] (const instance &i)
-                                { return i.params.is<exposure_settings> (); });
-  return default_exposure (first, root->input.kind != input_kind::rgb,
+      = std::ranges::none_of (root->stack, [name] (const instance &i)
+                                { return i.params.name == name; });
+  if (name != exposure_settings::name)
+    {
+      const auto &spec = operation (name);
+      return spec.preferred
+                 ? preferred_settings (store, spec,
+                                       read_metadata (store, root->source),
+                                       !first)
+                 : defaults (name);
+    }
+  return default_exposure (first,
+                           root->input.kind != input_kind::rgb
+                               && workflow (store) < pixel_workflow::display,
                            root->input.kind == input_kind::monochrome,
                            shown->source ().facts.baseline_exposure);
 }
@@ -586,7 +598,7 @@ darkroom::new_settings (std::string_view name) const
 bool
 darkroom::add_operation (std::string_view name)
 {
-  return current () && add_operation (defaults (name));
+  return current () && add_operation (new_settings (name));
 }
 
 bool
@@ -1142,6 +1154,7 @@ bool
 darkroom::busy () const
 {
   return images.requested () || images.saving () || depart
+         || (modules && modules->loading_recipe ())
          || (masks && masks->busy ()) || (shown && shown->originals.busy ())
          || (primary.view && primary.view->busy ())
          || (second.view && second.view->busy ());
