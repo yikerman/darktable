@@ -7,11 +7,14 @@
 
 #include "catalog/keywords.h"
 #include "ui/gui/desktop/input.h"
+#include "ui/gui/desktop/transfer.h"
 #include "ui/gui/metadata_tags.hpp"
+#include "ui/gui/preferences.hpp"
 #include "ui/gui/preferences_dialogs.hpp"
 #include "ui/gui/view_router.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <format>
 #include <ranges>
 
@@ -28,6 +31,25 @@ const setting<bool> count_order{ "plugins/lighttable/tagging",
                                  "listsortedbycount", N_ ("sort by count"),
                                  false };
 
+const setting<bool> show_internal{ "plugins/lighttable/tagging", "dttags",
+                                   N_ ("toggle show or not darktable tags"),
+                                   false };
+const setting<bool> suggestions{ "plugins/lighttable/tagging", "nosuggestion",
+                                 N_ ("toggle list with / without suggestion"),
+                                 false };
+const setting<int> confidence{ "plugins/lighttable/tagging",
+                               "confidence",
+                               N_ ("suggested tags level of confidence"),
+                               50,
+                               0,
+                               100 };
+const setting<int> recent_count{ "plugins/lighttable/tagging",
+                                 "nb_recent_tags",
+                                 N_ ("number of recently attached tags"),
+                                 20,
+                                 -1,
+                                 1000 };
+
 std::string
 _join (const std::set<std::string> &words)
 {
@@ -41,19 +63,104 @@ _join (const std::set<std::string> &words)
   return text;
 }
 
-std::set<std::string>
+std::vector<std::string>
 _words (std::string_view input)
 {
-  std::set<std::string> words;
+  std::vector<std::string> words;
   for (auto range : std::views::split (input, ','))
     {
       std::string_view text (range);
       const auto start = text.find_first_not_of (" \t");
       if (start != text.npos)
-        words.emplace (
+        words.emplace_back (
             text.substr (start, text.find_last_not_of (" \t") + 1 - start));
     }
   return words;
+}
+
+const char *
+_keyword (GtkEditable *entry)
+{
+  const auto *text = gtk_editable_get_text (entry);
+  if (const auto *comma = std::strrchr (text, ','))
+    text = comma + 1;
+  while (*text == ' ')
+    ++text;
+  return text;
+}
+
+std::vector<std::string>
+_recent (const settings_store &settings)
+{
+  std::vector<std::string> result;
+  const auto text = settings.text (suggestions.group, "recent_tags");
+  g_autoptr (GVariant) data = g_variant_parse (
+      G_VARIANT_TYPE_STRING_ARRAY, text.c_str (), nullptr, nullptr, nullptr);
+  if (data)
+    for (std::size_t i = 0; i < g_variant_n_children (data); ++i)
+      {
+        const char *name;
+        g_variant_get_child (data, i, "&s", &name);
+        result.emplace_back (name);
+      }
+  return result;
+}
+
+void
+_remember (settings_store &settings, std::span<const std::string> words)
+{
+  auto recent = _recent (settings);
+  for (const auto &word : words)
+    {
+      std::erase (recent, word);
+      recent.insert (recent.begin (), word);
+    }
+  const int count = settings.get (recent_count);
+  const std::size_t capacity = count < 0 ? 0 : std::max (10, 2 * count);
+  if (recent.size () > capacity)
+    recent.resize (capacity);
+  GVariantBuilder builder;
+  g_variant_builder_init (&builder, G_VARIANT_TYPE_STRING_ARRAY);
+  for (const auto &name : recent)
+    g_variant_builder_add (&builder, "s", name.c_str ());
+  g_autoptr (GVariant) data
+      = g_variant_ref_sink (g_variant_builder_end (&builder));
+  g_autofree char *text = g_variant_print (data, false);
+  settings.set_text (suggestions.group, "recent_tags", text);
+}
+
+struct last_tags
+{
+  std::vector<std::string> words;
+};
+
+void
+_apply (desk &d, std::span<const version_id> targets,
+        const std::vector<std::string> &words, bool add)
+{
+  if (targets.empty () || words.empty ())
+    return;
+  facts_patch patch;
+  for (const auto &word : words)
+    {
+      if (internal_tag (word))
+        throw std::invalid_argument (_ ("reserved tag name"));
+      patch.tags.emplace (word, add);
+    }
+  d.history ().record (change_facts (d.store (), d.events (), targets, patch));
+  if (add)
+    {
+      _remember (d.settings (), words);
+      gtk::attach<last_tags> (d.window (), words);
+    }
+}
+
+std::set<std::string>
+_suggest (desk &d, std::span<const version_id> photos)
+{
+  return suggested_tags (d.store (), photos, d.settings ().get (confidence),
+                         _recent (d.settings ()),
+                         d.settings ().get (recent_count));
 }
 
 struct node
@@ -92,6 +199,11 @@ struct panel : std::enable_shared_from_this<panel>
   GtkBox *box = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 4));
   GtkWidget *entry = gtk_entry_new ();
   GtkSingleSelection *attached, *dictionary;
+  GtkWidget *suggest_button, *dictionary_view, *attached_view;
+  std::set<std::string> suggested;
+  std::string reveal;
+  bool suggest = false, internal = false;
+  int level = 0, limit = 0;
   std::map<std::string, listed_tag> tags;
   std::map<std::string, std::size_t> counts;
   std::vector<version_id> photos;
@@ -107,26 +219,25 @@ struct panel : std::enable_shared_from_this<panel>
   {
     if (targets.empty () || !gtk_widget_get_mapped (GTK_WIDGET (box)))
       return;
-    facts_patch patch;
     if (!name.empty ())
-      patch.tags.emplace (std::move (name), add);
+      _apply (d, targets, { name }, add);
     else if (add)
-      for (const auto &word :
-           _words (gtk_editable_get_text (GTK_EDITABLE (entry))))
-        patch.tags.emplace (word, true);
-    if (patch.tags.empty ())
-      return;
+      _apply (d, targets,
+              _words (gtk_editable_get_text (GTK_EDITABLE (entry))), true);
     gtk_editable_set_text (GTK_EDITABLE (entry), "");
-    d.history ().record (
-        change_facts (d.store (), d.events (), targets, patch));
   }
 
   void
   move (const std::string &from, const std::string &to)
   {
+    if (internal_tag (to))
+      throw std::invalid_argument (_ ("reserved tag name"));
     auto change = move_tag (d.store (), d.events (), from, to);
     if (change)
-      d.history ().record (std::move (*change));
+      {
+        d.history ().record (std::move (*change));
+        reveal = to;
+      }
     else
       {
         auto message = std::format ("{}\n{} -> {}",
@@ -143,6 +254,7 @@ struct panel : std::enable_shared_from_this<panel>
                                                            host.events (),
                                                            from, to, true)
                                                      .value ());
+                         s->reveal = to;
                        }
                    } } });
       }
@@ -186,7 +298,10 @@ struct panel : std::enable_shared_from_this<panel>
                 tag_definition next{ files::read (input),
                                      files::read (category),
                                      files::read (hidden),
-                                     _words (files::read (synonyms)) };
+                                     std::ranges::to<std::set<std::string>> (
+                                         _words (files::read (synonyms))) };
+                if (internal_tag (next.name))
+                  throw std::invalid_argument (_ ("reserved tag name"));
                 if (create && s->tags.contains (next.name))
                   throw std::invalid_argument (_ ("tag already exists"));
                 auto &host = s->d;
@@ -267,6 +382,81 @@ struct panel : std::enable_shared_from_this<panel>
     popup_menu (receiver, std::move (actions));
   }
 
+  void
+  drop (GtkWidget *widget, GtkTreeListRow *row, const std::string &name)
+  {
+    auto weak = weak_from_this ();
+    if (tags.contains (name))
+      bind_transfer (
+          widget,
+          [weak, name] (transfer_payload payload, std::optional<drop_point>)
+            {
+              auto s = weak.lock ();
+              const auto *photos = std::get_if<version_transfer> (&payload);
+              if (!s || !photos
+                  || photos->session.value != s->d.browse ().generation ())
+                return false;
+              s->change (name, true, photos->versions);
+              return true;
+            });
+    if (!tree)
+      return;
+    auto *motion = gtk_drop_controller_motion_new ();
+    auto &timer = gtk::attach<gtk::source> (motion);
+    gtk::on (motion, "enter",
+             [&timer, target = gtk::weak<GtkTreeListRow> (row)]
+               {
+                 timer = gtk::after (200,
+                                     [target]
+                                       {
+                                         if (target)
+                                           gtk_tree_list_row_set_expanded (
+                                               target.get (), true);
+                                       });
+               });
+    auto *label
+        = GTK_LABEL (gtk_tree_expander_get_child (GTK_TREE_EXPANDER (widget)));
+    const std::string caption = gtk_label_get_text (label);
+    gtk::on (motion, "motion",
+             [row, label, caption] (GtkDropControllerMotion *motion, double,
+                                    double y)
+               {
+                 if (gtk_tree_list_row_get_position (row) == 0
+                     && (gdk_drop_get_actions (
+                             gtk_drop_controller_motion_get_drop (motion))
+                         & GDK_ACTION_MOVE))
+                   gtk_label_set_text (label, y < 5 ? _ ("drop to root")
+                                                    : caption.c_str ());
+               });
+    gtk::on (motion, "leave",
+             [&timer, label, caption]
+               {
+                 timer = {};
+                 gtk_label_set_text (label, caption.c_str ());
+               });
+    gtk_widget_add_controller (widget, motion);
+    bind_row_move (widget, dictionary_view,
+                   [weak, name, row] (GtkWidget *source, double y)
+                     {
+                       auto s = weak.lock ();
+                       if (!s || !GTK_IS_TREE_EXPANDER (source))
+                         return false;
+                       auto from = _name (gtk_tree_expander_get_list_row (
+                           GTK_TREE_EXPANDER (source)));
+                       const bool root
+                           = gtk_tree_list_row_get_position (row) == 0
+                             && y < 5;
+                       if (!root && name == from)
+                         return false;
+                       auto to = (root ? "" : name + "|")
+                                 + from.substr (from.rfind ('|') + 1);
+                       if (from == to)
+                         return false;
+                       s->move (from, to);
+                       return true;
+                     });
+  }
+
   GtkSingleSelection *
   list (bool top)
   {
@@ -289,19 +479,24 @@ struct panel : std::enable_shared_from_this<panel>
                                      PANGO_ELLIPSIZE_MIDDLE);
             gtk_widget_set_hexpand (label, true);
             gtk_widget_set_tooltip_text (label, tag.tip.c_str ());
-            bind_input (label, { .secondary = [weak, label, name = tag.name,
-                                               top] (pointer_sample)
-                                   {
-                                     if (auto s = weak.lock ())
-                                       s->menu (label, name, top);
-                                   } });
+            if (!internal_tag (tag.name))
+              bind_input (label, { .secondary = [weak, label, name = tag.name,
+                                                 top] (pointer_sample)
+                                     {
+                                       if (auto s = weak.lock ())
+                                         s->menu (label, name, top);
+                                     } });
             auto *expander = GTK_TREE_EXPANDER (gtk_tree_expander_new ());
             gtk_tree_expander_set_list_row (expander, row);
             gtk_tree_expander_set_indent_for_icon (expander, false);
             gtk_tree_expander_set_child (expander, label);
+            if (!top)
+              if (auto s = weak.lock ())
+                s->drop (GTK_WIDGET (expander), row, tag.name);
             gtk_list_item_set_child (item, GTK_WIDGET (expander));
           });
     auto *view = gtk_list_view_new (GTK_SELECTION_MODEL (model), factory);
+    (top ? attached_view : dictionary_view) = view;
     gtk_widget_set_name (view, top ? "attached" : "dictionary");
     gtk_accessible_update_property (
         GTK_ACCESSIBLE (view), GTK_ACCESSIBLE_PROPERTY_LABEL,
@@ -317,16 +512,30 @@ struct panel : std::enable_shared_from_this<panel>
                    {
                      g_autoptr (GtkTreeListRow) row = GTK_TREE_LIST_ROW (
                          g_list_model_get_item (G_LIST_MODEL (model), pos));
-                     s->change (_name (row), !top, s->d.targets ().versions);
+                     if (auto name = _name (row); !internal_tag (name))
+                       s->change (name, !top, s->d.targets ().versions);
                    }
                });
     bind_input (
-        view, { .key = [weak, top, model] (guint key, GdkModifierType)
+        view, { .key = [weak, top, model, view] (guint key, GdkModifierType)
                   {
+                    if (key == GDK_KEY_Escape)
+                      if (auto *source
+                          = gtk::attached<gtk::weak<GtkDragSource>> (view);
+                          source && *source)
+                        {
+                          // X11 may still dispatch a queued drop after
+                          // cancellation
+                          auto pending
+                              = gtk::detach<gtk::weak<GtkDragSource>> (view);
+                          gtk_drag_source_drag_cancel (pending->get ());
+                          return true;
+                        }
                     if (key != GDK_KEY_Delete)
                       return false;
                     if (auto s = weak.lock ())
-                      if (auto name = _selected (model); !name.empty ())
+                      if (auto name = _selected (model);
+                          !name.empty () && !internal_tag (name))
                         {
                           if (top)
                             s->change (name, false, s->d.targets ().versions);
@@ -343,9 +552,8 @@ struct panel : std::enable_shared_from_this<panel>
   {
     auto *root = g_list_store_new (GTK_TYPE_STRING_OBJECT);
     const bool nested = tree && !top;
-    const auto *query
-        = top ? "" : gtk_editable_get_text (GTK_EDITABLE (entry));
-    g_autofree char *needle = g_utf8_strdown (query, -1);
+    const std::string_view query = top ? "" : _keyword (GTK_EDITABLE (entry));
+    g_autofree char *needle = g_utf8_strdown (query.data (), query.size ());
     auto matches = [needle] (const std::string &name)
       {
         g_autofree char *lower = g_utf8_strdown (name.c_str (), name.size ());
@@ -354,6 +562,10 @@ struct panel : std::enable_shared_from_this<panel>
     std::vector<const listed_tag *> visible;
     for (const auto &[name, item] : tags)
       {
+        if (internal_tag (name) && !(top && internal))
+          continue;
+        if (!top && !tree && suggest && !suggested.contains (name))
+          continue;
         if (top && !counts.contains (name))
           continue;
         if (*needle && !matches (name)
@@ -381,7 +593,8 @@ struct panel : std::enable_shared_from_this<panel>
               tip += std::string ("\n") + _ ("private");
             if (!top)
               caption += std::format (" ({})", tag.photographs);
-            if (auto count = counts.find (name); count != counts.end ())
+            if (auto count = counts.find (name);
+                !internal_tag (name) && count != counts.end ())
               caption
                   = (count->second == photos.size () ? "✓ " : "- ") + caption;
           }
@@ -418,9 +631,37 @@ struct panel : std::enable_shared_from_this<panel>
             start = end + 1;
           }
       }
+    if (top && internal)
+      for (const auto &[name, count] : internal_tags (d.store (), photos))
+        if (!counts.contains (name))
+          append (root, name,
+                  omit ? name.substr (name.rfind ('|') + 1) : name);
     g_autoptr (GtkTreeListModel) rows
-        = gtk_tree_list_model_new (G_LIST_MODEL (root), false, *query != 0,
+        = gtk_tree_list_model_new (G_LIST_MODEL (root), false, !query.empty (),
                                    gtk::entry<_children>, nullptr, nullptr);
+    if (nested && query.empty ())
+      {
+        std::set<std::string> expanded;
+        for (guint i = 0; i < g_list_model_get_n_items (G_LIST_MODEL (model));
+             ++i)
+          {
+            g_autoptr (GtkTreeListRow) row = GTK_TREE_LIST_ROW (
+                g_list_model_get_item (G_LIST_MODEL (model), i));
+            if (gtk_tree_list_row_get_expanded (row))
+              expanded.insert (_name (row));
+          }
+        for (guint i = 0; i < g_list_model_get_n_items (G_LIST_MODEL (rows));
+             ++i)
+          {
+            g_autoptr (GtkTreeListRow) row
+                = gtk_tree_list_model_get_row (rows, i);
+            const auto name = _name (row);
+            if (expanded.contains (name) || name == reveal
+                || reveal.starts_with (name + "|"))
+              gtk_tree_list_row_set_expanded (row, true);
+          }
+        reveal.clear ();
+      }
     gtk_single_selection_set_model (model, G_LIST_MODEL (rows));
   }
 
@@ -436,10 +677,16 @@ struct panel : std::enable_shared_from_this<panel>
         for (auto &item : list_tags (d.store ()))
           tags.emplace (item.tag.name, std::move (item));
       }
-    else if (next == photos)
+    else if (next == photos && level == d.settings ().get (confidence)
+             && limit == d.settings ().get (recent_count))
       return;
+    level = d.settings ().get (confidence);
+    limit = d.settings ().get (recent_count);
     photos = std::move (next);
     counts = selected_tags (d.store (), photos);
+    gtk_widget_set_sensitive (suggest_button, !tree);
+    if (suggest && !tree)
+      suggested = _suggest (d, photos);
     dirty = false;
     fill (attached, true);
     fill (dictionary, false);
@@ -451,7 +698,8 @@ struct panel : std::enable_shared_from_this<panel>
   {
     gtk_widget_set_sensitive (attach, !photos.empty ()
                                           && !_selected (dictionary).empty ());
-    gtk_widget_set_sensitive (detach, !_selected (attached).empty ());
+    const auto name = _selected (attached);
+    gtk_widget_set_sensitive (detach, !name.empty () && !internal_tag (name));
   }
 
   void
@@ -563,9 +811,10 @@ struct panel : std::enable_shared_from_this<panel>
                             {
                               flag = gtk_toggle_button_get_active (control);
                               d.settings ().set (option, flag);
-                              fill (attached, true);
-                              fill (dictionary, false);
+                              dirty = true;
+                              update ();
                             }));
+        return GTK_WIDGET (control);
       };
     attached = list (true);
     auto *top = line ();
@@ -575,6 +824,7 @@ struct panel : std::enable_shared_from_this<panel>
     detach = button (
         top, _ ("detach"), [this]
           { change (_selected (attached), false, d.targets ().versions); });
+    toggle (top, show_internal, "object-select-symbolic", internal);
     toggle (top, count_order, "view-sort-descending-symbolic", sort);
     toggle (top, hide_path, "list-remove-symbolic", omit);
     gtk_box_append (box, entry);
@@ -585,14 +835,35 @@ struct panel : std::enable_shared_from_this<panel>
     gtk_widget_set_tooltip_text (
         entry, _ ("filter tags or enter comma-separated tags to attach"));
     dictionary = list (false);
-    bind_input (entry, { .key = [weak] (guint key, GdkModifierType)
-                           {
-                             if (key != GDK_KEY_Escape)
-                               return false;
-                             if (auto s = weak.lock ())
-                               gtk_window_set_focus (s->d.window (), nullptr);
-                             return true;
-                           } });
+    bind_input (entry,
+                { .key =
+                      [weak] (guint key, GdkModifierType)
+                    {
+                      auto s = weak.lock ();
+                      if (!s)
+                        return false;
+                      if (key == GDK_KEY_Escape)
+                        gtk_window_set_focus (s->d.window (), nullptr);
+                      else if (key == GDK_KEY_Down || key == GDK_KEY_KP_Down
+                               || key == GDK_KEY_Tab
+                               || key == GDK_KEY_ISO_Left_Tab)
+                        {
+                          const bool top = key == GDK_KEY_ISO_Left_Tab;
+                          auto *model = top ? s->attached : s->dictionary;
+                          if (g_list_model_get_n_items (G_LIST_MODEL (model)))
+                            gtk_list_view_scroll_to (
+                                GTK_LIST_VIEW (top ? s->attached_view
+                                                   : s->dictionary_view),
+                                0,
+                                GtkListScrollFlags (GTK_LIST_SCROLL_FOCUS
+                                                    | GTK_LIST_SCROLL_SELECT),
+                                nullptr);
+                        }
+                      else
+                        return key == GDK_KEY_Up || key == GDK_KEY_KP_Up;
+                      return true;
+                    },
+                  .capture = true });
     for (auto *model : { attached, dictionary })
       links.push_back (
           gtk::connect (model, "notify::selected",
@@ -630,6 +901,8 @@ struct panel : std::enable_shared_from_this<panel>
               });
     button (bottom, _ ("import..."), [this] { exchange (true); });
     button (bottom, _ ("export..."), [this] { exchange (false); });
+    suggest_button
+        = toggle (bottom, suggestions, "list-add-symbolic", suggest);
     toggle (bottom, tree_view, "view-list-symbolic", tree);
     links.push_back (gtk::connect (box, "map", [this] { update (); }));
     listener = d.events ().subscribe (
@@ -648,6 +921,185 @@ tagging (desk &d)
 {
   auto s = std::make_shared<panel> (d);
   s->build ();
-  return { GTK_WIDGET (s->box), s, [s] { s->update (); } };
+  return { GTK_WIDGET (s->box), s, [s] { s->update (); },
+           [s] { gtk_editable_set_text (GTK_EDITABLE (s->entry), ""); } };
+}
+
+void
+tag_preferences (desk &d)
+{
+  files::form form (d.window (), _ ("tagging settings"));
+  auto save = edit_settings (form.body, { &confidence, &recent_count },
+                             d.settings ());
+  form.accept (_ ("save"),
+               [&d, save]
+                 {
+                   d.change_settings (
+                       [&] (settings_store &settings)
+                         {
+                           save (settings);
+                           _remember (settings, {});
+                         });
+                 });
+}
+
+void
+repeat_tag (const action_call &call)
+{
+  auto &d = call.host;
+  if (const auto *last = gtk::attached<last_tags> (d.window ()))
+    _apply (d, call.photos.versions, last->words, true);
+}
+
+void
+tag (const action_call &call)
+{
+  auto &d = call.host;
+  if (d.settings ().get (tree_view))
+    {
+      d.report (_ ("tag shortcut is not active with tag tree view. please "
+                   "switch to list view"));
+      return;
+    }
+  if (call.photos.versions.empty ())
+    return;
+
+  auto *names = gtk_string_list_new (nullptr);
+  const bool suggest = d.settings ().get (suggestions);
+  const auto eligible
+      = suggest ? _suggest (d, call.photos.versions) : std::set<std::string>{};
+  for (const auto &item : list_tags (d.store ()))
+    if (!internal_tag (item.tag.name)
+        && (!suggest || eligible.contains (item.tag.name)))
+      gtk_string_list_append (names, item.tag.name.c_str ());
+  auto *filter = gtk_string_filter_new (
+      gtk_property_expression_new (GTK_TYPE_STRING_OBJECT, nullptr, "string"));
+  auto *matches
+      = gtk_filter_list_model_new (G_LIST_MODEL (names), GTK_FILTER (filter));
+  auto *selection = gtk_single_selection_new (nullptr);
+  gtk_single_selection_set_autoselect (selection, false);
+  gtk_single_selection_set_can_unselect (selection, true);
+  gtk_single_selection_set_model (selection, G_LIST_MODEL (matches));
+  g_object_unref (matches);
+  auto *factory = gtk_signal_list_item_factory_new ();
+  gtk::on (factory, "bind",
+           [] (GtkListItemFactory *, GtkListItem *item)
+             {
+               auto *name = GTK_STRING_OBJECT (gtk_list_item_get_item (item));
+               auto *label = GTK_LABEL (
+                   gtk_label_new (gtk_string_object_get_string (name)));
+               gtk_label_set_xalign (label, 0);
+               gtk_label_set_ellipsize (label, PANGO_ELLIPSIZE_MIDDLE);
+               gtk_list_item_set_child (item, GTK_WIDGET (label));
+             });
+  auto *list = GTK_LIST_VIEW (
+      gtk_list_view_new (GTK_SELECTION_MODEL (selection), factory));
+  gtk_list_view_set_single_click_activate (list, true);
+  auto *scroll = GTK_SCROLLED_WINDOW (gtk_scrolled_window_new ());
+  gtk_scrolled_window_set_child (scroll, GTK_WIDGET (list));
+  gtk_scrolled_window_set_policy (scroll, GTK_POLICY_NEVER,
+                                  GTK_POLICY_AUTOMATIC);
+  gtk_scrolled_window_set_propagate_natural_height (scroll, true);
+  gtk_scrolled_window_set_max_content_height (scroll, 220);
+  gtk_widget_set_visible (GTK_WIDGET (scroll), false);
+
+  auto *popup = GTK_POPOVER (gtk_popover_new ());
+  auto *box = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 2));
+  auto *entry = GTK_EDITABLE (gtk_entry_new ());
+  gtk_widget_set_name (GTK_WIDGET (entry), "tag-completion");
+  gtk_accessible_update_property (
+      GTK_ACCESSIBLE (entry), GTK_ACCESSIBLE_PROPERTY_LABEL, _ ("tag"), -1);
+  gtk_widget_set_size_request (GTK_WIDGET (entry), 250, -1);
+  gtk_box_append (box, GTK_WIDGET (entry));
+  gtk_box_append (box, GTK_WIDGET (scroll));
+  gtk_popover_set_child (popup, GTK_WIDGET (box));
+  gtk_popover_set_has_arrow (popup, false);
+  gtk_popover_set_position (popup, GTK_POS_BOTTOM);
+  auto *parent = gtk_window_get_child (d.window ());
+  GdkRectangle bottom{ gtk_widget_get_width (parent) / 2,
+                       gtk_widget_get_height (parent) - 65, 1, 1 };
+  graphene_rect_t area;
+  if (d.view () == "lighttable" && d.table ()
+      && gtk_widget_compute_bounds (d.table ()->widget (), parent, &area))
+    {
+      bottom.x = area.origin.x + area.size.width / 2;
+      bottom.y = area.origin.y + area.size.height - 60;
+    }
+  gtk_popover_set_pointing_to (popup, &bottom);
+  gtk_widget_set_parent (GTK_WIDGET (popup), parent);
+  gtk::on (popup, "closed",
+           [] (GtkPopover *self) { gtk_widget_unparent (GTK_WIDGET (self)); });
+  gtk::on (entry, "changed",
+           [=]
+             {
+               const auto keyword = _keyword (entry);
+               gtk_string_filter_set_search (filter, keyword);
+               gtk_single_selection_set_selected (selection,
+                                                  GTK_INVALID_LIST_POSITION);
+               gtk_widget_set_visible (
+                   GTK_WIDGET (scroll),
+                   *keyword
+                       && g_list_model_get_n_items (G_LIST_MODEL (matches)));
+               gtk_popover_present (popup);
+             });
+  const auto complete = [=] (guint index)
+    {
+      g_autoptr (GtkStringObject) name = GTK_STRING_OBJECT (
+          g_list_model_get_item (G_LIST_MODEL (matches), index));
+      auto *text = gtk_editable_get_text (entry);
+      std::string replacement (text, _keyword (entry));
+      replacement += gtk_string_object_get_string (name);
+      gtk_editable_set_text (entry, replacement.c_str ());
+      gtk_editable_set_position (entry, -1);
+      gtk_widget_set_visible (GTK_WIDGET (scroll), false);
+      gtk_widget_grab_focus (GTK_WIDGET (entry));
+    };
+  gtk::on (list, "activate",
+           [complete] (GtkListView *, guint index) { complete (index); });
+  gtk::on (entry, "activate",
+           [&d, popup, entry, photos = call.photos.versions]
+             {
+               if (gtk_widget_get_mapped (GTK_WIDGET (entry)))
+                 {
+                   _apply (d, photos, _words (gtk_editable_get_text (entry)),
+                           true);
+                   gtk_popover_popdown (popup);
+                 }
+             });
+  bind_input (
+      GTK_WIDGET (entry),
+      { .key =
+            [=] (guint key, GdkModifierType)
+          {
+            if (key == GDK_KEY_Escape)
+              {
+                gtk_popover_popdown (popup);
+                return true;
+              }
+            if (!gtk_widget_get_visible (GTK_WIDGET (scroll)))
+              return key == GDK_KEY_Tab;
+            const guint count
+                = g_list_model_get_n_items (G_LIST_MODEL (matches));
+            const guint selected
+                = gtk_single_selection_get_selected (selection);
+            if (key == GDK_KEY_Up || key == GDK_KEY_Down)
+              {
+                const guint next = key == GDK_KEY_Up
+                                       ? std::min (count - 1, selected - 1)
+                                       : (selected + 1) % count;
+                gtk_list_view_scroll_to (list, next, GTK_LIST_SCROLL_SELECT,
+                                         nullptr);
+              }
+            else if (key == GDK_KEY_Tab
+                     || ((key == GDK_KEY_Return || key == GDK_KEY_KP_Enter)
+                         && selected < count))
+              complete (selected < count ? selected : 0);
+            else
+              return false;
+            return true;
+          },
+        .capture = true });
+  gtk_popover_popup (popup);
+  gtk_widget_grab_focus (GTK_WIDGET (entry));
 }
 }

@@ -572,6 +572,10 @@ panel_host::menu (const std::string &name, GtkWidget *button)
   if (!p)
     return;
   std::vector<menu_action> entries;
+  if (p->spec->preferences)
+    entries.push_back ({ _ ("preferences..."),
+                         [this, show = p->spec->preferences]
+                           { show (owner); } });
   if (p->content && p->content->reset)
     entries.push_back ({ _ ("reset"), [this, name]
                            {

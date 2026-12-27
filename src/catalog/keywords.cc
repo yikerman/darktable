@@ -60,6 +60,8 @@ read_keywords (const std::filesystem::path &file)
         path += '|';
       path += text;
       lengths.push_back (path.size ());
+      if (internal_tag (path))
+        throw std::invalid_argument (_ ("reserved tag name"));
       if (!skip)
         result.push_back ({ path, category });
     }
@@ -76,6 +78,8 @@ write_keywords (const std::filesystem::path &file,
   std::map<std::string, const tag_definition *> ordered;
   for (const auto &item : tags)
     {
+      if (internal_tag (item.tag.name))
+        continue;
       auto key = item.tag.name;
       std::ranges::replace (key, '|', '\0');
       ordered.emplace (std::move (key), &item.tag);
@@ -173,6 +177,82 @@ selected_tags (catalog_store &store, std::span<const version_id> photos)
       _ids (photos));
   while (rows.step ())
     result.emplace (rows.text (0), rows.integer (1));
+  return result;
+}
+
+std::map<std::string, std::size_t>
+internal_tags (catalog_store &store, std::span<const version_id> photos)
+{
+  std::map<std::string, std::size_t> result;
+  statement rows (store, R"(
+    SELECT location, edited AND (exported IS NULL OR changed > exported),
+           exported IS NOT NULL, EXISTS(SELECT 1 FROM locations l WHERE l.source=v.source AND offline)
+      FROM version_history v WHERE id IN (SELECT value FROM json_each(?)))",
+                  _ids (photos));
+  while (rows.step ())
+    {
+      auto ext = std::filesystem::path (rows.text (0)).extension ().string ();
+      if (ext.size () > 1)
+        {
+          std::ranges::transform (ext, ext.begin (), g_ascii_tolower);
+          ++result["darktable|format|" + ext.substr (1)];
+        }
+      if (rows.integer (1))
+        ++result["darktable|changed"];
+      if (rows.integer (2))
+        ++result["darktable|exported"];
+      if (rows.integer (3))
+        ++result["darktable|local-copy"];
+    }
+  return result;
+}
+
+std::set<std::string>
+suggested_tags (catalog_store &store, std::span<const version_id> photos,
+                int confidence, std::span<const std::string> recent, int limit)
+{
+  std::set<std::string> result;
+  if (photos.empty ())
+    return result;
+  const auto ids = _ids (photos);
+  if (confidence < 100)
+    {
+      // the reference counts all pairs, but only unselected occurrences in
+      // the denominator (568e41788a src/common/tags.c:1345-1364)
+      statement rows (store, R"(
+        WITH used AS (
+          SELECT vt.tag, vt.version, vt.version IN (SELECT value FROM json_each(?)) AS chosen
+          FROM version_tags vt JOIN versions v ON v.id=vt.version JOIN tags t ON vt.tag=t.id
+          WHERE NOT v.removed AND t.name NOT GLOB 'darktable|*'),
+        totals AS (SELECT tag, count(*) AS n, sum(chosen) AS selected FROM used GROUP BY tag)
+        SELECT DISTINCT t.name
+        FROM totals a JOIN used x ON a.tag=x.tag
+        JOIN used y ON y.version=x.version AND y.tag<>x.tag
+        JOIN totals b ON b.tag=y.tag JOIN tags t ON t.id=b.tag
+        WHERE a.selected>0 AND a.n>a.selected AND b.selected<>?
+        GROUP BY a.tag,b.tag HAVING 100 * count(*) / (a.n-a.selected) >= ?)",
+                      ids, std::int64_t (photos.size ()), confidence);
+      while (rows.step ())
+        result.insert (rows.text (0));
+    }
+  if (limit > 0 && !recent.empty ())
+    {
+      std::set<std::string> eligible;
+      statement rows (store, R"(
+        SELECT t.name FROM tags t JOIN version_tags vt ON t.id=vt.tag
+        JOIN versions v ON v.id=vt.version WHERE NOT v.removed AND t.name NOT GLOB 'darktable|*'
+        GROUP BY vt.tag HAVING sum(vt.version IN (SELECT value FROM json_each(?)))<>?)",
+                      ids, std::int64_t (photos.size ()));
+      while (rows.step ())
+        eligible.insert (rows.text (0));
+      for (const auto &name : recent)
+        if (eligible.contains (name))
+          {
+            result.insert (name);
+            if (!--limit)
+              break;
+          }
+    }
   return result;
 }
 }

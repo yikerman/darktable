@@ -63,6 +63,19 @@ main ()
   const auto counts = selected_tags (store, ids);
   if (counts.at ("places|sea") != 2 || counts.at ("places|sea|bay") != 1)
     return 4;
+  if (internal_tags (store, ids).at ("darktable|format|tif") != 2
+      || suggested_tags (store, first, 50, {}, 0)
+             != std::set<std::string>{ "water" }
+      || !suggested_tags (store, first, 100, {}, 0).empty ()
+      || !suggested_tags (store, ids, 0, {}, 0).empty ()
+      || !suggested_tags (store, {}, 0, {}, 0).empty ())
+    return 11;
+  const std::vector<std::string> recent{ "missing", "places|sea", "water",
+                                         "places|sea|bay" };
+  if (suggested_tags (store, ids, 100, recent, 1)
+          != std::set<std::string>{ "water" }
+      || !suggested_tags (store, ids, 100, recent, -1).empty ())
+    return 12;
   const auto before = list_tags (store);
   if (before[0].photographs || before[2].photographs != 2
       || before[2].tag.synonyms.size () != 2)

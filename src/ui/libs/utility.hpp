@@ -36,6 +36,7 @@ struct panel_spec
   bool heading = true;                // without one it is always expanded
   panel_slot slot = panel_slot::middle;
   const char *help = nullptr;         // below the root of the user manual
+  std::function<void (desk &)> preferences{};
 };
 
 // the panels of the current view. their arrangement is remembered per view

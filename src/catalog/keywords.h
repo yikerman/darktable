@@ -22,4 +22,20 @@ field_values selected_metadata (catalog_store &store,
                                 std::span<const version_id> photos);
 std::map<std::string, std::size_t>
 selected_tags (catalog_store &store, std::span<const version_id> photos);
+
+inline bool
+internal_tag (std::string_view path)
+{
+  return path.starts_with ("darktable|");
+}
+
+std::map<std::string, std::size_t>
+internal_tags (catalog_store &store, std::span<const version_id> photos);
+
+// 100 disables associations, leaving only recently attached tags
+std::set<std::string> suggested_tags (catalog_store &store,
+                                      std::span<const version_id> photos,
+                                      int confidence,
+                                      std::span<const std::string> recent,
+                                      int limit);
 }
