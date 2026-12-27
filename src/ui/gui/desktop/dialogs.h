@@ -51,7 +51,15 @@ struct file_reply
   std::string error;
 };
 
+struct file_filter
+{
+  const char *name = nullptr;
+  std::vector<const char *> suffixes{};
+  std::filesystem::path folder{};
+};
+
 void choose_files (GtkWidget *receiver, file_choice choice, const char *title,
                    std::function<void (file_reply)> respond,
-                   const std::filesystem::path &initial = {});
+                   const std::filesystem::path &initial = {},
+                   const file_filter &filter = {});
 }

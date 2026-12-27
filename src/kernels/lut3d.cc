@@ -5,7 +5,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
-#include "curves.h"
+#include "color.h"
 #include "pointwise.h"
 
 namespace
@@ -13,56 +13,39 @@ namespace
 using namespace Halide;
 using dt::RGB;
 
-struct Matrix
-{
-  GeneratorInput<float[9]> to_lut{ "to_lut" }, to_work{ "to_work" };
-
-  RGB
-  encode (const RGB &rgb)
-  {
-    return dt::transform (to_lut, rgb);
-  }
-  RGB
-  decode (const RGB &rgb)
-  {
-    return dt::transform (to_work, rgb);
-  }
-};
-
-struct Curves : Matrix
-{
-  GeneratorInput<Buffer<float, 1>[3]> work_in{ "work_in" };
-  GeneratorInput<float[9]> work_in_coeff{ "work_in_coeff" };
-  GeneratorInput<Buffer<float, 1>[3]> lut_out{ "lut_out" };
-  GeneratorInput<float[9]> lut_out_coeff{ "lut_out_coeff" };
-  GeneratorInput<Buffer<float, 1>[3]> lut_in{ "lut_in" };
-  GeneratorInput<float[9]> lut_in_coeff{ "lut_in_coeff" };
-  GeneratorInput<Buffer<float, 1>[3]> work_out{ "work_out" };
-  GeneratorInput<float[9]> work_out_coeff{ "work_out_coeff" };
-
-  RGB
-  encode (const RGB &rgb)
-  {
-    const RGB linear = dt::apply_trc (rgb, work_in, work_in_coeff);
-    return dt::apply_trc (Matrix::encode (linear), lut_out, lut_out_coeff);
-  }
-
-  RGB
-  decode (const RGB &rgb)
-  {
-    const RGB linear = dt::apply_trc (rgb, lut_in, lut_in_coeff);
-    return dt::apply_trc (Matrix::decode (linear), work_out, work_out_coeff);
-  }
-};
-
-template <typename Profiles> class Lut3D : public Generator<Lut3D<Profiles>>
+class Lut3D : public Generator<Lut3D>
 {
 public:
-  GeneratorInput<Buffer<float, 3>> input{ "input" };
-  GeneratorInput<Buffer<float, 4>> cube{ "cube" };
-  GeneratorInput<int> interpolation{ "interpolation" };
-  Profiles profiles;
-  GeneratorOutput<Buffer<float, 3>> output{ "output" };
+  Input<Buffer<float, 3>> input{ "input" };
+  Input<Buffer<float, 4>> cube{ "cube" };
+  Input<int> interpolation{ "interpolation" };
+  Input<int> space{ "space" };
+  Input<float[9]> to_lut{ "to_lut" }, to_work{ "to_work" };
+  Output<Buffer<float, 3>> output{ "output" };
+
+  Expr
+  encode (Expr value)
+  {
+    const Expr x = clamp (value, 0.f, 1.f);
+    return select (
+        space == 0, dt::encode_srgb (x), space == 1,
+        pow (x, 1.f / 2.19921875f), space == 2,
+        select (x < .018f, 4.5f * x, 1.099f * pow (x, .45f) - .099f), x);
+  }
+
+  Expr
+  decode (Expr value)
+  {
+    const Expr x = max (value, 0.f);
+    // the highlight powers fit the shapers at .7, .8, .9 and 1
+    // (common/iop_profile.c:338-344)
+    return select (
+        space == 0, select (x < 1.f, dt::decode_srgb (x), pow (x, 2.2601591f)),
+        space == 1, pow (x, 2.19921875f), space == 2,
+        select (x < .081f, x / 4.5f, x < 1.f,
+                pow ((x + .099f) / 1.099f, 1.f / .45f), pow (x, 1.999605f)),
+        value);
+  }
 
   RGB
   interpolate (const RGB &rgb)
@@ -127,18 +110,18 @@ public:
     for (int i = 1; i <= 3; i++)
       cube.dim (i).set_min (0);
     const RGB rgb = { input (x, y, 0), input (x, y, 1), input (x, y, 2) };
-    const RGB result = profiles.decode (interpolate (profiles.encode (rgb)));
+    RGB values = dt::transform (to_lut, rgb);
+    for (auto &v : values)
+      v = encode (v);
+    values = interpolate (values);
+    for (auto &v : values)
+      v = decode (v);
+    const RGB result = dt::transform (to_work, values);
     output (x, y, c)
         = mux (c, { result[0], result[1], result[2], input (x, y, 3) });
-    dt::schedule_rgba (this->get_target (), input, output, x, y, c);
+    dt::schedule_rgba (get_target (), input, output, x, y, c);
   }
 };
 }
 
-HALIDE_REGISTER_GENERATOR (Lut3D<Matrix>, dt_lut3d)
-HALIDE_REGISTER_GENERATOR (Lut3D<Curves>, dt_lut3d_trc)
-// clang-format off
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
-// vim: shiftwidth=2 expandtab tabstop=2 cindent
-// kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
-// clang-format on
+HALIDE_REGISTER_GENERATOR (Lut3D, dt_lut3d)

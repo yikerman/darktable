@@ -315,7 +315,7 @@ confirm (GtkWidget *receiver, const char *title, const char *message,
 void
 choose_files (GtkWidget *receiver, file_choice choice, const char *title,
               std::function<void (file_reply)> respond,
-              const std::filesystem::path &initial)
+              const std::filesystem::path &initial, const file_filter &filter)
 {
   auto p = _begin (receiver);
   p->choice = choice;
@@ -330,6 +330,29 @@ choose_files (GtkWidget *receiver, file_choice choice, const char *title,
       else
         gtk_file_dialog_set_initial_file (dialog, file);
       g_object_unref (file);
+    }
+  else if (!filter.folder.empty ())
+    {
+      gtk::owned<GFile> folder (g_file_new_for_path (filter.folder.c_str ()));
+      gtk_file_dialog_set_initial_folder (dialog, folder.get ());
+    }
+  if (filter.name)
+    {
+      gtk::owned<GListStore> filters (g_list_store_new (GTK_TYPE_FILE_FILTER));
+      const auto add = [&] (const char *name)
+        {
+          auto *entry = gtk_file_filter_new ();
+          gtk_file_filter_set_name (entry, name);
+          g_list_store_append (filters.get (), entry);
+          g_object_unref (entry);
+          return entry;
+        };
+      auto *selected = add (filter.name);
+      for (const auto *suffix : filter.suffixes)
+        gtk_file_filter_add_suffix (selected, suffix);
+      gtk_file_filter_add_pattern (add (_ ("all files")), "*");
+      gtk_file_dialog_set_filters (dialog, G_LIST_MODEL (filters.get ()));
+      gtk_file_dialog_set_default_filter (dialog, selected);
     }
   const auto show
       = choice == file_choice::open        ? gtk_file_dialog_open

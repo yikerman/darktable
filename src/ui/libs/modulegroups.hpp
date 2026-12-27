@@ -40,6 +40,7 @@ struct panel_context
   std::function<std::shared_ptr<canvas_claim> (canvas_tool)> take_canvas{};
   work_queue *workers = nullptr;
   settings_store *preferences = nullptr;
+  std::function<asset_id (pinned_asset)> own_asset{};
 
   // null once the instance has left the edit. a change applies before its
   // event reaches the panel, so a callback of a bound panel can find it gone.

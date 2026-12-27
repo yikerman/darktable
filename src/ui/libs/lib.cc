@@ -732,6 +732,9 @@ panel_stack::panel_stack (GtkBox *parent, catalog_store &store,
           s->tool = claim;
         return claim;
       };
+  binding->context.own_asset
+      = [&document = binding->image->document] (pinned_asset asset)
+    { return document.own (std::move (asset)); };
   binding->hooks = std::move (hooks);
   binding->attach (parent);
 }
