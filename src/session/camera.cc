@@ -36,11 +36,19 @@ _preview (const pinned_source &source, const bound_target &monitor,
   return result;
 }
 
+// a finished import changes the catalog even if the user has disconnected
+// or is looking at another camera. only the old device owns its progress
+struct imports
+{
+  std::mutex mutex;
+  std::vector<version_id> committed;
+};
+
 struct link
 {
   std::filesystem::path database;
   std::unique_ptr<session> active;
-  std::mutex mutex;
+  std::shared_ptr<imports> changes;
   std::vector<arrival> received;
   std::function<void ()> news{};
 
@@ -48,7 +56,9 @@ struct link
   post (arrival file)
   {
     {
-      std::lock_guard lock (mutex);
+      std::lock_guard lock (changes->mutex);
+      if (file.version)
+        changes->committed.push_back (*file.version);
       received.push_back (std::move (file));
     }
     if (news)
@@ -67,8 +77,9 @@ struct controller::state
   bound_target monitor;
   provider driver;
   std::function<void ()> news;
-  std::shared_ptr<link> channel;
-  std::optional<job<report>> pending;
+  std::shared_ptr<imports> changes = std::make_shared<imports> ();
+  std::shared_ptr<link> channel{};
+  std::optional<job<report>> pending{};
   command next{};
   bool foreground = false, online = false, live = false;
   clock::time_point due{};
@@ -127,13 +138,8 @@ struct controller::state
 controller::controller (std::filesystem::path path, work_queue &workers,
                         bound_target monitor, provider driver,
                         std::function<void ()> news)
-    : impl (new state{ std::move (path),
-                       workers,
-                       std::move (monitor),
-                       std::move (driver),
-                       std::move (news),
-                       {},
-                       {} })
+    : impl (new state{ std::move (path), workers, std::move (monitor),
+                       std::move (driver), std::move (news) })
 {
 }
 
@@ -205,6 +211,7 @@ controller::connect (address id, destination settings)
     throw std::runtime_error ("camera support unavailable");
   disconnect ();
   impl->channel = std::make_shared<link> ();
+  impl->channel->changes = impl->changes;
   impl->channel->database = impl->database;
   impl->channel->news = impl->news;
   impl->submit (
@@ -341,12 +348,10 @@ controller::set_monitor (bound_target monitor)
 }
 
 report
-controller::poll ()
+controller::poll (bool monitor)
 {
   auto &s = *impl;
   report r;
-  if (!s.channel)
-    return r;
   if (s.pending)
     {
       const auto status = s.pending->status ();
@@ -373,8 +378,10 @@ controller::poll ()
         }
     }
   {
-    std::lock_guard lock (s.channel->mutex);
-    r.arrivals = std::exchange (s.channel->received, {});
+    std::lock_guard lock (s.changes->mutex);
+    r.imported = std::exchange (s.changes->committed, {});
+    if (s.channel)
+      r.arrivals = std::exchange (s.channel->received, {});
   }
   if (r.lost)
     {
@@ -385,6 +392,20 @@ controller::poll ()
     return r;
   if (s.next)
     s.submit (std::exchange (s.next, {}), true);
+  else if (!monitor)
+    {
+      if (s.live)
+        {
+          s.live = false;
+          s.submit (
+              [] (link &w, report &reply, std::stop_token stop)
+                {
+                  w.active->live (false, stop);
+                  reply.streaming = false;
+                },
+              true);
+        }
+    }
   else if (clock::now () >= s.due)
     {
       const auto now = clock::now ();

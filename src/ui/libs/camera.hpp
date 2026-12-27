@@ -7,12 +7,14 @@
 
 #pragma once
 
+#include "session/camera_control.hpp"
 #include "session/cups_print.hpp"
 #include "ui/gui/view_router.hpp"
 
 namespace dt
 {
-part handoff_part (printing::service printers);
+part handoff_part (printing::service printers, camera::provider cameras = {});
+void attach_cameras (desk &owner, GtkBox *panel);
 
 namespace parts
 {

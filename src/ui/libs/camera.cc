@@ -6,8 +6,10 @@
 */
 
 #include "ui/libs/camera.hpp"
+#include "ui/gui/preferences.hpp"
 #include "ui/views/darkroom.hpp"
 #include "ui/views/print.hpp"
+#include "ui/views/tethering.hpp"
 
 #include <algorithm>
 #include <glib/gi18n.h>
@@ -98,6 +100,54 @@ _check_print (desk &d, const printing::service &device, view_spec::enter enter)
   return true;
 }
 
+using camera_link = std::weak_ptr<camera_mount>;
+
+std::shared_ptr<camera_mount>
+_cameras (desk &d)
+{
+  auto *service = gtk::attached<camera_link> (d.window ());
+  return service ? service->lock () : nullptr;
+}
+
+bool
+_tether (desk &owner, view_spec::enter enter)
+{
+  auto service = _cameras (owner);
+  if (!service || !service->ready ())
+    {
+      owner.report (_ ("camera with tethering support is not connected or not "
+                       "mounted in the import module"),
+                    severity::warning);
+      return false;
+    }
+  return enter (
+      [service] (desk &d)
+        {
+          if (!service->ready ())
+            throw std::invalid_argument (_ ("camera disconnected"));
+          auto view = std::make_shared<tether_view> (
+              d.opened ().catalog, d.browse (), d.workers (), d.thumbnails (),
+              d.output ().device, import_defaults (d.settings ()), *service);
+          return view_instance{
+            .widget = view->widget (),
+            .owner = view,
+            .update =
+                [&d, v = view.get (),
+                 generation = d.browse ().generation ()] () mutable
+              {
+                if (d.browse ().generation () != generation)
+                  {
+                    generation = d.browse ().generation ();
+                    v->refresh ();
+                  }
+              },
+            .display = [&d, v = view.get ()]
+              { v->set_monitor (d.output ().device, d.thumbnails ()); },
+            .busy = [v = view.get ()] { return v->busy (); }
+          };
+        });
+}
+
 void
 _review (desk &d)
 {
@@ -127,8 +177,17 @@ _review (desk &d)
 }
 }
 
+void
+attach_cameras (desk &d, GtkBox *panel)
+{
+  if (auto service = _cameras (d); service && service->available ())
+    service->import_panel (
+        panel, [&d] { return import_defaults (d.settings ()); },
+        [&d] { d.run ("view/tethering"); });
+}
+
 part
-handoff_part (printing::service printers)
+handoff_part (printing::service printers, camera::provider cameras)
 {
   return {
     .views
@@ -139,17 +198,32 @@ handoff_part (printing::service printers)
             { return _check_print (d, printers, std::move (enter)); },
           { { GDK_KEY_p } },
           false,
-          "print/overview/" } },
-    .start = [] (desk &d) -> std::shared_ptr<void>
+          "print/overview/" },
+        { "tethering",
+          N_ ("tethering"),
+          15,
+          _tether,
+          { { GDK_KEY_t } },
+          false,
+          "tethering/overview/" } },
+    .start = [cameras = std::move (cameras)] (desk &d) -> std::shared_ptr<void>
       {
         _review (d);
-        return {};
+        auto service = std::make_shared<camera_mount> (
+            d.opened ().catalog, d.events (), d.workers (), d.output ().device,
+            cameras,
+            [&d] (std::string text) { d.report (text, severity::warning); });
+        gtk::attach<camera_link> (d.window (), service);
+        if (auto *panel = d.panels ().widget ("import"))
+          attach_cameras (d, GTK_BOX (panel));
+        return service;
       }
   };
 }
 
 namespace parts
 {
-const part handoff = handoff_part (printing::cups_service ());
+const part handoff
+    = handoff_part (printing::cups_service (), camera::gphoto ());
 }
 }

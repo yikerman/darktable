@@ -21,6 +21,7 @@ struct report
   std::optional<render_frame> image{};
   std::optional<bool> streaming{};
   std::vector<arrival> arrivals{};
+  std::vector<version_id> imported{}; // committed even after disconnect
   std::string error{};
   // poll again after this, unless told to earlier
   std::optional<std::chrono::milliseconds> wait{};
@@ -56,7 +57,8 @@ public:
   void live (bool on);
   void frame_rate (int fps);
   void set_monitor (bound_target monitor);
-  report poll ();
+  // a hidden consumer drains transfers but starts no background reads
+  report poll (bool monitor = true);
 
 private:
   struct state;

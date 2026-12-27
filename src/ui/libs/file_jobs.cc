@@ -9,6 +9,7 @@
 #include "ui/gui/desktop/transfer.h"
 #include "ui/gui/import_metadata.hpp"
 #include "ui/gui/preferences.hpp"
+#include "ui/libs/camera.hpp"
 #include "ui/libs/share_panel.hpp"
 #include "ui/views/darkroom.hpp"
 
@@ -286,8 +287,14 @@ extern const part import{
         .build =
             [] (desk &d)
           {
-            return _files_buttons (d, "import", _ ("add to library..."),
-                                   "import/copy", _ ("copy & import..."));
+            auto panel
+                = _files_buttons (d, "import", _ ("add to library..."),
+                                  "import/copy", _ ("copy & import..."));
+            auto *box = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 6));
+            gtk_box_append (box, panel.widget);
+            panel.widget = GTK_WIDGET (box);
+            attach_cameras (d, box);
+            return panel;
           },
         .expanded = false,
         .help = "module-reference/utility-modules/lighttable/import/" } },

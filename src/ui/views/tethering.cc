@@ -188,18 +188,274 @@ _card (GtkBox *box)
   gtk_box_append (box, scroll);
   return selected;
 }
+
+std::vector<camera::object>
+_selected (GtkSelectionModel *card, const std::vector<camera::object> &objects)
+{
+  std::vector<camera::object> result;
+  for (guint i = 0; i < objects.size (); ++i)
+    if (gtk_selection_model_is_selected (card, i))
+      result.push_back (objects.at (i));
+  if (result.empty ())
+    throw std::invalid_argument (_ ("select files on the camera"));
+  return result;
+}
+
+}
+
+struct camera_mount::state : std::enable_shared_from_this<state>
+{
+  edit_events &events;
+  std::function<void (std::string)> report;
+  gtk::wakeup news{ [this] { poll (); } };
+  camera::controller control;
+  gtk::source again;
+  std::vector<camera::address> cameras;
+  camera::capabilities caps{};
+  std::vector<camera::property> properties;
+  unsigned selected = 0;
+  using listener = std::function<void (camera::report)>;
+  std::weak_ptr<listener> visitor;
+  bool tethered = false;
+
+  state (std::filesystem::path path, edit_events &events, work_queue &queue,
+         bound_target monitor, camera::provider driver,
+         std::function<void (std::string)> report)
+      : events (events), report (std::move (report)),
+        control (std::move (path), queue, std::move (monitor),
+                 std::move (driver), news.remote ())
+  {
+  }
+
+  std::shared_ptr<listener>
+  observe (listener show, bool live)
+  {
+    auto callback = std::make_shared<listener> (std::move (show));
+    visitor = callback;
+    tethered = live;
+    camera::report state;
+    if (!cameras.empty ())
+      state.devices = cameras;
+    if (control.connected ())
+      {
+        state.opened = caps;
+        state.properties = properties;
+      }
+    (*callback) (std::move (state));
+    news ();
+    return callback;
+  }
+
+  void
+  poll ()
+  {
+    auto hold = shared_from_this ();
+    const bool active = tethered && !visitor.expired ();
+    auto r = control.poll (active);
+    again = {};
+    if (r.wait)
+      again = gtk::after (r.wait->count (), [this] { poll (); });
+    if (r.devices)
+      {
+        cameras = *r.devices;
+        selected = 0;
+      }
+    if (r.opened)
+      caps = *r.opened;
+    if (r.properties)
+      properties = *r.properties;
+    if (!r.imported.empty ())
+      events.publish (catalog_change{ std::move (r.imported) });
+    if (auto show = visitor.lock ())
+      (*show) (std::move (r));
+    else if (!r.error.empty () && report)
+      report (std::move (r.error));
+  }
+
+  void
+  leave ()
+  {
+    visitor.reset ();
+    again = {};
+    if (control.busy ())
+      control.cancel ();
+    news ();
+  }
+};
+
+camera_mount::camera_mount (std::filesystem::path database,
+                            edit_events &events, work_queue &workers,
+                            bound_target monitor, camera::provider driver,
+                            std::function<void (std::string)> report)
+    : data (std::make_shared<state> (std::move (database), events, workers,
+                                     std::move (monitor), std::move (driver),
+                                     std::move (report)))
+{
+}
+
+bool
+camera_mount::available () const
+{
+  return data->control.available ();
+}
+
+bool
+camera_mount::ready () const
+{
+  return data->control.connected () && data->caps.capture;
+}
+
+void
+camera_mount::import_panel (GtkBox *parent,
+                            std::function<import_options ()> options,
+                            std::function<void ()> enter)
+{
+  struct pick
+  {
+    GtkDropDown *devices;
+    GtkWidget *detect, *open, *close, *shoot, *list, *get, *selection;
+    GtkSelectionModel *card;
+    std::vector<camera::object> files;
+    std::shared_ptr<state::listener> visitor;
+    void
+    update (const state &s)
+    {
+      const auto mounted = s.control.connected ();
+      const auto ready = !s.control.busy ();
+      gtk_widget_set_sensitive (detect, !mounted && ready);
+      gtk_widget_set_sensitive (GTK_WIDGET (devices), !mounted && ready);
+      gtk_widget_set_visible (gtk_widget_get_parent (GTK_WIDGET (devices)),
+                              !s.cameras.empty ());
+      gtk_widget_set_visible (open, !mounted && !s.cameras.empty ());
+      gtk_widget_set_sensitive (open, ready);
+      gtk_widget_set_visible (close, mounted || !ready);
+      gtk_widget_set_visible (shoot, mounted && s.caps.capture);
+      gtk_widget_set_visible (list, mounted);
+      gtk_widget_set_sensitive (list, ready);
+      gtk_widget_set_sensitive (shoot, ready);
+      gtk_widget_set_visible (selection, mounted && !files.empty ());
+      gtk_widget_set_sensitive (get, ready);
+    }
+    void
+    show (const state &s, camera::report reply)
+    {
+      if (reply.devices)
+        {
+          _replace (devices, s.cameras, [] (const auto &id)
+                      { return id.model + " - " + id.port; });
+          if (!s.cameras.empty ())
+            gtk_drop_down_set_selected (devices, s.selected);
+        }
+      if (!s.control.connected () || reply.files)
+        {
+          files = reply.files ? std::move (*reply.files)
+                              : std::vector<camera::object>{};
+          auto *labels = _strings (files, [] (const auto &f)
+                                     { return f.folder + "/" + f.name; });
+          gtk_multi_selection_set_model (GTK_MULTI_SELECTION (card),
+                                         G_LIST_MODEL (labels));
+          g_object_unref (labels);
+        }
+      if (s.report)
+        {
+          if (!reply.error.empty ())
+            s.report (reply.error);
+          else if (reply.devices && s.cameras.empty ())
+            s.report (_ ("no camera detected"));
+          else if (reply.files && files.empty ())
+            s.report (_ ("no files on the camera"));
+        }
+      update (s);
+    }
+  };
+  auto *box = _box (parent, GTK_ORIENTATION_VERTICAL);
+  auto &ui = gtk::attach<pick> (box);
+  const auto weak = std::weak_ptr (data);
+  const auto bind = [weak, owner = gtk::weak (box)] (auto action)
+    {
+      return [weak, owner, action]
+        {
+          auto mounted = weak.lock ();
+          if (!mounted || !owner)
+            return;
+          auto &ui = *gtk::attached<pick> (owner.get ());
+          if (!ui.visitor)
+            return;
+          action (*mounted, ui);
+          if (owner && ui.visitor)
+            ui.update (*mounted);
+        };
+    };
+  ui.detect
+      = files::button (box, _ ("detect cameras"),
+                       bind ([] (state &s, pick &) { s.control.detect (); }));
+  ui.devices
+      = files::choice (box, _ ("camera"), {}, GTK_INVALID_LIST_POSITION);
+  ui.open = files::button (
+      box, _ ("mount camera"),
+      bind (
+          [options] (state &s, pick &p)
+            {
+              auto settings = options ();
+              auto folder = settings.copy_to;
+              if (folder.empty ())
+                {
+                  const auto *pictures
+                      = g_get_user_special_dir (G_USER_DIRECTORY_PICTURES);
+                  folder = pictures ? pictures : g_get_home_dir ();
+                }
+              const auto saved = preferences::load ();
+              s.selected = files::read (p.devices);
+              s.control.connect (
+                  s.cameras.at (s.selected),
+                  { folder, saved.code, saved.pattern, std::move (settings) });
+            }));
+  ui.list
+      = files::button (box, _ ("import from camera"),
+                       bind ([] (state &s, pick &) { s.control.list (); }));
+  auto *selection = _box (box, GTK_ORIENTATION_VERTICAL);
+  ui.selection = GTK_WIDGET (selection);
+  ui.card = _card (selection);
+  ui.get = files::button (
+      selection, _ ("import selected"),
+      bind ([] (state &s, pick &p)
+              { s.control.download (_selected (p.card, p.files)); }));
+  ui.shoot = files::button (box, _ ("tethered shoot"),
+                            bind ([enter] (state &, pick &) { enter (); }));
+  ui.close = files::button (box, _ ("unmount camera"),
+                            bind (
+                                [] (state &s, pick &p)
+                                  {
+                                    s.control.disconnect ();
+                                    p.show (s, {});
+                                  }));
+  ui.update (*data);
+  gtk::on (box, "map",
+           [weak, &ui]
+             {
+               if (const auto s = weak.lock ())
+                 ui.visitor = s->observe (
+                     [weak, &ui] (camera::report r)
+                       {
+                         if (auto service = weak.lock ())
+                           ui.show (*service, std::move (r));
+                       },
+                     false);
+             });
+  gtk::on (box, "unmap", [&ui] { ui.visitor.reset (); });
 }
 
 struct tether_view::state : std::enable_shared_from_this<state>
 {
   std::filesystem::path database;
-  edit_events &events;
+  std::shared_ptr<camera_mount::state> mounted;
+  std::shared_ptr<camera_mount::state::listener> visitor;
   browse_session &browse;
   work_queue &workers;
   thumb_table::loader load;
   import_options defaults;
   gtk::wakeup news{ [this] { collect (); } };
-  camera::controller control;
+  camera::controller &control;
   camera::live_view display;
   std::unique_ptr<thumb_table> strip;
   std::optional<job<render_frame>> still;
@@ -221,20 +477,18 @@ struct tether_view::state : std::enable_shared_from_this<state>
   std::function<camera::value ()> read;
   bool attached = true, live = false;
   bool mapped = false;
-  gtk::source again{}; // the camera is listened to at intervals
   gtk::connections links{};
   int progress = 0, expected = 0;
 
-  state (std::filesystem::path path, edit_events &events,
-         browse_session &browse, work_queue &workers, thumb_table::loader load,
-         bound_target monitor, import_options defaults,
-         camera::provider driver)
-      : database (std::move (path)), events (events), browse (browse),
-        workers (workers), load (std::move (load)),
-        defaults (std::move (defaults)),
-        control (database, workers, std::move (monitor), std::move (driver),
-                 news.remote ())
+  state (std::filesystem::path path,
+         std::shared_ptr<camera_mount::state> session, browse_session &browse,
+         work_queue &workers, thumb_table::loader load, bound_target monitor,
+         import_options defaults)
+      : database (std::move (path)), mounted (std::move (session)),
+        browse (browse), workers (workers), load (std::move (load)),
+        defaults (std::move (defaults)), control (mounted->control)
   {
+    control.set_monitor (std::move (monitor));
     root = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 5));
     g_object_ref_sink (root);
   }
@@ -535,18 +789,6 @@ struct tether_view::state : std::enable_shared_from_this<state>
     bar ();
   }
 
-  std::vector<camera::object>
-  selection () const
-  {
-    std::vector<camera::object> result;
-    for (guint i = 0; i < objects.size (); ++i)
-      if (gtk_selection_model_is_selected (card, i))
-        result.push_back (objects.at (i));
-    if (result.empty ())
-      throw std::invalid_argument (_ ("select files on the camera"));
-    return result;
-  }
-
   void
   zoom ()
   {
@@ -639,17 +881,16 @@ struct tether_view::state : std::enable_shared_from_this<state>
   collect ()
   {
     const auto held = shared_from_this ();
-    for (const auto part : { &state::from_camera, &state::from_catalog })
-      try
-        {
-          if (mapped)
-            (this->*part) ();
-        }
-      catch (const std::exception &e)
-        {
-          if (attached)
-            message (e.what ());
-        }
+    if (!mapped)
+      return;
+    try
+      {
+        from_catalog ();
+      }
+    catch (const std::exception &e)
+      {
+        message (e.what ());
+      }
   }
 
   void
@@ -667,17 +908,15 @@ struct tether_view::state : std::enable_shared_from_this<state>
   }
 
   void
-  from_camera ()
+  from_camera (camera::report r)
   {
-    auto r = control.poll ();
-    again = {};
-    if (r.wait)
-      again = gtk::after (r.wait->count (), [this] { collect (); });
     if (r.devices)
       {
         cameras = std::move (*r.devices);
         _replace (device, cameras,
                   [] (const auto &d) { return d.model + " - " + d.port; });
+        if (!cameras.empty ())
+          gtk_drop_down_set_selected (device, mounted->selected);
         message (cameras.empty () ? _ ("no camera detected")
                                   : _ ("select a camera to connect"));
       }
@@ -711,11 +950,11 @@ struct tether_view::state : std::enable_shared_from_this<state>
       }
     if (anchor != browse.anchor ())
       reference ();
-    catalog_change notice;
+    std::optional<version_id> latest;
     for (auto &file : r.arrivals)
       {
         if (file.version)
-          notice.versions.push_back (*file.version);
+          latest = file.version;
         if (expected)
           {
             const auto prefix = std::string (_ ("captured")) + " "
@@ -736,14 +975,9 @@ struct tether_view::state : std::enable_shared_from_this<state>
     else if (r.canceled)
       message (_ ("camera job canceled"));
     sensitivity ();
-    if (!notice.versions.empty ())
+    if (latest && browse.position (*latest))
       {
-        auto id = notice.versions.back ();
-        events.publish (std::move (notice));
-        if (!attached)
-          return;
-        if (browse.position (id))
-          browse.select ({ browse.generation (), id });
+        browse.select ({ browse.generation (), *latest });
         refresh ();
       }
   }
@@ -900,14 +1134,16 @@ struct tether_view::state : std::enable_shared_from_this<state>
                            if (s.live)
                              throw std::invalid_argument (
                                  _ ("stop live view before previewing files"));
-                           s.control.thumbnail (s.selection ().front ());
+                           s.control.thumbnail (
+                               _selected (s.card, s.objects).front ());
                            if (s.still)
                              s.still->cancel ();
                            s.still.reset ();
                          }));
     files::button (
         media, _ ("import selected"),
-        run ([] (state &s) { s.control.download (s.selection ()); }));
+        run ([] (state &s)
+               { s.control.download (_selected (s.card, s.objects)); }));
 
     scope = drawing_area (_ ("RGB histogram"), 180, 95,
                           [weak = weak_from_this ()] (const paint_context &ctx)
@@ -1028,20 +1264,25 @@ struct tether_view::state : std::enable_shared_from_this<state>
                 return false;
               return true;
             } });
-    links.push_back (gtk::connect (root, "map",
-                                   [this]
-                                     {
-                                       mapped = true;
-                                       sensitivity ();
-                                       try
-                                         {
-                                           refresh ();
-                                         }
-                                       catch (const std::exception &e)
-                                         {
-                                           message (e.what ());
-                                         }
-                                     }));
+    links.push_back (gtk::connect (
+        root, "map",
+        [this]
+          {
+            mapped = true;
+            visitor
+                = mounted->observe (run ([] (state &s, camera::report r)
+                                           { s.from_camera (std::move (r)); }),
+                                    true);
+            sensitivity ();
+            try
+              {
+                refresh ();
+              }
+            catch (const std::exception &e)
+              {
+                message (e.what ());
+              }
+          }));
     links.push_back (gtk::connect (root, "unmap", [this] { stop (); }));
     filmstrip ();
     if (!control.available ())
@@ -1052,9 +1293,10 @@ struct tether_view::state : std::enable_shared_from_this<state>
   void
   stop ()
   {
-    mapped = false;
-    again = {};
-    reset_camera ();
+    if (!std::exchange (mapped, false))
+      return;
+    visitor.reset ();
+    mounted->leave ();
     if (still)
       still->cancel ();
     still.reset ();
@@ -1077,9 +1319,20 @@ tether_view::tether_view (std::filesystem::path database, edit_events &events,
                           browse_session &browse, work_queue &workers,
                           thumb_table::loader load, bound_target monitor,
                           import_options defaults, camera::provider driver)
+    : tether_view (database, browse, workers, std::move (load), monitor,
+                   std::move (defaults),
+                   camera_mount (database, events, workers, monitor,
+                                 std::move (driver)))
+{
+}
+
+tether_view::tether_view (std::filesystem::path database,
+                          browse_session &browse, work_queue &workers,
+                          thumb_table::loader load, bound_target monitor,
+                          import_options defaults, const camera_mount &mounted)
     : data (std::make_shared<state> (
-          std::move (database), events, browse, workers, std::move (load),
-          std::move (monitor), std::move (defaults), std::move (driver)))
+          std::move (database), mounted.data, browse, workers,
+          std::move (load), std::move (monitor), std::move (defaults)))
 {
   data->build ();
 }
