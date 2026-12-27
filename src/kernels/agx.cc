@@ -19,7 +19,7 @@ constexpr float ln2 = .6931471805599453f;
 static Expr
 _sanitize (Expr v)
 {
-  return select (is_nan (v), 0.f, clamp (v, -1e6f, 1e6f));
+  return clamp (v, -1e6f, 1e6f);
 }
 
 static RGB
@@ -69,6 +69,8 @@ public:
       white{ "white" };
   Input<float> toe_x{ "toe_x" }, toe_y{ "toe_y" }, toe_scale{ "toe_scale" },
       toe_power{ "toe_power" };
+  Input<float> toe_asymptote{ "toe_asymptote" },
+      shoulder_asymptote{ "shoulder_asymptote" };
   Input<int> convex_toe{ "convex_toe" };
   Input<float> toe_coeff{ "toe_coeff" }, toe_exponent{ "toe_exponent" };
   Input<float> shoulder_x{ "shoulder_x" }, shoulder_y{ "shoulder_y" };
@@ -79,6 +81,7 @@ public:
       shoulder_exponent{ "shoulder_exponent" };
   Input<int> look_tuned{ "look_tuned" };
   Input<float> look_slope{ "look_slope" }, lift{ "lift" }, power{ "power" };
+  Input<float> look_limit{ "look_limit" }, linear_limit{ "linear_limit" };
   Input<float> saturation{ "saturation" }, preserve_hue{ "preserve_hue" };
   Input<float> headroom{ "headroom" }, purity{ "purity" },
       log_min{ "log_min" };
@@ -94,10 +97,21 @@ public:
     const Expr toe = x < toe_x;
     const Expr shoulder = x > shoulder_x;
     const Expr dx = x - select (toe, toe_x, shoulder_x);
-    const Expr y
-        = select (toe, toe_y, shoulder_y)
-          + _sigmoid (slope * dx, select (toe, toe_scale, shoulder_scale),
-                      select (toe, toe_power, shoulder_power));
+    const Expr scale = select (toe, toe_scale, shoulder_scale);
+    const Expr p = select (toe, toe_power, shoulder_power);
+    const Expr t = slope * dx / scale;
+    const Expr u = pow (select (t > 1.f, 1.f / t, max (0.f, t)), p);
+    const Expr q = 1.f / p;
+    const Expr factor = pow (1.f + u, -q);
+    // far into the toe, subtracting two nearly equal values before gamma
+    // can erase the whole signal. expand 1 - (1 + u)^(-q) about zero
+    const Expr tail
+        = select ((q + 1.f) * u < .001f, q * u * (1.f - .5f * (q + 1.f) * u),
+                  1.f - factor);
+    const Expr y = select (
+        t > 1.f,
+        select (toe, toe_asymptote, shoulder_asymptote) - scale * tail,
+        select (toe, toe_y, shoulder_y) + slope * dx * factor);
     const Expr fallback = select (toe, convex_toe, concave_shoulder) != 0;
     const Expr rise
         = max (0.f, select (toe, toe_coeff, shoulder_coeff)
@@ -112,12 +126,11 @@ public:
   RGB
   look (const RGB &v)
   {
-    const Expr m = look_slope / (1.f + lift);
     RGB adjusted;
     for (int i = 0; i < 3; i++)
       {
-        const Expr x = fma (m, v[i], lift * m);
-        adjusted[i] = select (x > 0.f, pow (x, power), x);
+        const Expr x = look_slope * (v[i] + lift) / (1.f + lift);
+        adjusted[i] = select (x > 0.f, min (look_limit, pow (x, power)), x);
       }
     const Expr Y = adjusted[0] * luminance[0] + adjusted[1] * luminance[1]
                    + adjusted[2] * luminance[2];
@@ -144,7 +157,7 @@ public:
   {
     RGB linear = look ({ curve (v[0]), curve (v[1]), curve (v[2]) });
     for (auto &value : linear)
-      value = pow (max (value, 0.f), gamma);
+      value = min (linear_limit, pow (max (value, 0.f), gamma));
 
     const RGB before = dt::rgb_to_hsv (linear);
     RGB after = dt::rgb_to_hsv (
@@ -167,14 +180,31 @@ public:
   generate ()
   {
     Var x, y, c;
-    const RGB rgb = { _sanitize (input (x, y, 0)), _sanitize (input (x, y, 1)),
-                      _sanitize (input (x, y, 2)) };
+    const Expr sx = get_target ().has_gpu_feature ()
+                        ? Expr (x)
+                        : min (x, input.dim (0).max ());
+    const RGB rgb
+        = { _sanitize (input (sx, y, 0)), _sanitize (input (sx, y, 1)),
+            _sanitize (input (sx, y, 2)) };
     const RGB base = _compress_into_gamut (dt::transform (to_base, rgb));
     const RGB result = dt::transform (
         to_pipe, tone_map (dt::transform (to_rendering, base)));
-    output (x, y, c) = mux (
-        c, { result[0], result[1], result[2], _sanitize (input (x, y, 3)) });
-    dt::schedule_rgba (get_target (), input, output, x, y, c);
+    output (x, y, c)
+        = mux (c, { result[0], result[1], result[2], input (sx, y, 3) });
+    if (get_target ().has_gpu_feature ())
+      dt::schedule_rgba (get_target (), input, output, x, y, c);
+    else
+      {
+        // keep the same vector math for narrow windows and whole rows
+        dt::interleaved_rgba (input);
+        dt::interleaved_rgba (output);
+        output.bound (c, 0, 4)
+            .reorder (c, x, y)
+            .unroll (c)
+            .vectorize (x, get_target ().natural_vector_size<float> (),
+                        TailStrategy::PredicateStores)
+            .parallel (y);
+      }
   }
 };
 }
