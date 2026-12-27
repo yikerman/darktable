@@ -89,6 +89,10 @@ changes (where available).
 
 ## Other Changes
 
+- Restore linear, X-Trans and four-color RAW photos with compatible
+  local models. Reopening a result marked as denoised skips matching
+  automatic denoising presets. Manual denoising remains available.
+
 - See measured exposure, corrected hot pixels and module histograms
   update with the preview. Resize a graph by dragging its lower edge
   or scrolling over it while holding Shift and Alt.
