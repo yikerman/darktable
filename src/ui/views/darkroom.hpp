@@ -20,6 +20,9 @@
 
 namespace dt
 {
+class desk;
+void proof_in_darkroom (desk &d, version_id id, const bound_target &printer,
+                        bool override_output);
 class mask_editor;
 // where a hosted darkroom reports to. it borrows the window
 struct editor_host

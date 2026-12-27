@@ -78,6 +78,26 @@ _displays ()
   return devices;
 }
 
+proof_device
+_device (dt_color_target_t target, const pinned_asset &asset)
+{
+  const auto name = profile_name (asset);
+  proof_device device{
+    name.empty ()
+        ? std::filesystem::path (target.filename).filename ().string ()
+        : name,
+    bind_proof (target, asset)
+  };
+  if (device.target.device == device_kind::printer)
+    {
+      const auto profile = icc::open (asset);
+      for (int i = 0; i < DT_INTENT_LAST; ++i)
+        device.intents[i]
+            = cmsIsIntentSupported (profile.get (), i, LCMS_USED_AS_OUTPUT);
+    }
+  return device;
+}
+
 std::vector<proof_device>
 _profiles (const std::filesystem::path &folder, std::stop_token stop)
 {
@@ -102,20 +122,9 @@ _profiles (const std::filesystem::path &folder, std::stop_token stop)
         {
           if (auto asset = pinned_asset::read (file))
             {
-              const auto name = profile_name (*asset);
               g_strlcpy (t.filename, file.string ().c_str (),
                          sizeof t.filename);
-              devices.push_back (
-                  { name.empty () ? file.filename ().string () : name,
-                    bind_proof (t, asset) });
-              auto &device = devices.back ();
-              if (device.target.device == device_kind::printer)
-                {
-                  const auto profile = icc::open (*asset);
-                  for (int i = 0; i < DT_INTENT_LAST; ++i)
-                    device.intents[i] = cmsIsIntentSupported (
-                        profile.get (), i, LCMS_USED_AS_OUTPUT);
-                }
+              devices.push_back (_device (t, *asset));
             }
         }
       catch (const std::invalid_argument &)
@@ -146,6 +155,9 @@ struct proof_session
     const auto key = s.text ("proof", "device");
     for (auto &device : incoming)
       {
+        if (std::ranges::find (devices, device.key (), &proof_device::key)
+            != devices.end ())
+          continue;
         if (device.key () == key)
           selected = devices.size ();
         std::istringstream stored (s.text ("proof", device.key ()));
@@ -597,6 +609,26 @@ _operations (desk &d)
           { "darkroom" } }));
   return list;
 }
+}
+
+void
+proof_in_darkroom (desk &d, version_id id, const bound_target &printer,
+                   bool override_output)
+{
+  auto next = _device (printer.settings, printer.profile.value ());
+  next.bpc = printer.settings.bpc;
+  if (!d.open (id))
+    return;
+  auto &state = _proof (d);
+  auto it = std::ranges::find (state.devices, next.key (), &proof_device::key);
+  const auto index = it - state.devices.begin ();
+  if (it == state.devices.end ())
+    state.devices.push_back (std::move (next));
+  else
+    *it = std::move (next);
+  state.select (d, index);
+  if (override_output)
+    d.report (_ ("softproof uses the image settings, not the print profile"));
 }
 
 namespace parts

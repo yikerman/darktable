@@ -174,7 +174,10 @@ controls::controls (GtkBox *root, std::vector<std::string> names,
   bpc = files::toggle (profile_box, _ ("black point compensation"), true);
   simulate = files::toggle (profile_box, _ ("simulate paper"), false);
   bits = files::choice (profile_box, _ ("precision"),
-                        { _ ("8 bit"), _ ("16 bit") }, 1);
+                        { _ ("8 bit"), _ ("16 bit"), _ ("automatic") }, 2);
+  proof = button (profile_box, _ ("softproof"), action::proof);
+  gtk_widget_set_tooltip_text (
+      proof, _ ("softproof in darkroom with these printer settings"));
   auto *color = _group (GTK_BOX (settings), _ ("image output"));
   output = std::make_unique<files::profile_fields> (
       color,
@@ -402,7 +405,7 @@ controls::exchange (const std::string &group, bool write)
   pick ("printer_intent", intent, DT_INTENT_PERCEPTUAL);
   flag ("printer_bpc", bpc, true);
   flag ("paper_white", simulate, false);
-  pick ("precision", bits, 1);
+  pick ("precision", bits, 2);
 
   auto image = output->settings ();
   std::string filename = image.filename;
@@ -585,31 +588,35 @@ controls::read_page () const
   return result;
 }
 
-layout
+std::function<layout ()>
 controls::read_layout (const std::vector<box> &photos) const
 {
   layout plan;
   plan.boxes = photos;
   plan.setup = read_page ();
-  plan.color.image = output->target ();
-  plan.color.depth = files::read (bits) ? precision::u16 : precision::u8;
   const auto path = files::read (profile);
-  if (!path.empty ())
-    {
-      auto icc = pinned_asset::read (path);
-      if (!icc)
-        throw std::invalid_argument (_ ("cannot read printer ICC profile"));
-      plan.color.printer
-          = bind_target ({ DT_COLORSPACE_FILE, "",
-                           dt_iop_color_intent_t (files::read (intent)),
-                           files::read (bpc), DT_HDR_REFERENCE_WHITE_NITS },
-                         std::move (icc));
-      plan.color.paper = files::read (simulate);
-    }
+  const auto depth = files::read (bits);
+  plan.color.depth = depth == 0 || (depth == 2 && path.empty ())
+                         ? precision::u8
+                         : precision::u16;
+  plan.color.paper = !path.empty () && files::read (simulate);
   if (const auto i = files::read (style))
     plan.style = styles.at (i - 1);
   plan.append = files::read (append);
-  return plan;
+  const dt_color_target_t target{ DT_COLORSPACE_FILE, "",
+                                  dt_iop_color_intent_t (files::read (intent)),
+                                  files::read (bpc),
+                                  DT_HDR_REFERENCE_WHITE_NITS };
+  // read the chosen ICC files on the same worker that captures the sheet
+  return [plan = std::move (plan), path, target, color = output->settings (),
+          image_path = files::read (output->icc)] () mutable
+    {
+      if (color.type != DT_COLORSPACE_NONE)
+        plan.color.image = files::bind_profile (color, image_path);
+      if (!path.empty ())
+        plan.color.printer = files::bind_profile (target, path);
+      return std::move (plan);
+    };
 }
 
 ticket
@@ -669,8 +676,9 @@ controls::spacing (bool snapping) const
 
 void
 controls::availability (bool ready, bool service, bool searching, bool active,
-                        bool busy)
+                        bool busy, bool proof_ready)
 {
+  gtk_widget_set_sensitive (proof, proof_ready && !active && !searching);
   gtk_widget_set_sensitive (discover, service && !searching);
   gtk_widget_set_sensitive (submit, ready && service && !searching && !active
                                         && !devices.empty ());

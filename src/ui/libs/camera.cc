@@ -1,0 +1,122 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    SPDX-License-Identifier: GPL-3.0-or-later
+*/
+
+#include "ui/libs/camera.hpp"
+#include "ui/views/darkroom.hpp"
+#include "ui/views/print.hpp"
+
+#include <algorithm>
+#include <glib/gi18n.h>
+
+namespace dt
+{
+namespace
+{
+view_instance
+_print (desk &d, version_id id, printing::service device,
+        std::vector<printing::printer> printers)
+{
+  if (!d.browse ().position (id))
+    throw std::invalid_argument (_ ("photo left the current collection"));
+  auto view = std::make_shared<print_view> (
+      d.opened ().catalog, d.browse (), d.events (), d.workers (), d.engine (),
+      d.output ().device, std::move (device));
+  view->prepare (
+      id, std::move (printers),
+      [&d] (version_id selected, const bound_target &printer, bool replace)
+        { proof_in_darkroom (d, selected, printer, replace); });
+  return { .widget = view->widget (),
+           .owner = view,
+           .update =
+               [&d, v = view.get (),
+                generation = d.browse ().generation ()] () mutable
+             {
+               if (d.browse ().generation () != generation)
+                 {
+                   generation = d.browse ().generation ();
+                   v->refresh ();
+                 }
+             },
+           .display
+           = [&d, v = view.get ()] { v->set_monitor (d.output ().device); },
+           .busy = [v = view.get ()] { return v->busy (); } };
+}
+
+bool
+_check_print (desk &d, const printing::service &device, view_spec::enter enter)
+{
+  if (!device.discover || !device.submit || !printing::pdf_available ())
+    {
+      d.report (_ ("printing is unavailable in this build"),
+                severity::warning);
+      return false;
+    }
+  const auto targets = d.targets ();
+  const auto selected = std::ranges::find_if (
+      targets.versions,
+      [&d] (version_id id) { return d.browse ().position (id).has_value (); });
+  if (selected == targets.versions.end ())
+    {
+      d.report (_ ("no image to open!"), severity::warning);
+      return false;
+    }
+  const auto id = *selected;
+  d.jobs ().start (
+      _ ("finding printers"),
+      [path = d.opened ().catalog, id,
+       discover = device.discover] (std::stop_token stop, job_progress &)
+        {
+          auto db = catalog_store::read_only (path);
+          const auto photo = find_version (db, id);
+          if (!photo
+              || !std::holds_alternative<resolved_source> (
+                  resolve_source (db, photo->source)))
+            throw std::invalid_argument (_ ("photo is unavailable"));
+          check_canceled (stop);
+          return discover (stop);
+        },
+      [&d, id, device, enter = std::move (enter),
+       selection = d.browse ().selection (), anchor = d.browse ().anchor ()] (
+          std::optional<std::vector<printing::printer>> devices, bool canceled)
+        {
+          if (canceled || !devices || !d.window ()
+              || d.browse ().anchor () != anchor
+              || d.browse ().selection () != selection
+              || !d.browse ().position (id))
+            return job_report{};
+          if (devices->empty ())
+            return job_report{ _ ("no printers found!"), severity::warning };
+          enter (
+              [device, id, found = std::move (*devices)] (desk &owner) mutable
+                { return _print (owner, id, device, std::move (found)); });
+          return job_report{};
+        });
+  return true;
+}
+}
+
+part
+handoff_part (printing::service printers)
+{
+  return {
+    .views
+    = { { "print",
+          N_ ("print"),
+          40,
+          [printers = std::move (printers)] (desk &d, view_spec::enter enter)
+            { return _check_print (d, printers, std::move (enter)); },
+          { { GDK_KEY_p } },
+          false,
+          "print/overview/" } }
+  };
+}
+
+namespace parts
+{
+const part handoff = handoff_part (printing::cups_service ());
+}
+}

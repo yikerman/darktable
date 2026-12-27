@@ -22,6 +22,10 @@ public:
   ~print_view ();
   print_view (const print_view &) = delete;
 
+  using softproof
+      = std::function<void (version_id, const bound_target &, bool)>;
+  void prepare (version_id image, std::vector<printing::printer> devices,
+                softproof show);
   GtkWidget *widget () const;
   bool busy () const;
   void refresh ();

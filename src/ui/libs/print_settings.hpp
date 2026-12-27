@@ -16,6 +16,7 @@ namespace dt::printing
 enum class action
 {
   preview,
+  proof,
   grid,
   select,
   add,
@@ -42,7 +43,7 @@ public:
   controls (const controls &) = delete;
 
   void destinations (std::vector<printer> found);
-  layout read_layout (const std::vector<box> &photos) const;
+  std::function<layout ()> read_layout (const std::vector<box> &photos) const;
   page read_page () const;
   ticket destination (const sheet &images) const;
   void selection (const box *photo, const geometry &paper);
@@ -62,10 +63,11 @@ public:
   void forget_preset ();
   void reset ();
   void availability (bool ready, bool service, bool searching, bool active,
-                     bool busy);
+                     bool busy, bool proof_ready);
 
 private:
-  GtkWidget *discover, *submit, *cancel, *settings, *editing, *recall, *forget;
+  GtkWidget *discover, *submit, *proof, *cancel, *settings, *editing, *recall,
+      *forget;
   GtkDropDown *queue, *paper, *medium, *orientation, *unit, *style, *align,
       *intent, *bits, *preset;
   GtkCheckButton *lock, *grid, *snap, *append, *fill, *bpc, *simulate, *force;

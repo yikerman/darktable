@@ -117,6 +117,8 @@ struct print_view::state : std::enable_shared_from_this<state>
   std::shared_ptr<render_dispatch> engine;
   bound_target monitor;
   printing::service device;
+  softproof simulate{};
+  std::optional<version_id> initial;
 
   GtkWidget *root = gtk_box_new (GTK_ORIENTATION_VERTICAL, 6);
   GtkWidget *canvas
@@ -271,9 +273,14 @@ struct print_view::state : std::enable_shared_from_this<state>
         [this]
           {
             mapped = true;
-            command (boxes.empty () ? action::select : action::preview);
-            if (controls->remembers_printer ())
-              command (action::discover);
+            if (auto id = std::exchange (initial, {}))
+              insert (*id);
+            else
+              {
+                command (boxes.empty () ? action::select : action::preview);
+                if (!simulate && controls->remembers_printer ())
+                  command (action::discover);
+              }
             review ();
           }));
     links.push_back (gtk::connect (root, "unmap", [this] { stop (); }));
@@ -439,9 +446,11 @@ struct print_view::state : std::enable_shared_from_this<state>
   void
   availability ()
   {
-    controls->availability (accepted && pdf_available (),
-                            device.discover && device.submit, bool (searching),
-                            bool (printing), busy ());
+    controls->availability (
+        accepted && pdf_available (), device.discover && device.submit,
+        bool (searching), bool (printing), busy (),
+        simulate && accepted && accepted->plan.color.printer
+            && selected < boxes.size () && boxes[selected].version);
     gtk_widget_set_sensitive (strip->widget (), !printing);
     gtk_widget_queue_draw (canvas);
   }
@@ -536,6 +545,7 @@ struct print_view::state : std::enable_shared_from_this<state>
   void
   sync ()
   {
+    availability ();
     const bool active = selected < boxes.size ();
     controls->selection (active ? &boxes[selected] : nullptr, page);
     if (active)
@@ -606,8 +616,8 @@ struct print_view::state : std::enable_shared_from_this<state>
          monitor = monitor, edge] (std::stop_token stop) mutable
           {
             auto db = catalog_store::read_only (path);
-            auto images = std::make_shared<const sheet> (
-                capture (db, std::move (plan), stop));
+            auto images
+                = std::make_shared<const sheet> (capture (db, plan (), stop));
             return proof_result{ images, proof (*images, monitor, edge,
                                                 *engine, stop) };
           },
@@ -711,6 +721,15 @@ struct print_view::state : std::enable_shared_from_this<state>
                   throw std::runtime_error (_ ("printer queue closed"));
                 message (_ ("finding printers"));
                 availability ();
+              }
+            return;
+          case action::proof:
+            if (simulate && accepted && accepted->plan.color.printer
+                && selected < boxes.size () && boxes[selected].version)
+              {
+                const auto &color = accepted->plan.color;
+                simulate (boxes[selected].version->id, *color.printer,
+                          color.image.has_value ());
               }
             return;
           case action::print:
@@ -1038,6 +1057,15 @@ print_view::print_view (std::filesystem::path database, browse_session &browse,
 }
 
 print_view::~print_view () = default;
+
+void
+print_view::prepare (version_id image, std::vector<printing::printer> devices,
+                     softproof show)
+{
+  data->controls->destinations (std::move (devices));
+  data->initial = image;
+  data->simulate = std::move (show);
+}
 
 GtkWidget *
 print_view::widget () const

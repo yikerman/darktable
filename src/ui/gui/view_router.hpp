@@ -15,6 +15,8 @@
 #include "ui/libs/modulegroups.hpp"
 #include "ui/libs/utility.hpp"
 
+#include <variant>
+
 namespace dt
 {
 class darkroom;
@@ -38,10 +40,15 @@ struct view_instance
 
 struct view_spec
 {
+  using builder = std::function<view_instance (desk &)>;
+  // a device check runs before leaving the current view. a later navigation
+  // revokes the one-shot permission to enter
+  using enter = std::function<bool (builder)>;
+  using preflight = std::function<bool (desk &, enter)>;
+
   const char *name, *label;
   int position; // in the switcher
-  std::function<view_instance (desk &)>
-      build; // throw to refuse, with the reason
+  std::variant<builder, preflight> build;
   std::vector<accelerator> keys{};
   bool bare = false;          // without panels and bars
   const char *help = nullptr; // below the root of the user manual
@@ -281,6 +288,7 @@ private:
   std::vector<std::pair<action_list::handle, GtkWidget *>> buttons;
   const view_spec *spec = nullptr;
   view_instance shown{};
+  std::shared_ptr<view_spec::enter> preparing;
   thumb_table *strip = nullptr;
   std::string current;
   std::vector<std::shared_ptr<void>> services;

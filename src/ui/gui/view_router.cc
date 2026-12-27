@@ -311,6 +311,7 @@ desk::let_go ()
 void
 desk::finish ()
 {
+  preparing.reset ();
   services.clear ();
   remember_sizes ();
   unmount ();
@@ -442,6 +443,7 @@ desk::hide_all (bool hidden)
 void
 desk::leave (std::function<void ()> then)
 {
+  preparing.reset ();
   if (commands.cancel)
     commands.cancel ();
   if (shown.editor)
@@ -472,26 +474,43 @@ desk::finish_leave (const std::string &reason, std::function<void ()> then)
 bool
 desk::show (std::string_view name)
 {
+  preparing.reset ();
   if (!host || name == current)
     return bool (host);
   const auto next = std::ranges::find_if (views, [&] (const auto *v)
                                             { return name == v->name; });
   if (next == views.end ())
     return false;
-  // a question about pending changes can be answered after this call
-  leave (
-      [this, view = *next]
+  const auto *view = *next;
+  auto enter = [this, view] (view_spec::builder build)
+    {
+      leave (
+          [this, view, build = std::move (build)]
+            {
+              try
+                {
+                  mount (build (*this), *view);
+                }
+              catch (const std::exception &error)
+                {
+                  if (shown.editor)
+                    shown.editor->resume_saving ();
+                  report (error.what (), severity::warning);
+                }
+            });
+      return current == view->name
+             || (shown.editor && shown.editor->leaving ());
+    };
+  if (const auto *build = std::get_if<view_spec::builder> (&view->build))
+    return enter (*build);
+  preparing = std::make_shared<view_spec::enter> (std::move (enter));
+  return std::get<view_spec::preflight> (view->build) (
+      *this,
+      [weak = std::weak_ptr (preparing)] (view_spec::builder build)
         {
-          try
-            {
-              mount (view->build (*this), *view);
-            }
-          catch (const std::exception &error)
-            {
-              report (error.what (), severity::warning);
-            }
+          const auto open = weak.lock ();
+          return open && (*open) (std::move (build));
         });
-  return current == name || (shown.editor && shown.editor->leaving ());
 }
 
 void
