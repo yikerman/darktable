@@ -10,6 +10,7 @@
 #include "session/prepare_import.h"
 #include "tests/unit/INPUT/fixtures.h"
 #include "tests/unit/support/profile.h"
+#include "ui/libs/geotagging.hpp"
 
 #include <cmath>
 #include <fstream>
@@ -60,6 +61,20 @@ _button (GtkWidget *parent, std::string_view name)
   for (auto *w = gtk_widget_get_first_child (parent); w;
        w = gtk_widget_get_next_sibling (w))
     if (auto *child = _button (w, name))
+      return child;
+  return nullptr;
+}
+
+static GtkCheckButton *
+_segments (GtkWidget *parent)
+{
+  if (GTK_IS_CHECK_BUTTON (parent)
+      && !g_strcmp0 (gtk_widget_get_tooltip_text (parent),
+                     "select all track segments"))
+    return GTK_CHECK_BUTTON (parent);
+  for (auto *w = gtk_widget_get_first_child (parent); w;
+       w = gtk_widget_get_next_sibling (w))
+    if (auto *child = _segments (w))
       return child;
   return nullptr;
 }
@@ -160,7 +175,9 @@ main ()
 
   {
     catalog_history history (store, events);
-    map_view map (store, events, browse, workers, loader, history);
+    settings_store settings (home.home / "settings.ini");
+    geotagging panel (store, events, browse, workers, history, settings);
+    map_view map (store, events, browse, workers, loader, history, panel);
     auto *canvas = map.canvas ();
     gtk_window_set_child (window, map.widget ());
     gtk_window_present (window);
@@ -261,10 +278,20 @@ main ()
     click ("offline grid");
     map.load_track (gpx);
     _wait ([&] { return !map.busy (); });
-    click ("preview");
-    _check (geo::read_photos (store) == original);
+    _check (panel.preview ().empty ());
+    auto *all = _segments (panel.widget ());
+    _check (all);
+    gtk_check_button_set_active (all, true);
+    _check (panel.preview ().contains (ids[0]));
     browse.select ({ browse.generation (), ids[1] });
-    click ("apply preview");
+    panel.refresh ();
+    _check (panel.preview ().empty ());
+    browse.select ({ browse.generation (), ids[0] });
+    panel.refresh ();
+    _check (panel.preview ().contains (ids[0]));
+    _check (geo::read_photos (store) == original);
+    g_signal_emit_by_name (_button (panel.widget (), "apply geo-location"),
+                           "clicked");
     const auto matched = geo::read_photos (store);
     _check (std::abs (matched.at (ids[0]).gps.value ().longitude - 4) < 1e-8
             && !matched.at (ids[1]).gps);

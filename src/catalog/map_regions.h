@@ -59,6 +59,8 @@ using photographs = std::map<version_id, observation>;
 using edits = std::map<version_id, facts_change::delta<observation>>;
 
 photographs read_photos (catalog_store &store);
+photographs read_photos (catalog_store &store,
+                         std::span<const version_id> ids);
 std::vector<version_id> photos_within (catalog_store &store,
                                        std::int64_t region);
 std::vector<saved_region> regions (catalog_store &store);

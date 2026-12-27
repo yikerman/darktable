@@ -11,6 +11,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <format>
+#include <ranges>
 
 namespace dt::geo
 {
@@ -130,13 +132,34 @@ decode_region (std::string name, shape kind, std::string_view s)
   return area;
 }
 
+static photographs
+_photos (statement &rows)
+{
+  photographs result;
+  while (rows.step ())
+    result.emplace (version_id{ rows.integer (0) }, _photo (rows));
+  return result;
+}
+
 photographs
 read_photos (catalog_store &store)
 {
   statement rows (store, query);
-  photographs result;
-  while (rows.step ())
-    result.emplace (version_id{ rows.integer (0) }, _photo (rows));
+  return _photos (rows);
+}
+
+photographs
+read_photos (catalog_store &store, std::span<const version_id> ids)
+{
+  static const auto selected
+      = std::string (query) + " AND v.id IN (SELECT value FROM json_each(?))";
+  statement rows (
+      store, selected.c_str (),
+      std::format ("{}", ids | std::views::transform (&version_id::value)));
+  auto result = _photos (rows);
+  for (auto id : ids)
+    if (!result.contains (id))
+      throw std::invalid_argument ("photograph is no longer available");
   return result;
 }
 

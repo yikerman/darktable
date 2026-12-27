@@ -13,6 +13,7 @@
 #include "ui/gui/desktop/transfer.h"
 #include "ui/gui/preferences_dialogs.hpp"
 #include "ui/gui/presenter.hpp"
+#include "ui/libs/geotagging.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -185,17 +186,16 @@ struct map_view::state : std::enable_shared_from_this<state>
   geo::viewport view;
   geo::photographs photos;
   std::vector<geo::saved_region> areas;
-  std::vector<geo::segment> track;
+  geotagging tagging;
+  std::function<void ()> reveal;
   std::vector<geo::marker> markers;
   std::optional<gesture_state> drag;
   std::optional<geo::region> draft;
   std::optional<point> pin;
   catalog_history &history;
-  geo::edits preview;
   geo::tile_layer source;
   pictures<geo::tile_id, std::string> tiles;
   pictures<version_id, thumbnail_result> thumbs;
-  std::optional<job<std::vector<geo::segment>>> loading;
   std::optional<job<std::vector<geo::place>>> search;
   gint64 next_search = 0;
   gtk::wakeup arrived{ [this]
@@ -206,18 +206,20 @@ struct map_view::state : std::enable_shared_from_this<state>
   gtk::connections links;
   bool mapped = false, initial = true;
   GtkWidget *root, *canvas;
-  GtkBox *track_list, *places;
+  GtkBox *places;
   GtkLabel *status;
   GtkDropDown *mode, *style, *regions;
-  GtkEntry *query, *zone, *capture, *region_name;
+  GtkEntry *query, *region_name;
   GtkCheckButton *network, *overlays, *filtered, *all_areas, *outlines;
-  GtkSpinButton *offset, *spacing, *minimum, *maximum, *nodes;
+  GtkSpinButton *spacing, *minimum, *maximum, *nodes;
 
   state (catalog_store &store, edit_events &events, browse_session &browse,
          work_queue &workers, thumb_table::loader load,
-         catalog_history &history)
+         catalog_history &history, geotagging &tagging,
+         std::function<void ()> reveal)
       : store (store), events (events), browse (browse), workers (workers),
-        loader (std::move (load)), history (history)
+        loader (std::move (load)), tagging (tagging),
+        reveal (std::move (reveal)), history (history)
   {
     root = gtk_box_new (GTK_ORIENTATION_VERTICAL, 4);
     g_object_ref_sink (root);
@@ -270,26 +272,24 @@ struct map_view::state : std::enable_shared_from_this<state>
   void
   stop ()
   {
+    if (mapped)
+      tagging.map ({});
     mapped = false;
     cancel_drag ();
     cancel_dialog (root);
     cancel_dialog (canvas);
-    if (loading)
-      loading->cancel ();
-    loading.reset ();
     if (search)
       search->cancel ();
     search.reset ();
     tiles.clear ();
     thumbs.clear ();
-    preview.clear ();
   }
 
   bool
   busy () const
   {
-    return !tiles.requests.empty () || !thumbs.requests.empty () || loading
-           || search;
+    return !tiles.requests.empty () || !thumbs.requests.empty ()
+           || tagging.busy () || search;
   }
 
   void
@@ -310,12 +310,6 @@ struct map_view::state : std::enable_shared_from_this<state>
             message (error.what ());
           }
       };
-    finish (loading,
-            [this] (std::vector<geo::segment> found)
-              {
-                track = std::move (found);
-                show_track ();
-              });
     finish (search, [this] (const std::vector<geo::place> &found)
               { show_results (found); });
     auto fail = [this] (const char *error) { message (error); };
@@ -388,7 +382,7 @@ struct map_view::state : std::enable_shared_from_this<state>
     if (!mapped)
       return;
     cancel_drag ();
-    preview.clear ();
+    tagging.refresh ();
     photos = geo::read_photos (store);
     const auto index = files::read (regions);
     std::optional<std::int64_t> selected;
@@ -441,9 +435,10 @@ struct map_view::state : std::enable_shared_from_this<state>
     cancel_transfer (canvas);
     markers.clear ();
     if (display (files::read (style)) != display::none)
-      markers = view.markers (
-          photos, preview, files::read (filtered) ? &browse : nullptr,
-          files::read (spacing), files::read (minimum), files::read (maximum));
+      markers = view.markers (photos, tagging.preview (),
+                              files::read (filtered) ? &browse : nullptr,
+                              files::read (spacing), files::read (minimum),
+                              files::read (maximum));
     request ();
     gtk_widget_queue_draw (canvas);
   }
@@ -510,6 +505,7 @@ struct map_view::state : std::enable_shared_from_this<state>
       if (browse.select ({ browse.generation (), id }, mode))
         mode = selection_mode::toggle;
     strip->refresh ();
+    tagging.refresh ();
     gtk_widget_queue_draw (canvas);
   }
 
@@ -590,59 +586,25 @@ struct map_view::state : std::enable_shared_from_this<state>
     if (!mapped)
       throw std::invalid_argument (
           _ ("open the map before importing a track"));
-    if (loading)
-      loading->cancel ();
-    loading = workers.submit ([path] (std::stop_token stop)
-                                { return geo::read_gpx (path, stop); },
-                              arrived.remote ());
-    if (!loading)
-      throw std::runtime_error (_ ("cannot start GPX import"));
-    message (_ ("reading GPX track"));
+    if (reveal)
+      reveal ();
+    tagging.load_track (path);
   }
 
   void
-  show_track ()
+  track_changed (bool fit)
   {
-    _clear (track_list);
-    preview.clear ();
-    std::vector<point> points;
-    for (std::size_t i = 0; i < track.size (); ++i)
+    if (fit)
       {
-        const auto &part = track[i];
-        const auto label = std::to_string (i + 1) + "  " + part.name + "  ("
-                           + std::to_string (part.samples.size ()) + ")";
-        auto *toggle = files::toggle (track_list, label.c_str (), true);
-        auto update = action (
-            [i, toggle] (state &s)
-              {
-                s.track.at (i).enabled = files::read (toggle);
-                s.preview.clear ();
-                s.update ();
-              });
-        gtk::on (toggle, "toggled", std::move (update));
-        for (const auto &sample : part.samples)
-          points.push_back (sample.gps);
+        std::vector<point> points;
+        for (const auto &part : tagging.segments ())
+          if (part.enabled)
+            for (const auto &sample : part.samples)
+              points.push_back (sample.gps);
+        if (!points.empty ())
+          view.fit (points);
       }
-    view.fit (points);
-    message (std::to_string (track.size ()) + " "
-             + _ ("track segments loaded"));
-    update ();
-  }
-
-  std::chrono::microseconds
-  shift () const
-  {
-    return std::chrono::microseconds (
-        std::llround (gtk_spin_button_get_value (offset) * 1e6));
-  }
-
-  void
-  match ()
-  {
-    preview = geo::match (track, photos, browse.freeze ().versions,
-                          files::read (zone), shift ());
-    message (std::to_string (preview.size ()) + " "
-             + _ ("photographs matched"));
+    strip->mark ();
     update ();
   }
 
@@ -847,77 +809,6 @@ struct map_view::state : std::enable_shared_from_this<state>
                 s.pin.reset ();
                 s.update ();
               });
-
-    box = files::section (panel, _ ("geotagging"));
-    zone = files::text (box, _ ("camera time zone"), "UTC");
-    gtk_widget_set_tooltip_text (GTK_WIDGET (zone),
-                                 _ ("time zone for dates without an offset, "
-                                    "for example Europe/Berlin"));
-    capture = files::text (box, _ ("capture time"), {});
-    gtk_entry_set_placeholder_text (capture, "YYYY-MM-DDThh:mm:ss");
-    offset = files::number (box, _ ("offset in seconds"), -863913600,
-                            863913600, 0);
-    gtk_spin_button_set_digits (offset, 3);
-    gtk_spin_button_set_increments (offset, .001, 1.);
-    bar = _row (box);
-    button (bar, _ ("set time"),
-            [] (state &s)
-              {
-                const auto value = files::read (s.capture);
-                geo::parse_time (value, files::read (s.zone));
-                s.change (s.browse.freeze (), [&] (geo::observation &o)
-                            { o.capture_time = value; });
-              });
-    button (bar, _ ("apply offset"),
-            [] (state &s)
-              {
-                s.change (s.browse.freeze (),
-                          [&] (geo::observation &o)
-                            {
-                              o.capture_time = geo::shift_time (
-                                  o.capture_time, files::read (s.zone),
-                                  s.shift ());
-                            });
-              });
-    bar = _row (box);
-    button (bar, _ ("open GPX"),
-            [] (state &s)
-              {
-                choose_files (s.root, file_choice::open, _ ("open GPX track"),
-                              [weak = s.weak_from_this ()] (file_reply reply)
-                                {
-                                  if (auto owner = weak.lock ())
-                                    owner->action (
-                                        [&] (state &now)
-                                          {
-                                            if (!reply.error.empty ())
-                                              now.message (reply.error);
-                                            else if (!reply.paths.empty ())
-                                              now.read_track (
-                                                  reply.paths.front ());
-                                          }) ();
-                                });
-              });
-    button (bar, _ ("preview"), [] (state &s) { s.match (); });
-    button (bar, _ ("apply preview"),
-            [] (state &s)
-              {
-                if (s.preview.empty ())
-                  throw std::invalid_argument (
-                      _ ("preview matching photographs first"));
-                s.commit (s.preview);
-              });
-    button (bar, _ ("clear"),
-            [] (state &s)
-              {
-                if (s.loading)
-                  s.loading->cancel ();
-                s.loading.reset ();
-                s.track.clear ();
-                s.show_track ();
-              });
-    track_list = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 3));
-    gtk_box_append (box, GTK_WIDGET (track_list));
   }
 
   void
@@ -1031,7 +922,7 @@ struct map_view::state : std::enable_shared_from_this<state>
       {
         draft.reset ();
         pin.reset ();
-        preview.clear ();
+        tagging.hide_preview ();
         gtk_drop_down_set_selected (mode, unsigned (tool::navigate));
       }
     else
@@ -1167,8 +1058,7 @@ struct map_view::state : std::enable_shared_from_this<state>
                 if (found == s->photos.end ())
                   return;
                 const auto &item = found->second;
-                gtk_editable_set_text (GTK_EDITABLE (s->capture),
-                                       item.capture_time.c_str ());
+                s->tagging.refresh ();
                 if (item.gps)
                   {
                     s->view.center = *item.gps;
@@ -1187,6 +1077,9 @@ struct map_view::state : std::enable_shared_from_this<state>
                                    [this]
                                      {
                                        mapped = true;
+                                       tagging.map (
+                                           [this] (bool fit)
+                                             { track_changed (fit); });
                                        action ([] (state &s)
                                                  { s.refresh (); }) ();
                                      }));
@@ -1297,7 +1190,7 @@ struct map_view::state : std::enable_shared_from_this<state>
         cairo_stroke (cr);
       }
     cairo_set_source_rgb (cr, .38, .72, .99);
-    for (const auto &part : track)
+    for (const auto &part : tagging.segments ())
       {
         if (!part.enabled)
           continue;
@@ -1375,9 +1268,11 @@ struct map_view::state : std::enable_shared_from_this<state>
 
 map_view::map_view (catalog_store &store, edit_events &events,
                     browse_session &browse, work_queue &workers,
-                    thumb_table::loader load, catalog_history &history)
+                    thumb_table::loader load, catalog_history &history,
+                    geotagging &tagging, std::function<void ()> reveal)
     : data (std::make_shared<state> (store, events, browse, workers,
-                                     std::move (load), history))
+                                     std::move (load), history, tagging,
+                                     std::move (reveal)))
 {
   data->attach ();
 }

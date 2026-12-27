@@ -64,21 +64,82 @@ interpolate (std::span<const segment> track, timestamp time)
   return {};
 }
 
+track_file::track_file (std::vector<segment> tracks)
+    : segments (std::move (tracks))
+{
+  std::ranges::stable_sort (segments, {}, [] (const segment &s)
+                              { return s.samples.front ().time; });
+  for (const auto &s : segments)
+    route.samples.append_range (s.samples);
+  std::ranges::stable_sort (route.samples, {}, &fix::time);
+}
+
+static observation
+_shift (observation photo, std::chrono::microseconds offset)
+{
+  auto &time = photo.capture_time;
+  // a camera clock without a zone must stay local for subsequent GPX imports
+  const bool local = time.find_first_of ("Zz+-", 19) == std::string::npos;
+  time = shift_time (time, "UTC", offset);
+  if (local)
+    time.pop_back ();
+  return photo;
+}
+
 edits
-match (std::span<const segment> track, const photographs &photos,
-       std::span<const version_id> targets, std::string_view camera_zone,
-       std::chrono::microseconds offset)
+adjust_time (const photographs &photos, std::chrono::microseconds offset,
+             std::string_view fixed)
 {
   edits changes;
-  for (const auto id : targets)
-    {
-      const auto &before = photos.at (id);
-      if (before.capture_time.empty ())
-        continue;
-      if (auto p = interpolate (
-              track, parse_time (before.capture_time, camera_zone) + offset))
-        changes[id] = { before, { *p, before.capture_time } };
-    }
+  for (const auto &[id, photo] : photos)
+    if (!fixed.empty ())
+      changes[id] = { photo, { photo.gps, std::string (fixed) } };
+    else if (!photo.capture_time.empty () && offset.count ())
+      changes[id] = { photo, _shift (photo, offset) };
   return changes;
+}
+
+assignments
+track_file::match (const photographs &photos, std::string_view camera_zone,
+                   std::chrono::microseconds offset) const
+{
+  assignments result;
+  result.counts.resize (segments.size ());
+  for (const auto &[id, photo] : photos)
+    {
+      if (photo.capture_time.empty ())
+        continue;
+      const auto time = parse_time (photo.capture_time, camera_zone) + offset;
+      for (std::size_t i = 0; i < segments.size (); ++i)
+        {
+          const auto &s = segments[i];
+          // the preceding segment owns the gap through the next start
+          if (time < s.samples.front ().time)
+            break;
+          if (time > s.samples.back ().time
+              && (i + 1 == segments.size ()
+                  || time > segments[i + 1].samples.front ().time))
+            continue;
+          ++result.counts[i];
+          if (s.enabled)
+            {
+              result.selected.push_back (id);
+              auto before = photo;
+              if (offset.count ())
+                {
+                  before = _shift (photo, offset);
+                  result.times[id] = { photo, before };
+                }
+              // the first sample counts but has no preceding interval
+              // (common/gpx.c:188-195)
+              if (time > route.samples.front ().time)
+                if (const auto gps = interpolate (std::span (&route, 1), time))
+                  result.locations[id]
+                      = { before, { *gps, before.capture_time } };
+            }
+          break;
+        }
+    }
+  return result;
 }
 }

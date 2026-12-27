@@ -28,7 +28,35 @@ std::vector<segment> parse_gpx (std::string_view xml);
 std::optional<point> interpolate (std::span<const segment> track,
                                   timestamp time);
 
-edits match (std::span<const segment> track, const photographs &photos,
-             std::span<const version_id> targets, std::string_view camera_zone,
-             std::chrono::microseconds offset = {});
+struct assignments
+{
+  std::vector<std::size_t> counts;
+  std::vector<version_id> selected;
+  edits times, locations;
+};
+
+class track_file
+{
+public:
+  explicit track_file (std::vector<segment> tracks);
+  assignments match (const photographs &photos, std::string_view camera_zone,
+                     std::chrono::microseconds offset = {}) const;
+  std::span<const segment>
+  parts () const
+  {
+    return segments;
+  }
+  void
+  enable (std::size_t index, bool active)
+  {
+    segments[index].enabled = active;
+  }
+
+private:
+  std::vector<segment> segments;
+  segment route;
+};
+
+edits adjust_time (const photographs &photos, std::chrono::microseconds offset,
+                   std::string_view fixed = {});
 }

@@ -13,12 +13,14 @@
 
 namespace dt
 {
+class geotagging;
 class map_view
 {
 public:
   map_view (catalog_store &store, edit_events &events, browse_session &browse,
             work_queue &workers, thumb_table::loader load,
-            catalog_history &history);
+            catalog_history &history, geotagging &tagging,
+            std::function<void ()> reveal = {});
   ~map_view ();
   map_view (const map_view &) = delete;
 

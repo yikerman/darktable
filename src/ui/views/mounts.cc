@@ -5,7 +5,9 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "ui/gtk_ffi.hpp"
 #include "ui/gui/view_router.hpp"
+#include "ui/libs/geotagging.hpp"
 #include "ui/views/map.hpp"
 #include "ui/views/slideshow.hpp"
 
@@ -13,26 +15,60 @@
 
 namespace dt
 {
+static std::shared_ptr<geotagging>
+_geotagging (desk &d)
+{
+  using weak = std::weak_ptr<geotagging>;
+  if (auto *service = gtk::attached<weak> (d.window ()))
+    if (auto current = service->lock ())
+      return current;
+  auto current = std::make_shared<geotagging> (d.store (), d.events (),
+                                               d.browse (), d.workers (),
+                                               d.history (), d.settings ());
+  gtk::attach<weak> (d.window (), current);
+  return current;
+}
+
 static view_instance
 _map (desk &d)
 {
-  auto view = std::make_shared<map_view> (d.store (), d.events (), d.browse (),
-                                          d.workers (), d.thumbnails (),
-                                          d.history ());
+  auto view = std::make_shared<map_view> (
+      d.store (), d.events (), d.browse (), d.workers (), d.thumbnails (),
+      d.history (), *_geotagging (d),
+      [&d] { d.panels ().reveal ("geotagging"); });
   return { .widget = view->widget (),
            .owner = view,
+           .update = [s = _geotagging (d)] { s->refresh (); },
            .busy = [v = view.get ()] { return v->busy (); } };
 }
 
 namespace parts
 {
-extern const part map{ .views = { { "map",
-                                    N_ ("map"),
-                                    20,
-                                    _map,
-                                    { { GDK_KEY_m } },
-                                    false,
-                                    "map/overview/" } } };
+extern const part map{
+  .panels
+  = { { .name = "geotagging",
+        .label = N_ ("geotagging"),
+        .views = { "lighttable", "map" },
+        .side = panel_side::right,
+        .position = 40,
+        .build =
+            [] (desk &d)
+          {
+            auto s = _geotagging (d);
+            return panel_instance{ s->widget (), s, [s] { s->refresh (); },
+                                   [s] { s->reset (); } };
+          },
+        .expanded = false,
+        .help = "module-reference/utility-modules/shared/geotagging/" } },
+  .views = { { "map",
+               N_ ("map"),
+               20,
+               _map,
+               { { GDK_KEY_m } },
+               false,
+               "map/overview/" } },
+  .start = _geotagging
+};
 }
 
 static const setting<int> slideshow_delay{

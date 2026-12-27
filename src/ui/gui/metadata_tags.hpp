@@ -39,4 +39,8 @@ void bind_row_move (GtkWidget *row, GtkWidget *container,
 void tag_preferences (desk &d);
 void tag (const action_call &call);
 void repeat_tag (const action_call &call);
+
+inline const setting<bool> show_milliseconds{
+  "lighttable/ui", "milliseconds", N_ ("show image time with milliseconds")
+};
 }

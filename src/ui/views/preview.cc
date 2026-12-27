@@ -680,12 +680,11 @@ update_board (desk &d, thumb_table &table, bool strip)
 {
   auto &state = _state (table);
   const auto &settings = d.settings ();
-  const auto millis = settings.text ("lighttable/ui", "milliseconds");
   const thumbnail_patterns patterns{ settings.get (pattern),
                                      settings.get (tooltip),
                                      settings.text ("workspace", "label"),
                                      settings.get (labels::pretty_location),
-                                     millis == "1" || millis == "true",
+                                     settings.get (labels::show_milliseconds),
                                      settings.text ("processing", "device")
                                          == std::to_string (
                                              int (backend::opencl)) };

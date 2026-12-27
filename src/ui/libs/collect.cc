@@ -6,6 +6,7 @@
 */
 
 #include "ui/libs/collect.hpp"
+#include "ui/gui/metadata_tags.hpp"
 #include <algorithm>
 #include <format>
 #include <glib/gi18n.h>
@@ -18,8 +19,6 @@ const setting<bool> single{
   "plugins/lighttable/collect", "single-click",
   N_ ("use single-click in the collections module")
 };
-const setting<bool> milliseconds{ "lighttable/ui", "milliseconds",
-                                  N_ ("show image time with milliseconds") };
 
 constexpr std::array names{ N_ ("film roll"),
                             N_ ("folder"),
@@ -595,10 +594,10 @@ struct panel : std::enable_shared_from_this<panel>
     gtk_widget_set_sensitive (back, !browse.history ().empty ());
     gtk_widget_set_sensitive (next, !state->forward.empty ());
     if (generation == browse.generation ()
-        && millis == owner.settings ().get (milliseconds))
+        && millis == owner.settings ().get (labels::show_milliseconds))
       return;
     generation = browse.generation ();
-    millis = owner.settings ().get (milliseconds);
+    millis = owner.settings ().get (labels::show_milliseconds);
     auto q = browse.filter ();
     if (q.rules.empty ())
       q.rules = defaults ().rules;
@@ -743,8 +742,9 @@ extern const part collect{
         .build = timeline,
         .heading = false } },
   .actions = actions (),
-  .settings
-  = { { "collections", N_ ("collections"), { &single, &milliseconds } } },
+  .settings = { { "collections",
+                  N_ ("collections"),
+                  { &single, &labels::show_milliseconds } } },
   .start =
       [] (desk &d)
     {

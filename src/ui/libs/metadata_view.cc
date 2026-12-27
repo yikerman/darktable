@@ -41,14 +41,21 @@ _coordinate (double value, bool latitude, bool pretty)
 }
 
 std::string
-_format (const std::string &key, const std::string &value, bool pretty)
+_format (const std::string &key, const std::string &value, bool pretty,
+         bool milliseconds)
 {
   if (key == "capture_time")
     {
       g_autoptr (GTimeZone) zone = g_time_zone_new_utc ();
       g_autoptr (GDateTime) date
           = g_date_time_new_from_iso8601 (value.c_str (), zone);
-      return date ? _time (date) : value;
+      if (!date)
+        return value;
+      auto text = _time (date);
+      if (milliseconds)
+        text += std::format (".{:03}",
+                             g_date_time_get_microsecond (date) / 1000);
+      return text;
     }
   const auto number = fact_number (value);
   if (!number)
@@ -259,6 +266,7 @@ _details (desk &d)
       fields.push_back ({ key, key });
   fields = ordered_fields (d.settings (), false, std::move (fields));
   const bool pretty = d.settings ().get (pretty_location);
+  const bool milliseconds = d.settings ().get (show_milliseconds);
   rows result;
   for (const auto &[key, label, visible, privacy] : fields)
     if (visible)
@@ -274,9 +282,10 @@ _details (desk &d)
           }
         auto show = [&] (const std::optional<std::string> &value)
           {
-            return !value            ? std::string (_ ("<various values>"))
-                   : value->empty () ? std::string (_ ("cleared"))
-                                     : _format (key, *value, pretty);
+            return !value ? std::string (_ ("<various values>"))
+                   : value->empty ()
+                       ? std::string (_ ("cleared"))
+                       : _format (key, *value, pretty, milliseconds);
           };
         auto camera = data.camera.find (key),
              edit = data.corrections.find (key);

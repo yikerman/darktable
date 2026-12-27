@@ -295,6 +295,13 @@ _metadata (desk &d, version_id first, version_id second)
          && _detail (info, "35mm equiv focal length") == "45.0 mm"
          && _detail (info, "latitude") == "N 08° 30.000'"
          && _detail (info, "export width") == "-");
+  const auto date = _detail (info, "datetime");
+  d.settings ().set (labels::show_milliseconds, true);
+  d.panels ().update ();
+  check (_detail (info, "datetime") == date + ".123");
+  d.settings ().set (labels::show_milliseconds, false);
+  d.panels ().update ();
+  check (_detail (info, "datetime") == date);
   check (d.run ("select/all"));
   d.panels ().update ();
   check (_detail (info, "image id") == "<various values>"
@@ -395,6 +402,7 @@ main ()
   one.metadata["gps"] = "8.5,-17";
   two.metadata["gps"] = "8.5,12";
   one.metadata["exposure"] = "0.5";
+  one.metadata["capture_time"] = "2026-12-26T12:34:56.123";
   one.initial.metadata = { { "model", "X" },
                            { "title", "hidden" },
                            { "credit", "private" },

@@ -62,10 +62,47 @@ _chart (const std::filesystem::path &path)
   file->writeMetadata ();
 }
 
+static void
+_coverage ()
+{
+  track_file file (parse_gpx (R"(<gpx><trk>
+    <trkseg><trkpt lat="0" lon="20"><time>2020-08-09T08:00:20Z</time></trkpt>
+    <trkpt lat="0" lon="30"><time>2020-08-09T08:00:30Z</time></trkpt></trkseg>
+    <trkseg><trkpt lat="0" lon="0"><time>2020-08-09T08:00:00Z</time></trkpt>
+    <trkpt lat="0" lon="10"><time>2020-08-09T08:00:10Z</time></trkpt></trkseg>
+    </trk></gpx>)"));
+  const photographs photos{ { { 1 }, { {}, "2020-08-09T09:59:59.999" } },
+                            { { 2 }, { {}, "2020-08-09T10:00:00" } },
+                            { { 3 }, { {}, "2020-08-09T10:00:15" } },
+                            { { 4 }, { {}, "2020-08-09T10:00:20" } },
+                            { { 5 }, { {}, "2020-08-09T10:00:30" } },
+                            { { 6 }, { {}, "2020-08-09T10:00:30.001" } },
+                            { { 7 }, {} } };
+  const auto both = file.match (photos, "Europe/Berlin");
+  _check (both.counts == std::vector<std::size_t>{ 3, 1 });
+  _check (both.selected
+          == std::vector<version_id>{ { 2 }, { 3 }, { 4 }, { 5 } });
+  _check (both.times.empty () && both.locations.size () == 3
+          && !both.locations.contains ({ 2 }));
+  _check (std::abs (both.locations.at ({ 3 }).after.gps->longitude - 15)
+          < 1e-10);
+  _check (both.locations.at ({ 4 }).after.gps == point{ 0, 20 }
+          && both.locations.at ({ 5 }).after.gps == point{ 0, 30 });
+  file.enable (0, false);
+  const auto second = file.match (photos, "Europe/Berlin");
+  _check (second.counts == both.counts
+          && second.selected == std::vector<version_id>{ { 5 } }
+          && second.locations.size () == 1);
+  const auto earlier = file.match (photos, "Europe/Berlin", -1ms);
+  _check (earlier.times.at ({ 6 }).after.capture_time == "2020-08-09T10:00:30"
+          && earlier.locations.at ({ 6 }).after.gps == point{ 0, 30 });
+}
+
 int
 main ()
 {
   cases::profile home;
+  _coverage ();
   const point original{ -35.5, 179.75, -25.5 };
   _check (parse_point (encode (original)) == original);
   _check (parse_point (" 1 , -2 ") == point{ 1, -2 });
@@ -170,6 +207,10 @@ main ()
   _check (photos_within (store, saved.id) == std::vector{ a, b }
           && read_facts (store, a).tags.empty ());
   const auto photos = read_photos (store);
+  _check (read_photos (store, {}).empty ());
+  _check (read_photos (store, std::array{ a, a })
+          == photographs{ { a, photos.at (a) } });
+  _invalid ([&] { read_photos (store, std::array{ a, version_id{ -1 } }); });
   _check (photos.at (a).gps == original && photos.at (b) == photos.at (a));
   map.fit (std::array{ original });
   _check (map.markers (photos, {}, nullptr, 30, 2, 3).front ().versions
@@ -180,7 +221,10 @@ main ()
   browse.refresh (store, { .group_sources = true });
   _check (map.markers (photos, {}, &browse, 30, 1, 1).front ().versions
           == std::vector{ a });
-  const auto patch = match (track, photos, std::array{ a, b }, "UTC", 1500ms);
+  const auto plan = track_file (track).match (photos, "UTC", 1500ms);
+  auto patch = plan.locations;
+  for (auto &[id, change] : patch)
+    change.before = plan.times.at (id).before;
   _check (patch.at (a).after.gps == mid);
   _check (map.markers (photos, patch, nullptr, 30, 1, 10).empty ());
   auto invalid = patch;
