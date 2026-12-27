@@ -6,14 +6,12 @@
 */
 
 #include "dt_hl_colorbalancergb_params_cpu.h"
-#include "dt_hl_jz_gamut_cpu.h"
-#include "dt_hl_ucs_gamut_cpu.h"
 #include "kernels/colorbalancergb_jz.h"
 #include "kernels/colorbalancergb_ucs.h"
 #include "ops/colorbalancergb/settings.h"
+#include "runtime/gamut.h"
 #include "runtime/matrix.h"
 #include "runtime/operation.h"
-#include "runtime/point.h"
 
 #include <cmath>
 #include <numbers>
@@ -22,74 +20,17 @@ namespace dt::ops
 {
 namespace
 {
-// CAT16 and CIE 2006, common/chromatic_adaptation.h and
-// common/colorspaces_inline_conversions.h:989
-constexpr cmsMAT3 d65{ { { { .989466254, -.0400304626, .0440530317 } },
-                         { { -.00540518733, 1.00666069, -.00175551955 } },
-                         { { -.000403920992, .015076803, 1.30210211 } } } };
+// CIE 2006, common/colorspaces_inline_conversions.h:989
 constexpr cmsMAT3 lms{ { { { .257085, .859943, -.031061 } },
                          { { -.394427, 1.1758, .106423 } },
                          { { .064856, -.07625, .559067 } } } };
 
-cmsMAT3
-_to_xyz (dt_colorspaces_color_profile_type_t working)
-{
-  return product (d65, matrix_of (working_profile (working).to_xyz));
-}
-
-using table = std::shared_ptr<Halide::Runtime::Buffer<float>>;
-table
-_gamut (dt_colorspaces_color_profile_type_t working, bool jz)
-{
-  const auto m = columns (_to_xyz (working));
-  auto lut = std::make_shared<Halide::Runtime::Buffer<float>> (512);
-  const auto build = jz ? dt_hl_jz_gamut_cpu : dt_hl_ucs_gamut_cpu;
-  if (build (m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8],
-             lut->raw_buffer ()))
-    throw std::runtime_error ("cannot prepare working gamut");
-  return lut;
-}
-
-const table &
-_boundary (dt_colorspaces_color_profile_type_t working, bool jz)
-{
-  // one immutable boundary per working profile and uniform space
-  switch (working)
-    {
-    case DT_COLORSPACE_LIN_REC709:
-      {
-        static const table ucs = _gamut (DT_COLORSPACE_LIN_REC709, false);
-        if (!jz)
-          return ucs;
-        static const table legacy = _gamut (DT_COLORSPACE_LIN_REC709, true);
-        return legacy;
-      }
-    case DT_COLORSPACE_LIN_REC2020:
-      {
-        static const table ucs = _gamut (DT_COLORSPACE_LIN_REC2020, false);
-        if (!jz)
-          return ucs;
-        static const table legacy = _gamut (DT_COLORSPACE_LIN_REC2020, true);
-        return legacy;
-      }
-    case DT_COLORSPACE_PROPHOTO_RGB:
-      {
-        static const table ucs = _gamut (DT_COLORSPACE_PROPHOTO_RGB, false);
-        if (!jz)
-          return ucs;
-        static const table legacy = _gamut (DT_COLORSPACE_PROPHOTO_RGB, true);
-        return legacy;
-      }
-    default:
-      broken_contract ("invalid working space");
-    }
-}
 }
 
 std::array<float, 9>
 balance_to_lms (dt_colorspaces_color_profile_type_t working)
 {
-  return columns (product (lms, _to_xyz (working)));
+  return columns (product (lms, working_to_d65 (working)));
 }
 
 image_buffer
@@ -98,10 +39,9 @@ colorbalancergb (device_chain &chain, const image_buffer &input,
                  const operation_context &context)
 {
   const auto a = balance_to_lms (context.working);
-  const auto b = columns (product (
-      matrix_of (working_profile (context.working).from_xyz), inverse (d65)));
+  const auto b = columns (working_from_d65 (context.working));
   const bool jz = p.formula == saturation_formula::jzazbz;
-  const auto &gamut = _boundary (context.working, jz);
+  const auto &gamut = gamut_boundary (context.working, p.formula);
   const auto [shadow, highlight, pivot] = p.mask_parameters ();
   const float angle = p.hue_angle * std::numbers::pi_v<float> / 180;
   const float white = std::exp2 (p.white_fulcrum);

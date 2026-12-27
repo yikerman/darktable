@@ -138,13 +138,23 @@ struct Guided
                                 jch[1] * sin (jch[2]) * scale,
                                 source.ucs_coordinate (jch) });
     raw (x, y) = guide (x, y, 3);
-    dt::schedule_channels (target, guide, x, y, c, 4);
+    if (target.has_gpu_feature ())
+      dt::schedule_channels (target, guide, x, y, c, 4);
+    else
+      guide.compute_root ()
+          .bound (c, 0, 4)
+          .reorder (c, x, y)
+          .unroll (c)
+          .vectorize (x, target.natural_vector_size<float> (),
+                      TailStrategy::PredicateStores)
+          .parallel (y);
 
     const Func filtered = dt::guided_filter (
         target, source.input, guide, raw, radius, feathering, 1.f, 0.f, 1.f);
     // the same correction contributes to all nine neighboring noise estimates
     Func correction;
-    correction (x, y) = filtered (x, y) - raw (x, y);
+    const Expr column = min (x, source.input.dim (0).max ());
+    correction (x, y) = filtered (column, y) - raw (column, y);
     correction.compute_root ();
     if (target.has_gpu_feature ())
       {
@@ -154,12 +164,12 @@ struct Guided
     else
       correction
           .vectorize (x, target.natural_vector_size<float> (),
-                      TailStrategy::GuardWithIf)
+                      TailStrategy::PredicateStores)
           .parallel (y);
 
-    const Expr value = raw (x, y);
+    const Expr value = raw (column, y);
     const Expr weight = _smoothstep (protect_from, protect_to, value);
-    coordinate = value + weight * correction (x, y);
+    coordinate = value + weight * correction (column, y);
     Expr residual = 0.f, edge = 0.f;
     for (int dy = -1; dy <= 1; dy++)
       for (int dx = -1; dx <= 1; dx++)
@@ -172,7 +182,7 @@ struct Guided
           residual += diff * diff;
           for (int ch = 0; ch < 3; ch++)
             {
-              const Expr d = guide (i, j, ch) - guide (x, y, ch);
+              const Expr d = guide (i, j, ch) - guide (column, y, ch);
               edge += d * d;
             }
         }
@@ -188,7 +198,7 @@ public:
   Source source;
   GeneratorInput<float[9]> to_pipe{ "to_pipe" };
   GeneratorInput<Buffer<float, 1>> sat{ "sat" }, bri{ "bri" };
-  GeneratorInput<int> display{ "display" }, neutral{ "neutral" };
+  GeneratorInput<int> display{ "display" };
   Mode mode;
   GeneratorOutput<Buffer<float, 3>> output{ "output" };
 
@@ -205,7 +215,9 @@ public:
   generate ()
   {
     Var x, y, c;
-    const RGB xyz = source.xyz (x, y);
+    // the end of every row must use the same vector powers as its interior
+    const Expr column = min (x, source.input.dim (0).max ());
+    const RGB xyz = source.xyz (column, y);
     Expr coordinate, damping = 0.f;
     RGB adjusted;
     if constexpr (std::is_same_v<Mode, Jz>)
@@ -230,12 +242,24 @@ public:
     RGB result = dt::transform (to_pipe, adjusted);
     const Expr t = sqrt (clamp (coordinate, 0.f, 1.f));
     for (int i = 0; i < 3; i++)
-      result[i]
-          = select (display != 0, 1.f - (i == 1 ? 1.f : .5f) * t, neutral != 0,
-                    source.input (x, y, i), max (result[i], 0.f));
-    output (x, y, c)
-        = mux (c, { result[0], result[1], result[2], source.input (x, y, 3) });
-    dt::schedule_rgba (this->get_target (), source.input, output, x, y, c);
+      result[i] = select (display != 0, 1.f - (i == 1 ? 1.f : .5f) * t,
+                          max (result[i], 0.f));
+    output (x, y, c) = mux (
+        c, { result[0], result[1], result[2], source.input (column, y, 3) });
+    const auto target = this->get_target ();
+    if (target.has_gpu_feature ())
+      dt::schedule_rgba (target, source.input, output, x, y, c);
+    else
+      {
+        dt::interleaved_rgba (source.input);
+        dt::interleaved_rgba (output);
+        output.bound (c, 0, 4)
+            .reorder (c, x, y)
+            .unroll (c)
+            .vectorize (x, target.template natural_vector_size<float> (),
+                        TailStrategy::PredicateStores)
+            .parallel (y);
+      }
   }
 };
 
@@ -244,31 +268,17 @@ class SatCurveGuide : public Generator<SatCurveGuide>
 public:
   Source source;
   Input<int> ucs{ "ucs" };
-  Output<Buffer<float, 3>> guide{ "guide" }, raw{ "raw" };
+  Output<Buffer<float, 1>> raw{ "raw" };
 
   void
   generate ()
   {
-    Var x, y, c;
-    const RGB xyz = source.xyz (x, y);
-    const RGB jch = dt::xyz_to_ucs (xyz, source.white);
-    const Expr scale = 1.f / max (source.white, 1e-6f);
-    guide (x, y, c) = scale
-                      * mux (c, { jch[0], jch[1] * cos (jch[2]),
-                                  jch[1] * sin (jch[2]), 0.f });
-    raw (x, y, c) = select (ucs != 0, source.ucs_coordinate (jch),
-                            JzPixel (source, xyz).coordinate);
-    dt::schedule_rgba (get_target (), source.input, guide, x, y, c);
-    raw.dim (2).set_bounds (0, 1);
-    if (get_target ().has_gpu_feature ())
-      {
-        Var xi, yi;
-        raw.gpu_tile (x, y, xi, yi, 16, 16, TailStrategy::GuardWithIf);
-      }
-    else
-      raw.vectorize (x, get_target ().natural_vector_size<float> (),
-                     TailStrategy::GuardWithIf)
-          .parallel (y);
+    dt::interleaved_rgba (source.input);
+    Var x;
+    const RGB xyz = source.xyz (x, 0);
+    raw (x) = select (
+        ucs != 0, source.ucs_coordinate (dt::xyz_to_ucs (xyz, source.white)),
+        JzPixel (source, xyz).coordinate);
   }
 };
 
@@ -277,14 +287,14 @@ class SatCurveHistogram : public Generator<SatCurveHistogram>
 public:
   Source source;
   Input<int> ucs{ "ucs" };
-  Output<Buffer<float, 1>> output{ "output" };
+  Output<Buffer<std::uint32_t, 1>> output{ "output" };
 
   void
   generate ()
   {
     dt::interleaved_rgba (source.input);
     Var i;
-    const Expr n = output.dim (0).extent ();
+    const Expr n = output.dim (0).extent () / 4;
     RDom r (source.input.dim (0).min (), source.input.dim (0).extent (),
             source.input.dim (1).min (), source.input.dim (1).extent ());
     const RGB xyz = source.xyz (r.x, r.y);
@@ -292,14 +302,15 @@ public:
         ucs != 0, source.ucs_coordinate (dt::xyz_to_ucs (xyz, source.white)),
         JzPixel (source, xyz).coordinate);
     Func bins;
-    bins (i) = 0;
-    bins (clamp (cast<int> (coordinate * (n - 1)), 0, n - 1)) += 1;
-    output (i) = cast<float> (bins (i));
+    bins (i) = cast<std::uint32_t> (0);
+    bins (clamp (cast<int> (coordinate * (n - 1)), 0, n - 1))
+        += cast<std::uint32_t> (1);
+    output (i) = select (i % 4 == 0, bins (i / 4), cast<std::uint32_t> (0));
     bins.compute_root ();
+    dt::schedule_histogram_1d (get_target (), bins, i, r);
     if (get_target ().has_gpu_feature ())
       {
         Var ii;
-        dt::schedule_histogram (get_target (), bins, i, r);
         output.gpu_tile (i, ii, 128, TailStrategy::GuardWithIf);
       }
   }

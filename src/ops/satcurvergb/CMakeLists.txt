@@ -1,0 +1,2 @@
+dt_operation(satcurvergb PANEL KERNELS satcurvergb_jz satcurvergb_ucs satcurvergb_guided satcurve_histogram
+  LIBRARIES dt_gamut dt_curve dt_hl_satcurve_guide_cpu PANEL_LIBRARIES dt_curve)

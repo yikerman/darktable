@@ -7,7 +7,7 @@
 
 #pragma once
 
-#include "core/color_types.h"
+#include "runtime/gamut.h"
 #include <array>
 #include <cstdint>
 
@@ -15,12 +15,6 @@ namespace dt::ops
 {
 std::array<float, 9>
 balance_to_lms (dt_colorspaces_color_profile_type_t working);
-enum class saturation_formula
-{
-  jzazbz,
-  ucs
-};
-
 struct colorbalancergb_settings
 {
   static constexpr auto name = "colorbalancergb";
