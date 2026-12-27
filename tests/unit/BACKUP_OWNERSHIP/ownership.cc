@@ -164,13 +164,14 @@ _rotation (const fs::path &catalog)
   _mark (marker);
   fs::create_symlink (catalog, link);
   const catalog_store in_use (held);
-  fs::create_hard_link (catalog, alias);
+  const catalog_store other (catalog.parent_path () / "other.db");
+  fs::create_hard_link (other.file (), alias);
   source.backup (malformed);
   const auto current = back_up_catalog (catalog, 0s, 1);
   check (current && fs::is_regular_file (*current) && !fs::exists (copy));
   check (_bytes (marker) == "diagnostic marker");
   check (fs::is_symlink (link) && fs::read_symlink (link) == catalog);
-  check (fs::exists (held) && fs::equivalent (alias, catalog));
+  check (fs::exists (held) && fs::equivalent (alias, other.file ()));
   check (fs::is_regular_file (malformed));
 }
 

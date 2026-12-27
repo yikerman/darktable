@@ -101,32 +101,28 @@ catalog_store::catalog_store (const std::filesystem::path &file)
 {
 }
 
-// an idle editor can retain undo roots between SQLite transactions. serialize
-// offline collection against the workspace without opening extra descriptors
-// on the database itself (which would interfere with SQLite's record locks).
-// the lock is a file NAME-lock beside the catalog. it stays there, because
-// removing it would let two processes lock different files.
+// an idle editor retains undo roots between transactions. the lock and
+// SQLite's rollback journal both need a single stable name for the catalog
 struct catalog_store::workspace_lock
 {
+  const std::filesystem::path path;
   int fd;
   workspace_lock (const std::filesystem::path &file, access mode)
+      : path (_resolved (file))
   {
-    if (mode != access::create && !std::filesystem::is_regular_file (file))
-      throw catalog_error (SQLITE_CANTOPEN,
-                           "there is no catalog with this name");
-    const auto name = _resolved (file).string () + "-lock";
-    fd = open (name.c_str (), O_RDONLY | O_CREAT | O_CLOEXEC, 0666);
-    if (fd < 0)
-      fd = open (
-          name.c_str (),
-          O_RDONLY
-              | O_CLOEXEC); // of another user, or on a read-only file system
+    require_single_name (mode == access::create);
+    const auto name = path.string () + "-lock";
+    constexpr int flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
+    fd = open (name.c_str (), flags | O_CREAT | O_EXCL, 0666);
     if (fd < 0)
       {
-        // where nothing can be written, nothing changes under a reader
-        if (mode == access::read_only)
-          return;
-        throw std::system_error (errno, std::generic_category (), name);
+        // check before opening. even closing a second descriptor for a
+        // database would release this process's SQLite record locks
+        struct stat info{};
+        if (lstat (name.c_str (), &info) || !S_ISREG (info.st_mode)
+            || info.st_nlink != 1 || info.st_size != 0
+            || (fd = open (name.c_str (), flags)) < 0)
+          throw catalog_error (SQLITE_CANTOPEN, "cannot open catalog lock");
       }
     try
       {
@@ -138,10 +134,23 @@ struct catalog_store::workspace_lock
         throw;
       }
   }
-  ~workspace_lock ()
+  ~workspace_lock () { close (fd); }
+
+  void
+  require_single_name (bool creating) const
   {
-    if (fd >= 0)
-      close (fd);
+    struct stat info{};
+    if (lstat (path.c_str (), &info))
+      {
+        if (creating && errno == ENOENT)
+          return;
+        throw catalog_error (SQLITE_CANTOPEN,
+                             "there is no catalog with this name");
+      }
+    if (!S_ISREG (info.st_mode) || info.st_nlink != 1)
+      throw catalog_error (
+          SQLITE_CANTOPEN,
+          "catalog must be a regular file without hard links");
   }
 
   // one name for every path to the file. SQLite creates the target of a link
@@ -171,9 +180,14 @@ catalog_store::catalog_store (std::shared_ptr<workspace_lock> lock,
     : workspace (std::move (lock))
 {
   sqlite3 *handle;
-  const int code = sqlite3_open_v2 (file.c_str (), &handle, flags, nullptr);
+  const auto &path = workspace ? workspace->path : file;
+  if (workspace)
+    flags |= SQLITE_OPEN_NOFOLLOW;
+  const int code = sqlite3_open_v2 (path.c_str (), &handle, flags, nullptr);
   db.reset (handle);
   _check (handle, code);
+  if (workspace)
+    workspace->require_single_name (false);
   _check (handle, sqlite3_busy_timeout (handle, 1000));
   if (!(flags & SQLITE_OPEN_READONLY) && sqlite3_db_readonly (handle, "main"))
     throw catalog_error (SQLITE_READONLY, "catalog is read-only");
