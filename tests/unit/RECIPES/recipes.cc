@@ -73,6 +73,40 @@ _upgrade (const cases::profile &paths)
 }
 
 void
+_old_initial (const cases::profile &paths, edit_events &events)
+{
+  catalog_store store (paths.output / "old-initial");
+  const auto file = paths.output / "old-initial-photo";
+  std::ofstream (file) << "initial";
+  edit root{};
+  root.source = pinned_source::read (file)->id ();
+  const photo_import photo{ file, cases::valid (root), {} };
+  const auto id = import_photos (store, events, std::array{ photo }).front ();
+  {
+    catalog_write tx (store);
+    statement (tx, "INSERT INTO revisions(source,edit) VALUES(?,x'01')",
+               root.source.bytes)
+        .run ();
+    statement (tx,
+               "UPDATE versions SET initial=last_insert_rowid() WHERE id=?",
+               id.value)
+        .run ();
+    tx.commit ();
+  }
+  auto doc = document_session::open (store, id);
+  root.stack.push_back ({ first, exposure_settings{ 1 } });
+  doc.editor.apply (cases::valid (root));
+  check (doc.save (store, events));
+  check (read_activity (store, id).edited);
+  check (*read_document (store, id).root == root);
+  check (reset_edits (
+             store, events,
+             std::array{ reset_target{ doc.version (), photo.defaults } })
+             .has_value ());
+  check (!read_activity (store, id).edited);
+}
+
+void
 _history (const cases::profile &paths, edit_events &events)
 {
   const auto db = paths.output / "history";
@@ -513,6 +547,7 @@ main ()
   edit_events events;
   _workflows (paths);
   _upgrade (paths);
+  _old_initial (paths, events);
   _history (paths, events);
   _instances (store, events, paths);
   _rules (store);

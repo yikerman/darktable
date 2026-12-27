@@ -100,6 +100,20 @@ _same_development (const edit &a, const edit &b)
                });
 }
 
+static bool
+_matches_initial (std::span<const std::uint8_t> bytes, const edit &current)
+{
+  try
+    {
+      return _same_development (*decode_edit (bytes), current);
+    }
+  catch (const std::invalid_argument &)
+    {
+      // an unavailable initial operation cannot prevent saving a valid head
+      return false;
+    }
+}
+
 static std::optional<revision_id>
 _save (catalog_write &tx, const version_info &expected,
        const revision_closure &document)
@@ -128,8 +142,7 @@ _save (catalog_write &tx, const version_info &expected,
                    "SELECT v.initial,r.edit FROM versions v JOIN revisions r "
                    "ON r.id=v.initial WHERE v.id=?",
                    expected.id.value);
-  if (start.step ()
-      && _same_development (*decode_edit (start.blob (1)), *document.root))
+  if (start.step () && _matches_initial (start.blob (1), *document.root))
     statement (tx,
                "INSERT INTO recipe_origins(revision,initial,automatic) "
                "VALUES(?1,?2,EXISTS(SELECT 1 FROM recipe_origins WHERE "
