@@ -349,6 +349,32 @@ _read (const directory &tags)
   return profile;
 }
 
+std::optional<noise_profile>
+_noise (const Exiv2::ExifData &tags)
+{
+  auto tag = tags.findKey (Exiv2::ExifKey ("Exif.SubImage1.NoiseProfile"));
+  if (tag == tags.end ())
+    tag = tags.findKey (Exiv2::ExifKey ("Exif.Image.NoiseProfile"));
+  if (tag == tags.end () || (tag->count () != 2 && tag->count () != 6))
+    return {};
+
+  noise_profile result;
+  bool generic = true;
+  for (int c = 0; c < 3; ++c)
+    {
+      const int i = tag->count () == 2 ? 0 : 2 * c;
+      const float a = tag->toFloat (i), b = tag->toFloat (i + 1);
+      if (!(a > 0 && std::isfinite (a) && std::isfinite (b)))
+        return {};
+      if (std::abs (a - result.a[c]) > 1e-6f || std::abs (b) > 1e-7f)
+        generic = false;
+      result.a[c] = a;
+      result.b[c] = b;
+    }
+  // some cameras repeat the generic poissonian model (common/exif.cc:1133)
+  return generic ? std::nullopt : std::optional (result);
+}
+
 void
 _normalize (dng_profile &profile)
 {
@@ -361,6 +387,7 @@ void
 read_calibration (input_facts &facts, const Exiv2::Image &file)
 {
   const directory tags{ file.exifData (), file.byteOrder () };
+  facts.dng_noise = _noise (tags.tags);
   auto profile = _read (tags);
   if (profile.lights.empty ())
     return;

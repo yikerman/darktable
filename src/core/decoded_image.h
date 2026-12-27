@@ -115,6 +115,12 @@ struct dng_camera
   std::optional<std::array<float, 2>> white_xy{};
 };
 
+struct noise_profile
+{
+  std::array<float, 3> a{ .0001f, .0001f, .0001f }, b{};
+  bool operator== (const noise_profile &) const = default;
+};
+
 struct input_facts
 {
   image_decoder decoder;
@@ -132,6 +138,7 @@ struct input_facts
   std::optional<std::array<float, 3>> as_shot_neutral{};
   std::optional<std::array<float, 9>> xyz_to_camera{};
   std::shared_ptr<const dng_camera> dng{};
+  std::optional<noise_profile> dng_noise{};
   // measured columns from balanced sensor RGB to XYZ D50
   std::map<dt_colorspaces_color_profile_type_t, std::array<float, 9>>
       matrices{};
