@@ -89,6 +89,10 @@ changes (where available).
 
 ## Other Changes
 
+- Save presets for the metadata editor, image information and
+  tagging panels. Apply a Creative Commons license to selected
+  photos from the metadata editor's preset menu.
+
 - Choose whether to include module order when saving a style or
   copying edits. Keep, update or reset individual instances when
   editing a style. Reset uses the destination photo's defaults.
