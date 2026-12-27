@@ -1,0 +1,1 @@
+dt_operation(colorbalance PANEL KERNELS colorbalance PANEL_LIBRARIES dt_hl_colorbalance_sample_cpu)
