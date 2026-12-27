@@ -1,1 +1,12 @@
 dt_test(NEURAL_HDR hdr.cc dt_hdr_merge dt_dng dt_input_image TIFF::TIFF)
+
+set(graph "${PROJECT_SOURCE_DIR}/tests/unit/GTK_PLUGINS/models/test-multiply-dynamic/model.onnx")
+set(fixture "${CMAKE_CURRENT_BINARY_DIR}/fixture")
+file(MAKE_DIRECTORY "${fixture}/scale")
+configure_file("${graph}" "${fixture}/scale/model.onnx" COPYONLY)
+file(WRITE "${fixture}/scale/config.json" [=[{"id":"scale","task":"denoise","version":"3","license":"CC0"}]=])
+execute_process(COMMAND "${CMAKE_COMMAND}" -E tar cf scale.dtmodel --format=zip scale
+  WORKING_DIRECTORY "${fixture}" COMMAND_ERROR_IS_FATAL ANY)
+dt_test(NEURAL_MODELS models.cc dt_ai)
+target_compile_definitions(test_NEURAL_MODELS PRIVATE DT_TEST_AI=$<BOOL:${USE_AI}>
+  DT_GRAPH="${graph}" DT_PACKAGE="${fixture}/scale.dtmodel")

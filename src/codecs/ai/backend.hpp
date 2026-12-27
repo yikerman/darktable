@@ -60,7 +60,7 @@ class session;
 class runtime
 {
 public:
-  runtime ();
+  explicit runtime (const std::filesystem::path &library = {});
   std::span<const inference_provider> providers () const;
   session load (bound_model model, const session_options &options = {}) const;
 

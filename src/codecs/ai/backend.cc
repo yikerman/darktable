@@ -231,16 +231,19 @@ struct runtime::environment
   // do not load vendor drivers during startup or search arbitrary module
   // directories. unloading the library would lose what it allocates once for
   // the process
-  std::unique_ptr<void, int (*) (void *)> library{
-    dlopen (DT_ORT_LIBRARY, RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE), dlclose
-  };
+  std::unique_ptr<void, int (*) (void *)> library{ nullptr, dlclose };
   const OrtApi *api;
   handle<OrtEnv> owner{ nullptr, nullptr };
   std::vector<inference_provider> providers;
   const OrtEpDevice *const *devices{};
 
-  environment ()
+  explicit environment (const std::filesystem::path &path)
   {
+    if (!path.empty ()
+        && (!path.is_absolute () || path.native ().contains ('\0')))
+      throw std::invalid_argument ("expected an absolute ONNX Runtime path");
+    library.reset (dlopen (path.empty () ? DT_ORT_LIBRARY : path.c_str (),
+                           RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE));
     if (!library)
       throw std::runtime_error (dlerror ());
     const auto entry = reinterpret_cast<decltype (&OrtGetApiBase)> (
@@ -340,7 +343,15 @@ struct session::model
   }
 };
 
-runtime::runtime () : env (std::make_shared<environment> ()) {}
+runtime::runtime (const std::filesystem::path &path)
+    : env (std::make_shared<environment> (path))
+{
+}
+bool
+inference_available ()
+{
+  return true;
+}
 std::span<const inference_provider>
 runtime::providers () const
 {
@@ -427,7 +438,12 @@ session::run (std::span<const tensor> values, std::stop_token stop) const
 
 #else
 
-runtime::runtime () = default;
+runtime::runtime (const std::filesystem::path &) {}
+bool
+inference_available ()
+{
+  return false;
+}
 std::span<const inference_provider>
 runtime::providers () const
 {
