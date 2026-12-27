@@ -146,11 +146,11 @@ struct controls : std::enable_shared_from_this<controls>
   std::optional<gesture> active{};
   std::shared_ptr<const edit_session::snapshot> pending{};
   std::optional<job<float>> measurement{};
-  std::optional<edit_session::snapshot> request{};
   gtk::wakeup ready{ [this]
                        {
                          if (auto done = take_finished (measurement))
-                           if (request && *request == c.editor.current ())
+                           if (*std::exchange (pending, {})
+                               == c.editor.current ())
                              read (done->get ());
                        } };
   bool bound = true, updating = false;
@@ -258,10 +258,20 @@ struct controls : std::enable_shared_from_this<controls>
   }
 
   void
+  clear_reading ()
+  {
+    pending.reset ();
+    if (measurement)
+      measurement->cancel ();
+    measurement.reset ();
+  }
+
+  void
   pick (sample which)
   {
     if (!c.find (id))
       return;
+    clear_reading ();
     pending
         = std::make_shared<const edit_session::snapshot> (c.editor.current ());
     c.pick_area (
@@ -330,6 +340,7 @@ struct controls : std::enable_shared_from_this<controls>
   {
     if (!c.find (id))
       return;
+    clear_reading ();
     const auto image = c.editor.current ();
     std::optional<exposure_settings> exposure;
     for (const auto &item : image->stack)
@@ -346,7 +357,7 @@ struct controls : std::enable_shared_from_this<controls>
       read (exposure->ev + exposure_compensation (*exposure, c.facts));
     else if (c.original && c.workers)
       {
-        request = image;
+        pending = std::make_shared<const edit_session::snapshot> (image);
         measurement = c.workers->submit (
             [source = c.original, p = *exposure] (std::stop_token)
               {
@@ -415,8 +426,7 @@ struct controls : std::enable_shared_from_this<controls>
   {
     if (!bound)
       return;
-    pending.reset ();
-    request.reset ();
+    clear_reading ();
     updating = true;
     const auto p = item.params.as<agx_settings> ();
     if (low != p.black_ev || high != p.white_ev)
@@ -716,9 +726,7 @@ struct controls : std::enable_shared_from_this<controls>
   unbind ()
   {
     bound = false;
-    pending.reset ();
-    request.reset ();
-    measurement.reset ();
+    clear_reading ();
     links.clear ();
     pivot_picker = {};
     if (graph)

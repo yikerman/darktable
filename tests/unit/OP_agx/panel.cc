@@ -5,8 +5,12 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "codecs/input.h"
+#include "core/work_queue.h"
 #include "ops/agx/settings.h"
 #include "runtime/analysis.h"
+#include "runtime/photo.h"
+#include "tests/unit/INPUT/fixtures.h"
 #include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 #include "ui/gtk_ffi.hpp"
@@ -171,6 +175,61 @@ _exercise (settings_store &store, bool extra)
   quick.unbind ();
 }
 
+static void
+_supersede (const cases::profile &paths, bool camera_last)
+{
+  const auto file = paths.output / "meter.dng";
+  cases::write_bayer (file);
+  const auto original = std::make_shared<decoded_image> (
+      decode_source (pinned_source::read (file).value ()));
+  auto image = *initial_edit (*original);
+  for (auto &item : image.stack)
+    if (item.params.is<exposure_settings> ())
+      item.params = exposure_settings{ .deflicker = true };
+  constexpr instance_id id{ 123 };
+  image.stack.push_back ({ id, agx_settings{} });
+  edit_session editor (cases::valid (image));
+  edit_events events;
+  edit_actions actions (editor, events);
+  work_queue workers;
+  sample_receiver pending;
+  const panel_context context{
+    .editor = editor,
+    .actions = actions,
+    .events = events,
+    .facts = camera_exposure (original->facts),
+    .pick_area = [&] (instance_id, measurement_space, sample_receiver receive)
+      { pending = std::move (receive); },
+    .original = original,
+    .workers = &workers
+  };
+  const auto panels = editor_panels ();
+  const auto definition = std::ranges::find (panels, std::string_view ("agx"),
+                                             &panel_definition::name);
+  auto panel = definition->build (context, id);
+  const auto root = gtk::hold (panel.widget);
+  auto *main = gtk_notebook_get_nth_page (GTK_NOTEBOOK (panel.widget), 0);
+  auto *tune = _child (main, 5);
+  const auto before = editor.current ();
+  const auto area
+      = [&] { g_signal_emit_by_name (_child (tune, 1), "clicked"); };
+  if (camera_last)
+    area ();
+  g_signal_emit_by_name (_child (tune, 2), "clicked");
+  // finish the camera reading but leave its notification queued
+  workers.drain ();
+  if (!camera_last)
+    area ();
+  while (g_main_context_iteration (nullptr, false))
+    {
+    }
+  _check ((editor.current () != before) == camera_last);
+  pending (
+      { { .36f, .36f, .36f }, { .045f, .09f, .18f }, { .36f, .72f, 1.44f } });
+  _check (editor.revisions ().size () == 2);
+  panel.unbind ();
+}
+
 int
 main ()
 {
@@ -179,4 +238,6 @@ main ()
   settings_store store (profile.config / "settings");
   _exercise (store, false);
   _exercise (store, true);
+  _supersede (profile, false);
+  _supersede (profile, true);
 }
