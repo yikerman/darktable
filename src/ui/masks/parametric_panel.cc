@@ -185,6 +185,15 @@ mask_editor::parametric_panel (GtkBox *box, row at, const parametric &p)
                 end (phase == drag_phase::cancel);
             },
           _ramp (p.component));
+      auto *rail = bauhaus::track (track);
+      gtk_widget_add_css_class (rail, "mask-range");
+      if (at.parent
+          && std::get<mask_group> (
+                 editor.current ()->masks.at (*at.parent).value)
+                 .members.at (at.index)
+                 .invert)
+        gtk_widget_add_css_class (rail, "mask-reversed");
+      gtk_widget_set_size_request (rail, 32, 28);
       gtk_widget_set_hexpand (track, true);
       gtk_box_append (bar, track);
       auto *picker = bauhaus::add_picker (track, _ ("pick range"));

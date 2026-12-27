@@ -256,6 +256,41 @@ struct control : std::enable_shared_from_this<control>
       finish (drag_phase::end);
   }
 
+  bool
+  band () const
+  {
+    return gtk_widget_has_css_class (track, "mask-range");
+  }
+
+  bool
+  upper (std::size_t index) const
+  {
+    return (index == 1 || index == 2)
+           != bool (gtk_widget_has_css_class (track, "mask-reversed"));
+  }
+
+  void
+  select (pointer_sample sample)
+  {
+    // zero-width feathers put two markers at one x. the y coordinate
+    // distinguishes the two edges (dtgtk/gradientslider.c:291-317)
+    const bool top = sample.y <= gtk_widget_get_height (track) * .5;
+    const bool paired = band ();
+    const auto width
+        = std::max (1., gtk_widget_get_width (track) - 2 * margin);
+    const auto rank = [&] (std::size_t i)
+      {
+        return std::pair{ paired && upper (i) != top,
+                          std::abs (margin + fraction (values[i]) * width
+                                    - sample.x) };
+      };
+    selected = 0;
+    for (std::size_t i = 1; i < values.size (); ++i)
+      if (rank (i) < rank (selected))
+        selected = i;
+    refresh ();
+  }
+
   void
   drag (drag_phase phase, pointer_sample sample, bool header)
   {
@@ -271,11 +306,7 @@ struct control : std::enable_shared_from_this<control>
                    || (header
                        && sample.y < gtk_widget_get_height (GTK_WIDGET (title))
                                          * .5);
-        const auto distance = [&] (double v)
-          { return std::abs (margin + fraction (v) * width - start_x); };
-        selected = std::ranges::min_element (values, {}, distance)
-                   - values.begin ();
-        refresh ();
+        select (sample);
         begin ();
       }
     if (initial.empty () || editing)
@@ -532,6 +563,8 @@ struct control : std::enable_shared_from_this<control>
         = precision ? header_height () - gtk_widget_get_height (track) / 2.
                     : ctx.height / 2.;
     const auto [lo, hi] = track_limits ();
+    const bool paired = band ();
+    const double half = paired ? 9. : 2.25;
     cairo_save (cr);
     cairo_translate (cr, margin, 0);
     if (gradient.empty ())
@@ -543,18 +576,18 @@ struct control : std::enable_shared_from_this<control>
             width * (bounds.max - lo) / (hi - lo), y);
         for (const auto &[pos, c] : gradient)
           cairo_pattern_add_color_stop_rgba (ramp, pos, c.red, c.green, c.blue,
-                                             c.alpha * .4);
+                                             c.alpha * (paired ? 1 : .4));
         cairo_set_source (cr, ramp);
         cairo_pattern_destroy (ramp);
       }
-    cairo_rectangle (cr, 0, y - 2.25, width, 4.5);
+    cairo_rectangle (cr, 0, y - half, width, 2 * half);
     cairo_fill (cr);
     cairo_set_source_rgba (cr, 1, 1, 1, .25);
     cairo_rectangle (cr, 0, y - 2.25, width * fraction (bounds.soft_min), 4.5);
     cairo_rectangle (cr, width * fraction (bounds.soft_max), y - 2.25,
                      width * (1 - fraction (bounds.soft_max)), 4.5);
     cairo_fill (cr);
-    if (gradient.empty () || values.size () > 1)
+    if (!paired && (gradient.empty () || values.size () > 1))
       {
         const auto a = values.size () > 1 ? values.front () : 0.;
         cairo_set_source_rgba (cr, 1, 1, 1, .6);
@@ -568,12 +601,19 @@ struct control : std::enable_shared_from_this<control>
         {
           cairo_save (cr);
           cairo_translate (cr, width * fraction (values[i]), y);
-          marker_path (cr, i == selected ? 6 : 4);
-          cairo_set_source_rgba (cr, 0, 0, 0, .4);
+          if (paired)
+            {
+              const bool top = upper (i);
+              cairo_translate (cr, 0, top ? -7 : 7);
+              if (top)
+                cairo_scale (cr, 1, -1);
+            }
+          marker_path (cr, i == selected || paired ? 6 : 4);
+          cairo_set_source_rgba (cr, 0, 0, 0, paired ? 1 : .4);
           cairo_set_line_width (cr, 2);
           cairo_stroke_preserve (cr);
           gdk_cairo_set_source_rgba (cr, &ctx.color);
-          if (gradient.empty ())
+          if (gradient.empty () || (paired && (i == 1 || i == 2)))
             cairo_fill (cr);
           else
             {
@@ -1008,12 +1048,20 @@ range (const char *label, limits bounds, std::vector<double> reset,
         { .drag = [state, upper = part == header] (drag_phase phase,
                                                    pointer_sample point)
             { state->drag (phase, point, upper); },
-          .secondary = [state] (pointer_sample) { state->open (); },
+          .secondary =
+              [state] (pointer_sample point)
+            {
+              if (state->band ())
+                state->select (point);
+              state->open ();
+            },
           .scroll =
               [state] (pointer_sample p, double dx, double dy)
             {
               gtk_widget_grab_focus (state->track);
               state->complete_click ();
+              if (state->band ())
+                state->select (p);
               state->adjust (std::abs (dx) > std::abs (dy) ? dx : -dy,
                              p.modifiers);
               return true;
