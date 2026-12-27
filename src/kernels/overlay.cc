@@ -26,8 +26,9 @@ public:
   {
     Var x, y, c;
     const Expr dx = x - tx - cx, dy = y - ty - cy;
-    const Expr u = (ca * dx + sa * dy + cx) * sx;
-    const Expr v = (ca * dy - sa * dx + cy) * sy;
+    // the integer tap and its fractional weight need the same rounding
+    const Expr u = strict_float ((ca * dx + sa * dy + cx) * sx);
+    const Expr v = strict_float ((ca * dy - sa * dx + cy) * sy);
 
     // coverage falls from one at the outer pixel centers to zero one pixel
     // beyond

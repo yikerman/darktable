@@ -1,0 +1,5 @@
+dt_test(OP_overlay overlay.cc dt_codec dt_cache dt_operations)
+target_compile_definitions(test_OP_overlay PRIVATE DT_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}")
+dt_device_tests(OP_overlay)
+dt_gtk_test(OP_overlay_PANEL panel.cc dt_panels dt_import TIFF::TIFF)
+dt_gtk_run(OP_overlay_PANEL_2X env GDK_SCALE=2 $<TARGET_FILE:test_OP_overlay_PANEL>)

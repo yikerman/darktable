@@ -160,7 +160,11 @@ main ()
     return 19;
   image = original;
   if (_after (image,
-              insert_instance (image, { added, overlay_settings{} }, {}))
+              insert_instance (
+                  image,
+                  { added,
+                    overlay_settings{ .source = ops::overlay_source::stage } },
+                  {}))
           != edit_problem::layer
       || image != original)
     return 20;
