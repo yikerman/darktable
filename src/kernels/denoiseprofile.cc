@@ -22,6 +22,21 @@ struct Transform
   GeneratorInput<float[9]> matrix{ "matrix" };
 };
 
+void
+_schedule_transform (const Target &target,
+                     GeneratorInput<Buffer<float, 3>> &input,
+                     GeneratorOutput<Buffer<float, 3>> &output, Var x, Var y,
+                     Var c)
+{
+  if (target.has_gpu_feature ())
+    return dt::schedule_rgba (target, input, output, x, y, c);
+  // the inverse exponent magnifies different rounding in scalar tails.
+  // vectorizing channels keeps every window on the same path
+  dt::interleaved_rgba (input);
+  dt::interleaved_rgba (output);
+  output.bound (c, 0, 4).reorder (c, x, y).vectorize (c).parallel (y);
+}
+
 class Vst : public Generator<Vst>
 {
 public:
@@ -45,7 +60,7 @@ public:
       }
     const dt::RGB v = dt::transform (t.matrix, signal);
     output (x, y, c) = mux (c, { v[0], v[1], v[2], input (x, y, 3) });
-    dt::schedule_rgba (get_target (), input, output, x, y, c);
+    _schedule_transform (get_target (), input, output, x, y, c);
   }
 };
 
@@ -55,7 +70,6 @@ public:
   Input<Buffer<float, 3>> input{ "input" };
   Transform t;
   Input<float[3]> bias{ "bias" };
-  Input<int> legacy{ "legacy" };
   Output<Buffer<float, 3>> output{ "output" };
 
   void
@@ -69,19 +83,13 @@ public:
         const Expr u = max (v[i], 0.f), u2 = u * u;
         const Expr z
             = (u + sqrt (max (u2 + bias[i], 0.f))) / (2.f * t.gain[i]);
-        // the old Anscombe fit subtracts sigma^2 + 1/8 instead of the forward
-        // shift sigma^2 + 3/8
-        const float root = std::sqrt (1.5f);
-        const Expr old = .25f * u2 + .25f * root / u - 1.375f / u2
-                         + .625f * root / (u * u2) - (t.offset - .25f);
         const Expr current
             = select (t.power[i] == 1.f, z, pow (z, 1.f / t.power[i]))
               - t.offset;
-        v[i] = t.white[i]
-               * select (legacy != 0, select (u < .5f, 0.f, old), current);
+        v[i] = t.white[i] * current;
       }
     output (x, y, c) = mux (c, { v[0], v[1], v[2], input (x, y, 3) });
-    dt::schedule_rgba (get_target (), input, output, x, y, c);
+    _schedule_transform (get_target (), input, output, x, y, c);
   }
 };
 
