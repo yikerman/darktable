@@ -83,5 +83,33 @@ public:
       }
   }
 };
+
+// Potrace's leftmost pixel is the most significant bit of a native word
+class MaskBitmap : public Generator<MaskBitmap>
+{
+public:
+  Input<Buffer<float, 3>> mask{ "mask" };
+  Input<int> reverse{ "reverse" };
+  Output<Buffer<std::uint8_t, 2>> bytes{ "bytes" };
+  void
+  generate ()
+  {
+    Var x, y;
+    mask.dim (0).set_min (0);
+    mask.dim (1).set_min (0);
+    mask.dim (2).set_bounds (0, 1).set_stride (1);
+    const Expr w = mask.dim (0).extent ();
+    Expr bits = 0;
+    for (int i = 0; i < 8; ++i)
+      {
+        const Expr k = (x ^ reverse) * 8 + i;
+        const Expr on = mask (clamp (k, 0, w - 1), y, 0) >= .5f && k < w;
+        bits = bits | select (on, 128 >> i, 0);
+      }
+    bytes (x, y) = cast<std::uint8_t> (bits);
+    bytes.vectorize (x, 16, TailStrategy::GuardWithIf).parallel (y);
+  }
+};
 }
 HALIDE_REGISTER_GENERATOR (MaskOffset, dt_mask_offset)
+HALIDE_REGISTER_GENERATOR (MaskBitmap, dt_mask_bitmap)

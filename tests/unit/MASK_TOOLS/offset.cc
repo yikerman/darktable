@@ -76,6 +76,7 @@ main (int argc, char **argv)
                true };
   check (std::abs (masks::path_extent (path, image) - 60) < .0001);
   const auto canvas = masks::grid (path, image, 5, 512);
+  check (masks::grid (path, image, -5, 512).raster == canvas.raster);
   check (canvas.scale == 2 && canvas.x < -12);
   const auto expanded = run_device (
       target, budget, {}, [&] (device_chain &chain)

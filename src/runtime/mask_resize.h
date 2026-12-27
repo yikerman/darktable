@@ -27,4 +27,18 @@ image_buffer offset_plane (device_chain &chain, const image_buffer &input,
                            double shift);
 image_buffer offset_plane (device_chain &chain, const stroke &path,
                            const trace_grid &grid, double shift);
+
+struct path_quality
+{
+  int resolution = 2048;
+  bool smooth = true;
+  bool operator== (const path_quality &) const = default;
+};
+std::optional<stroke> trace_path (const image_buffer &plane,
+                                  const trace_grid &canvas, const stroke &path,
+                                  double offset, bool smooth);
+std::optional<stroke> resize_path (const stroke &path, pixel_rect bounds,
+                                   double offset, path_quality quality,
+                                   backend device = backend::cpu,
+                                   std::stop_token stop = {});
 }

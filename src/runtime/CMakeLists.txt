@@ -18,8 +18,11 @@ dt_device_kernels(dt_cover blend_fill blend_opacity blend_scene blend_threshold 
                   mask_value_lab mask_value_rgb mask_combine mask_tone mask_blur mask_feather mask_ellipse mask_gradient mask_stroke
                   scharr detail_mask)
 
+find_path(POTRACE_INCLUDE_DIR NAMES potracelib.h REQUIRED)
+find_library(POTRACE_LIBRARY NAMES potrace libpotrace REQUIRED)
 add_library(dt_mask_resize STATIC mask_resize.cc)
-target_link_libraries(dt_mask_resize PUBLIC dt_cover)
+target_include_directories(dt_mask_resize PRIVATE "${POTRACE_INCLUDE_DIR}")
+target_link_libraries(dt_mask_resize PUBLIC dt_cover PRIVATE dt_hl_mask_bitmap_cpu "${POTRACE_LIBRARY}")
 dt_device_kernels(dt_mask_resize mask_offset)
 
 add_library(dt_spatial STATIC spatial.cc)
