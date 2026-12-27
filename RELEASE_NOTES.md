@@ -56,6 +56,9 @@ changes (where available).
 
 ## UI/UX Improvements
 
+- Undo and redo now follow changes to ratings, color labels, metadata
+  and groups across library views.
+
 - Soft proof now simulates a display with its peak brightness, or a
   printer with its paper. Settings are remembered for each device. The
   print view has a button to soft proof with its printer settings.
@@ -121,6 +124,10 @@ changes (where available).
   follow the target peak in *output color profile*.
 
 ## Bug Fixes
+
+- Fixed copies of the same photo in different folders sharing a single
+  library entry. You can now remove the original and keep the copy in
+  its own film roll.
 
 - Fixed inconsistent colors across CPU and GPU rendering in *color look
   up table* for colors far outside its calibration patches.
