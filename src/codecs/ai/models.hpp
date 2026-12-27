@@ -25,7 +25,7 @@ struct model
 {
   std::string id, name, version, task, license, source, origin, arch;
   asset_manifest files;
-  bool shadow_boost = false;
+  bool shadow_boost = false, match_gain = true;
   int input_size = 1024;
   bool available (std::string_view stem) const;
 };

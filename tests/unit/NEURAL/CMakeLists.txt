@@ -10,3 +10,6 @@ execute_process(COMMAND "${CMAKE_COMMAND}" -E tar cf scale.dtmodel --format=zip 
 dt_test(NEURAL_MODELS models.cc dt_ai)
 target_compile_definitions(test_NEURAL_MODELS PRIVATE DT_TEST_AI=$<BOOL:${USE_AI}>
   DT_GRAPH="${graph}" DT_PACKAGE="${fixture}/scale.dtmodel")
+
+dt_test(NEURAL_INFERENCE inference.cc dt_restore)
+target_compile_definitions(test_NEURAL_INFERENCE PRIVATE DT_NETWORKS="${CMAKE_CURRENT_SOURCE_DIR}")

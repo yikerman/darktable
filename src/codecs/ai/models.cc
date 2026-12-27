@@ -113,6 +113,13 @@ _describe (const pinned_asset &data)
   if (auto *attributes = json_object_get_member (config, "attributes"))
     {
       auto *settings = _object (attributes);
+      if (auto *variant = json_object_get_member (settings, "model_bayer"))
+        {
+          auto *raw = _object (variant);
+          if (_text (raw, "input_kind", "bayer_v1") != "bayer_v1")
+            throw std::invalid_argument (_ ("incompatible Bayer model"));
+          m.match_gain = _text (raw, "output_scale") != "absolute";
+        }
       auto size = json_object_get_int_member_with_default (settings,
                                                            "input_size", 1024);
       if (size < 1 || size > 8192)

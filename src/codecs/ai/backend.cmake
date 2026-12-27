@@ -21,3 +21,8 @@ if(USE_LIBARCHIVE)
     target_link_libraries(dt_ai PRIVATE LibArchive::LibArchive)
   endif()
 endif()
+
+add_library(dt_restore STATIC ai/restore.cc ai/segmentation.cc)
+target_link_libraries(dt_restore PUBLIC dt_ai dt_grid PRIVATE PkgConfig::GLIB
+  dt_hl_ai_pack_cpu dt_hl_ai_unpack_cpu dt_hl_ai_recover_cpu dt_hl_ai_shadows_cpu
+  dt_hl_ai_bayer_pack_cpu dt_hl_ai_bayer_unpack_cpu dt_hl_ai_encode_cpu dt_hl_ai_decode_cpu)
