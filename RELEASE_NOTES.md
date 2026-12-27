@@ -89,6 +89,10 @@ changes (where available).
 
 ## Other Changes
 
+- Choose whether to include module order when saving a style or
+  copying edits. Keep, update or reset individual instances when
+  editing a style. Reset uses the destination photo's defaults.
+
 - Restore linear, X-Trans and four-color RAW photos with compatible
   local models. Reopening a result marked as denoised skips matching
   automatic denoising presets. Manual denoising remains available.
