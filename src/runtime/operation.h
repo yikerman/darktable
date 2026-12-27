@@ -9,6 +9,7 @@
 
 #include "core/bound_target.h"
 #include "core/decoded_image.h"
+#include "core/interpolation.h"
 #include "ir/edit_binding.h"
 #include "ir/request.h"
 #include "runtime/device.h"
@@ -39,6 +40,7 @@ struct operation_context
   const typed_settings *view = nullptr; // see operation_spec::view
   source_id source{};
   render_purpose purpose = render_purpose::preview;
+  interpolation_filters filters{};
   // owned by this evaluation. the operation and its panel agree on the type
   std::optional<typed_settings> *reading = nullptr;
 };

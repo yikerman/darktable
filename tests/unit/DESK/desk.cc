@@ -50,6 +50,78 @@ _sidebar (desk &d, const char *panel)
 }
 
 static void
+_filters (desk &d)
+{
+  auto &room = *d.editor ();
+  room.toggle_second ();
+  wait (
+      [&]
+        {
+          return room.view (true) && room.view (true)->accepted ()
+                 && !d.busy ();
+        });
+  const auto before = room.view ()->accepted ();
+  const auto second = room.view (true)->accepted ();
+  check (before->request->options.filters == interpolation_filters{});
+  d.run ("preferences");
+  wait ([] { return window ("preferences"); });
+  auto *dialog = GTK_WIDGET (window ("preferences"));
+  const auto select =
+      [&] (const char *title, unsigned count, unsigned initial, unsigned next)
+    {
+      auto *label = find (
+          dialog,
+          [&] (GtkWidget *w)
+            {
+              return GTK_IS_LABEL (w)
+                     && !g_strcmp0 (gtk_label_get_text (GTK_LABEL (w)), title);
+            });
+      check (label);
+      auto *box
+          = GTK_DROP_DOWN (gtk_label_get_mnemonic_widget (GTK_LABEL (label)));
+      check (g_list_model_get_n_items (gtk_drop_down_get_model (box)) == count
+             && gtk_drop_down_get_selected (box) == initial);
+      gtk_drop_down_set_selected (box, next);
+    };
+  select ("pixel interpolator (warp)", 3, 1, 2);
+  select ("pixel interpolator (scaling)", 4, 3, 0);
+  click (dialog, "apply");
+  check (!room.view ()->current (before->id)
+         && !room.view (true)->current (second->id));
+  const interpolation_filters changed{ pixel_filter::lanczos2,
+                                       pixel_filter::bilinear };
+  check (preferred_filters (settings_store (d.settings ().file ()))
+         == changed);
+  wait ([&] { return !d.busy () && !window ("preferences"); });
+  check (room.view ()->accepted ()->request->options.filters == changed
+         && room.view (true)->accepted ()->request->options.filters
+                == changed);
+  check (before->request->options.filters == interpolation_filters{});
+  settings_store invalid (d.settings ().file ());
+  invalid.override (
+      "plugins/lighttable/export/pixel_interpolator_warp=lanczos3");
+  invalid.override ("plugins/lighttable/export/pixel_interpolator=unknown");
+  check (preferred_filters (invalid) == interpolation_filters{});
+  const auto saved = room.view ()->accepted ();
+  d.change_settings (
+      [] (settings_store &s)
+        { s.set (warp_interpolator, int (pixel_filter::bilinear)); });
+  d.change_settings (
+      [] (settings_store &s)
+        {
+          s.set (warp_interpolator, int (pixel_filter::bicubic));
+          s.set (scaling_interpolator, int (pixel_filter::lanczos3));
+        });
+  wait ([&] { return !d.busy (); });
+  check (!room.view ()->current (saved->id)
+         && room.view ()->accepted ()->request->options.filters
+                == interpolation_filters{}
+         && room.view (true)->accepted ()->request->options.filters
+                == interpolation_filters{});
+  room.toggle_second ();
+}
+
+static void
 _registrations (GtkApplication *app, const cases::profile &paths)
 {
   const auto a = paths.home / "a.tif", b = paths.home / "b.tif";
@@ -173,6 +245,7 @@ _registrations (GtkApplication *app, const cases::profile &paths)
     // the header and menu of a module
     check (d.open (page.cell (0).id));
     wait ([&] { return settled () && d.editor ()->current (); });
+    _filters (d);
     d.run ("add_exposure");
     wait (settled);
     check (probe.headers > 0);

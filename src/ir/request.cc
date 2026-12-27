@@ -84,6 +84,11 @@ capture_request (const valid_edit &root, const revision_resources &available,
 {
   options.region.validate ();
   options.grid.validate ();
+  if (options.filters.warp < pixel_filter::bilinear
+      || options.filters.warp > pixel_filter::lanczos2
+      || options.filters.scaling < pixel_filter::bilinear
+      || options.filters.scaling > pixel_filter::lanczos3)
+    throw std::invalid_argument ("invalid pixel interpolator");
   options.format.channels ();
   if (options.purpose == render_purpose::export_file
       && (options.display || !options.unframed.empty () || options.view))

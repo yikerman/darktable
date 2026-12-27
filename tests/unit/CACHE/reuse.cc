@@ -144,6 +144,16 @@ main ()
   if (key () == ka)
     return 11;
   options.grid = {};
+  const auto defaults = capture ();
+  options.filters.warp = pixel_filter::lanczos2;
+  if (key () == ka || cache.find (key ()))
+    return 42;
+  options.filters = { .scaling = pixel_filter::bilinear };
+  if (key () == ka || cache.find (key ())
+      || defaults->options.filters.warp != pixel_filter::bicubic
+      || defaults->options.filters.scaling != pixel_filter::lanczos3)
+    return 43;
+  options.filters = {};
 
   auto pin_b = cache.find (kb);
   light (2);

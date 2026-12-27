@@ -19,10 +19,14 @@ scalepixels (device_chain &chain, const image_buffer &input,
   if (p.pixel_aspect_ratio == 1)
     return window_of (chain, input, context.window);
   const pixel_aspect_grid grid (p, context.frame);
+  const bool coverage = input.format ().role == channel_role::coverage;
+  // scalepixels.c:156,262 uses the warp preference for a mask
+  const auto filter
+      = coverage ? context.filters.warp : context.filters.scaling;
   return invoke_image (chain, context.window, input.format (), input.grid (),
                        kernels::scalepixels, input, grid.vertical, grid.first,
                        grid.extent, grid.output_first, grid.output_extent,
-                       grid.direction, grid.source_step,
-                       input.format ().role == channel_role::coverage);
+                       grid.direction, grid.source_step, coverage,
+                       filter_width (filter), is_lanczos (filter));
 }
 }

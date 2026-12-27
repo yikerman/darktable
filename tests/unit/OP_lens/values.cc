@@ -290,6 +290,19 @@ main (int argc, char **argv)
       check (cases::same (run (p, tile), run (p).crop (tile), 1e-5f));
     };
   check_warp ();
+  check (p.interpolation == lens_filter::preference);
+  input (80, 32, 0) = 0;
+  const auto bicubic = run (p);
+  context.filters.warp = pixel_filter::bilinear;
+  const auto linear = run (p);
+  check (!cases::same (linear, bicubic, 1e-5f));
+  p.interpolation = lens_filter::bicubic;
+  saved (p);
+  check (cases::same (run (p), bicubic, 0));
+  p.interpolation = lens_filter::bilinear;
+  check (cases::same (run (p), linear, 0));
+  context.filters = {};
+  p.interpolation = lens_filter::preference;
   f.correction = panasonic_lens{ .05f, 0, 0, 1 };
   check_warp ();
   f.correction

@@ -39,9 +39,11 @@ ashift (device_chain &chain, const image_buffer &input,
   auto output
       = chain.allocate (context.window, input.format (), input.grid ());
   const auto &[a, b, c, d, e, f, g, h, i] = warp->reverse;
+  const auto filter = context.filters.warp;
   chain.submit (kernels::projective, input, float (a), float (b), float (c),
                 float (d), float (e), float (f), float (g), float (h),
-                float (i), 0.f, 0.f, 1.f, 2, 0, output);
+                float (i), 0.f, 0.f, 1.f, filter_width (filter),
+                is_lanczos (filter), output);
   return output;
 }
 }

@@ -21,6 +21,8 @@ public:
   Input<int> direction{ "direction" };
   Input<float> source_step{ "source_step" };
   Input<bool> coverage{ "coverage" };
+  Input<int> width{ "width" };
+  Input<bool> lanczos{ "lanczos" };
   Output<Buffer<float, 3>> output{ "output" };
 
   void
@@ -31,7 +33,6 @@ public:
     const Expr index
         = select (direction > 0, location, output_extent - 1 - location);
     const Expr center = strict_float (index * source_step);
-    const Expr width = select (coverage, 2, 3);
     const Expr base = cast<int> (floor (center)) + 1 - width;
     Expr value = 0.f, norm = 0.f;
     for (int i = 0; i < 6; ++i)
@@ -39,7 +40,7 @@ public:
         const Expr tap = base + i;
         const Expr w
             = select (i < 2 * width,
-                      dt::warp_weight (center - tap, width, !coverage), 0.f);
+                      dt::warp_weight (center - tap, width, lanczos), 0.f);
         const Expr reflected = dt::warp_index (tap, extent);
         const Expr src
             = first
@@ -53,10 +54,7 @@ public:
       }
     const Expr sample = value / norm;
     output (x, y, c) = select (coverage, clamp (sample, 0.f, 1.f), sample);
-    dt::schedule_geometry (get_target (), input, output, x, y, c);
-    output.specialize (vertical && coverage);
-    output.specialize (vertical);
-    output.specialize (coverage);
+    dt::schedule_warp (get_target (), input, output, x, y, c, width, lanczos);
   }
 };
 }

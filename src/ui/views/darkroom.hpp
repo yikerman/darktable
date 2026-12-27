@@ -90,6 +90,7 @@ public:
   {
     return failure;
   }
+  void set_engine (std::shared_ptr<render_dispatch> engine);
   // the preference of both windows, see window_display
   void set_monitor (bound_target monitor);
   // scopes measure the whole picture shown

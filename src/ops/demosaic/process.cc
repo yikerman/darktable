@@ -300,14 +300,15 @@ demosaic (device_chain &chain, const image_buffer &mosaic,
   if (facts.fuji_rotation_pos)
     {
       // the affine inverse includes EXIF, so only one sampling pass is needed
+      const auto filter = context.filters.warp;
       const auto map = facts.sensor_geometry (context.frame.bounds);
       const auto o = map.reverse ({ 0, 0 }), x = map.reverse ({ 1, 0 }),
                  y = map.reverse ({ 0, 1 });
-      return invoke_image (chain, context.window, rgb.format (), rgb.grid (),
-                           kernels::projective, rgb, float (x.x - o.x),
-                           float (y.x - o.x), float (o.x), float (x.y - o.y),
-                           float (y.y - o.y), float (o.y), 0.f, 0.f, 1.f, 0.f,
-                           0.f, 1.f, 2, 0);
+      return invoke_image (
+          chain, context.window, rgb.format (), rgb.grid (),
+          kernels::projective, rgb, float (x.x - o.x), float (y.x - o.x),
+          float (o.x), float (x.y - o.y), float (y.y - o.y), float (o.y), 0.f,
+          0.f, 1.f, 0.f, 0.f, 1.f, filter_width (filter), is_lanczos (filter));
     }
 
   // turn the part of the computed area that the window shows

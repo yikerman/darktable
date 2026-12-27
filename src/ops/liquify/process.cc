@@ -82,7 +82,9 @@ liquify (device_chain &chain, const image_buffer &input,
   chain.submit (kernels::liquify_map, table, index, side,
                 warp_stamp::oversample, map);
   auto out = chain.allocate (r, input.format (), input.grid ());
-  chain.submit (kernels::liquify, input, map, 2, 0, out);
+  const auto filter = context.filters.warp;
+  chain.submit (kernels::liquify, input, map, filter_width (filter),
+                is_lanczos (filter), out);
   return out;
 }
 }

@@ -291,7 +291,8 @@ _grid ()
   p.image.masks.at (candidate).value = asset.id ();
   const auto sampled = evaluate_tiled (p.capture (), p.original,
                                        memory_budget (1 << 20), { 2, 2 });
-  check ((*sampled.plane) (1, 1) == .75f && (*sampled.plane) (0, 0) == 0);
+  close ((*sampled.plane) (1, 1), .75, 1e-6);
+  check ((*sampled.plane) (0, 0) == 0);
   p.image.masks.at (candidate).value
       = threshold{ guide::candidate, channel::red, .9f };
   p.image.stack[1].enabled = false;
@@ -302,6 +303,66 @@ _grid ()
   const auto coverage = evaluate_photo (p.capture (), p.original);
   check (!coverage.output && coverage.pixels (1, 1) == 1
          && coverage.pixels (0, 0) == 0);
+}
+
+void
+_interpolation ()
+{
+  photograph p;
+  p.image.stack = { { other, exposure_settings{} } };
+  const mask_id stripe{ 8 };
+  p.image.masks.emplace (
+      stripe, mask{ other, threshold{ guide::input, channel::red, .5f } });
+  for (int y = 0; y < area.height; ++y)
+    for (int x = 0; x < area.width; ++x)
+      {
+        p.input (x, y) = float (x == 5);
+        p.input (x, y, 1) = float (x);
+      }
+  p.options.purpose = render_purpose::export_file;
+  p.options.plane = stripe;
+  p.options.grid = { .5 };
+  p.options.region = photo_bounds (p.image, p.original, p.options);
+  const auto frozen = p.capture (linear);
+  p.options.filters.scaling = pixel_filter::bilinear;
+  const auto tent = p.codes (linear);
+  close (tent (2, 1), .375, 1e-6);
+  close (tent (2, 1, 1), 4.5, 1e-6);
+
+  // the five nonzero taps at pixel 4 have weights 2, 5, 8, 5, 2
+  p.options.grid = { .375, .5, .5 };
+  p.options.region = photo_bounds (p.image, p.original, p.options);
+  close (p.codes (linear) (1, 1), 5. / 22, 1e-6);
+
+  // align sample 2 with source pixel 4 as in interpolation.c:934
+  p.options.grid = { .5, -.5, -.5 };
+  p.options.region = photo_bounds (p.image, p.original, p.options);
+  for (const auto &[filter, weight] :
+       { std::pair{ pixel_filter::bilinear, .25 },
+         { pixel_filter::bicubic, .28125 },
+         { pixel_filter::lanczos2, .2840301 },
+         { pixel_filter::lanczos3, .3048325 } })
+    {
+      p.options.filters.scaling = filter;
+      const auto request = p.capture (linear);
+      const auto result = evaluate_tiled (request, p.original,
+                                          memory_budget (1 << 20), { 1, 1 });
+      close (result.pixels (2, 1), weight, 1e-6);
+      close ((*result.plane) (2, 1), weight, 1e-6);
+      close (result.pixels (2, 1, 1), 4, 1e-6);
+      if (filter == pixel_filter::lanczos3)
+        {
+          close (result.pixels (1, 1), -.0677406, 1e-6);
+          check ((*result.plane) (1, 1) == 0);
+        }
+    }
+  p.options.grid = { .5 };
+  p.options.region = frozen->options.region;
+  const auto defaults = evaluate_photo (frozen, p.original);
+  close (defaults.pixels (2, 1), p.codes (linear) (2, 1), 1e-6);
+  check (defaults.pixels (2, 1) > tent (2, 1) + .05f);
+  p.options.filters.warp = pixel_filter::lanczos3;
+  check (cases::refuses ([&] { p.capture (); }));
 }
 
 void
@@ -323,6 +384,7 @@ _framed_raster ()
   p.image.masks.emplace (id, mask{ effect, asset.id () });
   p.options.plane = id;
   p.options.grid = { .5 };
+  p.options.filters.scaling = pixel_filter::bilinear;
   p.options.region = photo_bounds (p.image, p.original, p.options);
   check (p.options.region == pixel_rect{ 0, 0, 8, 6 });
   const auto sampled = evaluate_tiled (p.capture (), p.original,
@@ -487,6 +549,7 @@ main ()
   _sensor ();
   _readings ();
   _grid ();
+  _interpolation ();
   _framed_raster ();
   _scan ();
   _profiles ();

@@ -34,20 +34,22 @@ main ()
       }
   const pixel_rect area{ 8, 13, 4, 3 };
   const grid_map mirror (area, 2);
-  if (cases::transport (image, mirror, pixel_rect{ -8, 0, 4, 4 }))
+  constexpr auto tent = pixel_filter::bilinear;
+  if (cases::transport (image, mirror, tent, pixel_rect{ -8, 0, 4, 4 }))
     return 2;
-  const auto proof = cases::transport (image, mirror).value ();
+  const auto proof = cases::transport (image, mirror, tent).value ();
   if (proof (2, 1, 0) != 1
-      || cases::transport (plane, mirror).value () (2, 1) != 1)
+      || cases::transport (plane, mirror, tent).value () (2, 1) != 1)
     return 3;
 
   for (double scale : { .5, 1., 1.75, 2. })
     {
       const grid_map zoom (area, 2, { scale });
-      const auto scaled = cases::transport (image, zoom).value ();
-      const auto mask = cases::transport (plane, zoom).value ();
+      const auto scaled = cases::transport (image, zoom, tent).value ();
+      const auto mask = cases::transport (plane, zoom, tent).value ();
       const auto strip
-          = cases::transport (image, zoom, pixel_rect{ -1, 0, 3, 2 }).value ();
+          = cases::transport (image, zoom, tent, pixel_rect{ -1, 0, 3, 2 })
+                .value ();
       if (strip.bounds () != pixel_rect{ 0, 0, 2, 2 })
         return 4;
       for (int y = 0; y < scaled.bounds ().height; ++y)

@@ -7,6 +7,7 @@
 
 #include "ui/gui/preferences.hpp"
 #include "catalog/edit_presets.h"
+#include "ui/gui/desktop/input.h"
 #include "ui/gui/desktop/theme.h"
 #include "ui/gui/preferences_dialogs.hpp"
 #include "ui/gui/presets.hpp"
@@ -265,6 +266,24 @@ edit_settings (GtkBox *body, const std::vector<any_setting> &values,
                                                       &setting_choice::value)
                                    - v->choices.begin ();
                 auto *control = choice (body, _ (v->label), names, index);
+                if (!v->choices.front ().key.empty ())
+                  {
+                    const auto reset
+                        = std::ranges::find (v->choices, v->initial,
+                                             &setting_choice::value)
+                          - v->choices.begin ();
+                    g_autoptr (GList) labels
+                        = gtk_widget_list_mnemonic_labels (
+                            GTK_WIDGET (control));
+                    bind_input (
+                        GTK_WIDGET (labels->data),
+                        { .double_click
+                          = [box = gtk::weak (control), reset] (pointer_sample)
+                            {
+                              if (box)
+                                gtk_drop_down_set_selected (box.get (), reset);
+                            } });
+                  }
                 add ([=] (settings_store &s)
                        { s.set (*v, v->choices[read (control)].value); });
               }
@@ -339,7 +358,8 @@ extern const part preferences{
                 { "processing",
                   N_ ("processing"),
                   { &workflow_choice, &per_camera, &allow_editing_crop,
-                    &device, &tile, &work, &cache },
+                    &warp_interpolator, &scaling_interpolator, &device, &tile,
+                    &work, &cache },
                   _apply_processing },
                 { "display",
                   N_ ("display"),

@@ -35,7 +35,8 @@ context_of (const prepared_render &plan, const prepared_stage &stage,
            .histogram = stage.histogram.get (),
            .view = viewed ? &*plan.view : nullptr,
            .source = stage.image->source,
-           .purpose = request.options.purpose };
+           .purpose = request.options.purpose,
+           .filters = request.options.filters };
 }
 
 static image_buffer
@@ -264,11 +265,13 @@ struct stage_run
         = grid_map (frame.bounds, 1,
                     { grid.scale, grid.offset_x + origin.x - frame.bounds.x,
                       grid.offset_y + origin.y - frame.bounds.y });
-    const auto reach
-        = int (std::min (double (INT_MAX), std::ceil (1. / grid.scale)));
+    const auto filter = request.options.filters.scaling;
+    const auto reach = int (std::min (
+        double (INT_MAX), std::ceil (sampling_radius (filter, grid.scale))));
     const auto need
         = source_area (map, frame.bounds, tag<space::output> (window), reach);
-    return resample (chain, decode_raster (asset, need), window, grid, origin);
+    return resample (chain, decode_raster (asset, need), window, grid, filter,
+                     origin);
   }
 
   void
@@ -379,7 +382,11 @@ struct stage_run
   resize (const grid_map &map, pixel_rect window)
   {
     const auto move = [&] (image_buffer &part)
-      { part = transport (chain, part, map, window).value (); };
+      {
+        part = transport (chain, part, map, request.options.filters.scaling,
+                          window)
+                   .value ();
+      };
     move (current);
     for (auto &[id, plane] : planes)
       if (plane)

@@ -33,7 +33,8 @@ const setting<bool> paths{ group, "paths", N_ ("apply as paths") };
 image_buffer
 _at_input (const valid_edit &root, instance_id id,
            const revision_resources &resources, const decoded_image &original,
-           render_dispatch &engine, std::stop_token stop)
+           render_dispatch &engine, interpolation_filters filters,
+           std::stop_token stop)
 {
   auto pos = std::ranges::find (root->stack, id, &instance::id);
   auto pixels = [&]
@@ -41,6 +42,7 @@ _at_input (const valid_edit &root, instance_id id,
       if (pos == root->stack.begin ())
         return original.rgb ();
       render_options options{ .region = {}, .through = std::prev (pos)->id };
+      options.filters = filters;
       options.region = photo_bounds (*root, original, options);
       return engine
           .render (capture_request (root, resources, options), original, stop)
@@ -171,12 +173,14 @@ mask_editor::analyze_object ()
       [root = editor.accepted (), id = *target, points = object.points,
        at = focus, doc = image->document.resources, source = original,
        render = engine, config = neural::preferences (*preferences),
+       filters = preferred_filters (*preferences),
        trace = preferences->get (paths), smooth = preferences->get (smoothing),
        cut = preferences->get (cutoff), border = preferences->get (feather),
        specks = preferences->get (cleanup)] (std::stop_token stop)
         {
           ai::inference model (config, "mask");
-          auto input = _at_input (root, id, doc, *source, *render, stop);
+          auto input
+              = _at_input (root, id, doc, *source, *render, filters, stop);
           auto b = input.bounds ();
           std::vector<ai::prompt> prompts;
           for (auto &p : points)

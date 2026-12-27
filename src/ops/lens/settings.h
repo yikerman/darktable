@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include "core/interpolation.h"
 #include "ir/edit_binding.h"
 
 namespace dt::ops
@@ -36,10 +37,11 @@ enum class lens_target
 };
 enum class lens_filter
 {
-  bilinear,
-  bicubic,
-  lanczos2,
-  lanczos3
+  bilinear = int (pixel_filter::bilinear),
+  bicubic = int (pixel_filter::bicubic),
+  lanczos2 = int (pixel_filter::lanczos2),
+  lanczos3 = int (pixel_filter::lanczos3),
+  preference
 };
 
 struct lens_camera
@@ -65,7 +67,7 @@ struct lens_settings
   float cor_dist_ft = 1, cor_vig_ft = 1, cor_ca_r_ft = 1, cor_ca_b_ft = 1,
         scale_md = 1;
   float v_strength = 0, v_radius = .5f, v_steepness = .5f;
-  lens_filter interpolation = lens_filter::bicubic;
+  lens_filter interpolation = lens_filter::preference;
   bool operator== (const lens_settings &) const = default;
 };
 

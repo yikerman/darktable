@@ -19,7 +19,8 @@ namespace dt
 thumbnail_ticket
 capture_thumbnail (catalog_store &store, const browse_page &page,
                    std::size_t index, thumbnail_kind kind, int extent,
-                   bound_target monitor, bool detect)
+                   bound_target monitor, bool detect,
+                   interpolation_filters filters)
 {
   if (extent <= 0 || monitor.model != color_model::rgb)
     throw std::invalid_argument ("invalid thumbnail target");
@@ -30,6 +31,7 @@ capture_thumbnail (catalog_store &store, const browse_page &page,
   thumbnail_request request{ page.cell (index),   *version, kind, extent,
                              std::move (monitor), {},       {} };
   request.detect = detect;
+  request.filters = filters;
   if (row.head && kind == thumbnail_kind::edited)
     {
       auto revision = load_revision (store, *row.head);
@@ -103,6 +105,7 @@ render_thumbnail (thumbnail_ticket ticket, std::stop_token stop,
                                double (ticket->extent)
                                    / std::max (full.width, full.height));
   render_options options{ full };
+  options.filters = ticket->filters;
   options.purpose = render_purpose::thumbnail;
   if (ticket->kind != thumbnail_kind::edited)
     options.quality = render_quality::proxy;
@@ -120,7 +123,8 @@ render_thumbnail (thumbnail_ticket ticket, std::stop_token stop,
                                             return transport (
                                                        chain, decoded.rgb (),
                                                        grid_map (full, 1,
-                                                                 options.grid))
+                                                                 options.grid),
+                                                       options.filters.scaling)
                                                 .value ();
                                           }),
                                     {} }

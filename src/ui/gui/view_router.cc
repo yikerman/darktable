@@ -947,12 +947,13 @@ thumb_table::loader
 desk::thumbnails (bool detect) const
 {
   return [path = setup.catalog, engine = execution, output = screen->output (),
-          detect] (const browse_page &row, int size, std::stop_token stop)
+          detect, filters = preferred_filters (settings ())] (
+             const browse_page &row, int size, std::stop_token stop)
     {
       auto store = catalog_store::read_only (path);
       auto ticket = capture_thumbnail (store, row, 0, thumbnail_kind::edited,
                                        std::ceil (size * output.scale),
-                                       output.device, detect);
+                                       output.device, detect, filters);
       return render_thumbnail (std::move (ticket), stop, engine);
     };
 }
@@ -972,6 +973,8 @@ void
 desk::set_engine (std::shared_ptr<render_dispatch> next)
 {
   execution = std::move (next);
+  if (auto *room = editor ())
+    room->set_engine (execution);
   if (screen)
     refresh_display ();
 }

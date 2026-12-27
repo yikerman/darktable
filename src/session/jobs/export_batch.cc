@@ -228,6 +228,7 @@ delivery_options (const photo_delivery &delivery, const edit &image,
   render_options options{ full };
   options.depth = delivery.depth;
   options.dithering = delivery.dithering;
+  options.filters = delivery.filters;
   options.plane = delivery.plane;
   if (!delivery.mask.empty ())
     {

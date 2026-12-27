@@ -12,6 +12,7 @@
 #endif
 #include "codecs/input.h"
 #include "runtime/photo.h"
+#include "session/interpolation.hpp"
 #include "session/jobs/export_batch.h"
 
 #include <charconv>
@@ -131,6 +132,14 @@ _export (const char *catalog, std::string_view version,
       profile, "plugins/lighttable/metadata", "fields", nullptr);
   g_autofree auto *omit = g_key_file_get_string (
       profile, "tagging", "omit_tag_hierarchy", nullptr);
+  const auto selected = [&] (const filter_preference &pref)
+    {
+      g_autofree auto *name
+          = g_key_file_get_string (profile, pref.group, pref.key, nullptr);
+      return name ? pref.read (name) : pref.initial;
+    };
+  const interpolation_filters filters{ selected (warp_preference),
+                                       selected (scaling_preference) };
   const auto visibility = labels::parse_fields (fields ? fields : "[]");
   for (auto &s : choices)
     {
@@ -138,6 +147,7 @@ _export (const char *catalog, std::string_view version,
           && (s.destination != export_destination::disk || s.clipboard))
         throw std::invalid_argument (
             _ ("choose a disk export for the command line"));
+      s.delivery.filters = filters;
       labels::filter_metadata (visibility, s);
       if (!s.omit_hierarchy)
         s.omit_hierarchy = omit

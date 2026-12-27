@@ -10,6 +10,7 @@
 #include "core/bound_target.h"
 #include "core/decoded_image.h"
 #include "core/encoded_image.h"
+#include "core/interpolation.h"
 #include "ir/revision_refs.h"
 #include <set>
 
@@ -149,6 +150,7 @@ struct render_options
   bool show_mask = false;
   float mask_mix = .3f;
   bool false_color = true;
+  interpolation_filters filters{};
   std::set<instance_id> readings{};
 };
 

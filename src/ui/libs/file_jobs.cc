@@ -105,9 +105,11 @@ _submit (desk &owner, const browse_targets &targets,
          const std::shared_ptr<bound_image> &live,
          std::vector<export_settings> settings, bool sidecars = false)
 {
+  const auto filters = preferred_filters (owner.settings ());
   bool ask = false;
   for (auto &s : settings)
     {
+      s.delivery.filters = filters;
       labels::filter_metadata (owner.settings (), s);
       if (!s.omit_hierarchy)
         s.omit_hierarchy = owner.settings ().get (labels::omit_hierarchy);

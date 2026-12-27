@@ -32,7 +32,7 @@ web (report &result, const photo_batch &batch, const gallery &settings,
      std::stop_token stop)
 {
   auto thumbs = batch;
-  thumbs.delivery = {};
+  thumbs.delivery = { .filters = batch.delivery.filters };
   thumbs.delivery.profile
       = bind_target ({ DT_COLORSPACE_SRGB, "", DT_INTENT_RELATIVE_COLORIMETRIC,
                        0, DT_HDR_REFERENCE_WHITE_NITS });

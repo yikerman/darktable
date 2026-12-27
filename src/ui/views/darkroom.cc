@@ -10,6 +10,7 @@
 #include "ops/highlights/settings.h"
 #include "runtime/photo.h"
 #include "ui/dtgtk/paint.hpp"
+#include "ui/gui/settings.hpp"
 #include "ui/gui/workspace.hpp"
 #include "ui/masks/editor.hpp"
 #include <cmath>
@@ -805,6 +806,20 @@ darkroom::show_reference (std::optional<edit_session::snapshot> reference)
 }
 
 void
+darkroom::set_engine (std::shared_ptr<render_dispatch> engine)
+{
+  execution = std::move (engine);
+  if (picker && picker->pending)
+    {
+      const auto pending = picker;
+      clear_sample ();
+      restore_sample_mode (*pending);
+    }
+  request (primary);
+  request (second);
+}
+
+void
 darkroom::set_monitor (bound_target preference)
 {
   for (auto *s : { &primary, &second })
@@ -1158,6 +1173,8 @@ darkroom::request (screen &s)
         }
       s.input = std::move (original);
       render_options options{};
+      if (host.preferences)
+        options.filters = preferred_filters (*host.preferences);
       if (&s == &primary)
         {
           adjust_view (s.canvas.get (), options);

@@ -61,11 +61,12 @@ lab_to_rgb (const image_buffer &lab,
 }
 
 inline std::optional<image_buffer>
-transport (const image_buffer &image, const grid_map &map,
+transport (const image_buffer &image, const grid_map &map, pixel_filter filter,
            std::optional<pixel_rect> window = {})
 {
-  return on_host ([&] (device_chain &chain)
-                    { return dt::transport (chain, image, map, window); });
+  return on_host (
+      [&] (device_chain &chain)
+        { return dt::transport (chain, image, map, filter, window); });
 }
 
 inline observation

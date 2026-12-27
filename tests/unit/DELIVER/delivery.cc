@@ -6,6 +6,7 @@
 */
 
 #include "ops/exposure/settings.h"
+#include "runtime/photo.h"
 #include "session/jobs/export_batch.h"
 #include "session/prepare_import.h"
 #include "tests/unit/INPUT/fixtures.h"
@@ -89,9 +90,19 @@ main ()
   layers.pattern = "$(WIDTH.CROP)-$(EXPORT_WIDTH)x$(HEIGHT.EXPORT)";
   layers.size = { size_unit::pixels, 4, 0 };
   layers.delivery.mask = "sky";
+  layers.delivery.filters = { pixel_filter::lanczos2, pixel_filter::bilinear };
   layers.delivery.depth = precision::f32;
-  const auto masks = run_exports (
-      capture_exports (store, ids, std::array{ layers }, &active));
+  const auto captured
+      = capture_exports (store, ids, std::array{ layers }, &active);
+  layers.delivery.filters = {};
+  const auto options = delivery_options (
+      captured.front ().delivery, image,
+      decode_original (image, active.resources), color_model::rgb);
+  check (options.filters
+             == interpolation_filters{ pixel_filter::lanczos2,
+                                       pixel_filter::bilinear }
+         && options.plane == mask_id{ 2 });
+  const auto masks = run_exports (captured);
   check (masks.front ().file
          && masks.front ().file->status == file_status::delivered);
   std::unique_ptr<TIFF, decltype (&TIFFClose)> tif (

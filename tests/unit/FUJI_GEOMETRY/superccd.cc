@@ -6,6 +6,7 @@
 */
 
 #include "codecs/decoders/raw.h"
+#include "codecs/render_assets.h"
 #include "ops/crop/settings.h"
 #include "ops/demosaic/settings.h"
 #include "ops/exposure/settings.h"
@@ -84,9 +85,12 @@ _layout (const decoded_image &image, bool rows)
 
 static evaluated_image
 _render (const pinned_source &source, const decoded_image &original,
-         const edit &image, render_options options, backend device)
+         const edit &image, render_options options, backend device,
+         const pinned_asset *raster = nullptr)
 {
   revision_resources resources;
+  if (raster)
+    resources.assets.emplace (raster->id (), *raster);
   resources.originals.emplace (source.id (), source);
   const auto request
       = capture_request (cases::valid (image), resources, options);
@@ -151,6 +155,28 @@ _projection (backend device)
 
   const mask_id spot{ 1 };
   const instance_id producer{ 3 };
+  auto mask_pixels = image_buffer::allocate (
+      upright, { color_model::none, channel_role::coverage });
+  for (int y = 0; y < upright.height; ++y)
+    for (int x = 0; x < upright.width; ++x)
+      mask_pixels (x, y) = float (x == 31 && y == 47);
+  const auto raster = encode_raster (mask_pixels);
+  auto saved = image;
+  saved.stack.push_back ({ producer, exposure_settings{ 1 }, true, spot });
+  saved.masks.emplace (spot, mask{ producer, raster.id () });
+  for (const auto filter : { pixel_filter::bilinear, pixel_filter::bicubic,
+                             pixel_filter::lanczos2 })
+    {
+      render_options replay{ .region = {},
+                             .plane = spot,
+                             .filters = { .warp = filter } };
+      replay.region = photo_bounds (saved, original, replay);
+      const auto result
+          = _render (source, original, saved, replay, device, &raster);
+      check (result.pixels.bounds () == upright
+             && cases::same (*result.plane, mask_pixels, 0));
+    }
+
   crop_settings crop;
   crop.set_area (upright, { 7, 11, 47, 78 });
   const mask_point center{ 31.5f / 66, 47.5f / 108 };

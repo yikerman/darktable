@@ -77,11 +77,13 @@ main ()
   idle ();
   check (fs::is_regular_file (paths.output / "4x2.jpg"));
   settings = default_export ();
+  settings.size = { size_unit::pixels, 4, 0 };
   settings.pattern = (paths.output / "$(TITLE-public)").string ();
   settings.formulas.emplace ("Xmp.photoshop.Credit", "$(TITLE-anonymous)");
   const auto saved = encode_export (settings);
   save_setting (d.store (), "export", "small", saved);
   save_setting (d.store (), "export", "other", saved);
+  d.settings ().set_text (group, "pixel_interpolator", "bilinear");
   d.settings ().set_text ("plugins/lighttable/metadata", "fields",
                           "[('title', 'title', true, true)]");
   d.settings ().save ();
@@ -176,4 +178,9 @@ main ()
   idle ();
   check (fs::exists (paths.output / "public_02.jpg")
          && fs::exists (paths.output / "public_03.jpg"));
+  d.settings ().set_text (group, "pixel_interpolator", "lanczos3");
+  d.settings ().save ();
+  _cli (paths.database, ids.front (), "--export");
+  const auto alternate = pinned_source::read (paths.output / "public_04.jpg");
+  check (alternate && alternate->id () != pinned_source::read (first)->id ());
 }

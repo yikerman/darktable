@@ -95,11 +95,11 @@ lens (device_chain &chain, const image_buffer &input,
     data = shade ();
   if (plan.warp)
     {
-      const int width = p.interpolation == lens_filter::bilinear   ? 1
-                        : p.interpolation == lens_filter::lanczos3 ? 3
-                                                                   : 2;
-      const bool lanczos = p.interpolation == lens_filter::lanczos2
-                           || p.interpolation == lens_filter::lanczos3;
+      const auto filter = p.interpolation == lens_filter::preference
+                              ? context.filters.warp
+                              : pixel_filter (p.interpolation);
+      const int width = filter_width (filter);
+      const bool lanczos = is_lanczos (filter);
       if (plan.embedded)
         {
           const auto &profile = *plan.embedded;

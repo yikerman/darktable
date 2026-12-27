@@ -322,6 +322,7 @@ struct controls : std::enable_shared_from_this<controls>
             options.through = id;
             options.unframed.insert (id);
             options.grid = source->options.grid;
+            options.filters = source->options.filters;
             options.region
                 = photo_bounds (*source->closure.root, *original, options);
             const auto request = capture_request (

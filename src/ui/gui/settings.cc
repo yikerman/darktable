@@ -6,6 +6,7 @@
 */
 
 #include "ui/gui/settings.hpp"
+#include "session/interpolation.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -93,6 +94,27 @@ _valid (const setting<T> &s, const T &value)
 }
 }
 
+static setting<int>
+_filter (const filter_preference &pref, const char *label)
+{
+  setting<int> choice{ pref.group, pref.key, label, int (pref.initial) };
+  for (const auto *name : pref.names)
+    choice.choices.push_back ({ int (pref.read (name)), name, name });
+  return choice;
+}
+
+const setting<int> warp_interpolator
+    = _filter (warp_preference, N_ ("pixel interpolator (warp)"));
+const setting<int> scaling_interpolator
+    = _filter (scaling_preference, N_ ("pixel interpolator (scaling)"));
+
+interpolation_filters
+preferred_filters (const settings_store &s)
+{
+  return { pixel_filter (s.get (warp_interpolator)),
+           pixel_filter (s.get (scaling_interpolator)) };
+}
+
 settings_store::settings_store (std::filesystem::path file)
     : path (std::move (file))
 {
@@ -134,8 +156,17 @@ T
 settings_store::get (const setting<T> &s) const
 {
   if (const auto text = raw (s.group, s.key))
-    if (auto value = _parse<T> (*text); value && _valid (s, *value))
-      return *value;
+    {
+      if constexpr (std::is_same_v<T, int>)
+        if (!s.choices.empty () && !s.choices.front ().key.empty ())
+          {
+            const auto i
+                = std::ranges::find (s.choices, *text, &setting_choice::key);
+            return i == s.choices.end () ? s.initial : i->value;
+          }
+      if (auto value = _parse<T> (*text); value && _valid (s, *value))
+        return *value;
+    }
   return s.initial;
 }
 
@@ -146,8 +177,16 @@ settings_store::set (const setting<T> &s, T value)
   if (!_valid (s, value))
     throw std::invalid_argument (std::string (_ ("invalid preference")) + " - "
                                  + _ (s.label));
-  if (get (s) != value)
-    set_text (s.group, s.key, _format (value));
+  if (get (s) == value)
+    return;
+  if constexpr (std::is_same_v<T, int>)
+    if (!s.choices.empty () && !s.choices.front ().key.empty ())
+      {
+        const auto i
+            = std::ranges::find (s.choices, value, &setting_choice::value);
+        return set_text (s.group, s.key, std::string (i->key));
+      }
+  set_text (s.group, s.key, _format (value));
 }
 
 template bool settings_store::get (const setting<bool> &) const;

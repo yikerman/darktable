@@ -151,7 +151,7 @@ extern const operation_spec lens_spec = operation_definition<s>{
         .value = &s::interpolation,
         .label = N_ ("interpolation"),
         .choices = { N_ ("bilinear"), N_ ("bicubic"), N_ ("lanczos2"),
-                     N_ ("lanczos3") },
+                     N_ ("lanczos3"), N_ ("use preference") },
         .hidden = true } },
   .needs = [] (const s &p, const operation_frame &f, output_area w)
     { return lens_calibration (p, f).needs (f.bounds, w); },

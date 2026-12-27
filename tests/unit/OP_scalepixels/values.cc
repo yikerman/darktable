@@ -44,20 +44,25 @@ _cubic (double x)
 
 static float
 _sample (const image_buffer &image, bool vertical, int x, int y, int c,
-         double center, bool coverage)
+         double center, bool coverage, pixel_filter filter)
 {
   const int n = vertical ? image.bounds ().height : image.bounds ().width;
   const int start = vertical ? image.bounds ().y : image.bounds ().x;
   if (n == 1)
     return image (x, y, c);
-  const int radius = coverage ? 2 : 3;
+  const int radius = filter == pixel_filter::lanczos3   ? 3
+                     : filter == pixel_filter::bilinear ? 1
+                                                        : 2;
   const int first = int (std::floor (center)) + 1 - radius;
   double value = 0, sum = 0;
   for (int j = first; j < first + 2 * radius; ++j)
     {
       const auto distance = center - j;
-      const auto weight = coverage ? _cubic (distance)
-                                   : _sinc (distance) * _sinc (distance / 3);
+      const auto weight = filter == pixel_filter::bilinear
+                              ? 1 - std::abs (distance)
+                          : filter == pixel_filter::bicubic
+                              ? _cubic (distance)
+                              : _sinc (distance) * _sinc (distance / radius);
       int index = std::abs (j) % (2 * n - 2);
       if (index >= n)
         index = 2 * n - 2 - index;
@@ -74,17 +79,22 @@ static backend _device;
 
 static image_buffer
 _run (const image_buffer &in, const bound_operation &op,
-      const operation_frame &frame, output_area window)
+      const operation_frame &frame, output_area window,
+      interpolation_filters filters = {})
 {
-  const auto result
-      = run_operation (in, op, { frame, window, DT_COLORSPACE_LIN_REC709 },
-                       _device, memory_budget (16 << 20));
+  const auto result = run_operation (in, op,
+                                     { .frame = frame,
+                                       .window = window,
+                                       .working = DT_COLORSPACE_LIN_REC709,
+                                       .filters = filters },
+                                     _device, memory_budget (16 << 20));
   check (!result.stats.retry_code);
   return result.pixels;
 }
 
 static void
-_samples (pixel_rect input, float ratio, pixel_rect output)
+_samples (pixel_rect input, float ratio, pixel_rect output,
+          interpolation_filters filters = {})
 {
   const bool vertical = ratio < 1;
   const double stretch = vertical ? double (output.height) / input.height
@@ -108,6 +118,7 @@ _samples (pixel_rect input, float ratio, pixel_rect output)
     {
       auto in = image_buffer::allocate (input, format, { .5, .25, -.25 });
       const bool coverage = format == _mask;
+      const auto filter = coverage ? filters.warp : filters.scaling;
       for (int y = input.y; y < input.y + input.height; ++y)
         for (int x = input.x; x < input.x + input.width; ++x)
           {
@@ -121,7 +132,7 @@ _samples (pixel_rect input, float ratio, pixel_rect output)
               }
           }
 
-      const auto whole = _run (in, op, place, map.bounds);
+      const auto whole = _run (in, op, place, map.bounds, filters);
       check (whole.bounds () == output && whole.format () == format
              && whole.grid () == in.grid ());
       if (ratio == 1)
@@ -134,18 +145,23 @@ _samples (pixel_rect input, float ratio, pixel_rect output)
             const auto y0 = vertical ? input.y : y;
             for (int c = 0; c < in.channels (); ++c)
               {
-                const auto expected = _sample (in, vertical, x0, y0, c,
-                                               coordinate / stretch, coverage);
+                const auto expected
+                    = _sample (in, vertical, x0, y0, c, coordinate / stretch,
+                               coverage, filter);
                 // compare the pinned approximate Lanczos taps to the exact
                 // sinc
                 check (std::abs (whole (x, y, c) - expected)
-                       <= (coverage ? 3e-5f : .004f));
+                       <= (filter == pixel_filter::bilinear
+                                   || filter == pixel_filter::bicubic
+                               ? 3e-5f
+                               : .004f));
               }
             if (coverage)
               check (whole (x, y) >= 0 && whole (x, y) <= 1);
           }
 
-      if (input == pixel_rect{ 0, 0, 37, 23 } && ratio == 1.33f)
+      if (filters == interpolation_filters{}
+          && input == pixel_rect{ 0, 0, 37, 23 } && ratio == 1.33f)
         {
           // pinned scalepixels.c:149-163, 238-281 with the default filters
           if (coverage)
@@ -168,7 +184,8 @@ _samples (pixel_rect input, float ratio, pixel_rect output)
             };
             const auto needed = op.needs (place, tile);
             check (contains (place.bounds, needed));
-            const auto part = _run (in.crop (needed), op, place, tile);
+            const auto part
+                = _run (in.crop (needed), op, place, tile, filters);
             check (cases::same (part, whole.crop (tile), 1e-6f));
           }
     }
@@ -265,9 +282,9 @@ _crop_and_mask ()
       input (x, y) = cases::label (x, y) >= 814;
   for (int y = 0; y < 23; ++y)
     for (int x = 0; x < 40; ++x)
-      check (std::abs (
-                 (*full.plane) (x, y)
-                 - _sample (input, false, 0, y, 0, (x + 4) * 37. / 50, true))
+      check (std::abs ((*full.plane) (x, y)
+                       - _sample (input, false, 0, y, 0, (x + 4) * 37. / 50,
+                                  true, pixel_filter::bicubic))
              < 2e-5);
   tile_stats stats;
   const auto tile = evaluate_tiled (photo.request (image, options),
@@ -388,6 +405,12 @@ main (int argc, char **argv)
   _samples (odd, 2, { 0, 0, 74, 23 });
   _samples ({ -3, 9, 15, 17 }, 1.2f, { -4, 9, 18, 17 });
   _samples ({ 0, 0, 1, 1 }, 2, { 0, 0, 2, 1 });
+  for (const auto warp : { pixel_filter::bilinear, pixel_filter::bicubic,
+                           pixel_filter::lanczos2 })
+    for (const auto scaling :
+         { pixel_filter::bilinear, pixel_filter::bicubic,
+           pixel_filter::lanczos2, pixel_filter::lanczos3 })
+      _samples (odd, 1.33f, { 0, 0, 50, 23 }, { warp, scaling });
   _orientation ();
   _crop_and_mask ();
   _jpeg (paths);

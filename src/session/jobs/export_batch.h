@@ -61,6 +61,7 @@ struct photo_delivery
   bool upscale = false;
   std::optional<double> scale{};
   std::string mask{};
+  interpolation_filters filters{};
 };
 
 // size, purpose and camera facts for one decoded original

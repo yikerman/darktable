@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include "core/interpolation.h"
 #include "ui/gui/desktop/dialogs.h"
 
 #include <functional>
@@ -15,16 +16,19 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <string_view>
 #include <variant>
 
 namespace dt
 {
 class desk;
+class settings_store;
 
 struct setting_choice
 {
   int value;
   const char *label;
+  std::string_view key{};
 };
 
 // one value of the desktop, declared once. T is bool, int, double or
@@ -38,6 +42,9 @@ template <typename T> struct setting
   std::optional<file_choice> path{};     // of a string
   bool first_run = false;                // also asked at the first start
 };
+
+extern const setting<int> warp_interpolator, scaling_interpolator;
+interpolation_filters preferred_filters (const settings_store &settings);
 
 inline const setting<bool> allow_editing_crop{
   "plugins/darkroom/rawprepare", "allow_editing_crop",

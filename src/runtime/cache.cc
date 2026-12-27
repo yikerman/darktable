@@ -62,6 +62,7 @@ struct cache_key::inputs
   sample_format decoded_format;
   sample_format format;
   sample_grid grid;
+  interpolation_filters filters;
   std::optional<mask_id> plane;
   std::optional<operation_view> view;
   std::set<instance_id> readings;
@@ -111,6 +112,7 @@ make_cache_key (const render_request &request, const decoded_image &original,
       original.pixels);
   key->region = o.region;
   key->grid = o.grid;
+  key->filters = o.filters;
   key->format = o.format;
   if (stage == cache_stage::working
       && (o.format.model == color_model::cmyk

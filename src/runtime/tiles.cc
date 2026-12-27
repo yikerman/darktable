@@ -8,6 +8,7 @@
 #include "runtime/tiles.h"
 #include "dt_hl_copy_window_cpu.h"
 #include "runtime/coverage.h"
+#include "runtime/spatial.h"
 
 #include <algorithm>
 #include <cmath>
@@ -130,11 +131,12 @@ struct footprint
   windows (pixel_rect wanted, const render_options &options) const
   {
     auto result = frames ();
-    // preserve the sampling phase of the complete image. the tent broadens
-    // for minification and the input window must enclose both edge taps.
+    // the input window must enclose both edge taps
     const auto needed = [&] (const grid_map &map)
       {
-        return map.required (wanted, std::max (1., 1. / options.grid.scale))
+        return map
+            .required (wanted, sampling_radius (options.filters.scaling,
+                                                map.grid.scale))
             .value ();
       };
     if (!stage.output && options.grid != grid ())
@@ -192,7 +194,8 @@ struct footprint
         if (stage.resize)
           output = windows.back ();
         // geometry.cc computes both tap tables and the horizontal rows at root
-        const auto pitch = std::ceil (2. / std::min (1., options.grid.scale));
+        const auto pitch = std::ceil (
+            2 * sampling_radius (options.filters.scaling, options.grid.scale));
         const auto extra = pitch * 8 * (double (output.width) + output.height)
                            + 16. * output.width * source.height;
         if (extra >= double (limit - bytes))

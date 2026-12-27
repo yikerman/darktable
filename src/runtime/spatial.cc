@@ -33,7 +33,7 @@ window_of (device_chain &chain, const image_buffer &image, pixel_rect region)
 
 std::optional<image_buffer>
 transport (device_chain &chain, const image_buffer &input, const grid_map &map,
-           std::optional<pixel_rect> wanted)
+           pixel_filter filter, std::optional<pixel_rect> wanted)
 {
   const auto bounds = map.bounds ();
   const auto window
@@ -71,19 +71,26 @@ transport (device_chain &chain, const image_buffer &input, const grid_map &map,
   if (!resampled)
     return oriented;
 
-  return resample (chain, oriented, *window, map.grid);
+  return resample (chain, oriented, *window, map.grid, filter);
+}
+
+double
+sampling_radius (pixel_filter filter, double scale)
+{
+  return filter_width (filter) / std::min (1., scale);
 }
 
 image_buffer
 resample (device_chain &chain, const image_buffer &input, pixel_rect window,
-          sample_grid grid, pixel_point origin)
+          sample_grid grid, pixel_filter filter, pixel_point origin)
 {
   const auto scale = grid.scale;
-  const auto taps = std::ceil (2 / std::min (1., scale));
+  const auto taps = std::ceil (2 * sampling_radius (filter, scale));
   if (taps > INT_MAX || scale > std::numeric_limits<float>::max ())
     throw std::length_error ("unrepresentable sampling support");
   return invoke_image (chain, window, input.format (), grid, kernels::resample,
                        input, 0, 0, grid.offset_x + origin.x,
-                       grid.offset_y + origin.y, scale, 1, 0, int (taps));
+                       grid.offset_y + origin.y, scale, filter_width (filter),
+                       is_lanczos (filter), int (taps));
 }
 }
