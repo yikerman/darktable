@@ -29,7 +29,8 @@ _initial (const input_facts &facts)
 {
   if (!facts.traits ().color_sensor ())
     return {};
-  return s{ .mode = facts.kind () == input_kind::four_color ? clip : opposed };
+  return s{ .mode = facts.kind () == input_kind::four_color ? clip : opposed,
+            .clip = std::min (s{}.clip, facts.linear_response_limit) };
 }
 
 static input_area
@@ -184,6 +185,15 @@ extern const operation_spec highlights_spec = operation_definition<s>{
   .accepts_rgb = true,
   .order = 4,
   .initial = _initial,
+  .saturation =
+      [] (const s &p, const operation_frame &frame, const sensor_levels &input)
+    {
+      const auto method = p.method (frame.facts->kind ());
+      if (method == opposed || method == laplacian || method == segments)
+        return input;
+      const auto maximum = std::max ({ 1.f, input[0], input[1], input[2] });
+      return sensor_levels{ maximum, maximum, maximum, input[3] };
+    },
   .view = parameters<highlights_view> (
       { { .key = "mask",
           .value = &highlights_view::mask,

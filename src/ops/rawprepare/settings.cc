@@ -26,10 +26,24 @@ rawprepare_settings::sensor_levels (const input_facts &facts) const
   return levels.value_or (raw_levels{ facts.black, facts.white });
 }
 
-static frame_change
-_geometry (const rawprepare_settings &, const operation_frame &frame)
+pixel_rect
+rawprepare_settings::active (const input_facts &facts) const
 {
-  return { .bounds = tag<space::output> (frame.facts->active),
+  if (!borders)
+    return facts.active;
+  const auto [left, top, right, bottom] = *borders;
+  const pixel_rect area{ left, top, facts.full.width - left - right,
+                         facts.full.height - top - bottom };
+  area.validate ();
+  return area;
+}
+
+static frame_change
+_geometry (const rawprepare_settings &p, const operation_frame &frame)
+{
+  if (frame.facts->kind () == input_kind::linear_raw)
+    return frame.facts->sensor_geometry (p.active (*frame.facts));
+  return { .bounds = tag<space::output> (p.active (*frame.facts)),
            .forward
            = [] (point_in<space::input> p) { return tag<space::output> (p); },
            .reverse = [] (point_in<space::output> p)
@@ -37,9 +51,14 @@ _geometry (const rawprepare_settings &, const operation_frame &frame)
 }
 
 static input_area
-_needs (const rawprepare_settings &, const operation_frame &,
+_needs (const rawprepare_settings &p, const operation_frame &frame,
         output_area window)
 {
+  if (frame.facts->kind () == input_kind::linear_raw)
+    return tag<space::input> (
+        grid_map (p.active (*frame.facts), frame.facts->exif_orientation)
+            .required (window)
+            .value ());
   return next (window);
 }
 
@@ -74,9 +93,10 @@ sensor_gains (const rawprepare_settings &p, const input_facts &facts)
 static std::optional<rawprepare_settings>
 _initial (const input_facts &facts)
 {
-  if (!facts.mosaic ())
+  if (!facts.raw ())
     return {};
   rawprepare_settings p;
+  p.flat_field = bool (facts.pre_gain);
   if (facts.traits ().color == sensor_color::unknown)
     {
       auto &gains
@@ -129,6 +149,47 @@ _add_levels (operation_fields &fields)
   fields.emplace ("levels", std::vector<float>{});
 }
 
+static void
+_add_borders (operation_fields &fields)
+{
+  fields.emplace ("borders", std::vector<float>{});
+}
+
+static void
+_add_flat_field (operation_fields &fields)
+{
+  fields.emplace ("flat_field", false);
+}
+
+static const field<s> _borders{
+  .key = "borders",
+  .value = { &s::borders,
+             [] (const auto &v)
+               {
+                 return v ? std::vector<float> (v->begin (), v->end ())
+                          : std::vector<float>{};
+               },
+             [] (const std::vector<float> &saved, auto &v)
+               {
+                 if (saved.empty ())
+                   return true;
+                 if (saved.size () != 4
+                     || !std::ranges::all_of (saved,
+                                              [] (float value)
+                                                {
+                                                  return value >= 0
+                                                         && value <= 65535
+                                                         && std::floor (value)
+                                                                == value;
+                                                }))
+                   return false;
+                 std::ranges::copy (saved, v.emplace ().begin ());
+                 return true;
+               } },
+  .label = N_ ("crop"),
+  .hidden = true
+};
+
 static const field<s> _gains{
   .key = "reference_gains",
   .value = { &s::reference_gains,
@@ -180,13 +241,26 @@ static const field<s> _levels{
 extern const operation_spec rawprepare_spec = operation_definition<s>{
   .label = N_ ("raw black/white point"),
   .model = color_model::none,
-  .fields = { _gains, _levels },
+  .fields = { _gains,
+              _levels,
+              _borders,
+              { .key = "flat_field",
+                .value = &s::flat_field,
+                .label = N_ ("flat field correction"),
+                .hidden = true } },
   .needs = _needs,
   .memory = [] (const s &p, const operation_frame &frame) -> operation_memory
     {
       const bool gained
           = sensor_gains (p, *frame.facts) != std::array{ 1.f, 1.f, 1.f, 1.f };
-      return { .managed_bytes_per_pixel = gained ? sizeof (float) : 0 };
+      const bool linear = frame.facts->kind () == input_kind::linear_raw;
+      const auto &map
+          = linear ? frame.facts->post_gain : frame.facts->pre_gain;
+      const bool flat = p.flat_field && map;
+      return { .fixed_bytes = flat ? map->values.size () * sizeof (float) : 0,
+               .managed_bytes_per_pixel
+               = linear ? (1 + int (flat)) * 4 * sizeof (float)
+                        : (int (gained) + int (flat)) * sizeof (float) };
     },
   .geometry = _geometry,
   .valid = _valid,
@@ -195,10 +269,17 @@ extern const operation_spec rawprepare_spec = operation_definition<s>{
   .order = 1,
   .initial = _initial,
   .lacks = _lacks,
+  .readout =
+      [] (const s &p, const input_facts &facts)
+    {
+      const auto levels = p.sensor_levels (facts);
+      return sensor_readout{ p.active (facts), levels.black,
+                             levels.effective_white () };
+    },
   .saturation = _saturation,
   .presets
   = { { N_ ("passthrough"), { .levels = raw_levels{} }, { "levels" } } },
-  .upgrades = { _add_levels },
+  .upgrades = { _add_levels, _add_borders, _add_flat_field },
   .single_instance = true,
   .unsafe_copy = true
 };

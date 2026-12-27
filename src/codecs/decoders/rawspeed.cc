@@ -73,7 +73,8 @@ _directory (const Exiv2::ExifData &tags)
       const sensor_directory result{ tags, tag.groupName () };
       if (tag.toInt64 () == cfa
           || (tag.toInt64 () == linear_raw
-              && result.integer ("SamplesPerPixel") == 1
+              && (result.integer ("SamplesPerPixel") == 1
+                  || result.integer ("SamplesPerPixel") == 3)
               && !(result.integer ("NewSubfileType") & 1)))
         return result;
     }
@@ -209,16 +210,33 @@ _preview (const decode_context &ctx, const Exiv2::Image &file,
 // both libraries round fractional black levels, which can span the whole range
 // of a floating DNG, and LibRaw assumes an integer default for the white level
 void
-_float_levels (const Exiv2::ExifData &tags, input_facts &f)
+_dng_levels (const Exiv2::ExifData &tags, input_facts &f)
 {
   const auto sensor = _directory (tags);
   if (!sensor)
-    throw std::invalid_argument ("missing floating sensor directory");
+    throw std::invalid_argument ("missing DNG sensor directory");
   const auto *white = sensor->find ("WhiteLevel"),
              *black = sensor->find ("BlackLevel");
   const auto *repeat = sensor->find ("BlackLevelRepeatDim"),
              *area = sensor->find ("ActiveArea");
-  f.white = white ? white->toFloat () : 1;
+  if (white)
+    f.white = white->toFloat ();
+  else if (f.floating_raw)
+    f.white = 1;
+  // RawSpeed skips BlackLevel for multi-channel images (DngDecoder.cpp:826)
+  if (f.kind () == input_kind::linear_raw)
+    {
+      if (white && white->count () != 1
+          && (white->count () != 3 || white->toFloat (1) != f.white
+              || white->toFloat (2) != f.white))
+        throw std::invalid_argument ("unsupported linear white levels");
+      if (black && black->count () != 1 && black->count () != 3)
+        throw std::invalid_argument ("unsupported linear black levels");
+      for (int c = 0; c < 3; ++c)
+        f.black[c] = black ? black->toFloat (black->count () == 1 ? 0 : c) : 0;
+      set_linear_black (f);
+      return;
+    }
   f.black.fill (black ? black->toFloat () : 0);
   if (!black || black->count () == 1)
     return;
@@ -283,15 +301,22 @@ _sensor (const decode_context &ctx, rawspeed::RawDecoder &decoder,
 
   decoder.interpolateBadPixels = false;
   decoder.applyStage1DngOpcodes = false;
+  // lossy DNGs otherwise get OpcodeList2 during unpack (DngDecoder.cpp)
+  if (const auto sensor = _directory (header.exifData ());
+      sensor && sensor->integer ("Compression") == 0x884c
+      && sensor->find ("OpcodeList2"))
+    decoder.uncorrectedRawValues = true;
   decoder.decodeRaw ();
   decoder.decodeMetaData (&_cameras ());
   auto raw = decoder.mRaw;
   if (const auto errors = raw->getErrors (); !errors.empty ())
     throw std::invalid_argument (errors.front ());
   const bool floating = raw->getDataType () == rawspeed::RawImageType::F32;
-  if (raw->getCpp () != 1
+  const bool linear
+      = !raw->isCFA && (raw->getCpp () == 3 || raw->getCpp () == 4);
+  if ((!linear && raw->getCpp () != 1)
       || (!floating && raw->getDataType () != rawspeed::RawImageType::UINT16))
-    throw std::invalid_argument ("expected a single sensor plane");
+    throw std::invalid_argument ("unsupported sensor samples");
 
   const auto full = raw->getUncroppedDim (), crop = raw->getCropOffset ();
   f.backend = raw_backend::rawspeed;
@@ -315,11 +340,20 @@ _sensor (const decode_context &ctx, rawspeed::RawDecoder &decoder,
     f.black.fill (raw->blackLevel);
 
   const auto cell = raw->cfa.getSize ();
-  const bool mono = !raw->isCFA || (cell.x == 1 && cell.y == 1);
+  const bool mono = !linear && (!raw->isCFA || (cell.x == 1 && cell.y == 1));
   const bool four = m.colorMatrix.size () == 12;
-  if (!mono && (!m.wbCoeffs || (!four && m.colorMatrix.size () != 9)))
+  if (!mono && !linear
+      && (!m.wbCoeffs || (!four && m.colorMatrix.size () != 9)))
     throw std::invalid_argument ("missing camera calibration");
-  if (mono)
+  f.floating_raw = floating;
+  if (linear)
+    {
+      if (four || f.fuji_rotation_pos)
+        throw std::invalid_argument ("unsupported linear sensor layout");
+      f.decoder = image_decoder::linear_raw;
+      set_linear_black (f);
+    }
+  else if (mono)
     f.decoder = image_decoder::monochrome;
   else if (cell.x == 2 && cell.y == 2)
     {
@@ -372,6 +406,15 @@ _sensor (const decode_context &ctx, rawspeed::RawDecoder &decoder,
   const auto bind = [&]<typename T> (T *start) -> decoded_image
     {
       const auto stride = raw->pitch / int (sizeof (T));
+      if (linear)
+        {
+          if (ctx.admit)
+            ctx.admit (std::size_t (full.x) * full.y * 4 * sizeof (float));
+          auto pixels = unpack_samples<T> (
+              f.full, { start, std::size_t (stride) * full.y }, raw->getCpp (),
+              1.f, { .row_stride = stride, .padding = raw->getCpp () == 4 });
+          return { ctx.source.id (), std::move (f), std::move (pixels) };
+        }
       std::shared_ptr<T[]> samples (std::make_shared<rawspeed::RawImage> (raw),
                                     start);
       auto buffer = sample_buffer<T>::borrow (
@@ -434,21 +477,29 @@ _read ([[maybe_unused]] const decode_context &ctx)
     }();
 
   auto &facts = decoded.facts;
-  if (!decoded.integer_mosaic ())
-    _float_levels (file->exifData (), facts);
+  const auto &tags = file->exifData ();
+  const bool dng
+      = tags.findKey (Exiv2::ExifKey ("Exif.Image.DNGVersion")) != tags.end ();
+  if (facts.floating_raw || (dng && facts.kind () == input_kind::linear_raw))
+    _dng_levels (tags, facts);
   validate_mosaic (facts);
   if (facts.fuji_rotation_pos
       && (facts.fuji_rotation_pos < 3
           || facts.fuji_rotation_pos > facts.active.width - 3))
     throw std::invalid_argument ("invalid SuperCCD dimensions");
   for (const auto &tag : file->exifData ())
-    if (tag.tag () == 51022 && tag.typeId () == Exiv2::undefined)
+    if ((tag.tag () == 51022
+         || (tag.tag () == 51009 && facts.mosaic ()
+             && facts.traits ().color_sensor ()))
+        && tag.typeId () == Exiv2::undefined)
       {
         if (ctx.admit)
           ctx.admit (tag.size ());
         std::vector<Exiv2::byte> bytes (tag.size ());
         tag.copy (bytes.data (), Exiv2::bigEndian);
-        read_post_gain (facts, bytes, ctx.admit);
+        read_gain_maps (facts, bytes, ctx.admit,
+                        tag.tag () == 51009 ? gain_stage::sensor
+                                            : gain_stage::rgb);
       }
   if (facts.decoder == image_decoder::monochrome)
     return decoded;
@@ -465,10 +516,7 @@ _read ([[maybe_unused]] const decode_context &ctx)
     m.reset ();
   if (facts.fourth && !(facts.as_shot_neutral && facts.xyz_to_camera))
     throw std::invalid_argument ("invalid four-color sensor calibration");
-  if (const auto &tags = file->exifData ();
-      !facts.fourth
-      && tags.findKey (Exiv2::ExifKey ("Exif.Image.DNGVersion"))
-             != tags.end ())
+  if (!facts.fourth && dng)
     read_calibration (facts, *file);
   return decoded;
 #else
@@ -483,7 +531,7 @@ embedded_preview (const pinned_source &source, const input_facts &original,
 {
   try
     {
-      if (original.mosaic ())
+      if (original.raw ())
         return decode_source (source, decode_quality::camera_preview, {},
                               admit);
       const auto bytes = source.bytes ();

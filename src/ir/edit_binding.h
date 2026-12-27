@@ -154,6 +154,15 @@ struct field_spec
   std::vector<field_spec> record{};
 };
 
+// the sensor as interpreted by this edit, including steps before demosaic
+struct sensor_readout
+{
+  pixel_rect active{};
+  std::array<float, 4> black{};
+  float white = 0;
+  bool operator== (const sensor_readout &) const = default;
+};
+
 // the complete input of an operation, even if only a window of it is computed
 struct operation_frame
 {
@@ -164,6 +173,7 @@ struct operation_frame
   // of the requested image. nested layers are working RGB at full precision
   const render_options *render = nullptr;
   std::optional<pixel_rect> layer_bounds{};
+  bool monochrome = false;
 };
 
 // what the samples between two operations are. a stack starts with what the
@@ -321,7 +331,10 @@ struct operation_spec : parameter_spec
   pictures
   formats (input_kind source) const
   {
-    if (accepts_rgb && source == input_kind::rgb)
+    if (source == input_kind::linear_raw && reads == picture::codes)
+      return { picture::codes, picture::rgb, color_model::rgb };
+    if (accepts_rgb
+        && (source == input_kind::rgb || source == input_kind::linear_raw))
       return { picture::rgb, picture::rgb, color_model::rgb };
     return { reads, gives, model };
   }
@@ -339,6 +352,9 @@ struct operation_spec : parameter_spec
   // light of the scene. those of a style then take the place of those of the
   // photograph. an edit can still hold several
   std::function<bool (const typed_settings &)> unique{};
+  std::function<sensor_readout (const typed_settings &, const input_facts &)>
+      readout{};
+  std::function<bool (const typed_settings &)> monochrome{};
   // how the operation changes where the sensor clips
   std::function<sensor_levels (const typed_settings &, const operation_frame &,
                                const sensor_levels &)>

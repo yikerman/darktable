@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include "core/coords.hpp"
 #include <array>
 #include <optional>
 
@@ -35,6 +36,10 @@ struct rawprepare_settings
   // working rgb
   std::optional<std::array<float, 4>> reference_gains{};
   std::optional<raw_levels> levels{};
+  std::optional<std::array<int, 4>> borders{};
+  bool flat_field = false;
+
+  pixel_rect active (const input_facts &facts) const;
 
   raw_levels sensor_levels (const input_facts &facts) const;
   bool operator== (const rawprepare_settings &) const = default;

@@ -180,7 +180,7 @@ struct stage_run
         // (develop/masks/detail.c:128). those gains no longer correspond to
         // the channels of combined sensor colors
         const auto g
-            = combined ? sensor_levels{ 1, 1, 1, 1 } : step.saturation;
+            = combined ? sensor_levels{ 1, 1, 1, 1 } : stage.sensor_gains;
         detail = invoke_image (chain, current.bounds (),
                                { color_model::none, channel_role::coverage },
                                current.grid (), kernels::scharr, current,
@@ -203,7 +203,8 @@ struct stage_run
       detail = run (*detail, step, context);
     if (channel)
       channel = run (*channel, step, context);
-    if (step.input.model != step.output.model)
+    if (step.op.spec->reads != picture::rgb
+        && step.output.model == color_model::rgb)
       enter_rgb (step, context);
   }
 

@@ -16,7 +16,7 @@ namespace dt::ops
 bool
 demosaic_settings::valid (input_kind input) const
 {
-  if (input == input_kind::rgb)
+  if (input == input_kind::rgb || input == input_kind::linear_raw)
     return false;
   if (input == input_kind::monochrome && method != reconstruction::monochrome)
     return false;
@@ -237,6 +237,8 @@ extern const operation_spec demosaic_spec = operation_definition<s>{
     {
       return p.valid (original.kind) ? nullptr
                                      : N_ ("a sensor of another kind");
-    }
+    },
+  .monochrome
+  = [] (const s &p) { return p.method == reconstruction::monochrome; }
 };
 }

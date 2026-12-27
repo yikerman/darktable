@@ -6,8 +6,10 @@
 */
 
 #include "core/decoded_image.h"
+#include "ir/prepare.h"
 #include "ops/rawprepare/settings.h"
 #include "ui/gtk_ffi.hpp"
+#include "ui/gui/settings.hpp"
 #include "ui/libs/modulegroups.hpp"
 
 #include <cmath>
@@ -26,7 +28,8 @@ struct controls
   bool mono;
   bool attached = true;
   std::optional<gesture> active{};
-  std::array<GtkWidget *, 4> black{}, gains{};
+  std::array<GtkWidget *, 4> black{}, gains{}, borders{};
+  GtkWidget *flat_field = nullptr;
   GtkWidget *white = nullptr, *warning = nullptr, *reset_gains = nullptr;
 
   const input_facts &
@@ -61,15 +64,36 @@ struct controls
                                                : average;
   }
 
+  std::array<int, 4>
+  margins (const rawprepare_settings &p) const
+  {
+    const auto &f = facts ();
+    const auto &r = f.active;
+    return p.borders.value_or (std::array{ r.x, r.y,
+                                           f.full.width - r.x - r.width,
+                                           f.full.height - r.y - r.height });
+  }
+
   void
   refresh (const rawprepare_settings &p)
   {
     const auto levels = p.sensor_levels (facts ());
-    for (int i = 0; i < (mono ? 1 : 4); ++i)
-      bauhaus::set_value (black[i], black_value (levels, i));
+    mono = monochrome_sensor (context.editor.current ());
+    for (int i = 0; i < 4; ++i)
+      {
+        if (black[i])
+          {
+            gtk_widget_set_visible (black[i], i == 0 || !mono);
+            bauhaus::set_value (black[i], black_value (levels, i));
+          }
+        if (borders[i])
+          bauhaus::set_value (borders[i], margins (p)[i]);
+      }
     bauhaus::set_value (white, levels.white);
     gtk_widget_set_visible (warning,
                             levels.effective_white () != levels.white);
+    if (flat_field)
+      bauhaus::set_choice (flat_field, p.flat_field);
     if (reset_gains)
       {
         const auto reference = sensor_gains (p, facts ());
@@ -135,13 +159,14 @@ rawprepare_panel (const panel_context &context, instance_id id)
                                       N_ ("black level 1"),
                                       N_ ("black level 2"),
                                       N_ ("black level 3") };
-  const bool integer = context.original->integer_mosaic ();
+  const bool integer = !facts.floating_raw;
+  const bool linear = facts.kind () == input_kind::linear_raw;
   bauhaus::limits codes{ .max = std::max (raw_levels::max_code, facts.white),
                          .step = integer ? 1. : .0001,
                          .digits = integer ? 0u : 4u,
                          .soft_max
                          = integer ? 16384. : std::max (1.f, facts.white) };
-  for (int i = 0; i < (owner->mono ? 1 : 4); ++i)
+  for (int i = 0; i < (owner->mono ? 1 : linear ? 3 : 4); ++i)
     {
       codes.reset = owner->black_value (defaults, i);
       const auto *label = _ (labels[i]);
@@ -154,6 +179,13 @@ rawprepare_panel (const panel_context &context, instance_id id)
                 selected.black.fill (value);
               else
                 selected.black[i] = value;
+              if (s.facts ().kind () == input_kind::linear_raw)
+                {
+                  const auto &black = selected.black;
+                  const auto avg = (black[0] + black[1] + black[2]) / 3;
+                  selected.black[3]
+                      = s.facts ().floating_raw ? avg : std::round (avg);
+                }
               next.levels = selected;
             });
     }
@@ -217,6 +249,61 @@ rawprepare_panel (const panel_context &context, instance_id id)
             });
       gtk_box_append (box, owner->reset_gains);
     }
+  if (linear ? facts.post_gain : facts.pre_gain)
+    {
+      owner->flat_field = bauhaus::chooser (
+          _ ("flat field correction"),
+          { { 0, _ ("disabled") }, { 1, _ ("embedded GainMap") } },
+          p.flat_field,
+          [weak = std::weak_ptr (owner)] (int value)
+            {
+              if (auto s = weak.lock (); s && s->attached)
+                if (auto next = s->context.find<rawprepare_settings> (s->id))
+                  {
+                    next->flat_field = value;
+                    s->context.actions.send (s->context.editor.id (),
+                                             replace_settings{ s->id, *next });
+                  }
+            });
+      gtk::attach<field_address> (owner->flat_field, id, "flat_field");
+      gtk_widget_set_tooltip_text (
+          owner->flat_field,
+          _ ("raw flat field correction to compensate for lens shading"));
+      gtk_box_append (box, owner->flat_field);
+    }
+  if (context.preferences && context.preferences->get (allow_editing_crop))
+    {
+      gtk_box_append (box, gtk_label_new (C_ ("section", "crop")));
+      static constexpr std::array names{ N_ ("crop left"), N_ ("crop top"),
+                                         N_ ("crop right"),
+                                         N_ ("crop bottom") };
+      static constexpr std::array tips{ N_ ("crop left border"),
+                                        N_ ("crop top border"),
+                                        N_ ("crop right border"),
+                                        N_ ("crop bottom border") };
+      for (int i = 0; i < 4; ++i)
+        {
+          const int size = i % 2 ? facts.full.height : facts.full.width;
+          if (size <= 1)
+            continue;
+          owner->borders[i]
+              = add (_ (names[i]),
+                     { .max = double (std::min (65535, size - 1)),
+                       .step = 1,
+                       .reset = double (owner->margins (initial)[i]),
+                       .digits = 0,
+                       .soft_max = double (std::min (256, size - 1)) },
+                     owner->margins (p)[i], _ (tips[i]),
+                     [i, size] (const controls &s, rawprepare_settings &next,
+                                float value)
+                       {
+                         auto margins = s.margins (next);
+                         margins[i] = std::min (int (value),
+                                                size - margins[i ^ 2] - 1);
+                         next.borders = margins;
+                       });
+        }
+    }
   owner->refresh (p);
   return { GTK_WIDGET (box),
            [owner]
@@ -227,6 +314,9 @@ rawprepare_panel (const panel_context &context, instance_id id)
                  if (w)
                    bauhaus::set_change (w, {});
                bauhaus::set_change (owner->white, {});
+               for (auto *w : owner->borders)
+                 if (w)
+                   bauhaus::set_change (w, {});
                for (auto *w : owner->gains)
                  if (w)
                    bauhaus::set_change (w, {});

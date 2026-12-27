@@ -60,7 +60,7 @@ prepare_import (const std::filesystem::path &file, std::stop_token stop)
   fields["full_width"] = std::to_string (facts.full.width);
   fields["full_height"] = std::to_string (facts.full.height);
   fields["monochrome"] = facts.kind () == input_kind::monochrome ? "1" : "0";
-  if (facts.mosaic ())
+  if (facts.raw ())
     fields["kind"] = "raw";
   else if (facts.decoder == image_decoder::pfm
            || facts.decoder == image_decoder::rgbe

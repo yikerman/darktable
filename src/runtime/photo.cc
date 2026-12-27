@@ -77,7 +77,7 @@ operation_frame
 photo_frame (const decoded_image &original)
 {
   auto frame = original_frame (original);
-  if (original.facts.mosaic ())
+  if (original.facts.raw ())
     frame.bounds
         = next (original.facts.sensor_geometry (original.facts.active).bounds);
   return frame;
@@ -99,6 +99,14 @@ _projection (const edit &image, std::optional<instance_id> instance,
              operation_frame frame, const render_options &options,
              input_area &bounds)
 {
+  if (image.input.kind != input_kind::rgb)
+    {
+      const auto codes
+          = present (bind_operation (image.stack.front ().params));
+      const auto &facts = *frame.facts;
+      const auto sensor = codes.spec->readout (codes.settings, facts);
+      frame.bounds = next (facts.sensor_geometry (sensor.active).bounds);
+    }
   std::optional<frame_change> after;
   const auto append = [&] (frame_change change)
     {
@@ -141,7 +149,7 @@ photo_bounds (const edit &image, const decoded_image &original,
               const render_options &options)
 {
   input_area bounds{};
-  return _projection (image, {}, photo_frame (original), options, bounds)
+  return _projection (image, {}, original_frame (original), options, bounds)
       .bounds;
 }
 
@@ -294,7 +302,7 @@ _camera (const prepared_stage &stage, const input_facts &facts,
     return {};
   return std::make_shared<const camera_profile> (facts, stage.image->color,
                                                  assets, stage.image->working,
-                                                 rgb->saturation);
+                                                 stage.sensor_gains);
 }
 
 prepared_photo
@@ -331,7 +339,9 @@ prepare_photo (request_ptr request, const decoded_image &original,
           return original_frame (input);
         });
   photo.plan.stop = stop;
-  std::map<source_id, std::shared_ptr<const raw_histogram>> histograms;
+  std::map<source_id,
+           std::pair<sensor_readout, std::shared_ptr<const raw_histogram>>>
+      histograms;
   for (auto &stage : photo.plan.stages)
     {
       const auto &decoded = photo.source (stage);
@@ -340,17 +350,19 @@ prepare_photo (request_ptr request, const decoded_image &original,
       if (auto first = std::ranges::find_if (stage.steps, meter);
           first != stage.steps.end ())
         {
-          auto &histogram = histograms[decoded.source];
-          if (!histogram)
+          const auto selected = read_sensor (stage.image, decoded.facts);
+          auto &[previous, histogram] = histograms[decoded.source];
+          if (!histogram || selected != previous)
             {
               // histogram_raw keeps a 65536-bin partial per 64-row stripe on
               // CPU
               if (analysis)
                 analysis (
-                    (1 + (std::size_t (decoded.facts.active.height) + 63) / 64)
+                    (1 + (std::size_t (selected.active.height) + 63) / 64)
                     * 65536 * sizeof (std::uint32_t));
               histogram = std::make_shared<const raw_histogram> (
-                  analyze_raw (decoded));
+                  analyze_raw (decoded, selected));
+              previous = selected;
             }
           stage.histogram = histogram;
           // the measured gain also changes where later steps clip
@@ -370,7 +382,7 @@ prepare_photo (request_ptr request, const decoded_image &original,
                 levels = step.op.saturation (step.frame, levels);
             }
         }
-      if (decoded.facts.mosaic ()
+      if (decoded.facts.raw ()
           && stage.image->color.profile != DT_COLORSPACE_NONE)
         stage.camera
             = _camera (stage, decoded.facts, closure.resources.assets);

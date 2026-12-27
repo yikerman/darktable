@@ -332,24 +332,24 @@ extern const part preferences{
                      cairo_arc (cr, 0, 0, .145, 0, 2 * G_PI);
                      cairo_stroke (cr);
                    } } },
-  .settings
-  = { { "import",
-        N_ ("defaults for new photographs"),
-        { &output, &recursive, &ignore_jpeg, &metadata[0], &metadata[1],
-          &metadata[2], &metadata[3] } },
-      { "processing",
-        N_ ("processing"),
-        { &workflow_choice, &per_camera, &device, &tile, &work, &cache },
-        _apply_processing },
-      { "display",
-        N_ ("display"),
-        { &monitor, &monitor_icc, &intent, &bpc, &peak },
-        _apply_display },
-      { "interface",
-        N_ ("interface"),
-        { &colors, &compact, &icons, &rounded, &highlight, &focused, &expanded,
-          &stylesheet, &tooltips },
-        _apply_interface } }
+  .settings = { { "import",
+                  N_ ("defaults for new photographs"),
+                  { &output, &recursive, &ignore_jpeg, &metadata[0],
+                    &metadata[1], &metadata[2], &metadata[3] } },
+                { "processing",
+                  N_ ("processing"),
+                  { &workflow_choice, &per_camera, &allow_editing_crop,
+                    &device, &tile, &work, &cache },
+                  _apply_processing },
+                { "display",
+                  N_ ("display"),
+                  { &monitor, &monitor_icc, &intent, &bpc, &peak },
+                  _apply_display },
+                { "interface",
+                  N_ ("interface"),
+                  { &colors, &compact, &icons, &rounded, &highlight, &focused,
+                    &expanded, &stylesheet, &tooltips },
+                  _apply_interface } }
 };
 }
 }

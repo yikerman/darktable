@@ -278,7 +278,8 @@ demosaic (device_chain &chain, const image_buffer &mosaic,
   if (!p.passthrough () && p.sharpen)
     rgb = _sharpen (chain, rgb, raw, sites, p, context);
   if (p.dual () && p.dual_threshold > 0)
-    rgb = _dual (chain, rgb, raw, sites, context.saturation, p.dual_threshold);
+    rgb = _dual (chain, rgb, raw, sites, context.sensor_gains,
+                 p.dual_threshold);
   if (p.gain_map && facts.post_gain)
     {
       const auto &map = *facts.post_gain;

@@ -16,7 +16,8 @@ enum class input_kind
   bayer,
   xtrans,
   four_color,
-  monochrome
+  monochrome,
+  linear_raw
 };
 
 // what a file records about the colors of its sensor. the samples of other

@@ -19,7 +19,8 @@ struct input_facts;
 struct exposure_facts
 {
   float camera_bias = 0, highlight_bias = 0;
-  bool sensor = false; // whether there is a histogram to measure
+  bool sensor = false;
+  bool automatic = sensor; // new deflicker edits require integer codes
 };
 exposure_facts camera_exposure (const input_facts &facts);
 

@@ -25,7 +25,7 @@ decode_binding::decode_binding (const decoded_image &original)
     : source (original.source)
 {
   const auto &facts = original.facts;
-  if (facts.mosaic ())
+  if (facts.raw ())
     return;
   working = facts.working;
   profile = facts.assigned.type;
@@ -38,7 +38,7 @@ matches (const edit &image, const decoded_image &original)
 {
   const auto &facts = original.facts;
   const auto profile = image.color.profile;
-  if (facts.mosaic () && profile != DT_COLORSPACE_NONE
+  if (facts.raw () && profile != DT_COLORSPACE_NONE
       && profile != DT_COLORSPACE_FILE && !linear_working (profile))
     {
       if (profile == DT_COLORSPACE_DNG_LOOK)

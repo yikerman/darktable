@@ -34,24 +34,30 @@ raw_histogram
 analyze_raw (const decoded_image &input)
 {
   const auto &facts = input.facts;
-  if (!facts.mosaic () || facts.quality != decode_quality::full)
+  return analyze_raw (input, { facts.active, facts.black, facts.white });
+}
+
+raw_histogram
+analyze_raw (const decoded_image &input, const sensor_readout &sensor)
+{
+  if (!input.facts.mosaic () || input.facts.quality != decode_quality::full)
     throw std::invalid_argument ("the histogram needs the full sensor");
 
   constexpr int bins = 65536;
   std::vector<std::uint32_t> counts (bins);
   Buffer<std::uint32_t, 2> output (counts.data (), 1, bins);
-  const auto &b = facts.black;
-  float black = (b[0] + b[1] + b[2] + b[3]) * .25f, white = facts.white;
+  const auto &b = sensor.black;
+  float black = (b[0] + b[1] + b[2] + b[3]) * .25f, white = sensor.white;
   int error = 0;
   if (input.integer_mosaic ())
     {
-      const auto active = input.raw ().crop (facts.active);
+      const auto active = input.raw ().crop (sensor.active);
       error = dt_hl_histogram_raw_cpu (active.raw (), output.raw_buffer ());
     }
   else
     {
       const auto active
-          = std::get<image_buffer> (input.pixels).crop (facts.active);
+          = std::get<image_buffer> (input.pixels).crop (sensor.active);
       const float scale = (bins - 1) / white;
       error = dt_hl_histogram_raw_float_cpu (active.raw (), scale,
                                              output.raw_buffer ());
@@ -66,7 +72,7 @@ analyze_raw (const decoded_image &input)
   black = std::round (black);
   if (!(black < white))
     throw std::invalid_argument ("invalid deflicker range");
-  return { facts.active, black, white, std::move (counts) };
+  return { sensor.active, black, white, std::move (counts) };
 }
 
 float

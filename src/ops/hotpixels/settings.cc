@@ -18,7 +18,9 @@ _needs (const hotpixels_settings &p, const operation_frame &frame,
 {
   if (p.strength == 0)
     return next (window);
-  const int radius = frame.facts->kind () == input_kind::monochrome ? 1 : 2;
+  const int radius
+      = frame.monochrome || frame.facts->kind () == input_kind::monochrome ? 1
+                                                                           : 2;
   auto region = around (window, radius, frame);
   if (p.markfixed)
     {

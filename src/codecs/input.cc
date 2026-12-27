@@ -174,7 +174,7 @@ void
 check_input_profile (const pinned_asset &profile, const input_facts &facts)
 {
   const auto linear = linear_icc (DT_COLORSPACE_LIN_REC2020);
-  if (facts.mosaic ())
+  if (facts.raw ())
     {
       if (facts.kind () == input_kind::four_color
           || !facts.traits ().color_sensor ())
@@ -344,16 +344,18 @@ unpack_samples (pixel_rect full, std::span<const T> samples, int channels,
                 float scale, unpack_options options)
 {
   const auto n = std::size_t (full.width) * full.height;
-  if (channels < 1 || channels > 4 || samples.size () != n * channels
+  const int stride
+      = options.row_stride ? options.row_stride : full.width * channels;
+  if (channels < 1 || channels > 4 || stride < full.width * channels
+      || samples.size () != std::size_t (stride) * full.height
       || (options.half && !std::is_same_v<T, std::uint16_t>))
     throw std::invalid_argument ("invalid sample layout");
   auto result = image_buffer::allocate (
       full, { color_model::rgb, channel_role::alpha });
   const halide_dimension_t dims[]{
     { full.x, full.width, options.planar ? 1 : channels, 0 },
-    { full.y, full.height, options.planar ? full.width : full.width * channels,
-      0 },
-    { 0, channels, options.planar ? int (n) : 1, 0 }
+    { full.y, full.height, options.planar ? full.width : stride, 0 },
+    { 0, options.padding ? 3 : channels, options.planar ? int (n) : 1, 0 }
   };
   Halide::Runtime::Buffer<const T, 3> input (samples.data (), 3, dims);
   input.set_host_dirty ();
@@ -542,7 +544,7 @@ decode_source (const pinned_source &source, decode_quality quality,
 {
   const auto &codec = select_decoder (source.bytes ());
   auto image = codec.read ({ source, quality, color, admit });
-  if (!image.facts.mosaic ())
+  if (!image.facts.raw ())
     image.facts.assigned = color.assigned;
   else if (image.facts.traits ().color_sensor () && !image.facts.fourth)
     camera_matrices (image.facts);

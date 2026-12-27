@@ -86,7 +86,7 @@ change_exposure (exposure_settings e, exposure_field field, float value,
       e.compensate_highlights = value != 0;
       break;
     case exposure_field::deflicker:
-      if (value != 0 && !facts.sensor)
+      if (value != 0 && !facts.automatic)
         return {};
       e.deflicker = value != 0;
       break;
@@ -112,7 +112,8 @@ camera_exposure (const input_facts &facts)
 {
   // files record nonsense at times (iop/exposure.c)
   return { std::clamp (facts.camera_bias, -5.f, 5.f),
-           std::clamp (facts.highlight_bias, 0.f, 4.f), facts.mosaic () };
+           std::clamp (facts.highlight_bias, 0.f, 4.f), facts.raw (),
+           facts.mosaic () && !facts.floating_raw };
 }
 
 exposure_transform

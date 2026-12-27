@@ -10,6 +10,7 @@
 #include "ui/gui/desktop/dialogs.h"
 
 #include <functional>
+#include <glib/gi18n.h>
 #include <map>
 #include <memory>
 #include <optional>
@@ -36,6 +37,11 @@ template <typename T> struct setting
   std::vector<setting_choice> choices{}; // of an int
   std::optional<file_choice> path{};     // of a string
   bool first_run = false;                // also asked at the first start
+};
+
+inline const setting<bool> allow_editing_crop{
+  "plugins/darkroom/rawprepare", "allow_editing_crop",
+  N_ ("allow editing raw cropping boundaries")
 };
 
 using any_setting

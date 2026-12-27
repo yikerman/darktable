@@ -7,6 +7,7 @@
 
 #include "core/work_queue.h"
 #include "dt_hl_exposure_spot_cpu.h"
+#include "ir/prepare.h"
 #include "runtime/analysis.h"
 #include "runtime/point.h"
 #include "ui/dtgtk/paint.hpp"
@@ -79,6 +80,7 @@ struct controls : std::enable_shared_from_this<controls>
   std::optional<gesture> active{};
   std::optional<std::array<float, 3>> sample{};
   std::shared_ptr<const edit_session::snapshot> pending{};
+  sensor_readout selected{};
   std::optional<raw_histogram> histogram{};
   std::optional<job<raw_histogram>> reading{};
   gtk::wakeup ready{ [this]
@@ -120,18 +122,28 @@ struct controls : std::enable_shared_from_this<controls>
   void
   show (const exposure_settings &p)
   {
-    if (!p.deflicker)
+    if (!p.deflicker || !c.original)
       return;
+    const auto current = read_sensor (c.editor.current (), c.original->facts);
+    if (selected != current)
+      {
+        selected = current;
+        histogram.reset ();
+        gtk_label_set_text (GTK_LABEL (correction), "");
+        if (reading)
+          reading->cancel ();
+        reading.reset ();
+      }
     if (histogram)
       {
         const float ev = deflicker_ev (*histogram, p.percentile, p.target);
         gtk_label_set_text (GTK_LABEL (correction),
                             std::format ("{:.2f} {}", ev, _ ("EV")).c_str ());
       }
-    else if (!reading && c.original && c.workers)
-      reading = c.workers->submit ([source = c.original] (std::stop_token)
-                                     { return analyze_raw (*source); },
-                                   ready.remote ());
+    else if (!reading && c.workers)
+      reading = c.workers->submit (
+          [source = c.original, current] (std::stop_token)
+            { return analyze_raw (*source, current); }, ready.remote ());
   }
 
   void

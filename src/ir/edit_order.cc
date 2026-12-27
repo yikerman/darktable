@@ -140,7 +140,7 @@ _valid_document (const edit &image)
   const auto &t = image.output;
   const auto &[kind, recorded] = image.input;
   const auto &c = image.color;
-  return kind >= input_kind::rgb && kind <= input_kind::monochrome
+  return kind >= input_kind::rgb && kind <= input_kind::linear_raw
          && recorded >= sensor_color::unknown
          && recorded <= sensor_color::as_shot
          && (image.input.color_sensor () || recorded == sensor_color::as_shot)
@@ -366,7 +366,8 @@ valid_edit::working_start () const
     return 0;
   const auto ops = operations ();
   std::size_t first = 0;
-  while (first < ops.size () && ops[first].spec->reads != picture::rgb)
+  while (first < ops.size ()
+         && ops[first].spec->formats (image.input.kind).reads != picture::rgb)
     ++first;
 
   // only an enabled manual transfer requests a camera RGB prefix. a layer

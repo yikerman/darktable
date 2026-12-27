@@ -284,11 +284,11 @@ get_metadata (context &c, const record &a)
                        { "height", std::int64_t (facts.active.height) },
                        { "orientation",
                          std::int64_t (facts.exif_orientation) },
-                       { "raw", facts.mosaic () },
+                       { "raw", facts.raw () },
                        { "exposure_bias", double (facts.camera_bias) } };
         if (facts.iso > 0)
           camera.emplace ("iso", double (facts.iso));
-        if (facts.mosaic ())
+        if (facts.raw ())
           {
             list black;
             for (const auto level : facts.black)

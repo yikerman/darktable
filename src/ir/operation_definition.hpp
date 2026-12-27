@@ -230,6 +230,8 @@ template <operation_settings T> struct operation_definition
   std::optional<T> (*initial) (const input_facts &) = nullptr;
   const char *(*lacks) (const T &, const input_traits &) = nullptr;
   bool (*unique) (const T &) = nullptr;
+  sensor_readout (*readout) (const T &, const input_facts &) = nullptr;
+  bool (*monochrome) (const T &) = nullptr;
   sensor_levels (*saturation) (const T &, const operation_frame &,
                                const sensor_levels &) = nullptr;
   bool (*histogram) (const T &) = nullptr;
@@ -329,6 +331,13 @@ template <operation_settings T> struct operation_definition
     if (unique)
       spec.unique
           = [f = unique] (const typed_settings &x) { return f (x.as<T> ()); };
+    if (readout)
+      spec.readout
+          = [f = readout] (const typed_settings &x, const input_facts &facts)
+        { return f (x.as<T> (), facts); };
+    if (monochrome)
+      spec.monochrome = [f = monochrome] (const typed_settings &x)
+        { return f (x.as<T> ()); };
     if (saturation)
       spec.saturation = [f = saturation] (const typed_settings &x,
                                           const operation_frame &frame,

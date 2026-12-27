@@ -233,7 +233,7 @@ struct controls : std::enable_shared_from_this<controls>
               ? camera_illuminant ({ .frame = { {}, 1, &facts },
                                      .window = {},
                                      .working = e.working,
-                                     .saturation = gains })
+                                     .sensor_gains = gains })
               : camera_profile (facts, e.color, {}, e.working, gains)
                     .illuminant;
     if (!xyz)

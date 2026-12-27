@@ -529,7 +529,7 @@ _edit (IO &io, auto &image)
   _version (io);
   _require (io.tag ("source"));
   io.bytes (image.source.bytes.data (), image.source.bytes.size ());
-  _enum (io, image.input.kind, std::uint32_t (input_kind::monochrome));
+  _enum (io, image.input.kind, std::uint32_t (input_kind::linear_raw));
   _enum (io, image.input.color, std::uint32_t (sensor_color::as_shot));
   _require (io.tag ("color"));
   _input (io, image.color);

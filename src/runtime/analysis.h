@@ -24,6 +24,8 @@ struct raw_histogram
 
 // of the active codes. those of a floating sensor put the white level at 65535
 raw_histogram analyze_raw (const decoded_image &input);
+raw_histogram analyze_raw (const decoded_image &input,
+                           const sensor_readout &sensor);
 // the correction that brings a percentile of the codes to a level
 float deflicker_ev (const raw_histogram &histogram, float percentile,
                     float target);

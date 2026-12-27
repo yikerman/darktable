@@ -84,8 +84,7 @@ class GainMap : public Generator<GainMap>
 {
 public:
   Input<Buffer<float, 3>> input{ "input" };
-  Input<Buffer<float, 3>[4]> map{ "map" };
-  Input<int> dx{ "dx" }, dy{ "dy" }, left{ "left" }, top{ "top" };
+  Input<Buffer<float, 3>> map{ "map" };
   Input<float> width{ "width" }, height{ "height" }, ox{ "ox" }, oy{ "oy" },
       sx{ "sx" }, sy{ "sy" };
   Output<Buffer<float, 3>> output{ "output" };
@@ -94,16 +93,13 @@ public:
   generate ()
   {
     Var x, y, c;
-    const Expr u = ((x + dx) / width - ox) * sx;
-    const Expr v = ((y + dy) / height - oy) * sy;
-    std::vector<Expr> gains;
-    for (int i = 0; i < 4; i++)
-      {
-        map[i].dim (0).set_min (0);
-        map[i].dim (1).set_min (0);
-        gains.push_back (dt::sample_gain_map (map[i], u, v, 0));
-      }
-    output (x, y, c) = input (x, y, c) * mux (_phase (x, y, left, top), gains);
+    const Expr u = (x / width - ox) * sx;
+    const Expr v = (y / height - oy) * sy;
+    const Expr site = min (_phase (x, y, 0, 0), map.dim (2).extent () - 1);
+    map.dim (0).set_min (0).set_stride (map.dim (2).extent ());
+    map.dim (1).set_min (0);
+    map.dim (2).set_min (0).set_stride (1);
+    output (x, y, c) = input (x, y, c) * dt::sample_gain_map (map, u, v, site);
     _schedule<1> (get_target (), output, x, y, c);
   }
 };

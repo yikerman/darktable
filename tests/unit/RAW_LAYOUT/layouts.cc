@@ -454,7 +454,7 @@ _four_color (const std::filesystem::path &path, backend device)
       operation_context context{};
       context.frame.facts = &neutral;
       context.working = working;
-      context.saturation = sensor_gains ({}, neutral);
+      context.sensor_gains = sensor_gains ({}, neutral);
       const auto scene = camera_illuminant (context).value ();
       _close (scene[0], d65[0], .001);
       _close (scene[2], d65[2], .001);

@@ -182,7 +182,7 @@ _name (dt_colorspaces_color_profile_type_t type)
 const char *
 _original_name (const input_facts &facts)
 {
-  if (facts.mosaic ())
+  if (facts.raw ())
     return !facts.xyz_to_camera ? _ ("none")
            : facts.dng          ? _ ("embedded matrix")
                                 : _ ("standard color matrix");
@@ -238,16 +238,15 @@ _profiles (const input_facts &facts, int selected)
                           _ ("alternate color matrix") } })
     if (facts.matrices.contains (dt_colorspaces_color_profile_type_t (type)))
       list.push_back ({ type, name });
-  if (facts.mosaic () || facts.samples == color_model::rgb)
+  if (facts.raw () || facts.samples == color_model::rgb)
     for (const auto &[type, name] : files::profiles)
       if (type != DT_COLORSPACE_NONE && type != DT_COLORSPACE_FILE
           && (type != facts.encoding || facts.embedded_profile)
           && assignable (type, facts.traits ()))
         list.push_back ({ type, _name (type) });
   if (_takes_file (facts))
-    list.push_back ({ DT_COLORSPACE_FILE, facts.mosaic ()
-                                              ? _ ("ICC or DCP file")
-                                              : _ ("ICC file") });
+    list.push_back ({ DT_COLORSPACE_FILE,
+                      facts.raw () ? _ ("ICC or DCP file") : _ ("ICC file") });
   return list;
 }
 
@@ -676,7 +675,7 @@ color_document::change (color_change colors,
               || (facts.samples == color_model::cmyk && !input->icc)))
         throw std::invalid_argument (
             _ ("the profile does not fit this photograph"));
-      if (facts.mosaic () && input->profile != DT_COLORSPACE_NONE)
+      if (facts.raw () && input->profile != DT_COLORSPACE_NONE)
         {
           if (!matches (**next, *original)
               || (input->profile == DT_COLORSPACE_DNG_LOOK

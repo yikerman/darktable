@@ -67,6 +67,8 @@ struct unpack_options
   bool planar = false;
   bool half = false;
   lab_encoding lab = lab_encoding::none;
+  int row_stride = 0;
+  bool padding = false;
 };
 
 // gray, gray-alpha, RGB or RGBA in native byte order, zero origin

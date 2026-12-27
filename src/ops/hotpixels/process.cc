@@ -20,7 +20,9 @@ hotpixels (device_chain &chain, const image_buffer &input,
 {
   if (p.strength == 0)
     return input;
-  const mosaic_pattern pattern (*context.frame.facts);
+  const auto pattern = context.frame.monochrome
+                           ? mosaic_pattern{}
+                           : mosaic_pattern (*context.frame.facts);
   const auto [d, e, f] = pattern.words;
   auto output
       = chain.allocate (context.window, input.format (), input.grid ());
@@ -40,7 +42,9 @@ hotpixels_count (device_chain &chain, const image_buffer &input,
 {
   if (p.strength == 0)
     return 0;
-  const mosaic_pattern pattern (*context.frame.facts);
+  const auto pattern = context.frame.monochrome
+                           ? mosaic_pattern{}
+                           : mosaic_pattern (*context.frame.facts);
   const auto [d, e, f] = pattern.words;
   const auto domain = window_of (chain, input, window);
   const auto count = chain.array<std::uint32_t> ({});

@@ -43,6 +43,7 @@ struct branch
   dt_colorspaces_color_profile_type_t working;
   std::vector<instance> stack;
   std::size_t camera_steps = 0;
+  bool monochrome = false;
   std::map<mask_id, mask> masks;
   std::map<instance_id, revision_stage> layers;
   bool operator== (const branch &) const = default;
@@ -135,6 +136,9 @@ make_cache_key (const render_request &request, const decoded_image &original,
       part.layers = needed.layers;
       part.source = image.source;
       part.input = image.input;
+      // passthrough changes the hot-pixel neighborhood even in a prefix
+      // that ends before the demosaicer
+      part.monochrome = monochrome_sensor (bound);
       part.color = image.color;
       part.working = image.working;
       std::set<instance_id> producers;
@@ -290,7 +294,7 @@ render_cache::publish (const cache_key &key, const evaluated_image &result,
   // an absent requested plane may represent an inactive mask. never retain
   // a partial result in its place.
   if ((k.plane && !result.plane)
-      || (k.detail && k.facts.mosaic () && !result.detail))
+      || (k.detail && k.facts.raw () && !result.detail))
     return false;
   const auto lanes = k.format.channels () + int (!scalar && result.plane)
                      + int (bool (result.detail))

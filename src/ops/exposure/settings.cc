@@ -17,7 +17,7 @@ namespace dt::ops
 static std::optional<exposure_settings>
 _initial (const input_facts &facts)
 {
-  if (!facts.mosaic ())
+  if (!facts.raw ())
     return {};
   return default_exposure (true, true, facts.kind () == input_kind::monochrome,
                            facts.baseline_exposure);
@@ -94,7 +94,9 @@ extern const operation_spec exposure_spec = operation_definition<s>{
   .lacks =
       [] (const s &p, const input_traits &original)
     {
-      return p.deflicker && original.kind == input_kind::rgb
+      return p.deflicker
+                     && (original.kind == input_kind::rgb
+                         || original.kind == input_kind::linear_raw)
                  ? N_ ("the histogram of a raw file")
                  : nullptr;
     },

@@ -1,0 +1,6 @@
+dt_test(RAW_INPUT_CONTROLS controls.cc dt_tiles dt_cache dt_input_image dt_codec dt_operations TIFF::TIFF)
+target_compile_definitions(test_RAW_INPUT_CONTROLS PRIVATE DT_TEST_CAMERA=$<OR:$<BOOL:${DT_RAWSPEED}>,$<BOOL:${DT_LIBRAW}>>)
+if((DT_RAWSPEED OR DT_LIBRAW) AND EXISTS "${DT_RAW_FIXTURES}/mire1-xtrans.raf")
+  add_test(NAME RAW_INPUT_CONTROLS_camera COMMAND test_RAW_INPUT_CONTROLS "${DT_RAW_FIXTURES}/mire1-xtrans.raf")
+endif()
+dt_gtk_test(RAW_INPUT_CONTROLS_PANEL panel.cc dt_panels dt_analysis dt_import TIFF::TIFF)

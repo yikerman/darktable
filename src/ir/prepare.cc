@@ -35,14 +35,40 @@ output_start (const edit &image, const render_options &options)
   return first;
 }
 
+sensor_readout
+read_sensor (const valid_edit &image, const input_facts &facts)
+{
+  const auto &codes = image.operations ().front ();
+  return codes.spec->readout (codes.settings, facts);
+}
+
+bool
+monochrome_sensor (const valid_edit &image)
+{
+  if (image->input.kind == input_kind::monochrome)
+    return true;
+  for (const auto &op : image.operations ())
+    {
+      if (op.spec->monochrome)
+        return op.spec->monochrome (op.settings);
+      if (op.spec->formats (image->input.kind).gives == picture::rgb)
+        break;
+    }
+  return false;
+}
+
 // the steps up to the requested stage, in their frames and formats
 static void
 _steps (prepared_stage &stage, const stage_inputs &needed,
         const render_options &options, sample_format rgb)
 {
   const auto &stack = stage.image->stack;
+  stage.frame.monochrome = monochrome_sensor (stage.image);
   const auto format = [&] (picture p)
     {
+      if (p == picture::codes
+          && stage.image->input.kind == input_kind::linear_raw)
+        return sample_format{ color_model::rgb, channel_role::alpha };
       return p == picture::rgb
                  ? rgb
                  : sample_format{ color_model::none, channel_role::sensor };
@@ -62,8 +88,8 @@ _steps (prepared_stage &stage, const stage_inputs &needed,
       const auto levels
           = apply ? op.saturation (stage.frame, saturation) : saturation;
       const auto formats = op.spec->formats (stage.image->input.kind);
-      if (formats.reads == picture::mosaic && formats.gives == picture::rgb)
-        stage.sensor_gains = saturation;
+      if (formats.reads == picture::codes)
+        stage.sensor_gains = levels;
       stage.steps.push_back (
           { .index = i,
             .apply = apply,
@@ -95,7 +121,7 @@ camera_levels (const valid_edit &image, operation_frame original)
                         image,
                         original };
   _steps (stage, {}, {}, { color_model::rgb, channel_role::alpha });
-  return stage.steps.back ().saturation;
+  return stage.sensor_gains;
 }
 
 // which step computes, reads and releases each mask and measurement

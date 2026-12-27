@@ -56,11 +56,29 @@ edit_actions::apply (const edit_command &command)
   if (std::holds_alternative<redo> (command))
     return session.redo () ? edit_result::changed : edit_result::rejected;
 
+  // a saved float mosaic can still meter the sensor. only a new
+  // automatic setting needs an integer original
+  const auto accept
+      = [&] (const valid_edit &next, std::optional<gesture> drag = {})
+    {
+      if (facts.sensor && !facts.automatic)
+        for (const auto &item : next->stack)
+          if (const auto p = item.params.find<exposure_settings> ();
+              p && p->deflicker)
+            {
+              const auto *before
+                  = find_instance (*session.current (), item.id);
+              if (!before || !before->params.is<exposure_settings> ()
+                  || !before->params.as<exposure_settings> ().deflicker)
+                return edit_result::rejected;
+            }
+      return drag ? session.update (*drag, next) : session.apply (next);
+    };
   if (const auto *change = std::get_if<apply_revision> (&command))
     return session.current () == change->before
                    && change->after->source == change->before->source
                    && change->after->input == change->before->input
-               ? session.apply (change->after)
+               ? accept (change->after)
                : edit_result::rejected;
 
   if (const auto *select = std::get_if<select_revision> (&command))
@@ -70,9 +88,7 @@ edit_actions::apply (const edit_command &command)
   const auto store = [&] (edit next, const std::optional<gesture> &drag)
     {
       const auto valid = validate_order (std::move (next));
-      return !valid ? edit_result::rejected
-             : drag ? session.update (*drag, *valid)
-                    : session.apply (*valid);
+      return !valid ? edit_result::rejected : accept (*valid, drag);
     };
   edit next = *session.current ();
   const auto find = [&next] (instance_id id) -> instance *
@@ -247,7 +263,7 @@ edit_actions::apply (const edit_command &command)
       return duplicate_instances (std::move (next), copy.first, copy.last,
                                   copy.new_first, copy.new_mask);
     }();
-  return changed ? session.apply (*changed) : edit_result::rejected;
+  return changed ? accept (*changed) : edit_result::rejected;
 }
 
 static std::vector<instance_id>

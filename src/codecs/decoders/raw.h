@@ -16,6 +16,13 @@
 namespace dt
 {
 inline void
+set_linear_black (input_facts &f)
+{
+  const auto average = (f.black[0] + f.black[1] + f.black[2]) / 3;
+  f.black[3] = f.floating_raw ? average : std::round (average);
+}
+
+inline void
 validate_mosaic (const input_facts &facts)
 {
   facts.active.validate ();
@@ -27,7 +34,8 @@ validate_mosaic (const input_facts &facts)
     if (!(black >= 0 && black < facts.white))
       throw std::invalid_argument ("invalid sensor levels");
 
-  if (facts.decoder == image_decoder::monochrome)
+  if (facts.decoder == image_decoder::linear_raw
+      || facts.decoder == image_decoder::monochrome)
     return;
   if (facts.fourth)
     {

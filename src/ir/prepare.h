@@ -88,6 +88,8 @@ struct prepared_render
 // index in the authored stack. disabled ordinary steps do not end the suffix
 std::size_t output_start (const edit &image, const render_options &options);
 
+bool monochrome_sensor (const valid_edit &image);
+sensor_readout read_sensor (const valid_edit &image, const input_facts &facts);
 sensor_levels camera_levels (const valid_edit &image,
                              operation_frame original);
 

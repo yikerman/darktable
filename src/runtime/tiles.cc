@@ -265,7 +265,7 @@ _evaluate_tiled (const request_ptr &request, const decoded_image &original,
     result.channel = allocate (scalar);
   if (settings.plane)
     result.plane = mask ? result.pixels : allocate (scalar);
-  if (settings.detail && original.facts.mosaic ())
+  if (settings.detail && original.facts.raw ())
     result.detail = allocate (scalar);
 
   tile_stats stats;

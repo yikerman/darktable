@@ -113,7 +113,7 @@ camera_illuminant (const operation_context &context)
     return context.camera->illuminant;
   const auto camera = _matrix (context);
   const auto &facts = *context.frame.facts;
-  const auto &gains = context.saturation;
+  const auto &gains = context.sensor_gains;
   const auto &n = present (facts.as_shot_neutral);
   const std::array neutral{ n[0], n[1], n[2],
                             facts.fourth ? facts.fourth->neutral : 0 };

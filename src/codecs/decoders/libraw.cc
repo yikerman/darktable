@@ -101,9 +101,13 @@ decode_libraw (const decode_context &ctx, input_facts f)
 
   const auto &raw = camera.imgdata.rawdata;
   const auto &s = raw.sizes;
-  const auto width = raw.float_image ? sizeof (float) : sizeof (std::uint16_t);
-  if ((!raw.raw_image && !raw.float_image) || s.raw_pitch % width)
-    throw std::invalid_argument ("expected a single sensor plane");
+  const bool linear = !raw.iparams.filters && raw.iparams.colors == 3
+                      && (raw.color3_image || raw.color4_image
+                          || raw.float3_image || raw.float4_image);
+  f.floating_raw = raw.float_image || raw.float3_image || raw.float4_image;
+  const auto width = f.floating_raw ? sizeof (float) : sizeof (std::uint16_t);
+  if ((!linear && !raw.raw_image && !raw.float_image) || s.raw_pitch % width)
+    throw std::invalid_argument ("unsupported sensor samples");
   const auto bytes = std::size_t (s.raw_pitch) * s.raw_height;
   if (ctx.admit && bytes > reserved)
     ctx.admit (bytes - reserved);
@@ -126,7 +130,15 @@ decode_libraw (const decode_context &ctx, input_facts f)
         throw std::invalid_argument ("invalid SuperCCD sensor");
       f.fuji_rotation_pos = fuji_width - 1;
     }
-  _mosaic (raw, f);
+  if (linear)
+    {
+      f.decoder = image_decoder::linear_raw;
+      for (int c = 0; c < 3; ++c)
+        f.black[c] = float (color.black) + color.cblack[c];
+      set_linear_black (f);
+    }
+  else
+    _mosaic (raw, f);
 
   if (f.decoder != image_decoder::monochrome)
     {
@@ -153,6 +165,24 @@ decode_libraw (const decode_context &ctx, input_facts f)
             }
     }
 
+  if (linear)
+    {
+      if (ctx.admit)
+        ctx.admit (std::size_t (s.raw_width) * s.raw_height * 4
+                   * sizeof (float));
+      const auto convert = [&]<typename T, std::size_t N> (T (*samples)[N])
+        {
+          return unpack_samples<T> (
+              f.full, { &samples[0][0], bytes / sizeof (T) }, N, 1.f,
+              { .row_stride = int (s.raw_pitch / sizeof (T)),
+                .padding = N == 4 });
+        };
+      auto pixels = raw.color3_image   ? convert (raw.color3_image)
+                    : raw.color4_image ? convert (raw.color4_image)
+                    : raw.float3_image ? convert (raw.float3_image)
+                                       : convert (raw.float4_image);
+      return { ctx.source.id (), std::move (f), std::move (pixels) };
+    }
   const auto borrow = [&]<typename T> (T *start)
     {
       return sample_buffer<T>::borrow (

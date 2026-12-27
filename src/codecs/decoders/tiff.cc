@@ -204,10 +204,14 @@ _pattern (TIFF *file, input_facts &facts, int phase)
 }
 
 static decltype (decoded_image::pixels)
-_mosaic (TIFF *file, input_facts &facts, bool color, bool floating, int bits,
-         const decode_admission &admit)
+_sensor (TIFF *file, input_facts &facts, bool color, bool floating, int bits,
+         const decode_admission &admit, int channels, bool planar)
 {
-  facts.decoder = color ? image_decoder::bayer : image_decoder::monochrome;
+  facts.floating_raw = floating;
+  const bool linear = channels == 3;
+  facts.decoder = linear  ? image_decoder::linear_raw
+                  : color ? image_decoder::bayer
+                          : image_decoder::monochrome;
   std::uint32_t *edges;
   if (TIFFGetField (file, TIFFTAG_ACTIVEAREA, &edges))
     {
@@ -230,13 +234,42 @@ _mosaic (TIFF *file, input_facts &facts, bool color, bool floating, int bits,
     facts.white = 1;
   if (TIFFGetField (file, TIFFTAG_WHITELEVEL, &count, &white))
     {
-      if (count != 1 || (!floating && *white > 65535))
+      if ((count != 1
+           && !(linear && count == 3 && white[0] == white[1]
+                && white[1] == white[2]))
+          || (!floating && *white > 65535))
         throw std::invalid_argument ("invalid white level");
       facts.white = *white;
     }
   float zero = 0, *levels = &zero;
   count = 1;
-  if (TIFFGetField (file, TIFFTAG_BLACKLEVEL, &count, &levels) && count != 1
+  TIFFGetField (file, TIFFTAG_BLACKLEVEL, &count, &levels);
+  if (linear)
+    {
+      if (facts.fourth || (count != 1 && count != 3))
+        throw std::invalid_argument ("unsupported linear sensor layout");
+      for (int i = 0; i < 3; ++i)
+        facts.black[i] = levels[count == 1 ? 0 : i];
+      set_linear_black (facts);
+      validate_mosaic (facts);
+      const auto samples = std::size_t (facts.full.width) * facts.full.height;
+      if (samples > INT_MAX / (4 * sizeof (float)))
+        throw std::length_error ("linear sensor too large");
+      if (admit)
+        admit (samples * (4 * sizeof (float) + channels * (bits / 8))
+               + _tile_bytes (file));
+      const auto read = [&]<typename T> (T)
+        {
+          std::vector<T> data (samples * channels);
+          _rows (file, facts.full, data.data (),
+                 sizeof (T) * (planar ? 1 : channels), planar ? channels : 1);
+          return unpack_samples<T> (
+              facts.full, data, channels, 1.f,
+              { .planar = planar, .half = floating && bits == 16 });
+        };
+      return bits == 32 ? read (0.f) : read (std::uint16_t{});
+    }
+  if (count != 1
       && (count != 4
           || !TIFFGetField (file, TIFFTAG_BLACKLEVELREPEATDIM, &repeat)
           || repeat[0] != 2 || repeat[1] != 2))
@@ -421,13 +454,15 @@ _read (const decode_context &ctx)
     }
   else if (reduced)
     throw std::invalid_argument ("missing full image");
-  else if ((photo == PHOTOMETRIC_CFA || photo == linear_raw) && channels == 1
+  else if (((photo == PHOTOMETRIC_CFA && channels == 1)
+            || (photo == linear_raw && (channels == 1 || channels == 3)))
            && (format == SAMPLEFORMAT_IEEEFP
                    ? bits == 16 || bits == 32
                    : format == SAMPLEFORMAT_UINT && bits == 16))
     {
-      auto raw = _mosaic (file, facts, photo == PHOTOMETRIC_CFA,
-                          format == SAMPLEFORMAT_IEEEFP, bits, ctx.admit);
+      auto raw = _sensor (file, facts, photo == PHOTOMETRIC_CFA,
+                          format == SAMPLEFORMAT_IEEEFP, bits, ctx.admit,
+                          channels, planar == PLANARCONFIG_SEPARATE);
       if (facts.traits ().color_sensor () && !facts.fourth)
         {
           const auto bytes = ctx.bytes ();
@@ -438,6 +473,9 @@ _read (const decode_context &ctx)
         }
       std::uint32_t size = 0;
       std::uint8_t *data = nullptr;
+      if (photo == PHOTOMETRIC_CFA
+          && TIFFGetField (file, TIFFTAG_OPCODELIST2, &size, &data))
+        read_gain_maps (facts, { data, size }, ctx.admit, gain_stage::sensor);
       if (TIFFGetField (file, TIFFTAG_OPCODELIST3, &size, &data))
         read_post_gain (facts, { data, size }, ctx.admit);
       return { ctx.source.id (), std::move (facts), std::move (raw) };

@@ -31,6 +31,7 @@ enum class image_decoder
   bayer,
   xtrans,
   monochrome,
+  linear_raw,
   camera_jpeg,
   jpeg,
   png,
@@ -129,6 +130,8 @@ struct input_facts
   int exif_orientation = 1;
   std::string make{}, model{};
   float baseline_exposure = 0, camera_bias = 0, highlight_bias = 0;
+  float linear_response_limit = 1;
+  bool floating_raw = false;
 
   // absolute sensor coordinates, including optical black margins
   bayer_pattern cfa{};
@@ -153,7 +156,7 @@ struct input_facts
   assigned_profile assigned{};
   raw_backend backend = raw_backend::tiff;
   float iso = 0;
-  std::shared_ptr<const gain_map> post_gain{};
+  std::shared_ptr<const gain_map> pre_gain{}, post_gain{};
   std::optional<fourth_channel> fourth{};
 
   // left vertex of the SuperCCD diamond in the Bayer lattice
@@ -177,6 +180,8 @@ struct input_facts
         return fourth ? input_kind::four_color : input_kind::bayer;
       case image_decoder::xtrans:
         return input_kind::xtrans;
+      case image_decoder::linear_raw:
+        return input_kind::linear_raw;
       case image_decoder::monochrome:
         return input_kind::monochrome;
       default:
@@ -184,9 +189,14 @@ struct input_facts
       }
   }
   bool
-  mosaic () const
+  raw () const
   {
     return kind () != input_kind::rgb;
+  }
+  bool
+  mosaic () const
+  {
+    return raw () && kind () != input_kind::linear_raw;
   }
   input_traits
   traits () const

@@ -167,6 +167,58 @@ struct reader
     return it != tags.end () && it->size () ? &*it : nullptr;
   }
 
+  // estimated stops withheld by the camera (568e41788a common/exif.cc:1948)
+  float
+  highlight_bias () const
+  {
+    float bias = 0;
+    if (const auto canon = find ({ "Exif.Canon.LightingOpt",
+                                   "Exif.CanonLiOp.AutoLightingOptimizer" }))
+      {
+        const auto index = canon->groupName () == "Canon" ? 2u : 0u;
+        if (canon->count () > index)
+          {
+            constexpr std::array levels{ .5f, .33f, .66f };
+            const auto state = canon->toUint32 (index);
+            if (state < levels.size ())
+              bias = levels[state];
+          }
+      }
+    if (auto priority = find ({ "Exif.CanonLiOp.HighlightTonePriority" }))
+      return bias + (priority->toInt64 () > 0 ? 1.f : 0.f);
+    if (auto range = find ({ "Exif.Fujifilm.DevelopmentDynamicRange",
+                             "Exif.Fujifilm.AutoDynamicRange" }))
+      return range->toInt64 () == 400   ? 2.f
+             : range->toInt64 () == 200 ? 1.f
+                                        : 0.f;
+    if (auto space = find ({ "Exif.Nikon3.ColorSpace" });
+        space && space->toInt64 () == 4)
+      return 2.f;
+    if (auto lighting = find ({ "Exif.Nikon3.ActiveDLighting" }))
+      {
+        constexpr std::array levels{ 0.f, 0.f, 0.f,  .33f, 0.f,  .66f,
+                                     0.f, 1.f, 1.1f, 1.2f, 1.3f, 1.33f };
+        const auto state = lighting->toUint32 ();
+        return state < levels.size () ? levels[state] : 0.f;
+      }
+    if (auto gradation
+        = find ({ "Exif.OlympusCs.Gradation", "Exif.OlympusRd2.Gradation" }))
+      {
+        if (gradation->count () >= 4 && gradation->toInt64 (3) == 1)
+          return .33f;
+        if (gradation->count () >= 3 && gradation->toInt64 (0) == -1
+            && gradation->toInt64 (1) == -1 && gradation->toInt64 (2) == 1)
+          return .66f;
+      }
+    if (auto expansion = find ({ "Exif.Pentax.DynamicRangeExpansion" }))
+      {
+        const auto data = expansion->dataArea ();
+        if (data.size () && data.read_uint8 (0) == 1)
+          return 1.f;
+      }
+    return bias;
+  }
+
   std::string
   text (tag value) const
   {
@@ -473,6 +525,17 @@ read_camera (std::span<const std::uint8_t> original, input_facts *facts)
           facts->crop_factor = positive (crop);
           facts->focus_distance = positive (distance);
           facts->lens = lens;
+          if (facts->raw ())
+            {
+              facts->highlight_bias = r.highlight_bias ();
+              if (auto limit = r.find ({ "Exif.Image.LinearResponseLimit" });
+                  limit && limit->count () == 1)
+                {
+                  const auto value = limit->toFloat ();
+                  if (value >= 0 && value <= 1)
+                    facts->linear_response_limit = value;
+                }
+            }
           if (auto shading
               = r.find ({ "Exif.Panasonic.0x008a", "Exif.OlympusCs.0x050c" }))
             facts->shading_compensation
