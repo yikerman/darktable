@@ -400,7 +400,7 @@ merge_hdr (std::size_t count,
       auto raw = normalized_mosaic (frame);
       if (!merged)
         {
-          merged.emplace (raw, f, ref);
+          merged.emplace (raw, f, ref, metadata);
 #ifdef DT_HDR_OPENCV
           if (s.auto_align && count > 1)
             reference = _features (raw, s, i);

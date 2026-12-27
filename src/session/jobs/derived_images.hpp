@@ -24,7 +24,7 @@ struct restore_settings
   int compression = 0;
   dt_colorspaces_color_profile_type_t profile = DT_COLORSPACE_NONE;
   std::string pattern{};
-  bool add_to_catalog = true;
+  bool add_to_catalog = true, mark_output = true;
 };
 struct original_input
 {

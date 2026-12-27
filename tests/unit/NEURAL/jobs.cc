@@ -5,6 +5,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "codecs/input.h"
 #include "core/work_queue.h"
 #include "session/jobs/derived_images.hpp"
 #include "session/prepare_import.h"
@@ -127,7 +128,20 @@ main ()
   s.parameters.tile = 96;
   auto preview = preview_restoration (store, inputs[0], s);
   _require (preview.before.bounds () == preview.after.bounds ());
+  s.parameters.strength = 0;
   auto raw = derive_images (store, inputs, s);
   _require (raw.files.size () == 2 && raw.imported.size () == 2
             && raw.files.front () == dir / "a_raw-denoise.dng");
+  auto decoded
+      = decode_source (pinned_source::read (raw.files.front ()).value ());
+  auto sensor = decode_source (pinned_source::read (a).value ());
+  _require (decoded.integer_mosaic ()
+            && decoded.facts.white == sensor.facts.white
+            && decoded.facts.black == sensor.facts.black
+            && decoded.facts.cfa == sensor.facts.cfa
+            && decoded.facts.active == sensor.facts.active
+            && decoded.facts.full == sensor.facts.full);
+  for (int y = 0; y < sensor.facts.full.height; ++y)
+    for (int x = 0; x < sensor.facts.full.width; ++x)
+      _require (decoded.raw () (x, y) == sensor.raw () (x, y));
 }

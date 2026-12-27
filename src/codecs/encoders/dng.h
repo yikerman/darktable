@@ -7,12 +7,15 @@
 
 #pragma once
 
+#include "codecs/camera_facts.h"
 #include "core/decoded_image.h"
 
 #include <stop_token>
 
 namespace dt
 {
-void write_dng (int fd, const input_facts &camera, const image_buffer &mosaic,
-                std::stop_token stop = {});
+void write_dng (int fd, const input_facts &camera,
+                const decltype (decoded_image::pixels) &mosaic,
+                std::stop_token stop = {},
+                const metadata_fields &metadata = {}, bool mark = false);
 }

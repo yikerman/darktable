@@ -31,4 +31,6 @@ image_buffer restore_bayer (const inference &network, const image_buffer &raw,
                             std::array<float, 4> gains,
                             const restoration &options = {},
                             std::stop_token stop = {});
+sample_buffer<std::uint16_t> restore_codes (const decoded_image &original,
+                                            const image_buffer &restored);
 }

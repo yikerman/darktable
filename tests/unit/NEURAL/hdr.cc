@@ -94,10 +94,19 @@ main ()
   for (int x : { 4, 35, 64 })
     _require (std::abs (result.mosaic (x, 10) - .125f) < 1.e-6f);
   auto file = paths.output / "derived.dng";
-  int fd = open (file.c_str (), O_CREAT | O_EXCL | O_WRONLY, 0600);
-  write_dng (fd, result.camera, result.mosaic);
+  int fd = open (file.c_str (), O_CREAT | O_EXCL | O_RDWR, 0600);
+  write_dng (fd, result.camera, result.mosaic, {},
+             { { "iso", "400" },
+               { "exposure", "0.125" },
+               { "aperture", "4" },
+               { "focal_length", "35" } });
   _require (close (fd) == 0);
   auto output = decode_source (pinned_source::read (file).value ());
+  _require (output.facts.iso == 400);
+  auto metadata = read_camera (pinned_source::read (file)->bytes ());
+  _require (fact_number (metadata.at ("exposure")) == .125
+            && fact_number (metadata.at ("aperture")) == 4
+            && fact_number (metadata.at ("focal_length")) == 35);
   _require (!output.integer_mosaic () && output.facts.exif_orientation == 6
             && output.facts.white == 1);
   _require (output.facts.cfa.at (0, 0)

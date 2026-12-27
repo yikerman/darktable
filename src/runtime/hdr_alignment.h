@@ -34,6 +34,7 @@ struct hdr_result
   image_buffer mosaic;
   input_facts camera;
   std::size_t reference;
+  metadata_fields metadata;
 };
 
 bool hdr_alignment_available ();

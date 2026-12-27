@@ -7,6 +7,7 @@
 
 #include "codecs/ai/restore.hpp"
 #include "core/work_queue.h"
+#include "dt_hl_ai_bayer_codes_cpu.h"
 #include "dt_hl_ai_bayer_pack_cpu.h"
 #include "dt_hl_ai_bayer_unpack_cpu.h"
 #include "dt_hl_ai_pack_cpu.h"
@@ -176,5 +177,17 @@ restore_bayer (const inference &network, const image_buffer &raw,
         },
       stop);
   return out;
+}
+sample_buffer<std::uint16_t>
+restore_codes (const decoded_image &original, const image_buffer &restored)
+{
+  const auto &f = original.facts;
+  const auto &b = f.black;
+  auto result
+      = sample_buffer<std::uint16_t>::allocate (f.full, restored.format ());
+  _check (dt_hl_ai_bayer_codes_cpu (original.raw ().raw (), restored.raw (),
+                                    b[0], b[1], b[2], b[3], f.white,
+                                    result.raw ()));
+  return result;
 }
 }

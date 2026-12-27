@@ -177,7 +177,7 @@ _rgb (const document_data &doc, const ai::inference &network,
   return { request, src, dst };
 }
 
-image_buffer
+sample_buffer<std::uint16_t>
 _bayer (const decoded_image &image, const ai::inference &network,
         const restore_settings &s, std::stop_token stop)
 {
@@ -191,7 +191,8 @@ _bayer (const decoded_image &image, const ai::inference &network,
       const auto &n = *f.as_shot_neutral;
       gains = { n[1] / n[0], 1, n[1] / n[2], 1 };
     }
-  return ai::restore_bayer (network, raw, f, gains, s.parameters, stop);
+  return ai::restore_codes (
+      image, ai::restore_bayer (network, raw, f, gains, s.parameters, stop));
 }
 
 std::string
@@ -261,7 +262,18 @@ derive_images (catalog_store &store, std::span<const original_input> sources,
               [&] (std::size_t i)
                 {
                   auto bytes = _original (store, sources[i]);
-                  return hdr_frame{ decode_source (bytes),
+                  auto image = decode_source (bytes);
+                  if (!image.integer_mosaic ()
+                      || !image.facts.traits ().color_sensor ())
+                    {
+                      auto name = sources[i].path.filename ().string ();
+                      throw std::invalid_argument (
+                          std::vformat (_ ("HDR merge aborted: `{}' is not a "
+                                           "raw exposure (already merged HDR, "
+                                           "monochrome or non-raw image)"),
+                                        std::make_format_args (name)));
+                    }
+                  return hdr_frame{ std::move (image),
                                     read_camera (bytes.bytes ()) };
                 },
               hdr, stop);
@@ -280,15 +292,18 @@ derive_images (catalog_store &store, std::span<const original_input> sources,
       auto &file = *staged.emplace_back (
           std::make_unique<output_file> (dest.parent_path ()));
       if (merged)
-        write_dng (file.fd, merged->camera, merged->mosaic, stop);
+        write_dng (file.fd, merged->camera, merged->mosaic, stop,
+                   merged->metadata);
       else
         {
           std::string recipe = _recipe (*network, *s, _task (*s));
           if (s->raw)
             {
-              auto frame = decode_source (_original (store, source));
+              auto bytes = _original (store, source);
+              auto frame = decode_source (bytes);
               auto output = _bayer (frame, *network, *s, stop);
-              write_dng (file.fd, frame.facts, output, stop);
+              write_dng (file.fd, frame.facts, output, stop,
+                         read_camera (bytes.bytes ()), s->mark_output);
             }
           else
             {
@@ -359,9 +374,6 @@ preview_restoration (catalog_store &store, const original_input &source,
     };
   auto before = render (original);
   original.pixels = mosaic;
-  original.facts.white = 1;
-  original.facts.black = {};
-  original.facts.full = original.facts.active;
   return { before, render (original) };
 }
 }

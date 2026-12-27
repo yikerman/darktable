@@ -275,6 +275,36 @@ _linear (Expr u, Expr v, auto fetch)
                lerp (fetch (i, j + 1), fetch (i + 1, j + 1), u - i), v - j);
 }
 
+class BayerCodes : public Generator<BayerCodes>
+{
+public:
+  Input<Buffer<uint16_t, 3>> original{ "original" };
+  Input<Buffer<float, 3>> restored{ "restored" };
+  Input<float[4]> black{ "black" };
+  Input<float> white{ "white" };
+  Output<Buffer<uint16_t, 3>> output{ "output" };
+  Var x, y, c;
+  void
+  generate ()
+  {
+    const Expr valid
+        = x >= restored.dim (0).min () && x <= restored.dim (0).max ()
+          && y >= restored.dim (1).min () && y <= restored.dim (1).max ();
+    auto bounded = BoundaryConditions::repeat_edge (restored);
+    const Expr site = (x & 1) + 2 * (y & 1);
+    const Expr zero = mux (site, { black[0], black[1], black[2], black[3] });
+    const Expr value = zero + bounded (x, y, c) * (white - zero);
+    output (x, y, c) = select (
+        valid, saturating_cast<uint16_t> (clamp (value, 0.f, white) + .5f),
+        original (x, y, c));
+  }
+  void
+  schedule ()
+  {
+    output.parallel (y).vectorize (x, 8, TailStrategy::GuardWithIf);
+  }
+};
+
 class Encode : public Generator<Encode>
 {
 public:
@@ -357,3 +387,5 @@ HALIDE_REGISTER_GENERATOR (BayerPack, dt_ai_bayer_pack)
 HALIDE_REGISTER_GENERATOR (BayerUnpack, dt_ai_bayer_unpack)
 HALIDE_REGISTER_GENERATOR (Encode, dt_ai_encode)
 HALIDE_REGISTER_GENERATOR (Decode, dt_ai_decode)
+
+HALIDE_REGISTER_GENERATOR (BayerCodes, dt_ai_bayer_codes)
