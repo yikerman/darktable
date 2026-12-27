@@ -114,6 +114,12 @@ hotpixels_panel (const panel_context &context, instance_id id)
       gtk::detach<GtkLabel *> (panel);
       unbind ();
     };
+  fields.reading = [panel] (const typed_settings *value)
+    {
+      hotpixels_reading (panel,
+                         value ? std::optional (value->as<std::uint32_t> ())
+                               : std::nullopt);
+    };
   return fields;
 }
 }

@@ -13,6 +13,7 @@
 #include "dt_hl_histogram_raw_cpu.h"
 #include "dt_hl_histogram_raw_float_cpu.h"
 #include "dt_hl_raw_quantile_cpu.h"
+#include "kernels/histogram_grey.h"
 #include "kernels/histogram_lab.h"
 #include "kernels/histogram_rgb.h"
 #include "kernels/picker_summary.h"
@@ -117,7 +118,8 @@ _pick (device_chain &chain, const image_buffer &region)
 }
 
 static scope_counts
-_scope (device_chain &chain, const image_buffer &region, bool waveform)
+_scope (device_chain &chain, const image_buffer &region, bool waveform,
+        dt_colorspaces_color_profile_type_t middle_gray)
 {
   const bool rgb = region.format ().model != color_model::lab;
   const int columns = waveform ? region.bounds ().width : 1;
@@ -131,11 +133,24 @@ _scope (device_chain &chain, const image_buffer &region, bool waveform)
       chain.submit (rgb ? kernels::waveform_rgb : kernels::waveform_lab,
                     region, table);
     }
+  else if (middle_gray != DT_COLORSPACE_NONE)
+    {
+      const auto &m = working_profile (middle_gray).to_xyz;
+      chain.submit (kernels::histogram_grey, region, m[0], m[1], m[2], m[3],
+                    m[4], m[5], m[6], m[7], m[8], table);
+    }
   else
     chain.submit (rgb ? kernels::histogram_rgb : kernels::histogram_lab,
                   region, table);
   chain.read_host (table);
   return { columns, { table, table->data () } };
+}
+
+scope_counts
+input_histogram (device_chain &chain, const image_buffer &pixels,
+                 dt_colorspaces_color_profile_type_t middle_gray)
+{
+  return _scope (chain, pixels, false, middle_gray);
 }
 
 static measured_range
@@ -193,7 +208,7 @@ measure (device_chain &chain, const image_buffer &pixels,
     return { request, pixels.format (), pixels.grid (),
              _pick (chain, region) };
   return { request, pixels.format (), pixels.grid (),
-           _scope (chain, region,
-                   request.kind == measurement_kind::waveform) };
+           _scope (chain, region, request.kind == measurement_kind::waveform,
+                   DT_COLORSPACE_NONE) };
 }
 }

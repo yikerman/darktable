@@ -67,6 +67,7 @@ extern const operation_spec hotpixels_spec = operation_definition<s>{
   .reads = picture::mosaic,
   .gives = picture::mosaic,
   .order = 6,
+  .reading = reading_domain::complete_input,
   .single_instance = true,
   .purpose_variant = [] (const s &p, render_purpose purpose)
     { return purpose == render_purpose::preview && p.preview_variant (); }

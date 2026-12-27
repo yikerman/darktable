@@ -114,7 +114,8 @@ main ()
     _check (room.panels ()->preset (id, "check"));
     wait ();
     _check (settings () == kept && slider ("threshold") == .125
-            && slider ("strength") == .5 && label_text (label ()).empty ());
+            && slider ("strength") == .5
+            && label_text (label ()) == "fixed 0 pixels");
     _check (room.panels ()->reset (id));
     wait ();
     _check (settings () == hotpixels_settings{}
@@ -147,7 +148,7 @@ main ()
 
     _check (room.open (imported[0]));
     wait ();
-    _check (settings () == kept && label_text (label ()).empty ());
+    _check (settings () == kept && label_text (label ()) == "fixed 0 pixels");
     gtk_check_button_set_active (old_mark.get (), false);
     _check (settings () == kept);
   }

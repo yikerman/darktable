@@ -604,6 +604,12 @@ toneequal_panel (const panel_context &context, instance_id id)
       gtk::detach<std::shared_ptr<panel>> (widget);
       unbind ();
     };
+  fields.reading = [state] (const typed_settings *value)
+    {
+      state->reading = value ? std::optional (value->as<toneequal_reading> ())
+                             : std::nullopt;
+      gtk_widget_queue_draw (state->area);
+    };
   return fields;
 }
 }

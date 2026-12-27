@@ -102,6 +102,7 @@ extern const operation_spec satcurvergb_spec = operation_definition<s>{
       };
     },
   .order = 41.7,
+  .reading = reading_domain::complete_input,
   .presets = { { N_ ("neutral"), {} },
                { N_ ("gentle saturation"),
                  { .saturation = { { 0, .60 }, { 1, .55 } } } },

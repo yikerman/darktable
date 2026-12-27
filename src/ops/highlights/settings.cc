@@ -194,6 +194,7 @@ extern const operation_spec highlights_spec = operation_definition<s>{
       const auto maximum = std::max ({ 1.f, input[0], input[1], input[2] });
       return sensor_levels{ maximum, maximum, maximum, input[3] };
     },
+  .reading = reading_domain::summary,
   .view = parameters<highlights_view> (
       { { .key = "mask",
           .value = &highlights_view::mask,

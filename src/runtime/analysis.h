@@ -56,6 +56,11 @@ struct scope_counts
   std::uint32_t at (int channel, int bin, int column = 0) const;
 };
 
+// a nonempty working profile bins each channel on its neutral L* axis
+scope_counts input_histogram (device_chain &chain, const image_buffer &pixels,
+                              dt_colorspaces_color_profile_type_t middle_gray
+                              = DT_COLORSPACE_NONE);
+
 struct observation
 {
   measurement_request request;

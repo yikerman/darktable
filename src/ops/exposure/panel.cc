@@ -5,9 +5,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
-#include "core/work_queue.h"
 #include "dt_hl_exposure_spot_cpu.h"
-#include "ir/prepare.h"
 #include "runtime/analysis.h"
 #include "runtime/point.h"
 #include "ui/dtgtk/paint.hpp"
@@ -80,18 +78,6 @@ struct controls : std::enable_shared_from_this<controls>
   std::optional<gesture> active{};
   std::optional<std::array<float, 3>> sample{};
   std::shared_ptr<const edit_session::snapshot> pending{};
-  sensor_readout selected{};
-  std::optional<raw_histogram> histogram{};
-  std::optional<job<raw_histogram>> reading{};
-  gtk::wakeup ready{ [this]
-                       {
-                         if (auto done = take_finished (reading))
-                           {
-                             histogram = done->get ();
-                             if (const auto p = c.find<exposure_settings> (id))
-                               show (*p);
-                           }
-                       } };
 
   controls (const panel_context &c, instance_id id)
       : c (c), id (id),
@@ -120,33 +106,6 @@ struct controls : std::enable_shared_from_this<controls>
   }
 
   void
-  show (const exposure_settings &p)
-  {
-    if (!p.deflicker || !c.original)
-      return;
-    const auto current = read_sensor (c.editor.current (), c.original->facts);
-    if (selected != current)
-      {
-        selected = current;
-        histogram.reset ();
-        gtk_label_set_text (GTK_LABEL (correction), "");
-        if (reading)
-          reading->cancel ();
-        reading.reset ();
-      }
-    if (histogram)
-      {
-        const float ev = deflicker_ev (*histogram, p.percentile, p.target);
-        gtk_label_set_text (GTK_LABEL (correction),
-                            std::format ("{:.2f} {}", ev, _ ("EV")).c_str ());
-      }
-    else if (!reading && c.workers)
-      reading = c.workers->submit (
-          [source = c.original, current] (std::stop_token)
-            { return analyze_raw (*source, current); }, ready.remote ());
-  }
-
-  void
   refresh (const exposure_settings &p)
   {
     pending.reset ();
@@ -168,7 +127,7 @@ struct controls : std::enable_shared_from_this<controls>
     gtk_check_button_set_active (GTK_CHECK_BUTTON (bias), p.compensate_bias);
     gtk_check_button_set_active (GTK_CHECK_BUTTON (highlight),
                                  p.compensate_highlights);
-    show (p);
+    gtk_label_set_text (GTK_LABEL (correction), "");
   }
 
   void
@@ -177,9 +136,6 @@ struct controls : std::enable_shared_from_this<controls>
     bound = false;
     pending.reset ();
     links.clear ();
-    if (reading)
-      reading->cancel ();
-    reading.reset ();
     for (auto *w : { ev, black, percentile, target })
       if (w)
         unbind_exposure (w);
@@ -459,9 +415,19 @@ _panel (const panel_context &c, instance_id id, bool quick)
     state->links.push_back (gtk::connect (
         button, "clicked", [self = state.get ()] { self->pick (); }));
   state->refresh (present (c.find<exposure_settings> (id)));
-  return { box, [state] { state->unbind (); }, [state] (const instance &item)
-             { state->refresh (item.params.as<exposure_settings> ()); },
-           state->ev };
+  panel_content panel{
+    box, [state] { state->unbind (); }, [state] (const instance &item)
+      { state->refresh (item.params.as<exposure_settings> ()); }, state->ev
+  };
+  if (!quick)
+    panel.reading = [state] (const typed_settings *result)
+      {
+        const auto text = result ? std::format ("{:.2f} {}",
+                                                result->as<float> (), _ ("EV"))
+                                 : "";
+        gtk_label_set_text (GTK_LABEL (state->correction), text.c_str ());
+      };
+  return panel;
 }
 }
 

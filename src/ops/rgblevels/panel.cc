@@ -43,13 +43,10 @@ struct levels_panel : std::enable_shared_from_this<levels_panel>
   GtkNotebook *tabs = nullptr;
   GtkToggleButton *region = nullptr;
   gtk::connections links{};
-  int height = context.preferences ? context.preferences->get (graph_height)
-                                   : graph_height.initial;
   bool bound = true, resetting = false, hovering = false;
   levels_mode mode = levels_mode::linked;
   unsigned channel = 0, selected = 0;
   std::optional<gesture> editing{};
-  std::optional<int> resizing{};
   rgblevels_settings initial{};
   std::function<void ()> cancel_sample{};
   std::optional<scope_counts> histogram{};
@@ -61,21 +58,6 @@ struct levels_panel : std::enable_shared_from_this<levels_panel>
         float (x - inset)
             / std::max (1, gtk_widget_get_width (area) - 2 * inset),
         0.f, 1.f);
-  }
-
-  bool
-  on_resize (double y) const
-  {
-    return y >= gtk_widget_get_height (area) - resize_handle;
-  }
-
-  void
-  resize (int next, bool save)
-  {
-    height = std::clamp (next, graph_height.minimum, graph_height.maximum);
-    gtk_drawing_area_set_content_height (GTK_DRAWING_AREA (area), height);
-    if (save && context.preferences)
-      context.preferences->set (graph_height, height);
   }
 
   void
@@ -128,23 +110,19 @@ struct levels_panel : std::enable_shared_from_this<levels_panel>
     const auto settings = context.find<rgblevels_settings> (id);
     if (!settings || editing)
       return;
-    const bool on_handle = on_resize (p.y);
-    hovering = !on_handle;
+    hovering = true;
     const auto &points = settings->levels[channel];
     const auto x = position (p.x);
     selected
         = unsigned (std::ranges::min_element (points, {}, [x] (float v)
                                                 { return std::abs (v - x); })
                     - points.begin ());
-    gtk_widget_set_cursor_from_name (area, on_handle ? "ns-resize" : nullptr);
     gtk_widget_queue_draw (area);
   }
 
   void
   finish (bool cancel)
   {
-    if (const auto previous = std::exchange (resizing, {}))
-      resize (cancel ? *previous : height, !cancel);
     if (const auto token = std::exchange (editing, {}))
       context.actions.send (context.editor.id (), end_drag{ *token, cancel });
   }
@@ -160,19 +138,12 @@ struct levels_panel : std::enable_shared_from_this<levels_panel>
         stop_sample ();
         motion (p);
         gtk_widget_grab_focus (area);
-        if (on_resize (p.y))
-          resizing = height;
-        else
-          {
-            initial = *settings;
-            editing = context.actions.begin (context.editor.id (), id);
-          }
+        initial = *settings;
+        editing = context.actions.begin (context.editor.id (), id);
       }
     else if (phase == drag_phase::update)
       {
-        if (resizing)
-          resize (std::lround (p.y + .5 * resize_handle), false);
-        else if (editing)
+        if (editing)
           {
             auto next = initial;
             next.levels[channel] = move_level (initial.levels[channel],
@@ -269,45 +240,6 @@ struct levels_panel : std::enable_shared_from_this<levels_panel>
   }
 
   void
-  plot (cairo_t *cr, int w, int h, bool linked)
-  {
-    if (!histogram)
-      return;
-    const auto first = linked ? 0 : channel;
-    const auto end = linked ? 3 : channel + 1;
-    std::uint32_t largest = 0;
-    for (auto c = first; c < end; ++c)
-      for (int bin = 0; bin < scope_counts::bins; ++bin)
-        largest = std::max (largest, histogram->at (int (c), bin));
-    if (largest == 0)
-      return;
-
-    constexpr std::array<GdkRGBA, 3> colors{
-      { { 1, .25f, .25f, 1 }, { .25f, 1, .25f, 1 }, { .25f, .5f, 1, 1 } }
-    };
-    const auto max = std::log1p (double (largest));
-    cairo_push_group (cr);
-    cairo_set_operator (cr, CAIRO_OPERATOR_ADD);
-    for (auto c = first; c < end; ++c)
-      {
-        cairo_move_to (cr, 0, h);
-        for (int bin = 0; bin < scope_counts::bins; ++bin)
-          {
-            const auto y = std::log1p (double (histogram->at (int (c), bin)));
-            cairo_line_to (cr, double (w) * bin / (scope_counts::bins - 1),
-                           h - (h - inset) * y / max);
-          }
-        cairo_line_to (cr, w, h);
-        cairo_close_path (cr);
-        const auto &color = colors[c];
-        cairo_set_source_rgb (cr, color.red, color.green, color.blue);
-        cairo_fill (cr);
-      }
-    cairo_pop_group_to_source (cr);
-    cairo_paint_with_alpha (cr, .2);
-  }
-
-  void
   paint (const paint_context &ctx)
   {
     const auto settings = context.find<rgblevels_settings> (id);
@@ -318,6 +250,7 @@ struct levels_panel : std::enable_shared_from_this<levels_panel>
     const auto h = std::max (1, ctx.height - 2 * inset - resize_handle);
     cairo_set_source_rgb (cr, .2, .2, .2);
     cairo_paint (cr);
+    draw_graph_handle (area, ctx);
     cairo_translate (cr, inset, inset);
     cairo_set_source_rgb (cr, .3, .3, .3);
     cairo_rectangle (cr, 0, 0, w, h);
@@ -334,8 +267,16 @@ struct levels_panel : std::enable_shared_from_this<levels_panel>
     cairo_stroke (cr);
 
     const auto *item = context.find (id);
-    if (item->enabled)
-      plot (cr, w, h, settings->mode == levels_mode::linked);
+    if (item->enabled && histogram)
+      {
+        auto plot = ctx;
+        plot.width = w;
+        plot.height = h;
+        draw_input_histogram (plot, *histogram, context.linear_histogram (),
+                              settings->mode == levels_mode::linked
+                                  ? std::nullopt
+                                  : std::optional<int> (channel));
+      }
     const auto &points = settings->levels[channel];
     const bool focus = gtk_widget_has_focus (area);
     for (unsigned i = 0; i < points.size (); ++i)
@@ -360,10 +301,6 @@ struct levels_panel : std::enable_shared_from_this<levels_panel>
         else
           cairo_stroke (cr);
       }
-    cairo_set_source_rgb (cr, .45, .45, .45);
-    cairo_move_to (cr, w / 2. - 8, h + inset + 2);
-    cairo_rel_line_to (cr, 16, 0);
-    cairo_stroke (cr);
   }
 
   void
@@ -417,14 +354,14 @@ rgblevels_panel (const panel_context &context, instance_id id)
             }
         }));
 
-  s->area = drawing_area (_ ("rgb levels histogram"), 0, s->height,
+  s->area = drawing_area (_ ("rgb levels histogram"), 0, graph_height.initial,
                           [s] (const paint_context &ctx) { s->paint (ctx); });
   gtk_widget_set_focusable (s->area, true);
   gtk_widget_set_tooltip_text (
       s->area, _ ("drag handles to set black, gray, and white points"));
   gtk_box_insert_child_after (box, s->area, GTK_WIDGET (s->tabs));
-  bind_input (
-      s->area,
+  bind_graph (
+      s->area, context.graph (graph_height),
       { .drag = [s] (auto phase, auto p) { s->drag (phase, p); },
         .motion = [s] (auto p) { s->motion (p); },
         .leave =
@@ -440,11 +377,6 @@ rgblevels_panel (const panel_context &context, instance_id id)
               return false;
             const auto mods
                 = p.modifiers & gtk_accelerator_get_default_mod_mask ();
-            if (mods == (GDK_SHIFT_MASK | GDK_ALT_MASK))
-              {
-                s->resize (s->height + int (dy), true);
-                return true;
-              }
             s->motion (p);
             const float scale = mods & GDK_SHIFT_MASK     ? 10.f
                                 : mods & GDK_CONTROL_MASK ? .1f
@@ -464,12 +396,7 @@ rgblevels_panel (const panel_context &context, instance_id id)
               return s->nudge (key == GDK_KEY_Left ? -.002f : .002f);
             return false;
           },
-        .double_click =
-            [s] (auto p)
-          {
-            if (!s->on_resize (p.y))
-              s->reset ();
-          },
+        .double_click = [s] (auto) { s->reset (); },
         .discrete = true });
 
   auto *points = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0);

@@ -52,6 +52,7 @@ struct canvas_state
   graphene_rect_t retained_area{};
   std::shared_ptr<const decoded_image> original{};
   std::function<void ()> refresh;
+  std::function<void (double)> scale_changed{};
   canvas_claim *owner = nullptr;
   struct grab
   {
@@ -258,14 +259,31 @@ _dispose (GObject *object)
 {
   auto &state = _state (GTK_WIDGET (object));
   state.refresh = {};
+  state.scale_changed = {};
   if (state.owner)
     state.owner->end ();
+}
+
+static void
+_scale_changed (GtkWidget *widget)
+{
+  if (const auto &notify = _state (widget).scale_changed)
+    if (const auto map = canvas_mapping (widget))
+      notify (map->scale * map->grid.scale
+              * gtk_widget_get_scale_factor (widget));
+}
+
+static void
+_allocate (GtkWidget *widget, int, int, int)
+{
+  _scale_changed (widget);
 }
 
 static void
 dt_canvas_class_init (DtCanvasClass *type)
 {
   type->snapshot = gtk::entry<_snapshot>;
+  type->size_allocate = gtk::entry<_allocate>;
   gtk_widget_class_set_css_name (type, "image-canvas");
   gtk_widget_class_set_accessible_role (type, GTK_ACCESSIBLE_ROLE_IMG);
   G_OBJECT_CLASS (type)->dispose = [] (GObject *object) noexcept
@@ -322,6 +340,13 @@ canvas_mapping (GtkWidget *canvas)
 }
 
 void
+on_canvas_scale (GtkWidget *canvas, std::function<void (double)> observe)
+{
+  _state (canvas).scale_changed = std::move (observe);
+  _scale_changed (canvas);
+}
+
+void
 pan_canvas (GtkWidget *canvas, double dx, double dy)
 {
   auto &state = _state (canvas);
@@ -343,6 +368,7 @@ zoom_canvas (GtkWidget *canvas, pixel_point anchor, double factor)
     return;
   const auto moved = after->forward (before->reverse (anchor));
   pan_canvas (canvas, anchor.x - moved.x, anchor.y - moved.y);
+  _scale_changed (canvas);
 }
 
 void
@@ -358,6 +384,7 @@ fit_canvas (GtkWidget *canvas)
   auto &state = _state (canvas);
   state.pan = {};
   state.zoom = 1;
+  _scale_changed (canvas);
   gtk_widget_queue_draw (canvas);
 }
 
@@ -467,6 +494,7 @@ present_canvas (GtkWidget *canvas)
   state.texture.reset (frame_texture (*current->frame));
   state.retained.reset ();
   state.displayed = std::move (current);
+  _scale_changed (canvas);
   gtk_widget_queue_draw (canvas);
   return true;
 }
@@ -535,6 +563,7 @@ unbind_canvas (GtkWidget *canvas, bool retain)
 {
   auto &state = _state (canvas);
   state.refresh = {};
+  state.scale_changed = {};
   if (state.owner)
     state.owner->end ();
   unbind_input (canvas);

@@ -20,6 +20,9 @@ hotpixels (device_chain &chain, const image_buffer &input,
 {
   if (p.strength == 0)
     return input;
+  if (context.reading)
+    context.reading->emplace (
+        hotpixels_count (chain, input, p, context, context.window));
   const auto pattern = context.frame.monochrome
                            ? mosaic_pattern{}
                            : mosaic_pattern (*context.frame.facts);

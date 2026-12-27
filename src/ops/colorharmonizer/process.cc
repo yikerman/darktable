@@ -274,6 +274,8 @@ colorharmonizer (device_chain &chain, const image_buffer &input,
                  const operation_context &context)
 {
   const auto m = columns (working_to_d65 (context.working));
+  if (context.reading)
+    context.reading->emplace (measure_harmony (chain, input, context.working));
   const auto inv = columns (working_from_d65 (context.working));
   const auto &gamut
       = gamut_boundary (context.working, saturation_formula::ucs);

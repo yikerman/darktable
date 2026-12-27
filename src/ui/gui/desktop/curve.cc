@@ -21,6 +21,21 @@ namespace dt
 {
 namespace
 {
+constexpr int handle = 5;
+
+struct resize_state
+{
+  bool inside = false, hover = false, square = false;
+  std::optional<int> start{};
+  gtk::source pending{};
+
+  bool
+  on_handle (GtkWidget *area, pointer_sample p) const
+  {
+    return p.y >= gtk_widget_get_height (area) - handle;
+  }
+};
+
 constexpr double inset = 8;
 
 double
@@ -542,7 +557,12 @@ struct graph
   draw (const paint_context &ctx) const
   {
     if (view)
-      return plot (ctx);
+      {
+        cairo_save (ctx.cr);
+        plot (ctx);
+        cairo_restore (ctx.cr);
+        return draw_graph_handle (widget, ctx);
+      }
     auto *cr = ctx.cr;
     const double w = ctx.width - 2 * inset, h = ctx.height - 2 * inset;
     cairo_translate (cr, inset, inset);
@@ -572,6 +592,119 @@ struct graph
       }
   }
 };
+}
+
+void
+draw_graph_handle (GtkWidget *area, const paint_context &ctx)
+{
+  const auto *state = gtk::attached<resize_state> (area);
+  if (!state || !state->inside)
+    return;
+  auto *cr = ctx.cr;
+  const double gray = state->hover || state->start ? .65 : .4;
+  cairo_set_source_rgb (cr, gray, gray, gray);
+  cairo_set_line_width (cr, .5 * handle);
+  cairo_move_to (cr, ctx.width * .375, ctx.height - .75 * handle);
+  cairo_line_to (cr, ctx.width * .625, ctx.height - .75 * handle);
+  cairo_stroke (cr);
+}
+
+void
+bind_graph (GtkWidget *area, graph_sizing size, input_handlers handlers)
+{
+  auto &state = gtk::attach<resize_state> (area);
+  auto *graph = GTK_DRAWING_AREA (area);
+  state.square = size.height == 0;
+  if (state.square)
+    gtk::on (
+        graph, "resize",
+        [&state] (GtkDrawingArea *widget, int width, int height)
+          {
+            // the sidebar ignores size requests made during allocation
+            state.pending = {};
+            if (state.square && !state.start && width != height)
+              state.pending = gtk::idle (
+                  [widget, width]
+                    { gtk_drawing_area_set_content_height (widget, width); });
+          });
+  else
+    gtk_drawing_area_set_content_height (graph, size.height);
+  const auto resize
+      = [graph, size = std::move (size), &state] (int h, bool commit)
+    {
+      state.pending = {};
+      const int height = std::clamp (h, size.minimum, size.maximum);
+      gtk_drawing_area_set_content_height (graph, height);
+      if (commit)
+        {
+          state.square = false;
+          if (size.save)
+            size.save (height);
+        }
+    };
+  const auto hover = [area, &state] (bool inside, bool on_handle)
+    {
+      state.inside = inside;
+      state.hover = on_handle;
+      gtk_widget_set_cursor_from_name (area,
+                                       on_handle ? "ns-resize" : nullptr);
+      gtk_widget_queue_draw (area);
+    };
+  handlers.motion = [area, &state, hover,
+                     motion = std::move (handlers.motion)] (pointer_sample p)
+    {
+      hover (true, state.on_handle (area, p));
+      if (!state.hover && motion)
+        motion (p);
+    };
+  handlers.leave = [hover, leave = std::move (handlers.leave)]
+    {
+      hover (false, false);
+      if (leave)
+        leave ();
+    };
+  handlers.drag
+      = [area, graph, &state, resize, hover,
+         drag = std::move (handlers.drag)] (drag_phase phase, pointer_sample p)
+    {
+      if (phase == drag_phase::begin && state.on_handle (area, p))
+        {
+          state.pending = {};
+          state.start = gtk_widget_get_height (area);
+          hover (true, true);
+        }
+      else if (!state.start)
+        drag (phase, p);
+      else if (phase == drag_phase::update)
+        resize (std::lround (p.y + .5 * handle), false);
+      else
+        {
+          const auto start = std::exchange (state.start, {});
+          if (phase == drag_phase::cancel)
+            gtk_drawing_area_set_content_height (graph, *start);
+          else
+            resize (gtk_drawing_area_get_content_height (graph), true);
+          hover (false, false);
+        }
+    };
+  handlers.scroll = [graph, resize, scroll = std::move (handlers.scroll)] (
+                        pointer_sample p, double dx, double dy)
+    {
+      if (p.modifiers != (GDK_SHIFT_MASK | GDK_ALT_MASK))
+        return scroll && scroll (p, dx, dy);
+      if (int (dy))
+        resize (gtk_drawing_area_get_content_height (graph) + int (dy), true);
+      return true;
+    };
+  if (handlers.double_click)
+    handlers.double_click
+        = [area, &state,
+           click = std::move (handlers.double_click)] (pointer_sample p)
+      {
+        if (!state.on_handle (area, p))
+          click (p);
+      };
+  bind_input (area, std::move (handlers));
 }
 
 GtkWidget *
@@ -612,31 +745,37 @@ curve_editor (const char *label, curve_points points, curve_actions actions,
   state->reset = std::move (actions.reset);
   state->view = std::move (view);
   gtk_drawing_area_set_content_height (GTK_DRAWING_AREA (widget), 258);
-  bind_input (
-      widget,
-      { .drag = [state] (auto phase, auto p) { state->edit (phase, p); },
-        .motion = [state] (auto p) { state->hover (p); },
-        .leave =
-            [state]
-          {
-            state->active = false;
-            state->zooming = false;
-            state->refresh ();
-          },
-        .secondary = [state] (auto p) { state->secondary (p); },
-        .scroll = [state] (auto p, double, double dy)
-          { return state->scroll (p, dy); },
-        .key = [state] (guint key, GdkModifierType mods)
-          { return state->press (key, mods); },
-        .double_click =
-            [state] (auto)
-          {
-            state->active = false;
-            if (auto reset = state->reset)
-              reset ();
-          },
-        .discrete = true,
-        .event = [state] (GdkEvent *event) { return state->event (event); } });
+  input_handlers handlers{
+    .drag = [state] (auto phase, auto p) { state->edit (phase, p); },
+    .motion = [state] (auto p) { state->hover (p); },
+    .leave =
+        [state]
+      {
+        state->active = false;
+        state->zooming = false;
+        state->refresh ();
+      },
+    .secondary = [state] (auto p) { state->secondary (p); },
+    .scroll
+    = [state] (auto p, double, double dy) { return state->scroll (p, dy); },
+    .key = [state] (guint key, GdkModifierType mods)
+      { return state->press (key, mods); },
+    .double_click =
+        [state] (auto)
+      {
+        state->active = false;
+        if (auto reset = state->reset)
+          reset ();
+      },
+    .discrete = true,
+    // scrolling the focused graph into view must keep the selected knot
+    .motion_on_enter = false,
+    .event = [state] (GdkEvent *event) { return state->event (event); }
+  };
+  if (actions.size)
+    bind_graph (widget, std::move (*actions.size), std::move (handlers));
+  else
+    bind_input (widget, std::move (handlers));
   return widget;
 }
 

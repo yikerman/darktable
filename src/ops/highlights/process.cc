@@ -166,6 +166,11 @@ highlights (device_chain &chain, const image_buffer &input,
       = invoke_image (chain, { 0, 0, 1, 1 }, rgba, {},
                       kernels::highlights_analyze, input, sensor.filters, a, b,
                       c, clip * g[0], clip * g[1], clip * g[2], 1.f, 1.f, 1.f);
+  if (context.reading && method == highlight_method::opposed)
+    {
+      chain.read_host (analysis);
+      context.reading->emplace (analysis (0, 0, 3) != 0.f);
+    }
   auto opposed
       = invoke_image (chain, area, format, grid, kernels::highlights_opposed,
                       input, sensor.filters, a, b, c, clip * g[0], clip * g[1],

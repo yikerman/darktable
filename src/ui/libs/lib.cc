@@ -5,17 +5,21 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "runtime/analysis.h"
 #include "ui/gtk_ffi.hpp"
 #include "ui/gui/desktop/curve.h"
 #include "ui/gui/desktop/dialogs.h"
 #include "ui/gui/desktop/theme.h"
 #include "ui/gui/import_metadata.hpp"
 #include "ui/gui/presets.hpp"
+#include "ui/gui/settings.hpp"
 #include "ui/libs/modulegroups.hpp"
 #include "ui/panels/color_boundary.hpp"
 #include "ui/panels/operation_gui.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <format>
 #include <glib/gi18n.h>
 #include <set>
 #include <utility>
@@ -114,6 +118,88 @@ struct frame
     gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (heading), open);
   }
 };
+}
+
+graph_sizing
+panel_context::graph (const setting<int> &height) const
+{
+  return { preferences ? preferences->get (height) : height.initial,
+           height.minimum, height.maximum,
+           [store = preferences, height] (int value)
+             {
+               if (store)
+                 store->set (height, value);
+             } };
+}
+
+graph_sizing
+panel_context::graph (instance_id id) const
+{
+  const auto group
+      = std::format ("plugins/darkroom/{}", present (find (id)).params.name);
+  const auto key = std::format ("graphheight_{}", id.value);
+  const setting<int> height{
+    group.c_str (), key.c_str (), N_ ("graph height"), 0, 100, 600
+  };
+  return { preferences ? preferences->get (height) : 0, 100, 600,
+           [store = preferences, group, key] (int value)
+             {
+               if (store)
+                 store->set_text (group, key, std::to_string (value));
+             } };
+}
+
+bool
+panel_context::linear_histogram () const
+{
+  return preferences
+         && preferences->text ("plugins/darkroom/histogram", "histogram")
+                == "linear";
+}
+
+void
+draw_input_histogram (const paint_context &ctx, const scope_counts &counts,
+                      bool linear, std::optional<int> channel, bool lab,
+                      double base)
+{
+  const auto first = channel.value_or (0);
+  const int end = channel ? first + 1 : 3;
+  std::uint32_t largest = 0;
+  for (int c = first; c < end; ++c)
+    for (int i = 0; i < scope_counts::bins; ++i)
+      largest = std::max (largest, counts.at (c, i));
+  if (!largest)
+    return;
+  const auto scale
+      = [linear] (double n) { return linear ? n : std::log1p (n); };
+  const auto max = scale (largest);
+  constexpr std::array<GdkRGBA, 3> colors{
+    { { 1, .25f, .25f, 1 }, { .25f, 1, .25f, 1 }, { .25f, .5f, 1, 1 } }
+  };
+  auto *cr = ctx.cr;
+  cairo_push_group (cr);
+  cairo_set_operator (cr, CAIRO_OPERATOR_ADD);
+  for (int c = first; c < end; ++c)
+    {
+      cairo_move_to (cr, 0, ctx.height);
+      for (int i = 0; i < scope_counts::bins; ++i)
+        {
+          const double t = double (i) / (scope_counts::bins - 1);
+          const double x
+              = base ? std::log1p (base * t) / std::log1p (base) : t;
+          const auto y = scale (counts.at (c, i)) / max;
+          cairo_line_to (cr, ctx.width * x, ctx.height - (ctx.height - 5) * y);
+        }
+      cairo_line_to (cr, ctx.width, ctx.height);
+      cairo_close_path (cr);
+      if (lab)
+        cairo_set_source_rgb (cr, .95, .95, .95);
+      else
+        gdk_cairo_set_source_rgba (cr, &colors[c]);
+      cairo_fill (cr);
+    }
+  cairo_pop_group_to_source (cr);
+  cairo_paint_with_alpha (cr, .2);
 }
 
 namespace ops
@@ -224,9 +310,25 @@ struct panel_stack::state : std::enable_shared_from_this<state>
   }
 
   void
+  publish (const operation_readings &readings)
+  {
+    for (auto &r : rows)
+      {
+        const auto it = readings.find (r.id);
+        const auto *value = it == readings.end () ? nullptr : &it->second;
+        if (r.content.input_histogram)
+          r.content.input_histogram (value ? &value->as<scope_counts> ()
+                                           : nullptr);
+        if (r.content.reading)
+          r.content.reading (value);
+      }
+  }
+
+  void
   unbind ()
   {
     ++generation;
+    publish ({});
     if (const auto claim = tool.lock ())
       claim->end ();
     for (auto &r : rows)
@@ -890,6 +992,20 @@ struct panel_stack::state : std::enable_shared_from_this<state>
         gtk_widget_set_can_target (f.heading, false);
         gtk_widget_set_focusable (f.heading, false);
       }
+    if (hooks.request_readings
+        && (spec.reading == reading_domain::complete_input
+            || spec.reading == reading_domain::focused_input))
+      {
+        auto request = run ([] (state &s) { s.hooks.request_readings (); });
+        gtk::on (f.heading, "toggled", request);
+        if (spec.reading == reading_domain::focused_input)
+          {
+            auto *focus = gtk_event_controller_focus_new ();
+            gtk::on (focus, "enter", request);
+            gtk::on (focus, "leave", request);
+            gtk_widget_add_controller (f.module, focus);
+          }
+      }
     gtk_box_append (modules, f.module);
 
     gtk_check_button_set_active (GTK_CHECK_BUTTON (enabled), item.enabled);
@@ -1141,6 +1257,20 @@ panel_stack::focused () const
                   || gtk_widget_is_ancestor (focus, r.quick.widget))))
         return r.id;
   return {};
+}
+
+void
+panel_stack::publish (const operation_readings &readings)
+{
+  binding->publish (readings);
+}
+
+void
+panel_stack::zoom (double scale)
+{
+  for (const auto &r : binding->rows)
+    if (r.content.zoom)
+      r.content.zoom (scale);
 }
 
 bool

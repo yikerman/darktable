@@ -24,6 +24,7 @@ struct render_frame
   std::vector<observation> observations{};
   std::optional<image_buffer> channel{};
   bool mask_displayed = false;
+  operation_readings readings{};
 
   const bound_target &
   target () const

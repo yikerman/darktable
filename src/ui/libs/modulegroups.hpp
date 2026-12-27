@@ -10,6 +10,7 @@
 #include "catalog/edit_style.h"
 #include "session/edit_switch.h"
 #include "ui/gui/accelerators.hpp"
+#include "ui/gui/desktop/curve.h"
 #include "ui/gui/desktop/dialogs.h"
 #include "ui/gui/presenter.hpp"
 
@@ -18,6 +19,7 @@ namespace dt
 struct color_panel;
 class work_queue;
 class settings_store;
+template <typename T> struct setting;
 struct picker_values;
 struct observation;
 struct scope_counts;
@@ -74,6 +76,10 @@ struct panel_context
 
   panel_layers layers{};
 
+  graph_sizing graph (const setting<int> &height) const;
+  graph_sizing graph (instance_id id) const;
+  bool linear_histogram () const;
+
   // null once the instance has left the edit. a change applies before its
   // event reaches the panel, so a callback of a bound panel can find it gone.
   // only build and defaults may rely on the instance. valid until the next
@@ -109,7 +115,14 @@ struct panel_content
   GtkWidget *primary = nullptr;
   std::function<void ()> reset{};
   std::function<void (const scope_counts *)> input_histogram{};
+  std::function<void (const typed_settings *)> reading{};
+  std::function<void (double)> zoom{};
 };
+
+void draw_input_histogram (const paint_context &ctx,
+                           const scope_counts &counts, bool linear,
+                           std::optional<int> channel = {}, bool lab = false,
+                           double base = 0);
 
 struct panel_definition
 {
@@ -141,6 +154,7 @@ struct module_hooks
   module_sample sample{};
   decltype (panel_layers::current) current_photo{};
   decltype (panel_layers::monitor) monitor{};
+  std::function<void ()> request_readings{};
 };
 
 class panel_stack
@@ -163,6 +177,8 @@ public:
   GtkWidget *field (instance_id id, std::string_view key) const;
   std::optional<instance_id> focused () const;
   bool expanded (instance_id id) const;
+  void publish (const operation_readings &readings);
+  void zoom (double scale);
   GtkBox *mask_tools () const;
   void show (panel_page page);
   // move the pages out of the tabs, by panel_page. reveal then answers show

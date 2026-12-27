@@ -96,8 +96,10 @@ image_buffer
 toneequal (device_chain &chain, const image_buffer &input,
            const toneequal_settings &p, const operation_context &context)
 {
-  return toneequal_apply (
-      chain, input, toneequal_guide (chain, input, p, context), p, context);
+  const auto guide = toneequal_guide (chain, input, p, context);
+  if (context.reading)
+    context.reading->emplace (toneequal_histogram (chain, guide));
+  return toneequal_apply (chain, input, guide, p, context);
 }
 
 toneequal_reading

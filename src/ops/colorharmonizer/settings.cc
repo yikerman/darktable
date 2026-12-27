@@ -74,6 +74,7 @@ extern const operation_spec colorharmonizer_spec = operation_definition<s>{
   .needs = _needs,
   .memory = _memory,
   .valid = _valid,
-  .order = 40.5
+  .order = 40.5,
+  .reading = reading_domain::focused_input
 };
 }

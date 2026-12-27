@@ -10,6 +10,7 @@
 #include "kernels/tonecurve_lab.h"
 #include "kernels/tonecurve_rgb.h"
 #include "kernels/tonecurve_xyz.h"
+#include "runtime/analysis.h"
 #include "runtime/operation.h"
 #include "runtime/point.h"
 #include "settings.h"
@@ -59,8 +60,10 @@ struct tonecurve_tables
 
 image_buffer
 tonecurve (device_chain &chain, const image_buffer &input,
-           const tonecurve_settings &p, const operation_context &)
+           const tonecurve_settings &p, const operation_context &context)
 {
+  if (context.reading)
+    context.reading->emplace (input_histogram (chain, input));
   const auto [lut, high, low] = tonecurve_tables (p);
   const auto &f = high[0];
   auto output

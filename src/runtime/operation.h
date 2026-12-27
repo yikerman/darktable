@@ -39,6 +39,8 @@ struct operation_context
   const typed_settings *view = nullptr; // see operation_spec::view
   source_id source{};
   render_purpose purpose = render_purpose::preview;
+  // owned by this evaluation. the operation and its panel agree on the type
+  std::optional<typed_settings> *reading = nullptr;
 };
 
 // an operation computes its picture with a function of its own settings:

@@ -58,6 +58,11 @@ struct toneequal_grid
 
 struct toneequal_view
 {
+  bool
+  monitor_codes () const
+  {
+    return mask;
+  }
   bool mask = false;
 };
 

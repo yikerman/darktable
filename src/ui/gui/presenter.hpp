@@ -136,6 +136,8 @@ void bind_canvas (GtkWidget *canvas, std::shared_ptr<render_view> view,
 void unbind_canvas (GtkWidget *canvas, bool retain = false);
 bool present_canvas (GtkWidget *canvas);
 std::optional<canvas_transform> canvas_mapping (GtkWidget *canvas);
+// device pixels per original sample. ends with the canvas binding
+void on_canvas_scale (GtkWidget *canvas, std::function<void (double)> observe);
 void pan_canvas (GtkWidget *canvas, double dx, double dy);
 void zoom_canvas (GtkWidget *canvas, pixel_point anchor, double factor);
 void set_assessment (GtkWidget *canvas, bool enabled);

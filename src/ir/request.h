@@ -51,6 +51,7 @@ struct operation_view
 {
   instance_id id;
   operation_fields fields;
+  bool monitor_codes = false;
   bool operator== (const operation_view &) const = default;
 };
 
@@ -59,8 +60,12 @@ template <operation_settings S>
 operation_view
 view_of (instance_id id, const auto &view)
 {
-  return { id,
-           present (operation (S::name).view).write (typed_settings (view)) };
+  operation_view result{
+    id, present (operation (S::name).view).write (typed_settings (view))
+  };
+  if constexpr (requires { view.monitor_codes (); })
+    result.monitor_codes = view.monitor_codes ();
+  return result;
 }
 
 enum class dither
@@ -120,6 +125,8 @@ struct channel_view
   bool operator== (const channel_view &) const = default;
 };
 
+using operation_readings = std::map<instance_id, typed_settings>;
+
 struct render_options
 {
   pixel_rect region;
@@ -142,6 +149,7 @@ struct render_options
   bool show_mask = false;
   float mask_mix = .3f;
   bool false_color = true;
+  std::set<instance_id> readings{};
 };
 
 // show the frame at the input of an instance: leave out every change of frame

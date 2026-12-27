@@ -82,7 +82,6 @@ struct controls : std::enable_shared_from_this<controls>
   std::optional<std::array<float, 3>> sample{};
   std::optional<scope_counts> histogram{};
   std::optional<gesture> drag{};
-  std::optional<int> resize_start{};
   bool bound = true, brilliance = false;
   int selected = -1;
   controls (const panel_context &context, instance_id id)
@@ -94,20 +93,6 @@ struct controls : std::enable_shared_from_this<controls>
   geometry () const
   {
     return { gtk_widget_get_width (area), gtk_widget_get_height (area) };
-  }
-  bool
-  handle (pointer_sample p) const
-  {
-    return p.y >= gtk_widget_get_height (area) - 5;
-  }
-  void
-  resize (int h, bool save)
-  {
-    const int height
-        = std::clamp (h, graph_height.minimum, graph_height.maximum);
-    gtk_drawing_area_set_content_height (GTK_DRAWING_AREA (area), height);
-    if (save && context.preferences)
-      context.preferences->set (graph_height, height);
   }
   void
   update (const instance &item)
@@ -137,6 +122,7 @@ struct controls : std::enable_shared_from_this<controls>
     const double w = g.width, h = g.height;
     cairo_set_source_rgb (cr, .15, .15, .15);
     cairo_paint (cr);
+    draw_graph_handle (area, ctx);
     cairo_translate (cr, 5, 5);
     if (histogram)
       {
@@ -190,11 +176,6 @@ struct controls : std::enable_shared_from_this<controls>
   void
   finish (bool cancel)
   {
-    if (const auto start = std::exchange (resize_start, {}))
-      resize (cancel ? *start
-                     : gtk_drawing_area_get_content_height (
-                           GTK_DRAWING_AREA (area)),
-              !cancel);
     if (const auto token = std::exchange (drag, {}))
       context.actions.send (token->session, end_drag{ *token, cancel });
   }
@@ -225,11 +206,6 @@ struct controls : std::enable_shared_from_this<controls>
     if (phase == drag_phase::begin)
       {
         gtk_widget_grab_focus (area);
-        if (handle (point))
-          {
-            resize_start = gtk_widget_get_height (area);
-            return;
-          }
         selected = tool.nearest (at);
         const bool adding = selected < 0;
         if (adding)
@@ -241,8 +217,6 @@ struct controls : std::enable_shared_from_this<controls>
           submit (*p);
         gtk_widget_queue_draw (area);
       }
-    else if (resize_start)
-      resize (int (point.y) + 2, false);
     else if (drag && selected >= 0 && selected < int (tool.points.size ()))
       {
         tool.move (selected, at);
@@ -252,13 +226,11 @@ struct controls : std::enable_shared_from_this<controls>
   void
   motion (pointer_sample point)
   {
-    if (drag || resize_start)
+    if (drag)
       return;
     auto p = context.find<satcurvergb_settings> (id);
     if (!p)
       return;
-    gtk_widget_set_cursor_from_name (area,
-                                     handle (point) ? "ns-resize" : nullptr);
     const auto g = geometry ();
     const int hit
         = g.inside (point) ? curve (*p).nearest (g.position (point)) : -1;
@@ -276,11 +248,6 @@ struct controls : std::enable_shared_from_this<controls>
     auto p = context.find<satcurvergb_settings> (id);
     if (!p || !dy)
       return false;
-    if (point.modifiers == (GDK_SHIFT_MASK | GDK_ALT_MASK))
-      {
-        resize (gtk_widget_get_height (area) + int (dy), true);
-        return true;
-      }
     auto &points = curve (*p).points;
     if (selected < 0 || selected >= int (points.size ()))
       return false;
@@ -297,7 +264,7 @@ struct controls : std::enable_shared_from_this<controls>
   remove (pointer_sample point, bool reset)
   {
     auto p = context.find<satcurvergb_settings> (id);
-    if (!p || handle (point))
+    if (!p || !geometry ().inside (point))
       return;
     auto tool = curve (*p);
     if (reset)
@@ -343,8 +310,11 @@ struct controls : std::enable_shared_from_this<controls>
             {
               if (const auto *entry = context.find (id);
                   entry && entry->enabled)
-                o.view
-                    = view_of<satcurvergb_settings> (id, satcurvergb_view{});
+                {
+                  o.view
+                      = view_of<satcurvergb_settings> (id, satcurvergb_view{});
+                  o.through = id;
+                }
             },
           .ended = [this] { gtk_toggle_button_set_active (mask, false); } });
     if (claim && claim->active ())
@@ -404,10 +374,7 @@ satcurvergb_panel (const panel_context &context, instance_id id)
       g_object_set (gtk_notebook_get_page (book, page), "tab-expand", TRUE,
                     "tab-fill", TRUE, nullptr);
     }
-  const int height = context.preferences
-                         ? context.preferences->get (graph_height)
-                         : graph_height.initial;
-  s->area = drawing_area (_ ("saturation curve"), 0, height,
+  s->area = drawing_area (_ ("saturation curve"), 0, graph_height.initial,
                           [state] (const paint_context &ctx)
                             { state->draw (ctx); });
   gtk_widget_set_focusable (s->area, true);
@@ -421,8 +388,8 @@ satcurvergb_panel (const panel_context &context, instance_id id)
                         s->brilliance = page == 1;
                         gtk_widget_queue_draw (s->area);
                       }));
-  bind_input (
-      s->area,
+  bind_graph (
+      s->area, context.graph (graph_height),
       { .drag
         = [s] (drag_phase phase, pointer_sample p) { s->edit (phase, p); },
         .motion = [s] (pointer_sample p) { s->motion (p); },

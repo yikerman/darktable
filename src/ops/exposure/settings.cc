@@ -102,6 +102,7 @@ extern const operation_spec exposure_spec = operation_definition<s>{
     },
   .saturation = _saturation,
   .histogram = [] (const s &p) { return p.deflicker && !p.measured; },
+  .reading = reading_domain::summary,
   .presets = { { N_ ("magic lantern defaults"),
                  { .deflicker = true, .compensate_highlights = false } } },
   .upgrades = { _keep_gain },

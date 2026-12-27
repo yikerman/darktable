@@ -232,6 +232,7 @@ private:
   std::optional<sample_box> selection;
   std::vector<panel_definition> definitions;
   std::unique_ptr<panel_stack> modules;
+  gtk::source panel_request;
   std::unique_ptr<mask_editor> masks;
   std::array<bool, 2> sides{ true, true };
   GtkLabel *loading;

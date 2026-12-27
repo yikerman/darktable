@@ -34,6 +34,7 @@ struct evaluated_image
   // present after the output effects. a CMYK target still holds linear
   // Rec.2020
   std::optional<bound_target> output{};
+  operation_readings readings{};
 };
 
 operation_context context_of (const prepared_render &plan,

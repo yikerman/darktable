@@ -130,15 +130,15 @@ struct graph
   GtkWidget *area = nullptr;
   GtkNotebook *tabs = GTK_NOTEBOOK (gtk_notebook_new ());
   gtk::connection switched{};
-  int height = context.preferences ? context.preferences->get (graph_height)
-                                   : graph_height.initial;
   int page = context.preferences ? context.preferences->get (graph_channel)
                                  : graph_channel.initial;
   curve active = channels[page].upper;
   s start{};
+  std::optional<operation_frame> frame{};
+  double scale = 1;
   std::optional<gesture> editing{};
-  std::optional<int> resizing{}, selected{};
-  bool hover = false, handle_hover = false;
+  std::optional<int> selected{};
+  bool hover = false;
   float x = 0, pick = 0, radius = 1.f / 6;
 
   int
@@ -163,15 +163,6 @@ struct graph
   }
 
   void
-  resize (int value, bool persist)
-  {
-    height = std::clamp (value, graph_height.minimum, graph_height.maximum);
-    gtk_drawing_area_set_content_height (GTK_DRAWING_AREA (area), height);
-    if (persist && context.preferences)
-      context.preferences->set (graph_height, height);
-  }
-
-  void
   switch_to (int index)
   {
     if (!context.find (id))
@@ -186,9 +177,8 @@ struct graph
   void
   leave ()
   {
-    hover = handle_hover = false;
+    hover = false;
     selected.reset ();
-    gtk_widget_set_cursor_from_name (area, nullptr);
     refresh ();
   }
 
@@ -202,8 +192,7 @@ struct graph
     const auto &ch = channels[page];
     const auto &top = *current.*ch.upper;
     x = box.x (p);
-    handle_hover = p.y >= gtk_widget_get_height (area) - handle;
-    hover = !handle_hover && box.y (p) > 0;
+    hover = box.y (p) > 0;
     const int k = nearest (top);
     if (p.y > box.h)
       selected = k;
@@ -216,8 +205,6 @@ struct graph
                      ? ch.lower
                      : ch.upper;
       }
-    gtk_widget_set_cursor_from_name (area,
-                                     handle_hover ? "ns-resize" : nullptr);
     refresh ();
   }
 
@@ -233,8 +220,6 @@ struct graph
   reset (pointer_sample p)
   {
     motion (p);
-    if (handle_hover)
-      return;
     if (auto current = context.find<s> (id))
       {
         *current.*active = s{}.*active;
@@ -269,7 +254,7 @@ struct graph
   bool
   key (guint key, GdkModifierType mods)
   {
-    if (editing || resizing || (mods & ~(GDK_SHIFT_MASK | GDK_CONTROL_MASK)))
+    if (editing || (mods & ~(GDK_SHIFT_MASK | GDK_CONTROL_MASK)))
       return false;
     auto current = context.find<s> (id);
     if (!current)
@@ -333,20 +318,13 @@ struct graph
           return;
         motion (p);
         gtk_widget_grab_focus (area);
-        if (handle_hover)
-          {
-            resizing = height;
-            return;
-          }
         start = *current;
         pick = (start.*active) (x)-box.y (p);
         editing = context.actions.begin (context.editor.id (), id);
       }
     else if (phase == drag_phase::update)
       {
-        if (resizing)
-          resize (std::lround (p.y + .5 * handle), false);
-        else if (editing)
+        if (editing)
           {
             auto next = start;
             if (!selected)
@@ -360,8 +338,6 @@ struct graph
     else
       {
         const bool cancel = phase == drag_phase::cancel;
-        if (const auto saved = std::exchange (resizing, {}))
-          resize (cancel ? *saved : height, !cancel);
         if (const auto token = std::exchange (editing, {}))
           context.actions.send (context.editor.id (),
                                 end_drag{ *token, cancel });
@@ -388,9 +364,7 @@ struct graph
   {
     if (dy == 0 || !context.find (id))
       return false;
-    if (p.modifiers == (GDK_SHIFT_MASK | GDK_ALT_MASK))
-      resize (height + int (dy), true);
-    else if (p.modifiers == GDK_ALT_MASK)
+    if (p.modifiers == GDK_ALT_MASK)
       return step_page (dy);
     else
       radius = std::clamp (radius * (1.f - .1f * float (dy)), .25f / 6, 1.f);
@@ -409,15 +383,7 @@ struct graph
     auto *cr = ctx.cr;
     cairo_set_source_rgb (cr, 119. / 255, 119. / 255, 119. / 255);
     cairo_paint (cr);
-    if (hover || selected || handle_hover || resizing)
-      {
-        const double gray = handle_hover || resizing ? .65 : .4;
-        cairo_set_source_rgb (cr, gray, gray, gray);
-        cairo_set_line_width (cr, .5 * handle);
-        cairo_move_to (cr, ctx.width * .375, ctx.height - .75 * handle);
-        cairo_line_to (cr, ctx.width * .625, ctx.height - .75 * handle);
-        cairo_stroke (cr);
-      }
+    draw_graph_handle (area, ctx);
     cairo_translate (cr, inset, inset);
     cairo_set_source_rgb (cr, background, background, background);
     cairo_rectangle (cr, 0, 0, w, h);
@@ -430,12 +396,16 @@ struct graph
         cairo_line_to (cr, w, k * h / 8);
       }
     cairo_stroke (cr);
-    if (context.original && context.find (id)->enabled)
+    if (frame)
       {
-        auto frame = photo_frame (*context.original);
-        frame.bounds
-            = edit_projection (*context.editor.current (), id, frame).bounds;
-        const auto bands = atrous_scales (frame);
+        auto visible = *frame;
+        const auto factor = std::min (1., scale / frame->scale);
+        visible.bounds.width
+            = std::max (1, int (std::round (visible.bounds.width * factor)));
+        visible.bounds.height
+            = std::max (1, int (std::round (visible.bounds.height * factor)));
+        visible.scale *= factor;
+        const auto bands = atrous_scales (visible);
         cairo_set_source_rgba (cr, background, background, background, .3);
         for (std::size_t k = 0; k < bands.size (); k += 2)
           {
@@ -524,7 +494,7 @@ atrous_panel (const panel_context &context, instance_id id)
     }
   gtk_notebook_set_current_page (tabs, state->page);
   auto *area = drawing_area (
-      _ ("contrast equalizer graph"), 0, state->height,
+      _ ("contrast equalizer graph"), 0, graph_height.initial,
       [state] (const paint_context &c) { state->paint (c); },
       GTK_ACCESSIBLE_ROLE_SLIDER);
   state->area = area;
@@ -550,16 +520,17 @@ atrous_panel (const panel_context &context, instance_id id)
                         std::abs (dx) > std::abs (dy) ? dx : dy);
                   },
                 .discrete = true });
-  bind_input (
-      area, { .drag = [state] (auto phase, auto p) { state->drag (phase, p); },
-              .motion = [state] (auto p) { state->motion (p); },
-              .leave = [state] { state->leave (); },
-              .scroll = [state] (auto p, double, double dy)
-                { return state->scroll (p, dy); },
-              .key = [state] (auto key, auto mods)
-                { return state->key (key, mods); },
-              .double_click = [state] (auto p) { state->reset (p); },
-              .discrete = true });
+  bind_graph (
+      area, context.graph (graph_height),
+      { .drag = [state] (auto phase, auto p) { state->drag (phase, p); },
+        .motion = [state] (auto p) { state->motion (p); },
+        .leave = [state] { state->leave (); },
+        .scroll = [state] (auto p, double, double dy)
+          { return state->scroll (p, dy); },
+        .key
+        = [state] (auto key, auto mods) { return state->key (key, mods); },
+        .double_click = [state] (auto p) { state->reset (p); },
+        .discrete = true });
   fields.unbind = [state, unbind = std::move (fields.unbind)]
     {
       state->switched = {};
@@ -573,6 +544,17 @@ atrous_panel (const panel_context &context, instance_id id)
       = [state, refresh = std::move (fields.refresh)] (const instance &item)
     {
       refresh (item);
+      state->refresh ();
+    };
+  fields.reading = [state] (const typed_settings *value)
+    {
+      state->frame = value ? std::optional (value->as<operation_frame> ())
+                           : std::nullopt;
+      state->refresh ();
+    };
+  fields.zoom = [state] (double scale)
+    {
+      state->scale = scale;
       state->refresh ();
     };
   return fields;

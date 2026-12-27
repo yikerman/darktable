@@ -7,6 +7,7 @@
 
 #include "kernels/rgblevels.h"
 #include "kernels/rgblevels_norm.h"
+#include "runtime/analysis.h"
 #include "runtime/operation.h"
 #include "runtime/point.h"
 #include "settings.h"
@@ -29,6 +30,8 @@ image_buffer
 rgblevels (device_chain &chain, const image_buffer &input,
            const rgblevels_settings &p, const operation_context &context)
 {
+  if (context.reading)
+    context.reading->emplace (input_histogram (chain, input));
   auto output
       = chain.allocate (context.window, input.format (), input.grid ());
   const bool linked = p.mode == levels_mode::linked;

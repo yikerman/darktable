@@ -54,6 +54,7 @@ public:
   {
     return pending;
   }
+  bool untouched () const;
   void request (version_id version);
   void cancel ();
   void cancel_drag ();
@@ -78,6 +79,7 @@ private:
   {
     document_data data;
     decoded_image source;
+    bool edited;
   };
   std::filesystem::path path;
   edit_events &events;
@@ -90,5 +92,6 @@ private:
   std::optional<version_id> pending;
   std::optional<job<opened_image>> loading;
   std::shared_ptr<bound_image> bound;
+  bool edited_on_open = false;
 };
 }

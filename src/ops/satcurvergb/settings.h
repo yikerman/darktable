@@ -37,5 +37,10 @@ struct satcurvergb_settings
 
 struct satcurvergb_view
 {
+  bool
+  monitor_codes () const
+  {
+    return true;
+  }
 };
 }

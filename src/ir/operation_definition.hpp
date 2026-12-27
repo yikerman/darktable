@@ -235,6 +235,7 @@ template <operation_settings T> struct operation_definition
   sensor_levels (*saturation) (const T &, const operation_frame &,
                                const sensor_levels &) = nullptr;
   bool (*histogram) (const T &) = nullptr;
+  reading_domain reading = reading_domain::none;
   struct preset
   {
     const char *label;
@@ -293,6 +294,7 @@ template <operation_settings T> struct operation_definition
                { return std::holds_alternative<layer_source> (f.initial); })
          <= 1);
     spec.order = order;
+    spec.reading = reading;
     spec.uses_target = uses_target;
     pre (!output_effect || model == color_model::rgb);
     spec.output_effect = output_effect;

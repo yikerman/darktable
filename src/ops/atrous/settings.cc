@@ -238,5 +238,6 @@ extern const operation_spec atrous_spec
                                .memory = _memory,
                                .valid = _valid,
                                .order = 32,
+                               .reading = reading_domain::summary,
                                .presets = _presets () };
 }

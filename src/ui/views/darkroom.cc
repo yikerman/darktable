@@ -7,6 +7,7 @@
 
 #include "ui/views/darkroom.hpp"
 #include "catalog/edit_presets.h"
+#include "ops/highlights/settings.h"
 #include "runtime/photo.h"
 #include "ui/dtgtk/paint.hpp"
 #include "ui/gui/workspace.hpp"
@@ -308,6 +309,7 @@ void
 darkroom::disconnect ()
 {
   listener.reset ();
+  panel_request = {};
   links.clear ();
   sampling.reset ();
   clear_sample ();
@@ -481,6 +483,7 @@ darkroom::open (version_id version, const std::string &name,
   suggestion.reset ();
   gtk_widget_set_visible (apply_sample, false);
   gtk_label_set_text (sample, "");
+  panel_request = {};
   masks.reset ();
   modules.reset ();
   for (auto *s : { &primary, &second })
@@ -535,7 +538,24 @@ darkroom::bind (screen &s)
           set_assessment (s.canvas.get (), second_assessment);
         }
       else
-        gtk_overlay_set_child (center.get (), s.canvas.get ());
+        {
+          gtk_overlay_set_child (center.get (), s.canvas.get ());
+          links.push_back (gtk::connect (s.canvas.get (), "unmap",
+                                         [this]
+                                           {
+                                             panel_request = {};
+                                             if (modules)
+                                               modules->publish ({});
+                                           }));
+          links.push_back (gtk::connect (s.canvas.get (), "map",
+                                         [this]
+                                           {
+                                             if (primary.view
+                                                 && !primary.view->busy ()
+                                                 && !primary.view->accepted ())
+                                               request (primary);
+                                           }));
+        }
     }
   s.readings.clear ();
   if (&s == &primary)
@@ -618,7 +638,12 @@ darkroom::set_panels (std::span<const panel_definition> next)
 {
   definitions.assign (next.begin (), next.end ());
   if (current ())
-    bind_panels ();
+    {
+      bind_panels ();
+      const auto result = primary.view->accepted ();
+      if (result && primary.view->current (result->id))
+        modules->publish (result->frame->readings);
+    }
 }
 
 void
@@ -633,6 +658,16 @@ darkroom::bind_panels ()
     last_id = std::max (last_id, item.id.value);
   auto hooks = host.modules;
   hooks.preferences = host.preferences;
+  hooks.request_readings = [this]
+    {
+      // changing focus can move directly between two modules
+      panel_request = gtk::idle (
+          [this]
+            {
+              if (modules)
+                request (primary);
+            });
+    };
   hooks.sample = [this] (auto request, auto extent, auto receive)
     { return start_sample (request, extent, std::move (receive)); };
   masks = std::make_unique<mask_editor> (
@@ -669,6 +704,12 @@ darkroom::bind_panels ()
     modules->place (
         { pages[0].get (), pages[1].get (), pages[2].get (), pages[3].get () },
         host.reveal ? host.reveal : [] (panel_page) {});
+  on_canvas_scale (primary.canvas.get (),
+                   [this] (double scale)
+                     {
+                       if (modules)
+                         modules->zoom (scale);
+                     });
   masks->place (modules->mask_tools (), stage.get (), center.get (),
                 host.hide_masks);
   masks->sides (sides[0], sides[1]);
@@ -1033,6 +1074,29 @@ darkroom::refresh_readings ()
       gtk_widget_queue_draw (proof_label);
     }
   gtk_widget_set_visible (proof_label, active);
+  const auto photo = current ();
+  if (!photo || !primary.view->current (result->id)
+      || photo->document.editor.current () != result->request->closure.root)
+    return;
+  const auto &readings = result->frame->readings;
+  const auto &editor = photo->document.editor;
+  const auto &options = result->request->options;
+  if (!options.view && !options.through && !options.channel
+      && !options.show_mask && options.unframed.empty ()
+      && images.untouched ())
+    for (const auto &item : editor.current ()->stack)
+      if (item.params.is<ops::highlights_settings> ())
+        {
+          const auto it = readings.find (item.id);
+          if (it != readings.end () && !it->second.as<bool> ())
+            {
+              photo->actions.send (editor.id (),
+                                   set_enabled{ item.id, false });
+              return;
+            }
+        }
+  if (modules)
+    modules->publish (readings);
   if (result->frame->observations.empty ())
     return;
   const auto &reading = result->frame->observations.front ();
@@ -1080,6 +1144,8 @@ darkroom::request (screen &s)
         {
           suggestion.reset ();
           gtk_widget_set_visible (apply_sample, false);
+          if (modules)
+            modules->publish ({});
         }
       decode_missing ();
       // until then the last picture stays
@@ -1093,7 +1159,23 @@ darkroom::request (screen &s)
       s.input = std::move (original);
       render_options options{};
       if (&s == &primary)
-        adjust_view (s.canvas.get (), options);
+        {
+          adjust_view (s.canvas.get (), options);
+          const auto focused = modules ? modules->focused () : std::nullopt;
+          for (const auto &item : root->stack)
+            {
+              const auto domain = operation (item.params.name).reading;
+              if (item.enabled && domain != reading_domain::none
+                  && (domain != reading_domain::focused_input
+                      || item.id == focused)
+                  && (domain == reading_domain::summary || !modules
+                      || !modules->control (item.id)
+                      || modules->expanded (item.id)))
+                options.readings.insert (item.id);
+              if (item.id == options.through)
+                break;
+            }
+        }
       options.region = photo_bounds (*root, *s.input, options);
       for (auto &reading : s.readings)
         if (reading.kind == measurement_kind::histogram
@@ -1153,7 +1235,7 @@ darkroom::decode_missing ()
 bool
 darkroom::busy () const
 {
-  return images.requested () || images.saving () || depart
+  return panel_request || images.requested () || images.saving () || depart
          || (modules && modules->loading_recipe ())
          || (masks && masks->busy ()) || (shown && shown->originals.busy ())
          || (primary.view && primary.view->busy ())

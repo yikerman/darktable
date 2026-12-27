@@ -334,6 +334,22 @@ make_frame (const render_request &request, const evaluated_image &image)
   _check_output (request, image);
   // non-RGB files are presented through linear Rec.2020 (colorout.c:897-905)
   const auto &display = request.options.display;
+  const auto &view = request.options.view;
+  if (display && view && view->monitor_codes
+      && view->id == request.options.through)
+    {
+      // keep the exact codes for the monitor and a linear copy for sampling
+      const auto space = DT_COLORSPACE_LIN_REC2020;
+      return { _decode_rgb (image.pixels, display->monitor, space),
+               request.delivery,
+               display,
+               space,
+               image.pixels,
+               image.observations,
+               {},
+               true,
+               image.readings };
+    }
   static const auto wide = bind_target ({ DT_COLORSPACE_LIN_REC2020, "",
                                           DT_INTENT_RELATIVE_COLORIMETRIC, 0,
                                           DT_HDR_REFERENCE_WHITE_NITS });
@@ -491,10 +507,15 @@ make_frame (const render_request &request, const evaluated_image &image)
                                           INTENT_RELATIVE_COLORIMETRIC, false);
         }
     }
-  return {
-    std::move (pixels),        request.delivery,   display,       encoding,
-    std::move (monitor_codes), image.observations, image.channel, overlay
-  };
+  return { std::move (pixels),
+           request.delivery,
+           display,
+           encoding,
+           std::move (monitor_codes),
+           image.observations,
+           image.channel,
+           overlay,
+           image.readings };
 }
 
 mask_band

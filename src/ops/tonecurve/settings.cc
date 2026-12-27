@@ -239,6 +239,7 @@ extern const operation_spec tonecurve_spec = definition{
                                = tables * 65536 * sizeof (float) };
     },
   .order = 48,
+  .reading = reading_domain::complete_input,
   .presets = _presets ()
 };
 }

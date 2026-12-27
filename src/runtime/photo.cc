@@ -239,8 +239,10 @@ _retain (prepared_render &plan, prepared_stage &stage,
       const auto &step = stage.steps[i];
       if (step.input.model != color_model::none)
         break;
-      if (step.needs_everything ()
-          && (step.output.model == color_model::none || resolver (step)))
+      if (step.measures_input () && step.output.model == color_model::none)
+        end = i + 1;
+      else if (step.needs_everything ()
+               && (step.output.model == color_model::none || resolver (step)))
         end = i + 1;
     }
   if (!end)
@@ -269,7 +271,7 @@ _retain (prepared_render &plan, prepared_stage &stage,
     {
       check_canceled (plan.stop);
       auto &step = stage.steps[i];
-      const auto context = context_of (plan, stage, step, step.change.bounds);
+      auto context = context_of (plan, stage, step, step.change.bounds);
       if (const auto resolve = resolver (step);
           resolve && step.needs_everything ())
         {
@@ -283,9 +285,17 @@ _retain (prepared_render &plan, prepared_stage &stage,
       if (!step.measurements.empty ())
         throw std::invalid_argument ("measurement of a sensor mosaic");
       if (step.apply)
-        pixels = run_operation (pixels, step.op, context, backend::cpu,
-                                memory_budget (SIZE_MAX), plan.stop)
-                     .pixels;
+        {
+          std::optional<typed_settings> reading;
+          if (step.reading != reading_domain::none)
+            context.reading = &reading;
+          pixels = run_operation (pixels, step.op, context, backend::cpu,
+                                  memory_budget (SIZE_MAX), plan.stop)
+                       .pixels;
+          if (reading)
+            stage.readings.emplace (stage.image->stack[step.index].id,
+                                    std::move (*reading));
+        }
     }
   stage.retained = { end, std::move (pixels) };
 }

@@ -21,6 +21,9 @@ atrous (device_chain &chain, const image_buffer &input,
   const auto gain = [] (float value) { return 4 * value * value; };
   auto layer = input, result = input;
   int step = 1;
+  if (context.reading)
+    context.reading->emplace (
+        operation_frame{ context.frame.bounds, context.frame.scale });
   for (float t : atrous_scales (context.frame))
     {
       const float noise = 10 * std::exp2 (-7 * (1 - t));

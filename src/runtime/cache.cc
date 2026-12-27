@@ -64,6 +64,7 @@ struct cache_key::inputs
   sample_grid grid;
   std::optional<mask_id> plane;
   std::optional<operation_view> view;
+  std::set<instance_id> readings;
   std::optional<channel_view> channel;
   bool show_mask = false, false_color = false;
   float mask_mix = 0;
@@ -117,6 +118,9 @@ make_cache_key (const render_request &request, const decoded_image &original,
     key->format = { color_model::rgb, channel_role::alpha };
   key->plane = o.plane;
   key->view = o.view;
+  if (o.purpose == render_purpose::preview
+      && o.quality == render_quality::full)
+    key->readings = o.readings;
   key->channel = o.channel;
   key->detail = o.detail;
 
@@ -327,6 +331,7 @@ render_cache::publish (const cache_key &key, const evaluated_image &result,
     {
       evaluated_image saved{ copy (result.pixels), {} };
       saved.output = result.output;
+      saved.readings = result.readings;
       if (result.plane)
         saved.plane = scalar ? saved.pixels : copy (*result.plane);
       if (result.channel)

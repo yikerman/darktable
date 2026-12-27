@@ -67,28 +67,16 @@ struct graph
   panel_context context;
   instance_id id;
   GtkWidget *area = nullptr;
-  int height = context.preferences ? context.preferences->get (graph_height)
-                                   : graph_height.initial;
   lowlight_settings start{};
   std::optional<gesture> editing{};
-  std::optional<int> resizing{};
   std::optional<std::size_t> selected{};
-  bool hover = false, handle_hover = false;
+  bool hover = false;
   float x = 0, pick = 0, radius = 1.f / lowlight_knots{}.size ();
 
   int
   allocated_height () const
   {
     return gtk_widget_get_height (area);
-  }
-
-  void
-  resize (int value, bool persist = false)
-  {
-    height = std::clamp (value, graph_height.minimum, graph_height.maximum);
-    if (persist && context.preferences)
-      context.preferences->set (graph_height, height);
-    gtk_drawing_area_set_content_height (GTK_DRAWING_AREA (area), height);
   }
 
   void
@@ -99,27 +87,23 @@ struct graph
       return;
     const graph_size box (gtk_widget_get_width (area), allocated_height ());
     x = box.x (p.x);
-    handle_hover = p.y >= allocated_height () - handle;
-    hover = !handle_hover && p.y < box.height;
+    hover = p.y < box.height;
     selected.reset ();
-    if (!hover && !handle_hover)
+    if (!hover)
       {
         const auto &knots = settings->transition_x;
         selected = std::ranges::min_element (knots, {}, [this] (float v)
                                                { return std::abs (v - x); })
                    - knots.begin ();
       }
-    gtk_widget_set_cursor_from_name (area,
-                                     handle_hover ? "ns-resize" : nullptr);
     gtk_widget_queue_draw (area);
   }
 
   void
   leave ()
   {
-    hover = handle_hover = false;
+    hover = false;
     selected.reset ();
-    gtk_widget_set_cursor_from_name (area, nullptr);
     gtk_widget_queue_draw (area);
   }
 
@@ -132,10 +116,8 @@ struct graph
   }
 
   void
-  reset (pointer_sample p)
+  reset (pointer_sample)
   {
-    if (p.y >= allocated_height () - handle)
-      return;
     if (auto current = context.find<lowlight_settings> (id))
       {
         const lowlight_settings defaults;
@@ -156,20 +138,13 @@ struct graph
           return;
         motion (p);
         gtk_widget_grab_focus (area);
-        if (handle_hover)
-          {
-            resizing = height;
-            return;
-          }
         start = *current;
         pick = lowlight_curve (start) (x) - box.y (p.y);
         editing = context.actions.begin (context.editor.id (), id);
       }
     else if (phase == drag_phase::update)
       {
-        if (resizing)
-          resize (std::lround (p.y + .5 * handle));
-        else if (editing && !selected)
+        if (editing && !selected)
           replace (_brush (start, x, box.y (p.y) + pick, radius));
         else if (editing && *selected > 0
                  && *selected + 1 < start.transition_x.size ())
@@ -186,8 +161,6 @@ struct graph
     else
       {
         const bool cancel = phase == drag_phase::cancel;
-        if (const auto previous = std::exchange (resizing, {}))
-          resize (cancel ? *previous : height, !cancel);
         if (const auto token = std::exchange (editing, {}))
           context.actions.send (context.editor.id (),
                                 end_drag{ *token, cancel });
@@ -200,15 +173,13 @@ struct graph
   }
 
   bool
-  scroll (pointer_sample p, double dy)
+  scroll (pointer_sample, double dy)
   {
     if (dy == 0 || !context.find (id))
       return false;
-    if (p.modifiers == (GDK_SHIFT_MASK | GDK_ALT_MASK))
-      resize (height + int (dy), true);
-    else
-      radius = std::clamp (radius * (1.f - .1f * float (dy)),
-                           .2f / lowlight_knots{}.size (), 1.f);
+
+    radius = std::clamp (radius * (1.f - .1f * float (dy)),
+                         .2f / lowlight_knots{}.size (), 1.f);
     gtk_widget_queue_draw (area);
     return true;
   }
@@ -261,15 +232,7 @@ struct graph
     auto *cr = ctx.cr;
     cairo_set_source_rgb (cr, .2, .2, .2);
     cairo_paint (cr);
-    if (hover || selected || handle_hover || editing || resizing)
-      {
-        cairo_set_line_width (cr, .5 * handle);
-        const double gray = handle_hover || resizing ? .65 : .4;
-        cairo_set_source_rgb (cr, gray, gray, gray);
-        cairo_move_to (cr, ctx.width * .375, ctx.height - .75 * handle);
-        cairo_line_to (cr, ctx.width * .625, ctx.height - .75 * handle);
-        cairo_stroke (cr);
-      }
+    draw_graph_handle (area, ctx);
     cairo_translate (cr, inset, inset);
     cairo_set_source_rgb (cr, .3, .3, .3);
     cairo_rectangle (cr, 0, 0, w, h);
@@ -345,21 +308,22 @@ lowlight_panel (const panel_context &context, instance_id id)
 {
   auto fields = field_panel (context, id);
   const auto state = std::make_shared<graph> (graph{ context, id });
-  auto *area = drawing_area (_ ("day and night vision transition graph"), 0,
-                             state->height, [state] (const paint_context &ctx)
-                               { state->paint (ctx); });
+  auto *area = drawing_area (
+      _ ("day and night vision transition graph"), 0, graph_height.initial,
+      [state] (const paint_context &ctx) { state->paint (ctx); });
   state->area = area;
   gtk_widget_set_focusable (area, true);
   gtk_widget_set_tooltip_text (area, _ ("shift+alt+scroll to resize"));
   gtk_box_prepend (GTK_BOX (fields.widget), area);
-  bind_input (
-      area, { .drag = [state] (auto phase, auto p) { state->drag (phase, p); },
-              .motion = [state] (auto p) { state->motion (p); },
-              .leave = [state] { state->leave (); },
-              .scroll = [state] (auto p, double, double dy)
-                { return state->scroll (p, dy); },
-              .double_click = [state] (auto p) { state->reset (p); },
-              .discrete = true });
+  bind_graph (
+      area, context.graph (graph_height),
+      { .drag = [state] (auto phase, auto p) { state->drag (phase, p); },
+        .motion = [state] (auto p) { state->motion (p); },
+        .leave = [state] { state->leave (); },
+        .scroll = [state] (auto p, double, double dy)
+          { return state->scroll (p, dy); },
+        .double_click = [state] (auto p) { state->reset (p); },
+        .discrete = true });
   fields.unbind = [area, unbind = std::move (fields.unbind)]
     {
       unbind_input (area);

@@ -357,6 +357,7 @@ extern const operation_spec toneequal_spec = operation_definition<s>{
   .needs = _needs,
   .memory = _memory,
   .order = 24,
+  .reading = reading_domain::complete_input,
   .presets = _presets (),
   .view = parameters<toneequal_view> (
       { { .key = "mask",

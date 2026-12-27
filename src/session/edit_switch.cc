@@ -6,6 +6,7 @@
 */
 
 #include "session/edit_switch.h"
+#include "catalog/activity.h"
 #include "runtime/photo.h"
 
 namespace dt
@@ -59,6 +60,14 @@ edit_switch::request (version_id version)
   cancel_drag ();
   save ();
   wake ();
+}
+
+bool
+edit_switch::untouched () const
+{
+  // even an undo back to the opening state must preserve the redo branch
+  return bound && !edited_on_open && !bound->document.editor.dragging ()
+         && bound->document.editor.revisions ().size () == 1;
 }
 
 bool
@@ -147,6 +156,7 @@ edit_switch::poll_open ()
       bound = std::make_shared<bound_image> (
           std::move (opened.data), events,
           camera_exposure (opened.source.facts));
+      edited_on_open = opened.edited;
       bound->actions.gesture_ended = wake;
       return std::move (opened.source);
     }
@@ -158,6 +168,7 @@ edit_switch::poll_open ()
               check_canceled (stop);
               auto store = catalog_store::read_only (path);
               auto data = read_document (store, version);
+              const bool edited = read_activity (store, version).edited;
               check_canceled (stop);
               if (!data.resources.originals.at (data.version.source))
                 throw unavailable_original{};
@@ -165,7 +176,8 @@ edit_switch::poll_open ()
               check_canceled (stop);
               if (!data.version.head)
                 data.root = initial_edit (source);
-              return opened_image{ std::move (data), std::move (source) };
+              return opened_image{ std::move (data), std::move (source),
+                                   edited };
             },
           wake);
       if (!loading)

@@ -242,6 +242,7 @@ extern const operation_spec rgbcurve_spec = operation_definition<s>{
                                   &rgb_curve::points);
     },
   .order = 42,
+  .reading = reading_domain::complete_input,
   .presets = _presets ()
 };
 }

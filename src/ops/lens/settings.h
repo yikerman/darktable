@@ -71,6 +71,11 @@ struct lens_settings
 
 struct lens_view
 {
+  bool
+  monitor_codes () const
+  {
+    return vignette;
+  }
   bool vignette = false;
 };
 

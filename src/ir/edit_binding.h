@@ -301,6 +301,14 @@ using operation_upgrade = void (*) (operation_fields &);
 void rename_field (operation_fields &fields, const std::string &from,
                    std::string to);
 
+enum class reading_domain
+{
+  none,
+  summary, // resolved settings, analysis or frame, independent of the tile
+  complete_input,
+  focused_input
+};
+
 // what the program knows about an operation. authors write an
 // operation_definition instead
 struct operation_spec : parameter_spec
@@ -377,6 +385,7 @@ struct operation_spec : parameter_spec
   // that they follow the photograph. what a mask shows beside it is 0
   std::function<frame_change (const typed_settings &, const operation_frame &)>
       geometry{};
+  reading_domain reading = reading_domain::none;
   bool uses_target = false;
   // a final sequence of these operations runs on the delivery RGB grid
   bool output_effect = false;

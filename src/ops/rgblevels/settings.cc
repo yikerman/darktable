@@ -122,6 +122,7 @@ extern const operation_spec rgblevels_spec = operation_definition<s>{
                                              && std::isfinite (high - low);
                                     });
     },
-  .order = 43
+  .order = 43,
+  .reading = reading_domain::complete_input
 };
 }

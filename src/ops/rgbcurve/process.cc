@@ -9,6 +9,7 @@
 #include "kernels/rgbcurve_chart.h"
 #include "kernels/rgbcurve_linked.h"
 #include "kernels/rgbcurve_norm.h"
+#include "runtime/analysis.h"
 #include "runtime/operation.h"
 #include "runtime/point.h"
 #include "settings.h"
@@ -37,6 +38,11 @@ image_buffer
 rgbcurve (device_chain &chain, const image_buffer &input,
           const rgbcurve_settings &settings, const operation_context &context)
 {
+  if (context.reading)
+    context.reading->emplace (input_histogram (chain, input,
+                                               settings.compensate_middle_grey
+                                                   ? context.working
+                                                   : DT_COLORSPACE_NONE));
   auto p = settings;
   p.compensate (false);
   const auto &m = working_profile (context.working).to_xyz;

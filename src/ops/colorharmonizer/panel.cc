@@ -75,6 +75,8 @@ struct harmonizer_panel : std::enable_shared_from_this<harmonizer_panel>
   std::optional<gesture> active{};
   std::shared_ptr<const edit_session::snapshot> picking{}, reading{};
   std::optional<settings> last{};
+  std::optional<harmony_histogram> preview{};
+  gtk::source detection{};
   bool enabled = false;
 
   std::optional<settings>
@@ -248,8 +250,24 @@ struct harmonizer_panel : std::enable_shared_from_this<harmonizer_panel>
   void
   auto_detect ()
   {
-    if (!current () || reading || !services.read_histogram)
+    if (!current () || reading)
       return;
+    if (!services.read_histogram)
+      {
+        gtk_widget_grab_focus (automatic);
+        if (!enabled)
+          context.actions.send (context.editor.id (), set_enabled{ id, true });
+        if (preview)
+          {
+            auto p = present (current ());
+            detect_harmony (p, *preview);
+            send (p);
+          }
+        else
+          reading = std::make_shared<const edit_session::snapshot> (
+              context.editor.current ());
+        return;
+      }
     reading = std::make_shared<const edit_session::snapshot> (
         context.editor.current ());
     gtk_widget_set_sensitive (automatic, false);
@@ -278,6 +296,9 @@ struct harmonizer_panel : std::enable_shared_from_this<harmonizer_panel>
   {
     if (!bound)
       return;
+    if (!services.read_histogram && reading
+        && *reading != context.editor.current ())
+      reading.reset ();
     const auto p = item.params.as<settings> ();
     const bool custom = p.rule == harmony_rule::custom;
     const auto palette = palette_nodes (p);
@@ -328,6 +349,7 @@ struct harmonizer_panel : std::enable_shared_from_this<harmonizer_panel>
     bound = false;
     clear_pick ();
     reading.reset ();
+    detection = {};
     if (disconnect)
       std::exchange (disconnect, {}) ();
     links.clear ();
@@ -430,8 +452,29 @@ colorharmonizer_panel (const panel_context &context, instance_id id,
   state->automatic = gtk_button_new_from_icon_name ("camera-photo-symbolic");
   gtk_widget_set_tooltip_text (state->automatic,
                                _ ("detect harmony from the image"));
-  gtk_widget_set_sensitive (state->automatic,
-                            bool (state->services.read_histogram));
+  if (!state->services.read_histogram)
+    {
+      auto *focus = gtk_event_controller_focus_new ();
+      state->links.push_back (gtk::connect (focus, "leave", [s = state.get ()]
+                                              { s->reading.reset (); }));
+      gtk_widget_add_controller (panel.widget, focus);
+      panel.reading = [state] (const typed_settings *value)
+        {
+          state->detection = {};
+          state->preview
+              = value ? std::optional (value->as<harmony_histogram> ())
+                      : std::nullopt;
+          if (value && state->reading)
+            state->detection = gtk::idle (
+                [s = state.get ()]
+                  {
+                    const auto request = std::exchange (s->reading, {});
+                    if (request && *request == s->context.editor.current ()
+                        && s->preview)
+                      s->auto_detect ();
+                  });
+        };
+    }
   state->links.push_back (gtk::connect (
       state->automatic, "clicked", [s = state.get ()] { s->auto_detect (); }));
   gtk_box_append (rule_row, state->rule);

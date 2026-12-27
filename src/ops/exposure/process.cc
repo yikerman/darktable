@@ -30,6 +30,8 @@ exposure (device_chain &chain, const image_buffer &input,
   const auto measured = p.deflicker && !p.measured
                             ? exposure_resolve (p, context).measured
                             : p.measured;
+  if (context.reading && measured)
+    context.reading->emplace (*measured);
   const auto [black, scale]
       = resolve_exposure (p, camera_exposure (*context.frame.facts), measured);
   return invoke_image (chain, input.bounds (), input.format (), input.grid (),

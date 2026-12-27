@@ -23,6 +23,11 @@ enum class texture_band
 
 struct contrastntexture_view
 {
+  bool
+  monitor_codes () const
+  {
+    return true;
+  }
   texture_band band{};
 };
 

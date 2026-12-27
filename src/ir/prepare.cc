@@ -250,6 +250,10 @@ prepare_render (request_ptr request,
           if (!step.candidate)
             continue;
           const auto &item = image.stack[step.index];
+          if (root && step.apply && options.purpose == render_purpose::preview
+              && options.quality == render_quality::full
+              && options.readings.contains (item.id))
+            step.reading = step.op.spec->reading;
           if (root && options.view && options.view->id == item.id)
             plan.view = step.op.spec->view->parse (options.view->fields);
           if (auto it = needed.layers.find (item.id);

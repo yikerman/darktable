@@ -10,6 +10,7 @@
 #include "core/curve.h"
 #include "ui/dtgtk/paint.hpp"
 #include "ui/gui/desktop/input.h"
+#include <optional>
 
 namespace dt
 {
@@ -36,10 +37,21 @@ struct curve_view
   painter background{};
 };
 
+struct graph_sizing
+{
+  int height = 0; // square until resized
+  int minimum = 100, maximum = 600;
+  std::function<void (int)> save{};
+};
+
+void bind_graph (GtkWidget *area, graph_sizing size, input_handlers handlers);
+void draw_graph_handle (GtkWidget *area, const paint_context &ctx);
+
 struct curve_actions
 {
   curve_change changed;
   std::function<void ()> reset;
+  std::optional<graph_sizing> size{};
 };
 
 GtkWidget *curve_editor (const char *label, curve_points points,

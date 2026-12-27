@@ -49,7 +49,8 @@ struct footprint
         const auto &step = stage.steps[i];
         const pixel_rect frame = step.change.bounds;
         planes += step.produce.size ();
-        whole |= step.candidate && step.needs_everything ();
+        whole |= step.measures_input ()
+                 || (step.candidate && step.needs_everything ());
         reframed += step.moves ();
         for (const auto id : step.produce)
           {
@@ -274,6 +275,9 @@ _evaluate_tiled (const request_ptr &request, const decoded_image &original,
     {
       check_canceled (stop);
       result.output = part.output;
+      // every tile has the same resolved settings and sensor prefix
+      if (!stats.tiles)
+        result.readings = part.readings;
       _copy (part.pixels, result.pixels);
       if (!part.plane)
         result.plane.reset ();
@@ -324,6 +328,14 @@ _evaluate_tiled (const request_ptr &request, const decoded_image &original,
           return (std::size_t (width) + 1) * 2 * sizeof (float);
         };
       std::size_t host = 0, device = 0;
+      for (std::size_t i = support.start; i < stage.steps.size (); ++i)
+        if (const auto &s = stage.steps[i]; s.measures_input ())
+          {
+            // histogram partials are reduced in stripes of 64 rows
+            host += (1 + (std::size_t (s.frame.bounds.height) + 63) / 64)
+                    * column;
+            device += column;
+          }
       for (const auto &s : photo.plan.stages)
         {
           const footprint f (s);

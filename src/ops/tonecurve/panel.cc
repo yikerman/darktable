@@ -33,6 +33,7 @@ struct panel
   gtk::connections links{};
   std::optional<gesture> editing{};
   std::optional<picker_values> sample{};
+  std::optional<scope_counts> histogram{};
   std::shared_ptr<const edit_session::snapshot> pending{};
   bool attached = true;
   int channel = 0;
@@ -66,6 +67,9 @@ struct panel
         cairo_fill (cr);
         cairo_pattern_destroy (gradient);
       }
+    if (histogram)
+      draw_input_histogram (ctx, *histogram, context.linear_histogram (),
+                            channel, true, channel ? 0 : base);
     const auto *item = context.find (id);
     if (!sample || !item || !item->enabled)
       return;
@@ -258,11 +262,10 @@ tonecurve_panel (const panel_context &context, instance_id id)
   state->graph = curve_editor (
       _ ("curve"), p.curves[0],
       { [state] (drag_phase phase, std::size_t, const curve_points &points)
-          { state->edit (phase, points); }, [state] { state->reset (); } },
+          { state->edit (phase, points); }, [state] { state->reset (); },
+        context.graph (id) },
       state->view (p));
-  auto *square = gtk_aspect_frame_new (.5, .5, 1, false);
-  gtk_aspect_frame_set_child (GTK_ASPECT_FRAME (square), state->graph);
-  gtk_box_insert_child_after (box, square, row);
+  gtk_box_insert_child_after (box, state->graph, row);
   const auto &spec = slider_spec (settings::name, "interpolation");
   std::vector<bauhaus::option> options;
   for (const auto *label : spec.choices)
@@ -283,7 +286,7 @@ tonecurve_panel (const panel_context &context, instance_id id)
       int (interpolation::monotone_hermite));
   gtk_widget_set_tooltip_text (state->interpolation_control, _ (spec.tooltip));
   gtk::attach<field_address> (state->interpolation_control, id, spec.key);
-  gtk_box_insert_child_after (box, state->interpolation_control, square);
+  gtk_box_insert_child_after (box, state->interpolation_control, state->graph);
   state->preserve = field_control (fields, "preserve_colors");
   state->scale = bauhaus::slider (
       _ ("scale for graph"), { .min = 0, .max = 40, .digits = 2 }, 0,
@@ -312,6 +315,11 @@ tonecurve_panel (const panel_context &context, instance_id id)
       unbind_curve (state->graph);
       bauhaus::set_change (state->scale, {});
       unbind ();
+    };
+  fields.input_histogram = [state] (const scope_counts *value)
+    {
+      state->histogram = value ? std::optional (*value) : std::nullopt;
+      gtk_widget_queue_draw (state->graph);
     };
   return fields;
 }

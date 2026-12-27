@@ -64,6 +64,7 @@ struct panel : std::enable_shared_from_this<panel>
   bool bound = true, updating = false;
   std::optional<gesture> drag{};
   std::optional<sample> reading{};
+  std::optional<scope_counts> histogram{};
   gtk::connections links{};
   std::optional<job<s>> loading{};
   gtk::wakeup ready{ [this]
@@ -159,10 +160,15 @@ struct panel : std::enable_shared_from_this<panel>
     gtk_check_button_set_active (gray, p.compensate_middle_grey);
     set_curve (area, curve.points,
                { .method = curve.method,
-                 .background = [value = reading] (const paint_context &ctx)
+                 .background = [this, linked] (const paint_context &ctx)
                    {
-                     if (value)
-                       value->draw (ctx);
+                     if (histogram)
+                       draw_input_histogram (
+                           ctx, *histogram, context.linear_histogram (),
+                           linked ? std::nullopt
+                                  : std::optional (int (channel)));
+                     if (reading)
+                       reading->draw (ctx);
                    } });
     updating = false;
   }
@@ -366,7 +372,8 @@ struct panel : std::enable_shared_from_this<panel>
           = [this] (drag_phase phase, std::size_t, const curve_points &points)
             { edit (phase, points); },
           .reset
-          = [this] { change ([&] (s &p) { p.channels[channel] = {}; }); } },
+          = [this] { change ([&] (s &p) { p.channels[channel] = {}; }); },
+          .size = context.graph (id) },
         curve_view{});
     gtk_box_append (box, area);
     const auto interpolate = [] (s &p, int value)
@@ -426,7 +433,8 @@ panel_content
 rgbcurve_panel (const panel_context &context, instance_id id)
 {
   auto state = std::make_shared<panel> (context, id);
-  return { state->build (), [state] { state->unbind (); },
+  return { state->build (),
+           [state] { state->unbind (); },
            [state] (const instance &item)
              {
                if (state->bound)
@@ -435,6 +443,13 @@ rgbcurve_panel (const panel_context &context, instance_id id)
                    state->refresh (item.params.as<s> ());
                  }
              },
-           state->mode };
+           state->mode,
+           {},
+           [state] (const scope_counts *value)
+             {
+               state->histogram
+                   = value ? std::optional (*value) : std::nullopt;
+               gtk_widget_queue_draw (state->area);
+             } };
 }
 }

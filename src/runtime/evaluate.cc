@@ -126,6 +126,7 @@ struct stage_run
   const layer_pictures &layers;
   image_buffer current;
   std::vector<observation> readings{}; // of the root
+  operation_readings results = stage.readings;
   std::optional<image_buffer> detail{};
   coverage_planes planes{};
   std::optional<image_buffer> channel{};
@@ -345,6 +346,9 @@ struct stage_run
         current = _working (chain, request, current);
       }
     observe (step, true, saved);
+    std::optional<typed_settings> reading;
+    if (step.reading != reading_domain::none)
+      context.reading = &reading;
     std::optional<image_buffer> result;
     if (step.replaces ())
       replace (step, context);
@@ -361,6 +365,8 @@ struct stage_run
                     : blend_scene (chain, current, *result, item, planes);
     for (const auto id : step.release)
       planes.erase (id);
+    if (reading)
+      results.emplace (item.id, std::move (*reading));
     observe (step, false, saved);
     if (saved)
       {
@@ -433,7 +439,13 @@ struct stage_run
       if (!wanted[i].through)
         readings[i] = _observe (chain, request, current, wanted[i], output);
     if (options.format.role != channel_role::coverage)
-      return { current, plane, detail, std::move (readings), channel, output };
+      return { current,
+               plane,
+               detail,
+               std::move (readings),
+               channel,
+               output,
+               std::move (results) };
     if (!plane)
       throw std::invalid_argument ("requested coverage is inactive");
     return { *plane, plane, detail, std::move (readings), channel };
@@ -481,14 +493,11 @@ evaluate (const prepared_render &plan,
             }
           return run (plan.stages.back ()).deliver (region);
         });
-  auto &[pixels, plane, detail, readings, channel, output] = result.pixels;
-  pixels = pixels.crop (region);
-  if (plane)
-    plane = plane->crop (region);
-  if (detail)
-    detail = detail->crop (region);
-  if (channel)
-    channel = channel->crop (region);
+  auto &image = result.pixels;
+  image.pixels = image.pixels.crop (region);
+  for (auto *plane : { &image.plane, &image.detail, &image.channel })
+    if (*plane)
+      *plane = (*plane)->crop (region);
   return result;
 }
 }

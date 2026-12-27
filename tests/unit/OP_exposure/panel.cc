@@ -7,6 +7,7 @@
 
 #include "codecs/input.h"
 #include "runtime/analysis.h"
+#include "runtime/frame_output.h"
 #include "session/prepare_import.h"
 #include "tests/unit/RAW_LAYOUT/fixtures.h"
 #include "tests/unit/RECIPES/menu.h"
@@ -124,15 +125,17 @@ main ()
     gtk_spin_button_set_value (
         bauhaus::entry (panels.field (id, "percentile")), 100);
     const auto before = editor.current ();
-    const auto until = g_get_monotonic_time () + 5 * G_TIME_SPAN_SECOND;
-    while (!_label (GTK_WIDGET (host), "-2.00 EV")
-           && g_get_monotonic_time () < until)
-      {
-        g_main_context_iteration (nullptr, false);
-        g_usleep (1000);
-      }
-    _check (_label (GTK_WIDGET (host), "-2.00 EV")
-            && editor.current () == before
+    const auto request
+        = capture_request (before, image->document.resources,
+                           { .region = photo_bounds (*before, *original, {}),
+                             .readings = { id } });
+    const auto frame
+        = make_frame (*request, evaluate_photo (request, *original));
+    auto *correction
+        = gtk_widget_get_last_child (gtk_widget_get_next_sibling (target));
+    _check (_label (correction, ""));
+    panels.publish (frame.readings);
+    _check (_label (correction, "-2.00 EV") && editor.current () == before
             && editor.revisions ().size () == 5);
     save ();
     gtk_drop_down_set_selected (mode, 0);

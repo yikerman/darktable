@@ -89,9 +89,8 @@ main ()
     auto *row = gtk_widget_get_next_sibling (space);
     auto *tabs = gtk_widget_get_first_child (row);
     auto *a = gtk_widget_get_next_sibling (gtk_widget_get_first_child (tabs));
-    auto *square = gtk_widget_get_next_sibling (row);
-    auto *graph = gtk_aspect_frame_get_child (GTK_ASPECT_FRAME (square));
-    auto *method = gtk_widget_get_next_sibling (square);
+    auto *graph = gtk_widget_get_next_sibling (row);
+    auto *method = gtk_widget_get_next_sibling (graph);
     auto *preserve = gtk_widget_get_next_sibling (method);
     auto *scale = gtk_widget_get_next_sibling (preserve);
     if (gtk_widget_get_visible (tabs) || !gtk_widget_get_visible (preserve)

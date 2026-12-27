@@ -32,6 +32,14 @@ struct prepared_step
       release{}; // children first, release after blending
   std::vector<std::size_t> measurements{}; // indices in render_options
 
+  reading_domain reading = reading_domain::none;
+  bool
+  measures_input () const
+  {
+    return reading == reading_domain::complete_input
+           || reading == reading_domain::focused_input;
+  }
+
   // masks and the detail plane follow the photograph into another frame
   bool
   moves () const
@@ -73,6 +81,7 @@ struct prepared_stage
   std::shared_ptr<const camera_profile> camera{}; // of a sensor with one
   sensor_levels sensor_gains{ 1, 1, 1, 1 }; // before changes to RGB exposure
   std::optional<std::size_t> output{}; // first step on the delivery grid
+  operation_readings readings{};       // of the retained sensor prefix
   std::optional<grid_map> resize{};    // immediately before that step
 };
 
