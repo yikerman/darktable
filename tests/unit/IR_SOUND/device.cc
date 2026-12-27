@@ -10,6 +10,7 @@
 
 #include "codecs/input.h"
 #include "ops/crop/settings.h"
+#include "ops/demosaic/settings.h"
 #include "ops/exposure/settings.h"
 #include "ops/overlay/settings.h"
 #include "ops/retouch/settings.h"
@@ -230,7 +231,7 @@ _raw (backend device)
   comparison same{ original, {}, device };
   same.available.originals.emplace (source.id (), source);
   edit image = *initial_edit (original);
-  mask detailed{ image.stack[1].id,
+  mask detailed{ cases::step<demosaic_settings> (image).id,
                  parametric{ guide::candidate, mask_channel::gray } };
   detailed.refine.details = .3f;
   image.masks.emplace (band, detailed);

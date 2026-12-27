@@ -179,7 +179,8 @@ struct checker
   steps ()
   {
     std::set<const operation_spec *> singles;
-    auto now = original ? picture_of (original->kind) : picture::rgb;
+    const auto source = original ? original->kind : input_kind::rgb;
+    auto now = picture_of (source);
     for (std::size_t i = 0; i < stack.size (); ++i)
       {
         const instance &item = stack[i];
@@ -193,7 +194,8 @@ struct checker
         const auto &spec = *op->spec;
         if (spec.single_instance && !singles.insert (&spec).second)
           return at (edit_problem::duplicate_instance, item);
-        if (spec.reads != now)
+        const auto formats = spec.formats (source);
+        if (formats.reads != now)
           return at (edit_problem::wrong_picture, item);
         if (original)
           if (const auto *fact = op->lacks (*original))
@@ -207,11 +209,11 @@ struct checker
         if (!_valid (item)
             || (!plain && (now != picture::rgb || spec.geometry)))
           return at (edit_problem::blending, item);
-        if (spec.gives != now)
+        if (formats.gives != now)
           {
             if (!item.enabled)
               return at (edit_problem::wrong_picture, item);
-            now = spec.gives;
+            now = formats.gives;
             rgb_start = i;
           }
         if (const auto *layer = layer_of (item.params);
@@ -347,7 +349,8 @@ valid_edit::needs_working (std::size_t index) const
 {
   const auto &spec = *operations ()[index].spec;
   const auto *layer = layer_of (data->image.stack[index].params);
-  return spec.model != color_model::rgb || (layer && layer->revision)
+  return spec.formats (data->image.input.kind).model != color_model::rgb
+         || (layer && layer->revision)
          || std::ranges::any_of (
              dt::operations (), [&] (const operation_spec *op)
                { return op->input_transfer && spec.order > op->order; });
@@ -401,9 +404,12 @@ std::expected<valid_fragment, edit_error>
 detach (const valid_edit &image)
 {
   const auto ops = image.operations ();
-  const auto sensor
-      = std::ranges::count_if (ops, [] (const bound_operation &op)
-                                 { return op.spec->reads != picture::rgb; });
+  const auto sensor = std::ranges::count_if (
+      ops,
+      [&] (const bound_operation &op)
+        {
+          return op.spec->formats (image->input.kind).reads != picture::rgb;
+        });
   return validate_fragment (
       { { image->stack.begin () + sensor, image->stack.end () },
         image->masks });
@@ -449,7 +455,9 @@ _default_place (const edit &image, const instance &item)
   if (const auto *added = find_operation (item.params.name))
     for (const auto &other : image.stack)
       if (const auto *spec = find_operation (other.params.name);
-          spec && spec->reads == added->reads
+          spec
+          && spec->formats (image.input.kind).reads
+                 == added->formats (image.input.kind).reads
           && (spec->gives != spec->reads || spec->order > added->order))
         return other.id;
   return {};
@@ -565,9 +573,24 @@ _copy (edit image, const std::vector<instance> &copies,
       // do not move an existing transfer or precede an earlier matched item
       const auto *spec = find_operation (item.params.name);
       const bool transfer = spec && spec->input_transfer;
-      const auto before = transfer ? (replaces ? std::optional{ item.id }
-                                               : _default_place (image, item))
-                                   : std::nullopt;
+      const bool sensor = !replaces && spec && spec->accepts_rgb
+                          && image.input.kind != input_kind::rgb;
+      const auto before = transfer || sensor
+                              ? (replaces ? std::optional{ item.id }
+                                          : _default_place (image, item))
+                              : std::nullopt;
+      // an RGB style can supply a missing sensor step to an older RAW edit.
+      // the other items of its prefix still belong after demosaic
+      if (sensor && before)
+        {
+          const auto slot
+              = std::ranges::find (image.stack, *before, &instance::id);
+          after = std::max (after, std::size_t (slot - image.stack.begin ()))
+                  + 1;
+          image.stack.insert (slot, std::move (item));
+          ++position;
+          continue;
+        }
       if (replaces)
         {
           auto &target
@@ -684,7 +707,9 @@ _merge (edit image, const valid_fragment &added, bool replace,
           target
           && (target->mask_locked || retain.contains (target->id)
               || (!replace && operation (item.params.name).single_instance)
-              || operation (item.params.name).input_transfer))
+              || operation (item.params.name).input_transfer
+              || operation (item.params.name).formats (image.input.kind).reads
+                     != picture::rgb))
         {
           taken.emplace (item.id, target->id);
           replaced.insert (target->id);

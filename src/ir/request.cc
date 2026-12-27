@@ -101,7 +101,8 @@ capture_request (const valid_edit &root, const revision_resources &available,
     {
       const auto *item = find_instance (*root, channel->id);
       const auto *spec = item ? &operation (item->params.name) : nullptr;
-      if (!spec || spec->reads != picture::rgb || spec->geometry
+      if (!spec || spec->formats (root->input.kind).reads != picture::rgb
+          || spec->geometry
           || (channel->from != guide::candidate
               && channel->from != guide::input)
           || channel->component < mask_channel::gray

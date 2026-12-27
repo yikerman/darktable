@@ -9,6 +9,7 @@
 #include "codecs/input.h"
 #include "ir/edit_codec.h"
 #include "ops/channelmixerrgb/settings.h"
+#include "ops/demosaic/settings.h"
 #include "runtime/operation.h"
 #include "runtime/tiles.h"
 #include "tests/unit/RAW_LAYOUT/fixtures.h"
@@ -163,7 +164,8 @@ _matrixless (const std::filesystem::path &path, bool neutral)
                                 : std::array{ 1.f, 1.f, 1.f, 1.f };
   _check (image.stack[0].params.as<rawprepare_settings> ().reference_gains
           == defaults);
-  image.stack.erase (image.stack.begin () + 2, image.stack.end ());
+  image.stack = { cases::step<rawprepare_settings> (image),
+                  cases::step<demosaic_settings> (image) };
   image.working = DT_COLORSPACE_LIN_REC709;
   _check (image.color.profile == DT_COLORSPACE_LIN_REC709);
   revision_resources resources;

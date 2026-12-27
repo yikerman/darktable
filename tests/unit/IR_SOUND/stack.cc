@@ -84,11 +84,14 @@ _pictures ()
                        && std::ranges::none_of (
                            image.stack, [&] (const instance &item)
                              { return item.params.name == spec->name; });
+          const bool linear
+              = spec->accepts_rgb && image.input.kind == input_kind::rgb;
           expected
-              = expected && spec->reads == now && !op.lacks (image.input)
+              = expected && (linear ? picture::rgb : spec->reads) == now
+                && !op.lacks (image.input)
                 && (enabled || spec->reads == spec->gives)
                 && (opacity == 1 || (now == picture::rgb && !spec->geometry));
-          now = spec->gives;
+          now = linear ? picture::rgb : spec->gives;
           image.stack.push_back (
               { instance_id{ n + 1 }, params, enabled, {}, opacity });
         }
@@ -130,7 +133,8 @@ _initial ()
             layer_of (params)->revision = revision_id{ 1 };
           const bool reads
               = spec->reads == spec->gives
-                && (spec->reads == picture::rgb || kind != input_kind::rgb);
+                && (spec->accepts_rgb || spec->reads == picture::rgb
+                    || kind != input_kind::rgb);
           const auto next
               = insert_default (*image, { instance_id{ 99 }, params });
           const bool taken
@@ -145,8 +149,12 @@ _initial ()
             continue;
           // the order stays complete, and removing it gives the edit back
           _check (std::ranges::is_sorted (
-              next->operations (), {}, [] (const bound_operation &op)
-                { return std::pair (op.spec->reads, op.spec->order); }));
+              next->operations (), {},
+              [kind] (const bound_operation &op)
+                {
+                  return std::pair (op.spec->formats (kind).reads,
+                                    op.spec->order);
+                }));
           _check (*present (remove_instance (**next, instance_id{ 99 }))
                   == *image);
         }

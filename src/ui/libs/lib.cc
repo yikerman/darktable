@@ -557,7 +557,9 @@ struct panel_stack::state : std::enable_shared_from_this<state>
       hooks.header (GTK_BOX (f.header), id);
     auto content
         = def && def->build ? def->build (context, id) : panel_content{};
-    if (content.widget && hooks.blend && spec.reads == picture::rgb
+    if (content.widget && hooks.blend
+        && spec.formats (context.editor.current ()->input.kind).reads
+               == picture::rgb
         && !spec.geometry)
       {
         auto *body = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 0));

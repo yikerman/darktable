@@ -8,6 +8,7 @@
 #include "fixtures.h"
 #include "ops/demosaic/settings.h"
 #include "session/prepare_import.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 #include "ui/views/darkroom.hpp"
 
@@ -38,21 +39,20 @@ main ()
         if (!room.error ().empty ())
           g_error ("%s", room.error ().c_str ());
       };
+    const auto demosaic = [&] () -> const instance &
+      {
+        return cases::step<demosaic_settings> (
+            *room.current ()->document.editor.current ());
+      };
     const auto open = [&] (int which)
       {
         if (!room.open (versions.at (which)))
           g_error ("cannot open test original");
         wait ();
-        const auto &stack = room.current ()->document.editor.current ()->stack;
-        return GTK_DROP_DOWN (room.panels ()->control (stack[1].id));
+        return GTK_DROP_DOWN (room.panels ()->control (demosaic ().id));
       };
-    const auto settings = [&]
-      {
-        return room.current ()
-            ->document.editor.current ()
-            ->stack[1]
-            .params.as<demosaic_settings> ();
-      };
+    const auto settings
+        = [&] { return demosaic ().params.as<demosaic_settings> (); };
     auto *bayer = open (0);
     if (!bayer || settings ().method != reconstruction::rcd
         || gtk_drop_down_get_selected (bayer) != 3)
@@ -71,7 +71,7 @@ main ()
     if (settings ().method != reconstruction::markesteijn)
       return 5;
     auto &editor = room.current ()->document.editor;
-    const auto id = editor.current ()->stack[1].id;
+    const auto id = demosaic ().id;
     const auto before = editor.current ();
     auto invalid = settings ();
     invalid.method = reconstruction::ppg;

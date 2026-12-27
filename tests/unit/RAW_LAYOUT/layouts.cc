@@ -11,6 +11,7 @@
 #include "ir/edit_order.h"
 #include "ops/demosaic/settings.h"
 #include "ops/exposure/edit.h"
+#include "ops/highlights/settings.h"
 #include "runtime/analysis.h"
 #include "runtime/cache.h"
 #include "runtime/camera.h"
@@ -338,6 +339,11 @@ _four_color (const std::filesystem::path &path, backend device)
       daylight[c] += four_matrix[3 * c + j] * d65[j];
   for (int c = 0; c < 4; ++c)
     _close (gains[c], daylight[1] / daylight[c], .0001);
+  auto &highlights = cases::step<ops::highlights_settings> (photo.image);
+  _check (highlights.enabled
+          && highlights.params.as<ops::highlights_settings> ().mode
+                 == ops::highlight_method::clip);
+  highlights.enabled = false;
   // the numbers below belong to the gains of the as-shot neutral
   constexpr std::array<float, 4> scene{ 2, 1, 4 / 3.f, 1.6f };
   photo.image.stack[0].params = rawprepare_settings{ scene };

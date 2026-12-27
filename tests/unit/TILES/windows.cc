@@ -10,6 +10,7 @@
 #include "ops/crop/settings.h"
 #include "ops/demosaic/settings.h"
 #include "ops/exposure/settings.h"
+#include "ops/highlights/settings.h"
 #include "ops/overlay/settings.h"
 #include "ops/retouch/settings.h"
 #include "runtime/tiles.h"
@@ -204,9 +205,15 @@ main ()
       raw (x, y) = 64 + ((113 * x + 7 * y + x * y) % 920);
   decoded.pixels = raw;
   image = *initial_edit (decoded);
-  image.stack[1].params = demosaic_settings{ reconstruction::ppg };
-  image.stack[2].params = exposure_settings{ 0, 0, true, 45, -3 };
-  image.stack.push_back ({ instance_id{ 5 }, blurs_settings{ 4 } });
+  // isolate tile admission from whole-image highlight reconstruction
+  cases::step<ops::highlights_settings> (image).enabled = false;
+  cases::step<demosaic_settings> (image).params
+      = demosaic_settings{ reconstruction::ppg };
+  cases::step<exposure_settings> (image).params
+      = exposure_settings{ 0, 0, true, 45, -3 };
+  const auto base = image.stack.back ().id;
+  image.stack.push_back (
+      { instance_id{ base.value + 1 }, blurs_settings{ 4 } });
   options = {};
   options.detail = true;
   for (int orientation = 1; orientation <= 8; ++orientation)
@@ -257,8 +264,8 @@ main ()
   }
   if (measured.used ())
     return 16;
-  image.stack.push_back ({ instance_id{ 6 },
-                           overlay_settings{ { {}, instance_id{ 4 } } },
+  image.stack.push_back ({ instance_id{ base.value + 2 },
+                           overlay_settings{ { {}, base } },
                            true,
                            {},
                            .2f });

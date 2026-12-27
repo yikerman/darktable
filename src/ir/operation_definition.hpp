@@ -225,6 +225,7 @@ template <operation_settings T> struct operation_definition
   bool output_effect = false;
   // without them, a mosaic for color_model::none and rgb otherwise
   std::optional<picture> reads{}, gives{};
+  bool accepts_rgb = false;
   double order = 0; // required, see operation_spec
   std::optional<T> (*initial) (const input_facts &) = nullptr;
   const char *(*lacks) (const T &, const input_traits &) = nullptr;
@@ -265,6 +266,9 @@ template <operation_settings T> struct operation_definition
     spec.reads = reads.value_or (model == color_model::none ? picture::mosaic
                                                             : picture::rgb);
     spec.gives = gives.value_or (spec.reads);
+    pre (!accepts_rgb
+         || (spec.reads == picture::mosaic && spec.gives == picture::mosaic));
+    spec.accepts_rgb = accepts_rgb;
     pre ((spec.reads == picture::rgb) == (model != color_model::none)
          && spec.reads <= spec.gives);
     pre (std::ranges::count_if (

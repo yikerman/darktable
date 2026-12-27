@@ -8,6 +8,7 @@
 #pragma once
 
 #include "ir/edit_order.h"
+#include <algorithm>
 
 namespace dt::cases
 {
@@ -22,6 +23,17 @@ inline valid_fragment
 fragment (const edit &image)
 {
   return present (validate_fragment ({ image.stack, image.masks }));
+}
+
+// an operation known to occur once in a fixture
+template <operation_settings T>
+auto &
+step (auto &image)
+{
+  auto found = std::ranges::find_if (image.stack, [] (const instance &item)
+                                       { return item.params.is<T> (); });
+  pre (found != image.stack.end ());
+  return *found;
 }
 
 // change one setting of a saved operation, whatever its other values are

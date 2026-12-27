@@ -257,6 +257,23 @@ struct operation_spec : parameter_spec
   // an operation that gives another picture than it reads is never disabled
   // or blended. neither is one before rgb
   picture reads = picture::rgb, gives = picture::rgb;
+  bool accepts_rgb = false;
+  struct pictures
+  {
+    picture reads, gives;
+    color_model model;
+  };
+
+  // the source decides, so a mosaic operation stays before demosaic even
+  // when it also works on photographs that start in rgb
+  pictures
+  formats (input_kind source) const
+  {
+    if (accepts_rgb && source == input_kind::rgb)
+      return { picture::rgb, picture::rgb, color_model::rgb };
+    return { reads, gives, model };
+  }
+
   // the place in a new edit, from low to high. the numbers are those of
   // v50_order in 568e41788a:src/common/iop_order.c:306
   double order = 0;

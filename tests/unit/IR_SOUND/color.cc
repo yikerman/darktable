@@ -12,6 +12,7 @@
 #include "ir/edit_codec.h"
 #include "ops/channelmixerrgb/settings.h"
 #include "ops/exposure/settings.h"
+#include "ops/highlights/settings.h"
 #include "ops/rawprepare/settings.h"
 #include "runtime/photo.h"
 #include "runtime/point.h"
@@ -132,7 +133,8 @@ struct photograph
         image (*initial_edit (decoded))
   {
     for (auto &item : image.stack)
-      if (item.params.is<exposure_settings> ())
+      if (item.params.is<exposure_settings> ()
+          || item.params.is<ops::highlights_settings> ())
         item.enabled = false;
   }
 
@@ -242,7 +244,7 @@ _unknown (const std::filesystem::path &path)
                               : !neutral ? sensor_color::calibrated
                                          : sensor_color::as_shot;
         _check (photo.image.input.color == expected);
-        _check (photo.image.stack.size () == (recorded ? 4 : 3));
+        _check (photo.image.stack.size () == (recorded ? 5 : 4));
         const auto pixels = photo.render ();
         if (!matrix)
           {

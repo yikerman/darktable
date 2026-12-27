@@ -146,7 +146,9 @@ _camera (const std::filesystem::path &dir)
         return 22;
       const auto root = initial_edit (x);
       if (root->input.kind != input_kind::xtrans
-          || root->stack[1].params.as<demosaic_settings> ().method
+          || cases::step<demosaic_settings> (*root)
+                     .params.as<demosaic_settings> ()
+                     .method
                  != reconstruction::markesteijn)
         return 25;
       available.originals.emplace (x.source, *fuji);

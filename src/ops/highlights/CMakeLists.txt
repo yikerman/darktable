@@ -1,0 +1,10 @@
+dt_operation(highlights PANEL QUICK KERNELS
+  highlights_clip highlights_raster highlights_analyze highlights_opposed
+  highlights_lch highlights_lch_xtrans highlights_inpaint
+  highlights_interpolate highlights_bilinear diffuse_decompose
+  highlights_guide highlights_heat highlights_remosaic
+  highlights_planes highlights_combine highlights_candidates highlights_luminance
+  highlights_distance highlights_initial highlights_ring highlights_smooth
+  highlights_paste highlights_blur highlights_render highlights_display)
+
+target_sources(dt_operation_code PRIVATE segments.cc)

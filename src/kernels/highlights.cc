@@ -76,8 +76,9 @@ public:
     const Expr value = src (x, y, c);
     const Expr display
         = select (c == 3, 0.f, value < threshold, .2f * value, 1.f);
-    output (x, y, c) = select (!_inside (input, x, y), 0.f, visualize != 0,
-                               display, min (value, threshold));
+    output (x, y, c)
+        = select (!_inside (input, x, y), 0.f, c == 3, value, visualize != 0,
+                  display, min (value, threshold));
     const Expr channels = select (linear, 4, 1);
     _layout (input, channels);
     _layout (output, channels);
@@ -167,10 +168,10 @@ public:
     const Expr mw = max (width / 3, 1), mh = max (height / 3, 1);
     _layout (op.input, linear ? 4 : 1);
 
-    // the final 3x3 cell in each direction also owns the remaining one or two
-    // sites
+    // only the linear mask includes the trailing incomplete cells
     Func mask;
-    RDom tap (0, 5, 0, 5);
+    constexpr int span = linear ? 5 : 3;
+    RDom tap (0, span, 0, span);
     const Expr u
         = left
           + min (3 * x + tap.x, select (x == mw - 1, width - 1, 3 * x + 2));

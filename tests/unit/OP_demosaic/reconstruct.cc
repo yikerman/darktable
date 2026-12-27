@@ -121,7 +121,7 @@ main (int argc, char **argv)
       decoded.facts.iso = 800;
       edit image = *initial_edit (decoded);
       _check (xtrans == (image.input.kind == input_kind::xtrans));
-      auto &settings = image.stack[1].params;
+      auto &settings = cases::step<demosaic_settings> (image).params;
       _check (settings.as<demosaic_settings> ().method
               == (xtrans ? reconstruction::markesteijn : reconstruction::rcd));
       const auto raw = cases::normalized (decoded);
@@ -252,12 +252,13 @@ main (int argc, char **argv)
       codes (x, y) = 1024;
   large_input.pixels = codes;
   edit edit = *initial_edit (large_input);
-  auto d = edit.stack[1].params.as<demosaic_settings> ();
+  auto &settings = cases::step<demosaic_settings> (edit).params;
+  auto d = settings.as<demosaic_settings> ();
   d.sharpen = true;
   d.radius = 0;
   d.greens = green_match::both;
   d.iterations = 2;
-  edit.stack[1].params = d;
+  settings = d;
   revision_resources available;
   available.originals.emplace (edit.source, pinned_source::read (path));
   const auto request = capture_request (cases::valid (edit), available,

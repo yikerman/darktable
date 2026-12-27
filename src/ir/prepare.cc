@@ -60,7 +60,7 @@ _steps (prepared_stage &stage, const stage_inputs &needed,
       const auto to = next (change.bounds);
       const auto levels
           = apply ? op.saturation (stage.frame, saturation) : saturation;
-      const auto &spec = *op.spec;
+      const auto formats = op.spec->formats (stage.image->input.kind);
       stage.steps.push_back (
           { .index = i,
             .apply = apply,
@@ -69,8 +69,8 @@ _steps (prepared_stage &stage, const stage_inputs &needed,
             .frame = stage.frame,
             .change = std::move (change),
             .saturation = saturation,
-            .input = format (spec.reads),
-            .output = format (spec.gives) });
+            .input = format (formats.reads),
+            .output = format (formats.gives) });
       stage.frame.bounds = to;
       saturation = levels;
       if (item.id == stage.key.through)
@@ -82,9 +82,12 @@ sensor_levels
 camera_levels (const valid_edit &image, operation_frame original)
 {
   const auto operations = image.operations ();
-  const auto rgb
-      = std::ranges::find_if (operations, [] (const bound_operation &op)
-                                { return op.spec->gives == picture::rgb; });
+  const auto rgb = std::ranges::find_if (
+      operations,
+      [&] (const bound_operation &op)
+        {
+          return op.spec->formats (image->input.kind).gives == picture::rgb;
+        });
   prepared_stage stage{ { {}, image->stack[rgb - operations.begin ()].id },
                         image,
                         original };

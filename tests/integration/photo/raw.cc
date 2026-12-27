@@ -60,11 +60,12 @@ main ()
       = doc.resources.originals.at (doc.version ().source).value ();
   const auto decoded = decode_source (original);
   edit value = *initial_edit (decoded);
-  if (value.input.kind != input_kind::bayer || value.stack.size () != 4
-      || value.stack[2].params.as<exposure_settings> ().ev != .95f)
+  const auto &exposure = cases::step<exposure_settings> (value);
+  if (value.input.kind != input_kind::bayer || value.stack.size () != 5
+      || exposure.params.as<exposure_settings> ().ev != .95f)
     return 1;
   value.stack[0].params = rawprepare_settings{ cases::unbalanced };
-  value.stack.erase (value.stack.begin () + 2);
+  value = *checked (remove_instance (value, exposure.id));
   value.output.type = DT_COLORSPACE_LIN_REC709;
   value.working = DT_COLORSPACE_LIN_REC709;
   doc.editor.apply (cases::valid (value));
@@ -74,10 +75,11 @@ main ()
 
   render_options options{ full };
   options.detail = true;
-  options.measurements = { { measurement_kind::picker,
-                             measurement_space::working,
-                             { 2, 0, 1, 1 },
-                             instance_id{ 4 } } };
+  options.measurements
+      = { { measurement_kind::picker,
+            measurement_space::working,
+            { 2, 0, 1, 1 },
+            cases::step<channelmixerrgb_settings> (value).id } };
   const auto capture = [&]
     {
       return capture_request (doc.editor.current (), doc.resources, options);

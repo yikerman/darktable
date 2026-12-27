@@ -288,7 +288,7 @@ _camera (const prepared_stage &stage, const input_facts &facts,
 {
   const auto rgb = std::ranges::find_if (
       stage.steps, [] (const prepared_step &step)
-        { return step.op.spec->gives == picture::rgb; });
+        { return step.output.model == color_model::rgb; });
   // a mosaic that is not turned into rgb needs no profile
   if (rgb == stage.steps.end ())
     return {};

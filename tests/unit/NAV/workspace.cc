@@ -5,8 +5,10 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "ops/exposure/settings.h"
 #include "tests/unit/DESK/desktop.h"
 #include "tests/unit/INPUT/fixtures.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 #include "ui/gui/desktop/theme.h"
 #include "ui/libs/file_jobs.hpp"
@@ -82,7 +84,8 @@ main ()
     if (selected->document.version ().id != page.cell (1).id)
       return 8;
     const auto root = selected->document.editor.current ();
-    auto *control = library.editor ()->exposure_slider (instance_id{ 3 });
+    auto *control = library.editor ()->exposure_slider (
+        cases::step<exposure_settings> (*root).id);
     if (!control)
       return 9;
     gtk_spin_button_spin (bauhaus::entry (control), GTK_SPIN_STEP_FORWARD, .1);

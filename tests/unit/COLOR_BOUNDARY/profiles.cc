@@ -13,6 +13,7 @@
 #include "codecs/input.h"
 #include "ops/channelmixerrgb/settings.h"
 #include "ops/exposure/settings.h"
+#include "ops/highlights/settings.h"
 #include "ops/rawprepare/settings.h"
 #include "runtime/camera_profile.h"
 #include "runtime/photo.h"
@@ -46,9 +47,8 @@ struct photograph
   {
     available.originals.emplace (source.id (), source);
     image.working = DT_COLORSPACE_LIN_REC2020;
-    for (auto &item : image.stack)
-      if (item.params.is<exposure_settings> ())
-        item.enabled = false;
+    cases::step<exposure_settings> (image).enabled = false;
+    cases::step<ops::highlights_settings> (image).enabled = false;
   }
 
   static pinned_source

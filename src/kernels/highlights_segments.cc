@@ -7,6 +7,7 @@
 
 #include "box.h"
 #include "highlights.h"
+#include "noise.h"
 #include "reduction.h"
 #include "scharr_gradient.h"
 
@@ -44,8 +45,7 @@ template <typename Image>
 Expr
 _extent (const Image &image, int axis)
 {
-  // cell (0,0) starts at the sensor origin. The extra border is symmetric
-  return image.dim (axis).extent () + 2 * image.dim (axis).min ();
+  return image.dim (axis).extent ();
 }
 
 class Planes : public Generator<Planes>
@@ -61,10 +61,12 @@ public:
   generate ()
   {
     Var x, y, c;
-    const Expr row = 3 * y;
+    const Expr row = input.dim (1).min () + 3 * y;
     const Expr col
-        = 3 * x
-          + select (sensor.filters != 9 && sensor.color (0, row) != 1, 1, 0);
+        = input.dim (0).min () + 3 * x
+          + select (sensor.filters != 9
+                        && sensor.color (input.dim (0).min (), row) != 1,
+                    1, 0);
     const auto mean
         = dt::highlight_means<true> (input, sensor, correction, col, row);
     planes (x, y, c)
@@ -81,7 +83,7 @@ public:
     _schedule (get_target (),
                planes.bound (c, 0, 3).reorder (c, x, y).unroll (c), x, y);
 
-    summary.dim (0).set_bounds (0, 1).set_stride (2);
+    summary.dim (0).set_bounds (0, 1);
     summary.dim (1).set_bounds (0, 1);
     summary.dim (2).set_bounds (0, 2).set_stride (1);
     if (get_target ().has_gpu_feature ())
@@ -153,7 +155,248 @@ public:
 
 // label flags from iop/hlreconstruct/segmentation.c. Candidate entries
 // 0 and 1 are zero for background and unassigned cells
-constexpr int border_bit = 0x40000, reference_bit = 0x80000;
+constexpr int border_bit = 0x40000;
+
+class Candidates : public Generator<Candidates>
+{
+public:
+  Input<Buffer<float, 3>> planes{ "planes" };
+  Input<Buffer<uint32_t, 3>> labels{ "labels" };
+  Input<float[3]> clips{ "clips" };
+  Input<float> threshold{ "threshold" };
+  Output<Buffer<float, 3>> candidates{ "candidates" };
+
+  void
+  generate ()
+  {
+    Var x, y, c, id, k;
+    const Expr w = planes.dim (0).extent (), h = planes.dim (1).extent ();
+    const Expr last = candidates.dim (0).max ();
+    const Expr clip = mux (c, { clips[0], clips[1], clips[2] });
+    const auto src = BoundaryConditions::repeat_edge (planes);
+    Func score;
+    Expr total = 0.f, near = 0.f;
+    for (int j = -2; j <= 2; ++j)
+      for (int i = -2; i <= 2; ++i)
+        if (i * i + j * j <= 5)
+          {
+            total += src (x + i, y + j, c);
+            if (i * i + j * j <= 2)
+              near += src (x + i, y + j, c);
+          }
+    Expr variance = 0.f;
+    for (int j = -2; j <= 2; ++j)
+      for (int i = -2; i <= 2; ++i)
+        if (i * i + j * j <= 5)
+          {
+            const Expr delta = src (x + i, y + j, c) - total / 21.f;
+            variance += delta * delta;
+          }
+    const Expr smooth = max (0.f, 1.f - 10.f * sqrt (sqrt (variance / 21.f)));
+    const Expr value = near / (9.f * clip);
+    const Expr label = cast<int> (labels (x, y, c));
+    const Expr weight = value * value * smooth
+                        * select ((label & border_bit) != 0, 1.f, .75f);
+    const Expr eligible = x >= 3 && y >= 3 && x < w - 3 && y < h - 3
+                          && (label & (border_bit - 1)) > 1
+                          && planes (x, y, c) < clip && value < 1.f;
+    // positive float bit patterns have the same order as unsigned integers.
+    // resolve ties in raster order in a second reduction
+    score (x, y, c) = reinterpret<int> (select (eligible, weight, 0.f));
+    Func best, first;
+    best (id, c) = 0;
+    first (id, c) = w * h;
+    RDom r (0, w, 0, h);
+    r.where (score (r.x, r.y, c) > 0);
+    const Expr group
+        = clamp (cast<int> (labels (r.x, r.y, c)) & (border_bit - 1), 0, last);
+    best (group, c) = max (best (group, c), score (r.x, r.y, c));
+    first (group, c) = min (
+        first (group, c),
+        select (score (r.x, r.y, c) == best (group, c), r.y * w + r.x, w * h));
+    const Expr pos = min (first (id, c), w * h - 1), u = pos % w, v = pos / w;
+    Expr sum = 0.f, count = 0.f;
+    constexpr std::array taps{ 1, 4, 6, 4, 1 };
+    for (int j = -2; j <= 2; ++j)
+      for (int i = -2; i <= 2; ++i)
+        {
+          const Expr base = src (u + i, v + j, c);
+          const Expr a = select (base < clip, taps[i + 2] * taps[j + 2], 0);
+          sum += base * a;
+          count += a;
+        }
+    const Expr mean = sum / max (1.f, count);
+    const Expr accepted = reinterpret<float> (best (id, c)) > 1.f - threshold
+                          && mean > .125f * clip;
+    const Expr reference
+        = .5f * (src (u, v, (c + 1) % 3) + src (u, v, (c + 2) % 3));
+    candidates (id, k, c)
+        = select (accepted,
+                  mux (k, { min (clip, mean), reference, cast<float> (u),
+                            cast<float> (v) }),
+                  0.f);
+
+    _schedule (get_target (), score.compute_root (), x, y);
+    for (auto f : { best, first })
+      {
+        f.compute_root ();
+        if (get_target ().has_gpu_feature ())
+          {
+            Var lane;
+            RVar xi, yi;
+            f.gpu_tile (id, lane, 64, TailStrategy::GuardWithIf);
+            f.update ().atomic ().gpu_tile (r.x, r.y, xi, yi, 16, 16,
+                                            TailStrategy::GuardWithIf);
+          }
+        else
+          f.update ().parallel (c);
+      }
+    candidates.dim (1).set_bounds (0, 4);
+    candidates.dim (2).set_bounds (0, 3);
+    _schedule (get_target (),
+               candidates.bound (k, 0, 4).reorder (k, id, c).unroll (k), id,
+               c);
+  }
+};
+
+// first find the nearest clear site on each column. the largest possible
+// inradius bounds the remaining search over columns
+class Distance : public Generator<Distance>
+{
+public:
+  Input<Buffer<uint32_t, 3>> labels{ "labels" };
+  Input<int> radius{ "radius" };
+  Input<Buffer<uint32_t, 3>> ids{ "ids" };
+  Output<Buffer<float, 3>> distance{ "distance" };
+  Output<Buffer<float, 1>> depths{ "depths" };
+
+  void
+  generate ()
+  {
+    Var x, y, c;
+    const Expr w = labels.dim (0).extent (), h = labels.dim (1).extent ();
+    Func vertical;
+    vertical (x, y) = 0;
+    RDom row (1, h - 1);
+    vertical (x, row)
+        = select (labels (x, row, 3) == 1, vertical (x, row - 1) + 1, 0);
+    const Expr back = h - 1 - row;
+    vertical (x, back) = min (vertical (x, back), vertical (x, back + 1) + 1);
+    Func square;
+    const Expr d = cast<float> (vertical (x, y));
+    square (x, y) = d * d;
+    RDom r (0, w, 0, h, -radius, 2 * radius + 1);
+    r.where (abs (r.z) < vertical (r.x, r.y));
+    const Expr edge
+        = cast<float> (vertical (clamp (r.x + r.z, 0, w - 1), r.y));
+    square (r.x, r.y)
+        = min (square (r.x, r.y), edge * edge + cast<float> (r.z) * r.z);
+    distance (x, y, c) = sqrt (square (x, y));
+
+    // only one scalar per connected component returns to the host
+    Var id;
+    RDom site (0, w, 0, h);
+    Func maxima;
+    maxima (id) = 0;
+    const Expr group = cast<int> (ids (site.x, site.y, 3));
+    site.where (group > 1 && group < border_bit);
+    const Expr slot = clamp (group, 0, depths.dim (0).max ());
+    maxima (slot)
+        = max (maxima (slot), reinterpret<int> (distance (site.x, site.y, 0)));
+    depths (id) = reinterpret<float> (maxima (id));
+    maxima.compute_root ();
+    if (get_target ().has_gpu_feature ())
+      {
+        Var lane;
+        RVar xi, yi;
+        maxima.gpu_tile (id, lane, 64, TailStrategy::GuardWithIf);
+        maxima.update ().atomic ().gpu_tile (site.x, site.y, xi, yi, 16, 16,
+                                             TailStrategy::GuardWithIf);
+        depths.gpu_tile (id, lane, 64, TailStrategy::GuardWithIf);
+      }
+
+    _schedule (get_target (), vertical.compute_root (), x, y);
+    _schedule (get_target (), square.compute_root (), x, y);
+    for (int i = 0; i < 2; ++i)
+      if (get_target ().has_gpu_feature ())
+        {
+          Var lane;
+          vertical.update (i).gpu_tile (x, lane, 128,
+                                        TailStrategy::GuardWithIf);
+        }
+      else
+        vertical.update (i).parallel (x);
+    auto reduce = square.update ().reorder (r.z, r.x, r.y);
+    if (get_target ().has_gpu_feature ())
+      {
+        RVar xi, yi;
+        reduce.gpu_tile (r.x, r.y, xi, yi, 16, 16, TailStrategy::GuardWithIf);
+      }
+    else
+      reduce.parallel (r.y);
+    _schedule (get_target (), distance.bound (c, 0, 1), x, y);
+  }
+};
+
+class Ring : public Generator<Ring>
+{
+public:
+  Input<Buffer<float, 3>> input{ "input" }, distance{ "distance" };
+  Input<Buffer<uint32_t, 3>> labels{ "labels" };
+  Input<uint32_t> id{ "id" };
+  Input<float> start{ "start" }, attenuation{ "attenuation" };
+  Output<Buffer<float, 3>> output{ "output" };
+  void
+  generate ()
+  {
+    Var x, y, c;
+    const auto src = BoundaryConditions::repeat_edge (input);
+    const auto edge = BoundaryConditions::constant_exterior (distance, 0.f);
+    const Expr d = distance (x, y, 0);
+    Expr sum = 0.f, count = 0;
+    for (int j = -2; j <= 2; ++j)
+      for (int i = -2; i <= 2; ++i)
+        {
+          const Expr other = edge (x + i, y + j, 0);
+          const Expr take = other >= start - 1.5f && other < start;
+          sum += select (take, src (x + i, y + j, 0), 0.f);
+          count += cast<int> (take);
+        }
+    const Expr value = min (1.5f, (sum / max (1, count))
+                                      * (1.f + 1.f / pow (d, attenuation)));
+    output (x, y, c) = select (d >= start && d < start + 1.5f
+                                   && labels (x, y, 3) == id && count > 0,
+                               value, input (x, y, 0));
+    _schedule (get_target (), output.bound (c, 0, 1), x, y);
+  }
+};
+
+class Paste : public Generator<Paste>
+{
+public:
+  Input<Buffer<float, 3>> input{ "input" };
+  Input<Buffer<uint32_t, 3>> labels{ "labels" };
+  Input<uint32_t> id{ "id" };
+  Output<Buffer<float, 3>> output{ "output" };
+  void
+  generate ()
+  {
+    Var x, y, c;
+    output (x, y, c) = undef<float> ();
+    RDom r (input.dim (0).min (), input.dim (0).extent (),
+            input.dim (1).min (), input.dim (1).extent ());
+    r.where (labels (r.x, r.y, 3) == id);
+    output (r.x, r.y, 0) = input (r.x, r.y, 0);
+    if (get_target ().has_gpu_feature ())
+      {
+        RVar xi, yi;
+        output.update ().gpu_tile (r.x, r.y, xi, yi, 16, 16,
+                                   TailStrategy::GuardWithIf);
+      }
+    else
+      output.update ().parallel (r.y);
+  }
+};
 
 struct Segments
 {
@@ -174,7 +417,8 @@ struct Segments
     const Func raw = BoundaryConditions::repeat_edge (input);
     const Func ids = BoundaryConditions::repeat_edge (labels);
     const Expr color = clamp (sensor.color (x, y), 0, 2);
-    const Expr label = cast<int> (ids (x / 3, y / 3, color));
+    const Expr label = cast<int> (ids ((x - input.dim (0).min ()) / 3,
+                                       (y - input.dim (1).min ()) / 3, color));
     const Expr id
         = clamp (label & (border_bit - 1), 0, candidates.dim (0).max ());
     const Expr value = max (0.f, raw (x, y, 0));
@@ -202,8 +446,8 @@ public:
   Segments image;
   Input<Buffer<float, 3>> planes{ "planes" };
   Input<float[3]> wb{ "wb" };
-  Input<float> infinity{ "infinity" };
-  Output<Buffer<float, 3>> luminance{ "luminance" }, distance{ "distance" };
+
+  Output<Buffer<float, 3>> luminance{ "luminance" };
 
   void
   generate ()
@@ -214,7 +458,8 @@ public:
     // the last restored site of each color in raster order sets the cell's
     // luminance
     RDom site (0, 3, 0, 3);
-    const Expr u = 3 * x + site.x, v = 3 * y + site.y;
+    const Expr u = image.input.dim (0).min () + 3 * x + site.x,
+               v = image.input.dim (1).min () + 3 * y + site.y;
     const auto sample = image.sample (u, v);
     site.where (sample.clipped && sample.candidate != 0.f);
     rgb (x, y, sample.color) = image.restore (u, v, sample);
@@ -232,7 +477,6 @@ public:
         = BoundaryConditions::constant_exterior (gray, 0.f, bounds);
     luminance (x, y, c)
         = clamp (dt::highlight_blur (source, x, y, 1.2f), 0.f, 20.f);
-    distance (x, y, c) = select (image.labels (x, y, 3) == 1, infinity, 0.f);
 
     _schedule (
         get_target (),
@@ -242,7 +486,6 @@ public:
                y);
     _schedule (get_target (), gray.compute_root (), x, y);
     _schedule (get_target (), luminance.bound (c, 0, 1), x, y);
-    _schedule (get_target (), distance.bound (c, 0, 1), x, y);
   }
 };
 
@@ -291,7 +534,7 @@ public:
     Func src;
     src (x, y, c) = input (x, y, c);
     const Func mean = dt::box_mean (get_target (), input, src, radius, 1, 2);
-    output (x, y, c) = select (labels (x, y, c) == id,
+    output (x, y, c) = select (labels (x, y, 3) == id,
                                strength * mean (x, y, c), src (x, y, c));
     _schedule (get_target (), output.bound (c, 0, 1), x, y);
   }
@@ -300,6 +543,9 @@ public:
 class Blur : public Generator<Blur>
 {
 public:
+  Input<Buffer<uint32_t, 3>> labels{ "labels" };
+  Input<Buffer<float, 1>> radii{ "radii" };
+  Input<float> noise{ "noise" };
   Input<Buffer<float, 3>> input{ "input" };
   Output<Buffer<float, 3>> output{ "output" };
 
@@ -310,7 +556,18 @@ public:
     const Func pixels = BoundaryConditions::constant_exterior (input, 0.f);
     Func src;
     src (x, y) = pixels (x, y, 0);
-    output (x, y, c) = clamp (dt::highlight_blur (src, x, y, 1.2f), 0.f, 20.f);
+    const Expr base = clamp (dt::highlight_blur (src, x, y, 1.2f), 0.f, 20.f);
+    const Expr id
+        = clamp (cast<int> (labels (x, y, 3)), 0, radii.dim (0).max ());
+    auto random = dt::noise_state (x, y);
+    const Expr transformed = dt::gaussian_noise (
+        2.f * sqrt (base * noise + .375f), noise, x & 1, random);
+    const Expr poisson
+        = .25f * (transformed * transformed - noise * noise) - .375f;
+    output (x, y, c) = base
+                       + select (noise > 0.f && radii (id) > 3.f
+                                     && labels (x, y, 3) < border_bit,
+                                 poisson, 0.f);
     _schedule (get_target (), output.bound (c, 0, 1), x, y);
   }
 };
@@ -337,10 +594,10 @@ public:
     const Expr base
         = select (sample.candidate != 0.f, image.restore (r.x, r.y, sample),
                   source (r.x, r.y, 0));
-    const Expr u
-        = clamp (r.x / 3, distance.dim (0).min (), distance.dim (0).max ());
-    const Expr v
-        = clamp (r.y / 3, distance.dim (1).min (), distance.dim (1).max ());
+    const Expr u = clamp ((r.x - image.input.dim (0).min ()) / 3,
+                          distance.dim (0).min (), distance.dim (0).max ());
+    const Expr v = clamp ((r.y - image.input.dim (1).min ()) / 3,
+                          distance.dim (1).min (), distance.dim (1).max ());
     const Expr effect = strength / (1.f + exp (shift - distance (u, v, 0)));
     output (r.x, r.y, 0) = base + max (0.f, gradient (u, v, 0) * effect);
 
@@ -376,28 +633,30 @@ public:
     const Func light = BoundaryConditions::repeat_edge (luminance);
     const Func recovery = BoundaryConditions::repeat_edge (gradient);
     const Expr color = clamp (sensor.color (x, y), 0, 2);
-    const Expr label = cast<int> (ids (x / 3, y / 3, color));
+    const Expr u = (x - input.dim (0).min ()) / 3,
+               v = (y - input.dim (1).min ()) / 3;
+    const Expr label = cast<int> (ids (u, v, color));
     const Expr id
         = clamp (label & (border_bit - 1), 0, candidates.dim (0).max ());
-    const Expr all = cast<int> (ids (x / 3, y / 3, 3)) & (border_bit - 1);
+    const Expr all = cast<int> (ids (u, v, 3)) & (border_bit - 1);
     const Expr interior = _inside (input, x, y, 1);
     const Expr combine
         = select (id <= 1, 0.f, (label & border_bit) != 0, 1.f, .6f);
-    const Expr effect
-        = select (all > 1, strength * recovery (x / 3, y / 3, 0), 0.f);
+    const Expr effect = select (all > 1, strength * recovery (u, v, 0), 0.f);
 
     // a marker survives its own write and later writes in raster order
     Func marker;
     const Expr visible
         = x > output.dim (0).min () + 2 && x <= output.dim (0).max () - 2
           && y > output.dim (1).min () + 2 && y <= output.dim (1).max () - 2;
-    marker (x, y)
-        = cast<float> (interior && visible && (label & reference_bit) != 0);
+    marker (x, y) = cast<float> (
+        interior && visible && candidates (id, 0, color) > 0.f
+        && u == candidates (id, 2, color) && v == candidates (id, 3, color));
     const Expr marked = select (marker (x, y) != 0.f, 1.f,
                                 candidates (id, 0, color) > 1e-9f, .6f, 0.f);
     const Expr later = marker (x + 1, y) + marker (x - 1, y + 1)
                        + marker (x, y + 1) + marker (x + 1, y + 1);
-    const Expr base = min (.2f, .2f * light (x / 3, y / 3, 0));
+    const Expr base = min (.2f, .2f * light (u, v, 0));
     const Expr overlay
         = select (mode == 1, combine, mode == 2, marked, effect);
     const Expr value = base + select (interior, overlay, 0.f)
@@ -414,6 +673,10 @@ public:
 };
 }
 
+HALIDE_REGISTER_GENERATOR (Candidates, dt_highlights_candidates)
+HALIDE_REGISTER_GENERATOR (Distance, dt_highlights_distance)
+HALIDE_REGISTER_GENERATOR (Ring, dt_highlights_ring)
+HALIDE_REGISTER_GENERATOR (Paste, dt_highlights_paste)
 HALIDE_REGISTER_GENERATOR (Planes, dt_highlights_planes)
 HALIDE_REGISTER_GENERATOR (Combine, dt_highlights_combine)
 HALIDE_REGISTER_GENERATOR (Luminance, dt_highlights_luminance)

@@ -279,9 +279,8 @@ main ()
   const auto raw = decode_source (raw_source);
   available.originals.emplace (raw.source, raw_source);
   image = *initial_edit (raw);
-  image.stack.erase (image.stack.begin () + 2);
-  image.stack.push_back (
-      { instance_id{ 5 }, exposure_settings{ 0, 0, true, 40 } });
+  cases::step<exposure_settings> (image).params
+      = exposure_settings{ 0, 0, true, 40 };
   options = { photo_bounds (image, raw) };
   options.detail = true;
   auto raw_key = [&] { return make_cache_key (*capture (), raw); };

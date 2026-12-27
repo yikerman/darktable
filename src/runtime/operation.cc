@@ -21,7 +21,9 @@ apply_operation (device_chain &chain, const image_buffer &input,
   if (!contains (frame, input.bounds ())
       || context.frame.scale != input.grid ().scale)
     throw std::invalid_argument ("operation window outside input frame");
-  if ((input.format ().model != spec.model && !plane)
+  if ((input.format ().model
+           != spec.formats (context.frame.facts->kind ()).model
+       && !plane)
       || (spec.geometry
               ? !contains (op.geometry (context.frame).bounds, context.window)
               : context.window != tag<space::output> (input.bounds ()))
