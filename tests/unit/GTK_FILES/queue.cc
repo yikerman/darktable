@@ -127,7 +127,7 @@ main ()
     if (!file || !TIFFGetField (file.get (), TIFFTAG_IMAGEWIDTH, &width)
         || width != 2
         || !TIFFGetField (file.get (), TIFFTAG_IMAGELENGTH, &height)
-        || height != 4
+        || height != 3
         || !TIFFGetField (file.get (), TIFFTAG_BITSPERSAMPLE, &bits)
         || bits != 16
         || !TIFFGetField (file.get (), TIFFTAG_DOCUMENTNAME, &title)

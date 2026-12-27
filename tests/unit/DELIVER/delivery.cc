@@ -1,0 +1,192 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    SPDX-License-Identifier: GPL-3.0-or-later
+*/
+
+#include "ops/exposure/settings.h"
+#include "session/jobs/export_batch.h"
+#include "session/prepare_import.h"
+#include "tests/unit/INPUT/fixtures.h"
+#include "tests/unit/RECORDS/state.h"
+
+#include <exiv2/exiv2.hpp>
+#include <fstream>
+
+using namespace dt;
+using cases::check;
+namespace fs = std::filesystem;
+
+static void
+_sizes ()
+{
+  photo_delivery d;
+  set_export_size (d, { size_unit::cm, 2.54, 1.27, 300 });
+  check (d.max_width == 300 && d.max_height == 150);
+  set_export_size (d, { size_unit::inch, 1.251, 0, 300 });
+  check (d.max_width == 376 && d.max_height == 0);
+  set_export_size (d, { .unit = size_unit::scale, .factor = "1/2" });
+  check (d.scale == .5 && !d.max_width);
+  set_export_size (d, { .unit = size_unit::scale, .factor = "/4" });
+  check (d.scale == .25);
+  for (auto bad : { "-1", "nan", "2/3/4", "1x" })
+    check (cases::rejected (
+        [&]
+          {
+            set_export_size (d, { .unit = size_unit::scale, .factor = bad });
+          }));
+}
+
+static auto
+_read (const fs::path &path)
+{
+  auto image = Exiv2::ImageFactory::open (path.string ());
+  image->readMetadata ();
+  return image;
+}
+
+int
+main ()
+{
+  cases::profile paths;
+  _sizes ();
+  catalog_store store (paths.database);
+  edit_events events;
+  const auto original = paths.home / "pic & me.tif";
+  cases::write_chart (original);
+  const auto ids
+      = import_photos (store, events, std::array{ prepare_import (original) });
+  define_tags (store, events,
+               std::array{ tag_definition{ "secret", false, true },
+                           tag_definition{ "internal", true, true },
+                           tag_definition{ "team", true } });
+  change_facts (store, events, ids,
+                { .rating = 4,
+                  .tags = { { "secret|boat", true },
+                            { "internal|x", true },
+                            { "team|a", true },
+                            { "team|b", true } },
+                  .metadata = { { "title", "red & blue" },
+                                { "creator", "John" },
+                                { "gps", "-2.25,3.5" },
+                                { "description", "confidential" } } });
+  const auto source = pinned_source::read (original).value ();
+  edit image;
+  image.source = source.id ();
+  image.stack = { { { 1 }, exposure_settings{}, true, mask_id{ 2 } } };
+  image.masks = { { mask_id{ 2 },
+                    mask{ .producer = { 1 }, .value = .5f, .name = "sky" } } };
+  live_export active{ ids.front (), checked (validate_order (image)), {} };
+  active.resources.originals.emplace (source.id (), source);
+  auto layers = default_export (export_format::tiff);
+  layers.output.path = paths.output;
+  layers.pattern = "$(WIDTH.CROP)-$(EXPORT_WIDTH)x$(HEIGHT.EXPORT)";
+  layers.size = { size_unit::pixels, 4, 0 };
+  layers.delivery.mask = "sky";
+  layers.delivery.depth = precision::f32;
+  const auto masks = run_exports (
+      capture_exports (store, ids, std::array{ layers }, &active));
+  check (masks.front ().file
+         && masks.front ().file->status == file_status::delivered);
+  std::unique_ptr<TIFF, decltype (&TIFFClose)> tif (
+      TIFFOpen ((paths.output / "5-4x2.tif").c_str (), "r"), TIFFClose);
+  char *layer = nullptr;
+  std::array<float, 4> row{};
+  check (tif && TIFFReadDirectory (tif.get ())
+         && TIFFGetField (tif.get (), TIFFTAG_PAGENAME, &layer)
+         && std::string_view (layer) == "sky");
+  check (TIFFReadScanline (tif.get (), row.data (), 0) >= 0
+         && std::abs (row[2] - .5f) < .0001f);
+  auto base = default_export ();
+  const auto named = capture_exports (store, ids, std::array{ base });
+  check (named.front ().items.front ().output.path
+         == paths.home / "darktable_exported/pic & me.jpg");
+  auto settings = base;
+  settings.conflict = export_conflict::replace;
+  settings.output.path = paths.output;
+  settings.pattern
+      = R"($(CATEGORY_EACH[0,team])/$(CATEGORY[0,secret]-public)-\$(TITLE)-$(SEQUENCE).JPG)";
+  settings.hidden.insert ("description");
+  settings.hierarchy = true;
+  settings.iptc = true;
+  settings.formulas.emplace ("Xmp.photoshop.Credit",
+                             "$(DESCRIPTION-anonymous) $(TITLE)");
+  settings.size = { .unit = size_unit::scale, .factor = "1/2" };
+  auto with_gps = settings;
+  with_gps.gps = true;
+  with_gps.include_private = true;
+  with_gps.pattern
+      = R"($(CATEGORY_EACH[0,team])/public-\$(TITLE)-$(SEQUENCE).JPG)";
+  const auto job
+      = capture_exports (store, ids, std::array{ settings, with_gps });
+  check (job.size () == 2 && job[0].items.size () == 2
+         && job[1].items.size () == 2);
+  const auto &selection = *job[0].items.front ().output.selected_metadata;
+  check (selection.rating == 4 && !selection.location
+         && !selection.text.contains ("description"));
+  check (selection.flat_tags.contains ("boat")
+         && !selection.flat_tags.contains ("x"));
+  check (!selection.hierarchical_tags.contains ("secret|boat"));
+  const auto side
+      = capture_exports (store, ids, std::array{ settings }, nullptr, true);
+  change_facts (store, events, ids,
+                { .rating = 1, .metadata = { { "title", "changed" } } });
+  const auto outcomes = run_exports (job);
+  for (const auto &file : outcomes)
+    check (file.file && file.file->status == file_status::delivered);
+  check (outcomes.size () == 4);
+  const auto xmp = fs::path (original.string () + ".xmp");
+  check (!fs::exists (xmp));
+  for (const auto *team : { "a", "b" })
+    {
+      const auto path = paths.output / team / "public-$(TITLE)-0001.JPG";
+      auto image = _read (path);
+      check (image->pixelWidth () == 2 && image->pixelHeight () == 1);
+      check (image->exifData ()["Exif.Image.Orientation"].toInt64 () == 1);
+      check (image->iptcData ()["Iptc.Application2.ObjectName"].toString ()
+             == "red & blue");
+      check (image->xmpData ()["Xmp.photoshop.Credit"].toString ()
+             == "anonymous red & blue");
+      check (image->xmpData ()["Xmp.xmp.Rating"].toInt64 () == 4);
+      check (!image->xmpPacket ().contains ("secret")
+             && !image->xmpPacket ().contains ("GPS"));
+      auto private_file
+          = _read (path.parent_path () / "public-$(TITLE)-0001_01.JPG");
+      check (private_file->xmpPacket ().contains ("secret|boat")
+             && private_file->xmpPacket ().contains ("GPSLatitude"));
+    }
+  check (run_exports (side).front ().file->status == file_status::delivered);
+  auto xml = _read (xmp);
+  check (xml->xmpData ()["Xmp.xmp.Rating"].toInt64 () == 4
+         && !xml->xmpPacket ().contains ("secret")
+         && !xml->xmpPacket ().contains ("GPS"));
+  std::ofstream (xmp) << "unrelated";
+  const auto refused = run_exports (side);
+  check (refused.front ().file->status == file_status::skipped
+         && !refused.front ().file->message.empty ());
+  std::string line;
+  std::getline (std::ifstream (xmp), line);
+  check (line == "unrelated");
+  auto newer = base;
+  newer.output.path = paths.output;
+  newer.pattern = "newer";
+  newer.conflict = export_conflict::newer;
+  const auto updated = capture_exports (store, ids, std::array{ newer });
+  check (run_exports (updated).front ().file->status
+         == file_status::delivered);
+  fs::last_write_time (paths.output / "newer.jpg",
+                       fs::file_time_type::clock::now ()
+                           + std::chrono::seconds (2));
+  check (run_exports (updated).front ().file->status == file_status::skipped);
+  auto copy = default_export (export_format::copy);
+  copy.output.path = paths.output;
+  copy.pattern = "$(FILE_NAME)";
+  const auto copied
+      = run_exports (capture_exports (store, ids, std::array{ copy }));
+  check (pinned_source::read (copied.front ().path)->id ()
+         == pinned_source::read (original)->id ());
+  copy.pattern = "../outside";
+  check (cases::rejected (
+      [&] { capture_exports (store, ids, std::array{ copy }); }));
+}

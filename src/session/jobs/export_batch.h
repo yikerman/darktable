@@ -7,9 +7,11 @@
 
 #pragma once
 
+#include "catalog/activity.h"
 #include "catalog/browse.h"
 #include "catalog/catalog_handoff.h"
 #include "catalog/library.h"
+#include "catalog/variables.hpp"
 #include "session/edited_export.h"
 
 namespace dt
@@ -57,6 +59,8 @@ struct photo_delivery
   std::optional<mask_id> plane{};
   int max_width = 0, max_height = 0;
   bool upscale = false;
+  std::optional<double> scale{};
+  std::string mask{};
 };
 
 // size, purpose and camera facts for one decoded original
@@ -77,6 +81,32 @@ struct export_format_info
 
 std::span<const export_format_info> export_formats ();
 
+enum class size_unit
+{
+  pixels,
+  cm,
+  inch,
+  scale
+};
+
+struct export_size
+{
+  size_unit unit = size_unit::pixels;
+  double width = 0, height = 0;
+  int dpi = 300;
+  std::string factor = "1";
+};
+
+void set_export_size (photo_delivery &delivery, const export_size &size);
+
+enum class export_conflict
+{
+  unique,
+  replace,
+  newer,
+  skip
+};
+
 struct export_settings
 {
   export_output output{}; // path names the folder
@@ -84,7 +114,19 @@ struct export_settings
   std::string pattern = "{name}-{version}";
   std::set<std::string> metadata{};
   bool clipboard = false;
+  export_size size{};
+  export_conflict conflict = export_conflict::unique;
+  bool rating = false, gps = false, tags = false, hierarchy = false,
+       synonyms = false, include_private = false;
+  std::optional<bool> omit_hierarchy{};
+  bool exif = false, iptc = false;
+  std::multimap<std::string, std::string> formulas{};
+  std::set<std::string> hidden{};
 };
+
+export_settings default_export (export_format format = export_format::jpeg);
+export_metadata select_metadata (const export_settings &settings,
+                                 const output_variables &facts);
 
 export_output file_destination (const export_settings &settings,
                                 const library_item &item,
@@ -96,6 +138,7 @@ struct photo_export
   valid_edit root;
   revision_resources resources;
   export_output output;
+  std::optional<activity_time> changed{};
 };
 
 struct photo_batch
@@ -104,7 +147,21 @@ struct photo_batch
   photo_delivery delivery;
   std::shared_ptr<render_dispatch> execution{};
   bool create_directories = false;
+  bool unique = false;
+  bool sidecars = false;
 };
+
+struct live_export
+{
+  version_id version;
+  valid_edit root;
+  revision_resources resources;
+};
+
+std::vector<photo_batch>
+capture_exports (catalog_store &store, std::span<const version_id> ids,
+                 std::span<const export_settings> settings,
+                 const live_export *live = nullptr, bool sidecars = false);
 
 struct batch_outcome
 {
@@ -113,6 +170,11 @@ struct batch_outcome
   std::optional<file_result> file{}; // empty if canceled before publication
   std::optional<handoff_status> handoff{};
 };
+
+std::vector<batch_outcome>
+run_exports (std::span<const photo_batch> batches, std::stop_token stop = {},
+             const std::function<void (std::size_t, std::size_t)> &progress
+             = {});
 
 export_batch
 capture_batch (const browse_targets &targets,

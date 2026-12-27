@@ -8,9 +8,12 @@
 #include "session/jobs/export_batch.h"
 #include "codecs/input.h"
 #include "runtime/photo.h"
+#include "session/jobs/sidecar.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
+#include <format>
 #include <glib/gi18n.h>
 #include <limits>
 #include <set>
@@ -226,24 +229,42 @@ delivery_options (const photo_delivery &delivery, const edit &image,
   options.depth = delivery.depth;
   options.dithering = delivery.dithering;
   options.plane = delivery.plane;
+  if (!delivery.mask.empty ())
+    {
+      for (const auto &[id, plane] : image.masks)
+        if (plane.name == delivery.mask)
+          {
+            if (options.plane)
+              throw std::invalid_argument (_ ("ambiguous mask name"));
+            options.plane = id;
+          }
+      if (!options.plane)
+        throw std::invalid_argument (_ ("no mask with this name"));
+    }
   options.format = { model, model == color_model::cmyk ? channel_role::ink
                                                        : channel_role::alpha };
-  if (delivery.max_width || delivery.max_height)
+  if (delivery.scale || delivery.max_width || delivery.max_height)
     {
-      const auto scale = [] (int limit, int extent)
+      const auto ratio = [] (int limit, int extent)
         {
-          if (!limit)
-            return std::numeric_limits<double>::infinity ();
-          // the output grid rounds up, so a one-ulp overshoot adds a whole
-          // pixel
-          const auto ratio = double (limit) / extent;
-          return ratio * extent > limit ? std::nextafter (ratio, 0.) : ratio;
+          return limit ? double (limit) / extent
+                       : std::numeric_limits<double>::infinity ();
         };
-      options.grid.scale = std::min (scale (delivery.max_width, full.width),
-                                     scale (delivery.max_height, full.height));
-      if (!delivery.upscale)
-        options.grid.scale = std::min (options.grid.scale, 1.);
+      const double scale
+          = std::min (delivery.upscale ? 100. : 1.,
+                      delivery.scale.value_or (std::min (
+                          ratio (delivery.max_width, full.width),
+                          ratio (delivery.max_height, full.height))));
+      options.grid.scale = scale;
       options.region = photo_bounds (image, original, options);
+      // the sampling grid covers partial edge pixels, file dimensions count
+      // whole pixels
+      options.region.width = std::min (options.region.width,
+                                       int (std::floor (scale * full.width)));
+      options.region.height = std::min (
+          options.region.height, int (std::floor (scale * full.height)));
+      if (!options.region.width || !options.region.height)
+        throw std::invalid_argument (_ ("export size is less than one pixel"));
     }
   return options;
 }
@@ -277,10 +298,14 @@ run_batch (const photo_batch &batch, std::stop_token stop,
             profile = resources.assets.at (*image.output_profile);
           const auto target = bind_delivery (image.output, std::move (profile),
                                              delivery.profile);
-          decoded = decode_original (image, resources);
-          check_canceled (stop);
-          const auto options
-              = delivery_options (delivery, image, *decoded, target.model);
+          render_options options{ { 0, 0, 1, 1 } };
+          if (item.output.format != export_format::copy)
+            {
+              decoded = decode_original (image, resources);
+              check_canceled (stop);
+              options
+                  = delivery_options (delivery, image, *decoded, target.model);
+            }
           auto job = pin_export (item.root, resources, options, item.output,
                                  target);
           if (batch.create_directories)
@@ -293,5 +318,339 @@ run_batch (const photo_batch &batch, std::stop_token stop,
           job.execution = batch.execution;
           return batch_item{ item.version, std::move (job) };
         });
+}
+
+void
+set_export_size (photo_delivery &delivery, const export_size &size)
+{
+  delivery.scale.reset ();
+  delivery.max_width = delivery.max_height = 0;
+  if (size.unit == size_unit::scale)
+    {
+      const auto part = [] (std::string_view s)
+        {
+          if (s.empty ())
+            return 1.;
+          double v;
+          const auto end = s.data () + s.size ();
+          auto [p, ec]
+              = std::from_chars (s.data (), end, v, std::chars_format::fixed);
+          if (ec != std::errc{} || p != end || !std::isfinite (v) || v < 0)
+            throw std::invalid_argument (_ ("invalid scale"));
+          return v == 0 ? 1. : v;
+        };
+      const auto factor = std::string_view (size.factor);
+      const auto slash = factor.find ('/');
+      delivery.scale
+          = part (factor.substr (0, slash))
+            / (slash == factor.npos ? 1. : part (factor.substr (slash + 1)));
+      return;
+    }
+  if (size.dpi < 72 || size.dpi > 9600)
+    throw std::invalid_argument (_ ("invalid print resolution"));
+  const auto pixels = [&] (double length)
+    {
+      const auto value
+          = size.unit == size_unit::pixels
+                ? length
+                : std::ceil (float (length) * size.dpi
+                             / (size.unit == size_unit::cm ? 2.54f : 1.f));
+      if (!(value >= 0 && value <= 1000000) || value != std::floor (value))
+        throw std::invalid_argument (_ ("invalid export dimension"));
+      return int (value);
+    };
+  delivery.max_width = pixels (size.width);
+  delivery.max_height = pixels (size.height);
+}
+
+static const export_format_info &
+_format (export_format format)
+{
+  const auto formats = export_formats ();
+  auto it = std::ranges::find (formats, format, &export_format_info::format);
+  if (it == formats.end () || !format_available (format))
+    throw std::invalid_argument (_ ("encoder unavailable"));
+  return *it;
+}
+
+export_settings
+default_export (export_format format)
+{
+  const auto &info = _format (format);
+  const auto supports = supported_metadata (format);
+  export_settings s;
+  s.output.format = format;
+  s.output.discard_alpha = info.opaque;
+  if (!info.depths.empty ())
+    s.delivery.depth = info.depths.front ();
+  if (info.profile)
+    s.delivery.profile = bind_target (*info.profile);
+  s.pattern = "$(FILE_FOLDER)/darktable_exported/$(FILE_NAME)";
+  s.exif = supports.exif;
+  s.tags = s.rating = supports.xmp;
+  if (supports.xmp)
+    s.metadata = { "artist", "creator",     "copyright", "rights",
+                   "title",  "description", "publisher" };
+  return s;
+}
+
+export_metadata
+select_metadata (const export_settings &s, const output_variables &v)
+{
+  export_metadata chosen;
+  chosen.exif = s.exif;
+  chosen.iptc = s.iptc;
+  if (s.rating)
+    chosen.rating = v.stars;
+  if (s.tags)
+    chosen.flat_tags = v.flat_tags;
+  if (s.hierarchy)
+    chosen.hierarchical_tags = v.hierarchical_tags;
+  for (const auto &key : s.metadata)
+    if (const auto i = v.metadata.find (key);
+        i != v.metadata.end () && !i->second.empty ())
+      {
+        if (key == "creator")
+          chosen.authors.push_back (i->second);
+        else if (key == "rights")
+          chosen.text["copyright"] = i->second;
+        else if (key == "publisher")
+          chosen.custom.emplace ("Xmp.dc.publisher", i->second);
+        else if (key.starts_with ("Xmp."))
+          chosen.custom.emplace (key, i->second);
+        else
+          chosen.text[key] = i->second;
+      }
+  if (s.gps)
+    if (const auto i = v.metadata.find ("gps");
+        i != v.metadata.end () && !i->second.empty ())
+      chosen.location = geo::parse_point (i->second);
+  for (const auto &[key, pattern] : s.formulas)
+    chosen.custom.emplace (
+        key, expand_variables (pattern, v, variable_context::text));
+  return chosen;
+}
+
+static std::filesystem::path
+_numbered (const std::filesystem::path &path, unsigned number)
+{
+  if (!number)
+    return path;
+  return path.parent_path ()
+         / std::format ("{}_{:02}{}", path.stem ().string (), number,
+                        path.extension ().string ());
+}
+
+std::vector<photo_batch>
+capture_exports (catalog_store &store, std::span<const version_id> ids,
+                 std::span<const export_settings> settings,
+                 const live_export *live, bool sidecars)
+{
+  namespace fs = std::filesystem;
+  original_bindings originals;
+  std::map<version_id, live_export> documents;
+  std::set<fs::path> reserved;
+  auto environment = capture_environment ();
+  std::vector<photo_batch> result;
+  for (const auto &s : settings)
+    {
+      const auto &info = _format (s.output.format);
+      const bool copy = info.format == export_format::copy;
+      auto &batch = result.emplace_back ();
+      batch.delivery = s.delivery;
+      set_export_size (batch.delivery, s.size);
+      batch.create_directories = true;
+      batch.unique = s.conflict == export_conflict::unique;
+      batch.sidecars = sidecars;
+      auto pattern = s.pattern;
+      if (ids.size () > 1 && !pattern.contains ('$'))
+        pattern += "_$(SEQUENCE)";
+      unsigned sequence = 0;
+      for (const auto id : ids)
+        {
+          auto v = capture_variables (store, id,
+                                      { s.omit_hierarchy.value_or (false),
+                                        s.include_private, s.synonyms });
+          for (const auto &key : s.hidden)
+            v.metadata.erase (key);
+          if (!s.gps)
+            v.metadata.erase ("gps");
+          v.jobcode = "export";
+          v.environment = environment;
+          v.sequence = ++sequence;
+          if (v.path.empty ())
+            throw std::invalid_argument (
+                _ ("original has no primary location"));
+          const auto ext = copy ? v.path.extension ().string ()
+                                : std::string (info.extension);
+          if (!ext.empty ())
+            v.export_extension = ext.substr (1);
+          v.maximum = { batch.delivery.max_width, batch.delivery.max_height };
+          if (!documents.contains (id))
+            {
+              if (live && id == live->version)
+                documents.emplace (id, *live);
+              else
+                {
+                  const auto version = find_version (store, id);
+                  if (!version || !version->head)
+                    throw std::invalid_argument (
+                        _ ("version has no saved edit"));
+                  auto doc = load_revision (store, *version->head, originals);
+                  documents.emplace (id,
+                                     live_export{ id, std::move (doc.root),
+                                                  std::move (doc.resources) });
+                }
+            }
+          const auto &doc = documents.at (id);
+          auto output = s.output;
+          const auto needs_size = [] (std::string_view text)
+            { return text.contains ("WIDTH") || text.contains ("HEIGHT"); };
+          if (!copy && !sidecars
+              && (needs_size (pattern)
+                  || std::ranges::any_of (
+                      s.formulas, [&] (auto &entry)
+                        { return needs_size (entry.second); })))
+            {
+              if (!doc.resources.originals.at (doc.root->source))
+                throw std::invalid_argument (
+                    _ ("original is offline or has changed"));
+              const auto decoded = decode_original (*doc.root, doc.resources);
+              const auto crop = photo_bounds (*doc.root, decoded);
+              const auto bounds = delivery_options (batch.delivery, *doc.root,
+                                                    decoded, color_model::rgb)
+                                      .region;
+              v.crop = { crop.width, crop.height };
+              v.exported = { bounds.width, bounds.height };
+            }
+          if (sidecars)
+            {
+              output.path = v.path;
+              output.selected_metadata = select_metadata (s, v);
+              batch.items.push_back (
+                  { id, doc.root, doc.resources, std::move (output) });
+              continue;
+            }
+          const bool newer = s.conflict == export_conflict::newer;
+          output.collision = newer || s.conflict == export_conflict::replace
+                                 ? collision_policy::replace
+                                 : collision_policy::skip;
+          const auto changed
+              = newer ? std::optional (
+                            read_activity (store, id).changed.value_or (
+                                activity_time{}))
+                      : std::nullopt;
+          if (!copy && supported_metadata (info.format).xmp)
+            output.selected_metadata = select_metadata (s, v);
+          if (!batch.delivery.mask.empty () && !output.mask_name)
+            output.mask_name = batch.delivery.mask;
+          if (pattern.empty ())
+            throw std::invalid_argument (_ ("empty export pattern"));
+          for (const auto &name : expand_paths (pattern, v))
+            {
+              fs::path path (name);
+              if (name.empty () || name.contains ('\0')
+                  || path.filename () == "." || path.filename () == "..")
+                throw std::invalid_argument (
+                    _ ("missing or invalid export filename"));
+              if (path.filename ().empty ())
+                path /= v.path.stem ();
+              if (!s.output.path.empty ())
+                {
+                  if (path.is_absolute ()
+                      || std::ranges::find (path, "..") != path.end ())
+                    throw std::invalid_argument (
+                        _ ("filename leaves the chosen export folder"));
+                  path = s.output.path / path;
+                }
+              if (g_ascii_strcasecmp (path.extension ().c_str (),
+                                      ext.c_str ()))
+                path += ext;
+              path = fs::absolute (path);
+              for (unsigned n = 0;; ++n)
+                {
+                  output.path = _numbered (path, n);
+                  if (reserved.insert (fs::weakly_canonical (output.path))
+                          .second)
+                    break;
+                }
+              batch.items.push_back (
+                  { id, doc.root, doc.resources, output, changed });
+            }
+        }
+    }
+  return result;
+}
+
+std::vector<batch_outcome>
+run_exports (std::span<const photo_batch> batches, std::stop_token stop,
+             const std::function<void (std::size_t, std::size_t)> &progress)
+{
+  std::size_t total = 0;
+  for (const auto &batch : batches)
+    total += batch.items.size ();
+  std::vector<batch_outcome> results;
+  std::set<std::filesystem::path> delivered;
+  for (const auto &batch : batches)
+    for (auto item : batch.items)
+      {
+        if (progress)
+          progress (results.size (), total);
+        auto path = item.output.path;
+        auto &out = results.emplace_back (item.version, path);
+        try
+          {
+            if (batch.sidecars)
+              {
+                out.path += ".xmp";
+                out.file = write_sidecar (
+                    path, item.output.selected_metadata.value (), stop);
+                continue;
+              }
+            for (unsigned n = 0; !stop.stop_requested (); ++n)
+              {
+                item.output.path = _numbered (path, n);
+                const auto key
+                    = std::filesystem::weakly_canonical (item.output.path);
+                if (delivered.contains (key)
+                    || (batch.unique
+                        && std::filesystem::exists (item.output.path)))
+                  continue;
+                if (item.changed && std::filesystem::exists (item.output.path)
+                    && std::chrono::floor<std::chrono::seconds> (
+                           std::chrono::file_clock::to_sys (
+                               std::filesystem::last_write_time (
+                                   item.output.path)))
+                           > *item.changed)
+                  {
+                    out.path = item.output.path;
+                    out.file = file_result{ file_status::skipped,
+                                            {},
+                                            _ ("not modified since export") };
+                    break;
+                  }
+                out = run_batch (photo_batch{ { item },
+                                              batch.delivery,
+                                              batch.execution,
+                                              batch.create_directories },
+                                 stop)
+                          .front ();
+                if (out.file && out.file->status == file_status::delivered)
+                  delivered.insert (key);
+                if (!batch.unique || !out.file
+                    || out.file->status != file_status::skipped)
+                  break;
+              }
+          }
+        catch (const job_canceled &)
+          {
+            break;
+          }
+        catch (const std::exception &e)
+          {
+            out.file = file_result{ file_status::failed, {}, e.what () };
+          }
+      }
+  return results;
 }
 }
