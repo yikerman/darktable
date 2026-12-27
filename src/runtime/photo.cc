@@ -94,49 +94,63 @@ _change (const instance &item, const operation_frame &frame,
   return present (bind_operation (item.params)).geometry (frame);
 }
 
-pixel_rect
-photo_bounds (const edit &image, const decoded_image &original,
-              const render_options &options)
-{
-  auto frame = photo_frame (original);
-  for (const auto &item : image.stack)
-    {
-      if (const auto change = _change (item, frame, options))
-        frame.bounds = next (change->bounds);
-      if (item.id == options.through)
-        break;
-    }
-  if (options.grid == sample_grid{})
-    return frame.bounds;
-  return grid_map (frame.bounds, 1, options.grid).bounds ();
-}
-
-edit_projection::edit_projection (const edit &image, instance_id instance,
-                                  operation_frame frame,
-                                  const render_options &options)
-    : bounds (frame.bounds)
+static transform<space::input, space::shown>
+_projection (const edit &image, std::optional<instance_id> instance,
+             operation_frame frame, const render_options &options,
+             input_area &bounds)
 {
   std::optional<frame_change> after;
+  const auto append = [&] (frame_change change)
+    {
+      if (after)
+        after = *after | change;
+      frame.bounds = next (change.bounds);
+    };
+  const auto resize = [&]
+    {
+      if (options.grid != sample_grid{ frame.scale })
+        {
+          append (grid_map (frame.bounds, 1, options.grid));
+          frame.scale = options.grid.scale;
+        }
+    };
+  const auto first = output_start (image, options);
+  std::size_t i = 0;
   for (const auto &item : image.stack)
     {
+      if (i++ == first)
+        resize ();
       if (item.id == instance)
         {
           bounds = frame.bounds;
           after = unchanged (frame.bounds);
         }
       if (const auto change = _change (item, frame, options))
-        {
-          if (after)
-            after = *after | *change;
-          frame.bounds = next (change->bounds);
-        }
+        append (*change);
       if (item.id == options.through)
         break;
     }
-  map = after.value_or (unchanged (frame.bounds))
-        | (options.grid == sample_grid{}
-               ? unchanged<space::shown> (frame.bounds)
-               : grid_map (frame.bounds, 1, options.grid));
+  if (i <= first)
+    resize ();
+  return after.value_or (unchanged (frame.bounds))
+         | unchanged<space::shown> (frame.bounds);
+}
+
+pixel_rect
+photo_bounds (const edit &image, const decoded_image &original,
+              const render_options &options)
+{
+  input_area bounds{};
+  return _projection (image, {}, photo_frame (original), options, bounds)
+      .bounds;
+}
+
+edit_projection::edit_projection (const edit &image, instance_id instance,
+                                  operation_frame frame,
+                                  const render_options &options)
+    : bounds (frame.bounds),
+      map (_projection (image, instance, frame, options, bounds))
+{
 }
 
 point_in<space::shown>

@@ -118,7 +118,9 @@ print_pixels (const render_request &request, const evaluated_image &image,
   if (request.options.depth != settings.depth
       || image.pixels.format () != rgba)
     throw std::invalid_argument ("invalid print samples");
-  auto codes = deliver_pixels (request, { _paper (image.pixels, true), {} });
+  evaluated_image paper{ _paper (image.pixels, true), {} };
+  paper.output = image.output;
+  auto codes = deliver_pixels (request, paper);
   if (!settings.printer
       || codes.icc->id () == settings.printer->profile->id ())
     return codes;

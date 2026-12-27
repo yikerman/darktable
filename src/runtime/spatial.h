@@ -17,6 +17,12 @@ namespace dt
 image_buffer window_of (device_chain &chain, const image_buffer &image,
                         pixel_rect region);
 
+// tent sampling with repeated edges. origin is the translation of the
+// native image relative to the requested grid, in native pixels
+image_buffer resample (device_chain &chain, const image_buffer &input,
+                       pixel_rect window, sample_grid grid,
+                       pixel_point origin = {});
+
 // an image or a plane on another lattice, or nothing if none of the window
 // lies in the image. the input can be a halo around what the window needs
 std::optional<image_buffer> transport (device_chain &chain,

@@ -7,6 +7,11 @@
 
 #pragma once
 
+namespace dt
+{
+struct render_options;
+}
+
 namespace dt::ops
 {
 enum class dither_method
@@ -37,6 +42,8 @@ explicit_diffusion (dither_method method)
   return method >= dither_method::fs1_gray
          && method <= dither_method::fs16_rgb;
 }
+
+bool automatic_diffusion (const render_options &options);
 
 struct dither_settings
 {

@@ -7,25 +7,39 @@
 
 #include "ops/dither/settings.h"
 #include "ir/operation_definition.hpp"
+#include "ir/request.h"
 
 namespace dt::ops
 {
 using s = dither_settings;
 
+bool
+automatic_diffusion (const render_options &options)
+{
+  return options.purpose == render_purpose::export_file
+         && options.format.model == color_model::rgb
+         && !floating_point (options.depth);
+}
+
+static bool
+_scan (const s &p, const operation_frame &frame)
+{
+  return frame.bounds.width >= 3 && frame.bounds.height >= 3
+         && (explicit_diffusion (p.method)
+             || (p.method == dither_method::automatic && frame.render
+                 && automatic_diffusion (*frame.render)));
+}
+
 static input_area
 _needs (const s &p, const operation_frame &frame, output_area window)
 {
-  return explicit_diffusion (p.method) && frame.bounds.width >= 3
-                 && frame.bounds.height >= 3
-             ? frame.bounds
-             : next (window);
+  return _scan (p, frame) ? frame.bounds : next (window);
 }
 
 static operation_memory
 _memory (const s &p, const operation_frame &frame)
 {
-  if (!explicit_diffusion (p.method) || frame.bounds.width < 3
-      || frame.bounds.height < 3)
+  if (!_scan (p, frame))
     return {};
   const auto width = std::size_t (frame.bounds.width);
   const auto height = std::size_t (frame.bounds.height);
@@ -67,6 +81,7 @@ extern const operation_spec dither_spec = operation_definition<s>{
                              N_ ("posterize 8 levels per channel") } } },
   .needs = _needs,
   .memory = _memory,
+  .output_effect = true,
   .order = 75,
   .presets = { { N_ ("dither"), { dither_method::automatic, -200 } } }
 };

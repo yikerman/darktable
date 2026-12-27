@@ -28,6 +28,7 @@
 namespace dt
 {
 struct input_facts;
+struct render_options;
 
 // another picture as a setting. no revision denotes this edit, whose stage is
 // then required. no stage denotes the final working image. every reference in
@@ -147,6 +148,8 @@ struct operation_frame
   double scale = 1; // samples of this frame for one of the original
   // of the original. a transform outlives them and must not keep the pointer
   const input_facts *facts = nullptr;
+  // of the requested image. nested layers are working RGB at full precision
+  const render_options *render = nullptr;
 };
 
 // what the samples between two operations are. a stack starts with what the
@@ -285,6 +288,8 @@ struct operation_spec : parameter_spec
   std::function<frame_change (const typed_settings &, const operation_frame &)>
       geometry{};
   bool uses_target = false;
+  // a final sequence of these operations runs on the delivery RGB grid
+  bool output_effect = false;
   std::vector<operation_preset> presets{};
   std::vector<operation_upgrade>
       upgrades{}; // from version 1 to 2, 2 to 3 and so on

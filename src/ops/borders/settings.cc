@@ -192,6 +192,7 @@ extern const operation_spec borders_spec = operation_definition<s>{
   .needs = _needs,
   .geometry = _geometry,
   .valid = _valid,
+  .output_effect = true,
   .order = 76,
   .presets = { { N_ ("15:10 postcard white"), { .aspect = 1.5f } },
                { N_ ("15:10 postcard black"),

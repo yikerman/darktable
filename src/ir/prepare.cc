@@ -20,6 +20,21 @@ prepared_step::needs_everything () const
   return op.needs (frame, { to.x, to.y, 1, 1 }) == frame.bounds;
 }
 
+std::size_t
+output_start (const edit &image, const render_options &options)
+{
+  auto first = image.stack.size ();
+  for (auto i = first; i > 0; --i)
+    {
+      const auto &item = image.stack[i - 1];
+      if (operation (item.params.name).output_effect)
+        first = i - 1;
+      else if (item.enabled && !options.unframed.contains (item.id))
+        break;
+    }
+  return first;
+}
+
 // the steps up to the requested stage, in their frames and formats
 static void
 _steps (prepared_stage &stage, const stage_inputs &needed,
@@ -134,6 +149,38 @@ _dependencies (prepared_stage &stage, const stage_inputs &needed,
                    });
 }
 
+static void
+_output (prepared_stage &stage, const render_options &options)
+{
+  const auto &image = *stage.image;
+  const auto first = output_start (image, options);
+  const auto effect = std::ranges::find_if (
+      stage.steps,
+      [&] (const prepared_step &step)
+        {
+          const auto &probe = options.channel;
+          return step.index >= first && step.op.spec->output_effect
+                 && (step.candidate || !step.produce.empty ()
+                     || (probe && probe->id == image.stack[step.index].id));
+        });
+  if (effect == stage.steps.end ())
+    return;
+  stage.output = effect - stage.steps.begin ();
+  if (options.grid == sample_grid{ effect->frame.scale })
+    return;
+  stage.frame = effect->frame;
+  stage.resize.emplace (stage.frame.bounds, 1, options.grid);
+  stage.frame.bounds = tag<space::input> (stage.resize->bounds ());
+  stage.frame.scale = options.grid.scale;
+  for (auto &step : std::ranges::subrange (effect, stage.steps.end ()))
+    {
+      step.frame = stage.frame;
+      step.change = step.apply ? step.op.geometry (step.frame)
+                               : unchanged (step.frame.bounds);
+      stage.frame.bounds = next (step.change.bounds);
+    }
+}
+
 prepared_render
 prepare_render (request_ptr request,
                 const std::function<operation_frame (const edit &)> &original)
@@ -158,6 +205,8 @@ prepare_render (request_ptr request,
       const auto &needed = closure.inputs.at (key);
       stage.frame = original (image);
       stage.detail = root && options.detail;
+      if (root)
+        stage.frame.render = &options;
       _steps (stage, needed, options, rgb);
       const auto last
           = stage.steps.empty ()
@@ -183,6 +232,7 @@ prepare_render (request_ptr request,
         throw std::invalid_argument ("overlay requires a working RGB stage");
       if (root)
         {
+          _output (stage, options);
           const auto output = options.format;
           if (output.role == channel_role::coverage)
             {

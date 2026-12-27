@@ -41,7 +41,8 @@ struct FrameTransfer
     for (auto &v : rgb)
       {
         v = select (headroom > 0.f, clamp (v, 0.f, headroom), v);
-        v = select (srgb != 0, dt::encode_srgb (v), v);
+        v = select (srgb > 0, dt::encode_srgb (v), srgb < 0,
+                    dt::decode_srgb (v), v);
       }
     return rgb;
   }

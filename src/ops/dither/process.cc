@@ -41,9 +41,7 @@ dither_output (device_chain &chain, const image_buffer &input,
 {
   const bool exporting = options.purpose == render_purpose::export_file;
   const bool automatic = p.method == dither_method::automatic;
-  if (automatic
-      && (!exporting || options.format.model == color_model::cmyk
-          || floating_point (options.depth)))
+  if (automatic && !automatic_diffusion (options))
     return input;
 
   auto output
@@ -91,6 +89,9 @@ image_buffer
 dither (device_chain &chain, const image_buffer &input,
         const dither_settings &p, const operation_context &context)
 {
-  return dither_output (chain, input, p, context.frame, {});
+  const render_options preview{};
+  const auto &frame = context.frame;
+  return dither_output (chain, input, p, frame,
+                        frame.render ? *frame.render : preview);
 }
 }

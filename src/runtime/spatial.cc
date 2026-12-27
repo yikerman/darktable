@@ -71,13 +71,19 @@ transport (device_chain &chain, const image_buffer &input, const grid_map &map,
   if (!resampled)
     return oriented;
 
-  // the same tent support applies to all channels, including shared coverage
-  const auto scale = map.grid.scale;
+  return resample (chain, oriented, *window, map.grid);
+}
+
+image_buffer
+resample (device_chain &chain, const image_buffer &input, pixel_rect window,
+          sample_grid grid, pixel_point origin)
+{
+  const auto scale = grid.scale;
   const auto taps = std::ceil (2 / std::min (1., scale));
   if (taps > INT_MAX || scale > std::numeric_limits<float>::max ())
     throw std::length_error ("unrepresentable sampling support");
-  return invoke_image (chain, *window, input.format (), map.grid,
-                       kernels::resample, oriented, 0, 0, map.grid.offset_x,
-                       map.grid.offset_y, scale, 1, 0, int (taps));
+  return invoke_image (chain, window, input.format (), grid, kernels::resample,
+                       input, 0, 0, grid.offset_x + origin.x,
+                       grid.offset_y + origin.y, scale, 1, 0, int (taps));
 }
 }

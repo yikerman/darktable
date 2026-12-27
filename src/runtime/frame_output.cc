@@ -64,7 +64,7 @@ _matrix (profile_type source, profile_type destination)
 
 static image_buffer
 _convert (const image_buffer &input, profile_type from, profile_type to,
-          float headroom = 0, bool srgb = false)
+          float headroom = 0, int srgb = 0)
 {
   const auto m = _matrix (from, to);
   auto output = image_buffer::allocate (input.bounds (), input.format (),
@@ -99,7 +99,7 @@ _encode (const image_buffer &input, profile_type encoding,
         return _hdr (input, DT_HDR_NONE, transfer);
       if (target.linear_rgb)
         return input;
-      return _convert (input, encoding, encoding, 1.f, true);
+      return _convert (input, encoding, encoding, 1.f, 1);
     }
 
   const auto source = icc::open (linear_icc (encoding));
@@ -121,6 +121,71 @@ _encode (const image_buffer &input, profile_type encoding,
   if (dt_hl_ink_fraction_cpu (percentages.raw (), ink.raw ()))
     throw std::runtime_error ("invalid ink conversion");
   return ink;
+}
+
+image_buffer
+output_rgb (const render_request &request, const image_buffer &working)
+{
+  const auto &target = request.delivery;
+  const auto source = request.closure.root->working;
+  if (target.model == color_model::cmyk)
+    return _convert (working, source, DT_COLORSPACE_LIN_REC2020);
+  const auto space = _linear (target);
+  if (space == DT_COLORSPACE_NONE)
+    return _encode (working, source, target);
+  if (!target.linear_rgb
+      && !dt_colorspaces_hdr_transfer (target.settings.type))
+    return _convert (working, source, space, 1.f, 1);
+  return _encode (_convert (working, source, space), space, target);
+}
+
+static image_buffer
+_decode_rgb (const image_buffer &input, const bound_target &target,
+             profile_type destination)
+{
+  if (target.model == color_model::cmyk)
+    return _convert (input, DT_COLORSPACE_LIN_REC2020, destination);
+  const auto space = _linear (target);
+  if (space == DT_COLORSPACE_NONE)
+    {
+      const auto profile = icc::open (output_icc (target).value ());
+      const auto light = icc::open (linear_icc (destination));
+      return icc::transform<float> (input, input.format (), profile.get (),
+                                    TYPE_RGBA_FLT, light.get (), TYPE_RGBA_FLT,
+                                    INTENT_RELATIVE_COLORIMETRIC, false);
+    }
+  const auto transfer = dt_colorspaces_hdr_transfer (target.settings.type);
+  auto light = transfer            ? _hdr (input, transfer, DT_HDR_NONE)
+               : target.linear_rgb ? input
+                                   : _convert (input, space, space, 0, -1);
+  return space == destination ? light : _convert (light, space, destination);
+}
+
+image_buffer
+working_rgb (const render_request &request, const image_buffer &output)
+{
+  return _decode_rgb (output, request.delivery, request.closure.root->working);
+}
+
+static void
+_check_output (const render_request &request, const evaluated_image &image)
+{
+  if (image.pixels.format ().model != color_model::rgb)
+    throw std::invalid_argument ("frame requires RGB");
+  if (image.output && *image.output != request.delivery)
+    throw std::invalid_argument (
+        "different output profile after output effects");
+}
+
+image_buffer
+delivery_channels (const render_request &request, const evaluated_image &image)
+{
+  _check_output (request, image);
+  const auto rgb
+      = image.output ? image.pixels : output_rgb (request, image.pixels);
+  return request.delivery.model == color_model::cmyk
+             ? _encode (rgb, DT_COLORSPACE_LIN_REC2020, request.delivery)
+             : rgb;
 }
 
 static void
@@ -150,12 +215,22 @@ _separate (const image_buffer &input, cmsHPROFILE linear,
       target.settings.bpc);
 }
 
+static sample_buffer<std::uint16_t>
+_words (const image_buffer &channels)
+{
+  auto words = sample_buffer<std::uint16_t>::allocate (
+      channels.bounds (), channels.format (), channels.grid ());
+  if (dt_hl_pack_u16_cpu (channels.raw (), 0, 0, 65535, words.raw ()))
+    throw std::runtime_error ("quantization failed");
+  return words;
+}
+
 // the device consumes bounded delivery codes, including already separated ink,
 // before a return to light (common/color_output.c:395-412,476-486)
 static sample_buffer<std::uint16_t>
 _to_device (const image_buffer &input, cmsHPROFILE linear,
             const bound_target &delivery, const bound_target &target,
-            cmsHPROFILE device)
+            cmsHPROFILE device, bool encoded)
 {
   const auto space = _linear (delivery);
   const auto transfer = dt_colorspaces_hdr_transfer (delivery.settings.type);
@@ -165,15 +240,11 @@ _to_device (const image_buffer &input, cmsHPROFILE linear,
     _linearize (source.get ());
   const auto codes = [&]
     {
+      if (encoded || transfer)
+        return _words (input);
       if (space == DT_COLORSPACE_NONE)
         return _separate (input, linear, delivery, source.get ());
-      const auto channels
-          = transfer ? input : _encode (input, space, delivery);
-      auto words = sample_buffer<std::uint16_t>::allocate (
-          input.bounds (), input.format (), input.grid ());
-      if (dt_hl_pack_u16_cpu (channels.raw (), 0, 0, 65535, words.raw ()))
-        throw std::runtime_error ("quantization failed");
-      return words;
+      return _words (_encode (input, space, delivery));
     }();
   return icc::transform<std::uint16_t> (
       codes, target.model == color_model::cmyk ? _inks : input.format (),
@@ -185,7 +256,8 @@ _to_device (const image_buffer &input, cmsHPROFILE linear,
 // alpha is restored separately after the return through the profile.
 static image_buffer
 _proof (const image_buffer &input, const bound_target &target, bool paper,
-        bool simulated_display, const bound_target *delivery = nullptr)
+        bool simulated_display, const bound_target *delivery = nullptr,
+        bool encoded = false)
 {
   const auto device = icc::open (output_icc (target).value ());
   const auto linear = icc::open (linear_icc (DT_COLORSPACE_LIN_REC2020));
@@ -213,9 +285,10 @@ _proof (const image_buffer &input, const bound_target &target, bool paper,
     }
   const auto format = _format (target);
   const auto sent
-      = delivery ? _to_device (input, linear.get (), *delivery, target,
-                               device.get ())
-                 : _separate (input, linear.get (), target, device.get ());
+      = delivery  ? _to_device (input, linear.get (), *delivery, target,
+                                device.get (), encoded)
+        : encoded ? _words (input)
+                  : _separate (input, linear.get (), target, device.get ());
   auto seen = icc::transform<float> (sent, input.format (), device.get (),
                                      format, linear.get (), TYPE_RGBA_FLT,
                                      paper ? INTENT_ABSOLUTE_COLORIMETRIC
@@ -231,11 +304,12 @@ _proof (const image_buffer &input, const bound_target &target, bool paper,
 render_frame
 make_frame (const render_request &request, const evaluated_image &image)
 {
-  if (image.pixels.format ().model != color_model::rgb)
-    throw std::invalid_argument ("frame requires working RGB");
+  _check_output (request, image);
   const auto &delivery = request.delivery;
   const auto &display = request.options.display;
-  auto encoding = request.closure.root->working;
+  const bool encoded = image.output && delivery.model == color_model::rgb;
+  auto encoding = image.output ? DT_COLORSPACE_LIN_REC2020
+                               : request.closure.root->working;
   auto pixels = image.pixels;
   auto convert = [&] (profile_type destination, float clip = 0)
     {
@@ -252,7 +326,25 @@ make_frame (const render_request &request, const evaluated_image &image)
         && display->proof->device != device_kind::matrix_display;
   const auto linear = _linear (delivery);
   const auto transfer = dt_colorspaces_hdr_transfer (delivery.settings.type);
-  if (linear != DT_COLORSPACE_NONE)
+  const bool direct = encoded && convert_device && !transfer;
+  if (encoded)
+    {
+      if (linear != DT_COLORSPACE_NONE)
+        encoding = linear;
+      if (!direct)
+        {
+          if (display && linear == DT_COLORSPACE_NONE && !delivery.linear_rgb)
+            pixels
+                = _proof (pixels, delivery,
+                          display->paper && (!display->proof || same_medium),
+                          false, nullptr, true);
+          else
+            pixels = _decode_rgb (pixels, delivery, encoding);
+          if (same_medium && delivery.linear_rgb)
+            pixels = _proof (pixels, *display->proof, display->paper, true);
+        }
+    }
+  else if (linear != DT_COLORSPACE_NONE)
     {
       convert (linear, transfer || delivery.linear_rgb ? 0.f : 1.f);
       if (display && transfer)
@@ -277,12 +369,14 @@ make_frame (const render_request &request, const evaluated_image &image)
     }
 
   std::optional<image_buffer> monitor_codes;
+  if (encoded && !display)
+    monitor_codes = image.pixels;
   if (display)
     {
       if (convert_device)
         {
           pixels = _proof (pixels, *display->proof, display->paper, true,
-                           &delivery);
+                           &delivery, direct);
           encoding = DT_COLORSPACE_LIN_REC2020;
         }
       else if (const auto &proof = display->proof; proof && !same_medium)

@@ -32,6 +32,12 @@ struct render_frame
   }
 };
 
+image_buffer output_rgb (const render_request &request,
+                         const image_buffer &working);
+image_buffer working_rgb (const render_request &request,
+                          const image_buffer &output);
+image_buffer delivery_channels (const render_request &request,
+                                const evaluated_image &image);
 render_frame make_frame (const render_request &request,
                          const evaluated_image &image);
 image_buffer encode_frame (const render_frame &frame);

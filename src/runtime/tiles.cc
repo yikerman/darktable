@@ -116,6 +116,11 @@ struct footprint
     for (const auto &step : stage.steps)
       result.push_back (step.frame.bounds);
     result.push_back (stage.frame.bounds);
+    if (stage.resize)
+      {
+        result.push_back (stage.resize->bounds ());
+        result[*stage.output] = stage.resize->area;
+      }
     return result;
   }
 
@@ -126,10 +131,13 @@ struct footprint
     auto result = frames ();
     // preserve the sampling phase of the complete image. the tent broadens
     // for minification and the input window must enclose both edge taps.
-    if (options.grid != grid ())
-      wanted = grid_map (stage.frame.bounds, 1, options.grid)
-                   .required (wanted, std::max (1., 1. / options.grid.scale))
-                   .value ();
+    const auto needed = [&] (const grid_map &map)
+      {
+        return map.required (wanted, std::max (1., 1. / options.grid.scale))
+            .value ();
+      };
+    if (!stage.output && options.grid != grid ())
+      wanted = needed (grid_map (stage.frame.bounds, 1, options.grid));
     for (std::size_t i = stage.steps.size (); i > start; --i)
       {
         const auto &step = stage.steps[i - 1];
@@ -141,6 +149,11 @@ struct footprint
         result[i] = wanted;
         if (step.candidate && (step.apply || !step.op.spec->geometry))
           wanted = step.op.needs (step.frame, tag<space::output> (wanted));
+        if (stage.resize && i - 1 == *stage.output)
+          {
+            result.back () = wanted;
+            wanted = needed (*stage.resize);
+          }
       }
     result[start] = wanted;
     return result;
@@ -171,12 +184,16 @@ struct footprint
     if (peak > limit - bytes)
       throw std::bad_alloc ();
     bytes += peak;
-    if (options.grid != grid ())
+    if (stage.resize || (!stage.output && options.grid != grid ()))
       {
+        const auto source
+            = stage.resize ? windows[*stage.output] : windows.back ();
+        if (stage.resize)
+          output = windows.back ();
         // geometry.cc computes both tap tables and the horizontal rows at root
         const auto pitch = std::ceil (2. / std::min (1., options.grid.scale));
         const auto extra = pitch * 8 * (double (output.width) + output.height)
-                           + 16. * output.width * windows.back ().height;
+                           + 16. * output.width * source.height;
         if (extra >= double (limit - bytes))
           throw std::bad_alloc ();
         bytes += std::size_t (extra);
@@ -255,6 +272,7 @@ _evaluate_tiled (const request_ptr &request, const decoded_image &original,
   const auto collect = [&] (const evaluated_image &part, pixel_rect source)
     {
       check_canceled (stop);
+      result.output = part.output;
       _copy (part.pixels, result.pixels);
       if (!part.plane)
         result.plane.reset ();
@@ -342,7 +360,7 @@ _evaluate_tiled (const request_ptr &request, const decoded_image &original,
                                                                   : device));
       count (rendered.stats);
       auto &image = rendered.pixels;
-      collect (image, stage.frame.bounds);
+      collect (image, support.frames ()[support.start]);
       result.observations = std::move (image.observations);
       auto held = readings.begin ();
       for (auto &reading : result.observations)

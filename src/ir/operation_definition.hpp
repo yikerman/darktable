@@ -222,6 +222,7 @@ template <operation_settings T> struct operation_definition
   frame_change (*geometry) (const T &, const operation_frame &) = nullptr;
   bool (*valid) (const T &) = nullptr;
   bool uses_target = false;
+  bool output_effect = false;
   // without them, a mosaic for color_model::none and rgb otherwise
   std::optional<picture> reads{}, gives{};
   double order = 0; // required, see operation_spec
@@ -268,6 +269,8 @@ template <operation_settings T> struct operation_definition
          <= 1);
     spec.order = order;
     spec.uses_target = uses_target;
+    pre (!output_effect || model == color_model::rgb);
+    spec.output_effect = output_effect;
     spec.upgrades = upgrades;
     spec.view = view;
     if (preview_variant)

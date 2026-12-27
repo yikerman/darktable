@@ -40,7 +40,7 @@ deliver_pixels (const render_request &request, const evaluated_image &image)
       && options.depth != precision::u8 && options.depth != precision::u16)
     throw std::invalid_argument ("ink output requires 8 or 16 bits");
 
-  const auto channels = encode_frame (make_frame (request, image));
+  const auto channels = delivery_channels (request, image);
   if (channels.format () != options.format)
     throw std::invalid_argument ("unexpected delivery channels");
   const auto icc = output_icc (request.delivery);

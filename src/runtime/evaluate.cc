@@ -9,6 +9,8 @@
 #include "runtime/spatial.h"
 
 #include <algorithm>
+#include <climits>
+#include <cmath>
 #include <stdexcept>
 
 namespace dt
@@ -35,31 +37,29 @@ context_of (const prepared_render &plan, const prepared_stage &stage,
            .purpose = request.options.purpose };
 }
 
-// the encoding for a file or a screen can go through LittleCMS, so these
-// samples have to be on the host
 static image_buffer
-_encoded (device_chain &chain, const render_request &request,
-          const image_buffer &image, const measurement_request &measurement)
+_working (device_chain &chain, const render_request &request,
+          const image_buffer &input)
 {
-  chain.read_host (image);
-  if (measurement.space == measurement_space::proof)
-    return make_frame (request, { image, {} }).pixels;
-  auto delivery = request;
-  delivery.options.display.reset ();
-  return encode_frame (make_frame (delivery, { image, {} }));
+  chain.read_host (input);
+  return working_rgb (request, input);
 }
 
 static observation
 _observe (device_chain &chain, const render_request &request,
-          const image_buffer &image, const measurement_request &measurement)
+          const image_buffer &image, const measurement_request &measurement,
+          const std::optional<bound_target> &output)
 {
   const auto working = request.closure.root->working;
-  const auto part
-      = [&] { return window_of (chain, image, measurement.region); };
+  const auto part = [&]
+    {
+      const auto window = window_of (chain, image, measurement.region);
+      return output ? _working (chain, request, window) : window;
+    };
   switch (measurement.space)
     {
     case measurement_space::working:
-      return measure (chain, image, measurement);
+      return measure (chain, part (), measurement);
     case measurement_space::lab:
       return measure (chain, rgb_to_lab (chain, part (), working),
                       measurement);
@@ -68,10 +68,20 @@ _observe (device_chain &chain, const render_request &request,
           chain,
           change_space (chain, part (), working, DT_COLORSPACE_LIN_REC709),
           measurement);
-    default:
-      return measure (chain, _encoded (chain, request, image, measurement),
-                      measurement);
+    case measurement_space::delivery:
+      if (output && output->model == color_model::rgb)
+        return measure (chain, image, measurement);
+      break;
+    case measurement_space::proof:
+      break;
     }
+  // LittleCMS reads the samples on the host
+  chain.read_host (image);
+  evaluated_image sample{ image, {} };
+  sample.output = output;
+  if (measurement.space == measurement_space::proof)
+    return measure (chain, make_frame (request, sample).pixels, measurement);
+  return measure (chain, delivery_channels (request, sample), measurement);
 }
 
 using layer_pictures = std::map<std::size_t, image_buffer>;
@@ -88,6 +98,7 @@ struct stage_run
   std::optional<image_buffer> detail{};
   coverage_planes planes{};
   std::optional<image_buffer> channel{};
+  std::optional<bound_target> output{};
 
   const render_request &request = *plan.request;
   const std::vector<measurement_request> &wanted
@@ -106,7 +117,8 @@ struct stage_run
   {
     for (const auto index : step.measurements)
       if (wanted[index].before == before)
-        readings[index] = _observe (chain, request, current, wanted[index]);
+        readings[index]
+            = _observe (chain, request, current, wanted[index], output);
   }
 
   // the picture of the camera becomes one in the working space
@@ -180,6 +192,45 @@ struct stage_run
     return lab_to_rgb (chain, run (lab, step, context), image.working);
   }
 
+  image_buffer
+  sampled_raster (const pinned_asset &asset, const prepared_step &producer)
+  {
+    const auto window = current.bounds ();
+    if (!output || !stage.resize)
+      return decode_raster (asset, window);
+    // a committed raster belongs to its producer at native resolution
+    auto frame = producer.frame;
+    frame.bounds = tag<space::input> (stage.resize->area);
+    frame.scale = 1;
+    const auto grid = current.grid ();
+    pixel_point origin{ double (frame.bounds.x), double (frame.bounds.y) };
+    for (const auto &step : std::span (stage.steps).subspan (*stage.output))
+      {
+        if (step.moves ())
+          {
+            // framing translates the photo by independently rounded offsets
+            // on the two grids
+            const auto native = step.op.geometry (frame);
+            const auto a = native.forward ({});
+            const auto b = step.change.forward ({});
+            origin.x += a.x - b.x / grid.scale;
+            origin.y += a.y - b.y / grid.scale;
+            frame.bounds = next (native.bounds);
+          }
+        if (step.index == producer.index)
+          break;
+      }
+    const frame_change map
+        = grid_map (frame.bounds, 1,
+                    { grid.scale, grid.offset_x + origin.x - frame.bounds.x,
+                      grid.offset_y + origin.y - frame.bounds.y });
+    const auto reach
+        = int (std::min (double (INT_MAX), std::ceil (1. / grid.scale)));
+    const auto need
+        = source_area (map, frame.bounds, tag<space::output> (window), reach);
+    return resample (chain, decode_raster (asset, need), window, grid, origin);
+  }
+
   void
   cover (const prepared_step &step, const image_buffer *result)
   {
@@ -191,11 +242,22 @@ struct stage_run
         std::optional<image_buffer> raster;
         if (const auto *asset = std::get_if<asset_id> (&part.value);
             asset && part.enabled)
-          raster = decode_raster (request.closure.resources.assets.at (*asset),
-                                  current.bounds ());
-        planes.emplace (id,
-                        make_coverage (chain, part, current, result, planes,
-                                       raster ? &*raster : nullptr, frame));
+          raster = sampled_raster (
+              request.closure.resources.assets.at (*asset), step);
+        auto input = current;
+        std::optional<image_buffer> converted;
+        const auto *band = std::get_if<parametric> (&part.value);
+        if (output && step.op.spec->output_effect && part.enabled && band
+            && band->component >= mask_channel::jz)
+          {
+            input = _working (chain, request, input);
+            if (part.reads (guide::candidate))
+              converted = _working (chain, request, *result);
+          }
+        planes.emplace (id, make_coverage (chain, part, input,
+                                           converted ? &*converted : result,
+                                           planes, raster ? &*raster : nullptr,
+                                           frame));
       }
   }
 
@@ -207,6 +269,13 @@ struct stage_run
     const instance &item = image.stack[step.index];
     observe (step, true);
     const auto context = context_of (plan, stage, step, window);
+    // a disabled working operation can still supply a candidate or a mask
+    std::optional<image_buffer> saved;
+    if (output && !step.op.spec->output_effect)
+      {
+        saved = current;
+        current = _working (chain, request, current);
+      }
     std::optional<image_buffer> result;
     if (step.replaces ())
       replace (step, context);
@@ -217,9 +286,16 @@ struct stage_run
     cover (step, result ? &*result : nullptr);
     if (const auto &probe = request.options.channel;
         probe && probe->id == item.id && &stage == &plan.stages.back ())
-      channel = channel_values (
-          chain, probe->from == guide::candidate ? *result : current,
-          probe->component, image.working);
+      {
+        auto source = probe->from == guide::candidate ? *result : current;
+        if (output && step.op.spec->output_effect
+            && probe->component >= mask_channel::jz)
+          source = _working (chain, request, source);
+        channel
+            = channel_values (chain, source, probe->component, image.working);
+      }
+    if (saved)
+      current = *saved;
     if (step.apply && !step.replaces ())
       current = context.view || !item.blend_enabled
                         || (!item.coverage && item.opacity == 1
@@ -232,6 +308,21 @@ struct stage_run
   }
 
   void
+  resize (const grid_map &map, pixel_rect window)
+  {
+    const auto move = [&] (image_buffer &part)
+      { part = transport (chain, part, map, window).value (); };
+    move (current);
+    for (auto &[id, plane] : planes)
+      if (plane)
+        move (*plane);
+    if (detail)
+      move (*detail);
+    if (channel)
+      move (*channel);
+  }
+
+  void
   steps (const render_input &input)
   {
     if (image.input.kind == input_kind::rgb)
@@ -240,6 +331,16 @@ struct stage_run
       {
         check_canceled (plan.stop);
         const auto &step = stage.steps[i];
+        if (i == stage.output)
+          {
+            if (stage.resize)
+              resize (*stage.resize, input.windows.empty ()
+                                         ? stage.resize->bounds ()
+                                         : input.windows.back ());
+            chain.read_host (current);
+            current = output_rgb (request, current);
+            output = request.delivery;
+          }
         take (step, !step.moves () ? tag<space::output> (current.bounds ())
                     : input.windows.empty ()
                         ? step.change.bounds
@@ -254,29 +355,19 @@ struct stage_run
   deliver (pixel_rect region)
   {
     const auto &options = request.options;
-    auto plane = options.plane ? planes.at (*options.plane) : std::nullopt;
-    planes.clear ();
     if (!options.detail)
       detail.reset ();
     if (current.grid () != options.grid)
       {
         const grid_map map (stage.frame.bounds, 1, options.grid);
-        const auto window = wanted.empty () ? region : map.bounds ();
-        const auto move = [&] (const image_buffer &part)
-          { return transport (chain, part, map, window).value (); };
-        current = move (current);
-        if (plane)
-          plane = move (*plane);
-        if (detail)
-          detail = move (*detail);
-        if (channel)
-          channel = move (*channel);
+        resize (map, wanted.empty () ? region : map.bounds ());
       }
+    auto plane = options.plane ? planes.at (*options.plane) : std::nullopt;
     for (std::size_t i = 0; i < wanted.size (); ++i)
       if (!wanted[i].through)
-        readings[i] = _observe (chain, request, current, wanted[i]);
+        readings[i] = _observe (chain, request, current, wanted[i], output);
     if (options.format.role != channel_role::coverage)
-      return { current, plane, detail, std::move (readings), channel };
+      return { current, plane, detail, std::move (readings), channel, output };
     if (!plane)
       throw std::invalid_argument ("requested coverage is inactive");
     return { *plane, plane, detail, std::move (readings), channel };
@@ -323,7 +414,7 @@ evaluate (const prepared_render &plan,
             }
           return run (plan.stages.back ()).deliver (region);
         });
-  auto &[pixels, plane, detail, readings, channel] = result.pixels;
+  auto &[pixels, plane, detail, readings, channel, output] = result.pixels;
   pixels = pixels.crop (region);
   if (plane)
     plane = plane->crop (region);

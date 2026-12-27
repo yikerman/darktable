@@ -71,6 +71,8 @@ struct prepared_stage
   std::optional<retained_input> retained{};
   std::shared_ptr<const raw_histogram> histogram{};
   std::shared_ptr<const camera_profile> camera{}; // of a sensor with one
+  std::optional<std::size_t> output{}; // first step on the delivery grid
+  std::optional<grid_map> resize{};    // immediately before that step
 };
 
 struct prepared_render
@@ -81,6 +83,9 @@ struct prepared_render
   backend device = backend::cpu;
   std::stop_token stop{};
 };
+
+// index in the authored stack. disabled ordinary steps do not end the suffix
+std::size_t output_start (const edit &image, const render_options &options);
 
 sensor_levels camera_levels (const valid_edit &image,
                              operation_frame original);

@@ -19,7 +19,8 @@ struct render_input
 {
   image_buffer pixels;
   std::size_t first_step = 0; // in prepared_stage::steps
-  // the window before each step and after the last. empty for complete frames
+  // before each step and after the last, then the window after the optional
+  // resize before output effects. empty for complete frames
   std::vector<pixel_rect> windows{};
 };
 
@@ -30,6 +31,9 @@ struct evaluated_image
   std::optional<image_buffer> detail{};
   std::vector<observation> observations{};
   std::optional<image_buffer> channel{};
+  // present after the output effects. a CMYK target still holds linear
+  // Rec.2020
+  std::optional<bound_target> output{};
 };
 
 operation_context context_of (const prepared_render &plan,

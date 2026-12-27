@@ -69,6 +69,8 @@ struct cache_key::inputs
   std::vector<branch> upstream;
   std::optional<target_key> delivery, proof, monitor;
   bool paper = false;
+  std::optional<render_purpose> purpose{};
+  bool output = false;
   precision depth = precision::f32;
   dither dithering = dither::none;
   bool operator== (const inputs &) const = default;
@@ -137,12 +139,29 @@ make_cache_key (const render_request &request, const decoded_image &original,
           part.masks.emplace (id, m);
           producers.insert (m.producer);
         }
+      const bool root = prefix == closure.order.back ();
+      const auto first = root ? output_start (image, o) : image.stack.size ();
       for (std::size_t i = 0; i < image.stack.size (); ++i)
         {
           const auto &item = image.stack[i];
           const bool bypass
               = !prefix.revision && o.unframed.contains (item.id);
-          if (needed.candidates.contains (item.id) && !bypass)
+          const bool candidate
+              = needed.candidates.contains (item.id) && !bypass;
+          const auto &binding = ops[i];
+          if (root && binding.spec->output_effect
+              && (candidate || producers.contains (item.id)
+                  || (o.channel && o.channel->id == item.id)))
+            {
+              key->purpose = o.purpose;
+              key->depth = o.depth;
+              if (i >= first)
+                {
+                  key->output = true;
+                  key->delivery = _target (request.delivery);
+                }
+            }
+          if (candidate)
             {
               // a disabled producer can supply a candidate without its blend
               auto &op = part.stack.emplace_back (item.id, item.params,
@@ -154,7 +173,6 @@ make_cache_key (const render_request &request, const decoded_image &original,
                   op.mode = item.mode;
                   op.blend_ev = item.blend_ev;
                 }
-              const auto &binding = ops[i];
               if (binding.spec->uses_target)
                 key->delivery = _target (request.delivery);
               if (o.purpose == render_purpose::preview
@@ -244,7 +262,10 @@ render_cache::publish (const cache_key &key, const evaluated_image &result,
 {
   check_canceled (stop);
   const auto &k = *key.data;
+  const bool scalar = k.format.role == channel_role::coverage;
   if (k.stage != cache_stage::working || k.format != result.pixels.format ()
+      || (k.output && !scalar) != bool (result.output)
+      || (result.output && k.delivery != _target (*result.output))
       || k.region != result.pixels.bounds () || k.grid != result.pixels.grid ()
       || bool (k.channel) != bool (result.channel)
       || (!k.plane && result.plane) || (!k.detail && result.detail))
@@ -254,7 +275,6 @@ render_cache::publish (const cache_key &key, const evaluated_image &result,
   if ((k.plane && !result.plane)
       || (k.detail && k.facts.mosaic () && !result.detail))
     return false;
-  const bool scalar = k.format.role == channel_role::coverage;
   const auto lanes = k.format.channels () + int (!scalar && result.plane)
                      + int (bool (result.detail))
                      + int (bool (result.channel));
@@ -283,6 +303,7 @@ render_cache::publish (const cache_key &key, const evaluated_image &result,
   try
     {
       evaluated_image saved{ copy (result.pixels), {} };
+      saved.output = result.output;
       if (result.plane)
         saved.plane = scalar ? saved.pixels : copy (*result.plane);
       if (result.channel)
@@ -315,12 +336,14 @@ render_cache::reuse (const cache_key &key, const render_request &request)
     return {};
   const auto &readings = request.options.measurements;
   for (const auto &m : readings)
-    if (m.through || m.space != measurement_space::working
+    if (stored->output || m.through || m.space != measurement_space::working
         || intersection (stored->pixels.bounds (), m.region) != m.region
         || stored->pixels.format ().model != color_model::rgb)
       return {};
 
   auto result = *stored;
+  if (result.output)
+    result.output = request.delivery;
   for (const auto &m : readings)
     result.observations.push_back (
         on_host ([&] (device_chain &chain)

@@ -121,6 +121,7 @@ _regional_dispatch (const image_buffer &input, backend device)
   resources.originals.emplace (source.id (), source);
   edit image{};
   image.source = source.id ();
+  image.output.type = image.working;
   image.stack = { { instance_id{ 3 }, p } };
   input_facts facts{};
   facts.decoder = image_decoder::tiff;
