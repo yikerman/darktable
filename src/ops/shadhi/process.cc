@@ -52,7 +52,7 @@ shadhi (device_chain &chain, const image_buffer &input,
     }
 
   const float shadows = p.shadows / 50.f, highlights = -p.highlights / 50.f;
-  const float whitepoint = 1.f - p.whitepoint / 100.f;
+  const float whitepoint = 100.f - p.whitepoint;
   const float compress = std::min (p.compress / 100.f, .99f);
   const float shadows_color = p.shadows_ccorrect / 100.f;
   const float highlights_color = p.highlights_ccorrect / 100.f;

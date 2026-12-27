@@ -106,7 +106,24 @@ main (int argc, char **argv)
             _expect (no_color (x, 31, 3), lab (x, 31, 3), 0);
         }
 
+  // at white the mask tends to zero. a quarter-strength overlay scales
+  // the distance to white by 1.25 below white and .75 above it
   p.fields.at ("shadows") = 0.f;
+  p.fields.at ("highlights") = -25.f;
+  p.fields.at ("highlights_ccorrect") = 100.f;
+  for (int y = 7; y < 56; ++y)
+    for (int x = -9; x < 58; ++x)
+      lab (x, y, 0) = 99.99985f;
+  lab (25, 31, 0) = std::nextafter (100.f, 0.f);
+  lab (26, 31, 0) = 100.f;
+  lab (27, 31, 0) = std::nextafter (100.f, 101.f);
+  const auto near_white = apply ();
+  const double step = (100. - lab (25, 31)) / 100. / 1e-6;
+  _expect (near_white (24, 31, 1), 20 * (.75 + .25 * 1.25));
+  _expect (near_white (25, 31, 1), 20 * (.75 + .25 * 1.25 * step));
+  _expect (near_white (26, 31, 1), 20 * .75);
+  _expect (near_white (27, 31, 1), 20 * (.75 + .25 * .75 * step));
+
   p.fields.at ("highlights") = 0.f;
   p.fields.at ("whitepoint") = 10.f;
   for (int x = -9; x < 58; ++x)

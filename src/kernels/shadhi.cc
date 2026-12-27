@@ -27,40 +27,42 @@ public:
   {
     Var x, y, c;
     Func lab;
-    const auto normalize = [&] (Expr lightness)
-      {
-        // rounding exact white below 1 introduces chroma through 1/(1-L)
-        const Expr l = strict_float (lightness / 100.f);
-        return strict_float (select (l > 0.f, l / whitepoint, l));
-      };
+    const auto white
+        = [&] (Expr value) { return select (value > 0.f, whitepoint, 100.f); };
     const auto reciprocal = [] (Expr value)
       {
         const Expr sign
             = select ((reinterpret<uint32_t> (value) >> 31) != 0, -1.f, 1.f);
         return sign / max (abs (value), 1e-6f);
       };
-    const Expr mask = normalize (100.f - base (x, y, 0));
-    lab (x, y) = Tuple (normalize (input (x, y, 0)), input (x, y, 1),
-                        input (x, y, 2));
+    const Expr inverted = 100.f - base (x, y, 0);
+    const Expr mask = strict_float (inverted / white (inverted));
+    const Expr lightness = input (x, y, 0), w = white (lightness);
+    // carry the distance to white across passes. recovering it from
+    // rounded lightness loses the significant digits of the chroma gain
+    lab (x, y) = Tuple (strict_float (lightness / w), input (x, y, 1),
+                        input (x, y, 2), strict_float ((w - lightness) / w));
 
     const auto overlay = [&] (Expr amount, Expr correction, Expr transform)
       {
         const Expr strength = amount * amount;
         RDom pass (0, cast<int> (ceil (strength)));
         const Expr opacity = min (1.f, strength - pass) * transform;
-        const Expr l = lab (x, y)[0];
-        const Expr invert = (amount < 0.f) != (l > 1.f);
+        const Expr l = lab (x, y)[0], h = lab (x, y)[3];
+        const Expr invert = (amount < 0.f) != (h < 0.f);
         const Expr m = select (invert, 1.f - mask, mask);
         const Expr b = select (unbound_mask != 0, m, clamp (m, 0.f, 1.f));
-        const Expr blend
-            = select (l > .5f, 1.f - 2.f * (1.f - l) * (1.f - b), 2.f * l * b);
-        const Expr next = lerp (l, blend, opacity);
-        const Expr gain
-            = next * reciprocal (l) * correction
-              + (1.f - next) * reciprocal (1.f - l) * (1.f - correction);
-        lab (x, y)
-            = Tuple (next, lerp (lab (x, y)[1], lab (x, y)[1] * gain, opacity),
-                     lerp (lab (x, y)[2], lab (x, y)[2] * gain, opacity));
+        const Expr high = l > .5f;
+        const Expr distance = select (high, h, l);
+        const Expr blend = 2.f * distance * select (high, 1.f - b, b);
+        const Expr mixed = lerp (distance, blend, opacity);
+        const Expr next = select (high, 1.f - mixed, mixed);
+        const Expr next_h = select (high, mixed, 1.f - mixed);
+        const Expr gain = next * reciprocal (l) * correction
+                          + next_h * reciprocal (h) * (1.f - correction);
+        lab (x, y) = Tuple (
+            next, lerp (lab (x, y)[1], lab (x, y)[1] * gain, opacity),
+            lerp (lab (x, y)[2], lab (x, y)[2] * gain, opacity), next_h);
       };
     overlay (highlights, highlights_color,
              clamp (1.f - mask / (1.f - compress), 0.f, 1.f));
