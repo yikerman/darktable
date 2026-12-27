@@ -25,6 +25,12 @@ struct binding
   bool second_press = false;
   pointer_sample start{}, last{}, cursor{};
 
+  bool
+  secondary_drag () const
+  {
+    return handlers.drag_secondary && handlers.drag_secondary ();
+  }
+
   void
   cancel ()
   {
@@ -72,17 +78,22 @@ _drag (GtkGesture *gesture, double x, double y, const owner &state)
 {
   auto *controller = GTK_EVENT_CONTROLLER (gesture);
   const bool pen = GTK_IS_GESTURE_STYLUS (gesture);
+  const auto button
+      = pen ? GDK_BUTTON_PRIMARY
+            : gtk_gesture_single_get_button (GTK_GESTURE_SINGLE (gesture));
   if constexpr (phase == drag_phase::begin)
     {
       // the stylus and primary button gestures can both see a pen press
       auto *event = gtk_event_controller_get_current_event (controller);
       if (state->active
+          || (button == GDK_BUTTON_SECONDARY && !state->secondary_drag ())
           || (!pen
-              && (state->second_press
+              && ((button == GDK_BUTTON_PRIMARY && state->second_press)
                   || (event && gdk_event_get_device_tool (event)))))
         return;
       state->active = gesture;
       state->start = _sample (controller, x, y);
+      state->start.button = button;
       state->last = state->start;
       if (gtk_gesture_is_active (gesture))
         gtk_gesture_set_state (gesture, GTK_EVENT_SEQUENCE_CLAIMED);
@@ -97,6 +108,7 @@ _drag (GtkGesture *gesture, double x, double y, const owner &state)
           y += state->start.y;
         }
       state->last = _sample (controller, x, y);
+      state->last.button = button;
       if constexpr (phase == drag_phase::end)
         state->active = nullptr;
     }
@@ -138,12 +150,16 @@ _leave (const owner &state)
 static void
 _button (GtkGestureClick *gesture, double x, double y, const owner &state)
 {
+  const auto button
+      = gtk_gesture_single_get_button (GTK_GESTURE_SINGLE (gesture));
+  if (button == GDK_BUTTON_SECONDARY && state->secondary_drag ())
+    return;
   gtk_gesture_set_state (GTK_GESTURE (gesture), GTK_EVENT_SEQUENCE_CLAIMED);
-  auto &handler = gtk_gesture_single_get_button (GTK_GESTURE_SINGLE (gesture))
-                          == GDK_BUTTON_MIDDLE
-                      ? state->handlers.middle
-                      : state->handlers.secondary;
-  handler (_sample (GTK_EVENT_CONTROLLER (gesture), x, y));
+  auto &handler = button == GDK_BUTTON_MIDDLE ? state->handlers.middle
+                                              : state->handlers.secondary;
+  auto point = _sample (GTK_EVENT_CONTROLLER (gesture), x, y);
+  point.button = button;
+  handler (point);
 }
 
 static void
@@ -295,7 +311,15 @@ bind_input (GtkWidget *widget, input_handlers handlers)
   if (state->handlers.drag)
     {
       primary = gtk_gesture_drag_new ();
-      for (auto *gesture : { primary, gtk_gesture_stylus_new () })
+      std::vector<GtkGesture *> gestures{ primary, gtk_gesture_stylus_new () };
+      if (state->handlers.drag_secondary)
+        {
+          auto *secondary = gtk_gesture_drag_new ();
+          gtk_gesture_single_set_button (GTK_GESTURE_SINGLE (secondary),
+                                         GDK_BUTTON_SECONDARY);
+          gestures.push_back (secondary);
+        }
+      for (auto *gesture : gestures)
         {
           const bool pen = GTK_IS_GESTURE_STYLUS (gesture);
           link (

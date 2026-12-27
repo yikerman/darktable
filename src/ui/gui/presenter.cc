@@ -119,6 +119,13 @@ _frame (GtkWidget *widget)
   return canvas_frame{ *map, state.displayed, state.original };
 }
 
+static const auto &
+_tool_drag (const canvas_tool &tool, pointer_sample point)
+{
+  return point.button == GDK_BUTTON_SECONDARY ? tool.secondary_drag
+                                              : tool.drag;
+}
+
 static void
 _refresh (GtkWidget *widget)
 {
@@ -373,9 +380,12 @@ canvas_claim::detach (bool notify) noexcept
   const auto alive = gtk::hold (widget);
   // a destructor can get here, and one failure must not skip the others
   if (held)
-    gtk::guard (
-        "cancel",
-        [&] { last->drag (drag_phase::cancel, held->point, held->frame); });
+    gtk::guard ("cancel",
+                [&]
+                  {
+                    _tool_drag (*last, held->point) (drag_phase::cancel,
+                                                     held->point, held->frame);
+                  });
   if (notify && last->ended)
     gtk::guard ("ended", last->ended);
   if (viewed)
@@ -468,16 +478,21 @@ _drag (GtkWidget *canvas, drag_phase phase, pointer_sample point)
   const auto tool = s.tool ();
   if (phase == drag_phase::begin)
     {
-      gtk_widget_grab_focus (canvas);
-      if (const auto frame = _frame (canvas);
-          frame && tool->drag && tool->drag (phase, point, *frame))
+      const auto frame = _frame (canvas);
+      const auto &drag = _tool_drag (*tool, point);
+      const bool primary = point.button == GDK_BUTTON_PRIMARY;
+      if (primary || drag)
+        gtk_widget_grab_focus (canvas);
+      if (frame && drag && drag (phase, point, *frame))
         {
           if (s.tool () == tool)
             s.held.emplace (point, *frame);
           else
-            tool->drag (drag_phase::cancel, point, *frame);
+            drag (drag_phase::cancel, point, *frame);
           return;
         }
+      if (!primary)
+        return;
       s.panning = true;
       s.start = { point.x, point.y };
       s.initial = s.pan;
@@ -492,7 +507,7 @@ _drag (GtkWidget *canvas, drag_phase phase, pointer_sample point)
       const auto held = *s.held;
       if (last)
         s.held.reset ();
-      tool->drag (phase, point, held.frame);
+      _tool_drag (*tool, held.point) (phase, point, held.frame);
       return;
     }
   // the tool that took this drag has ended
@@ -577,7 +592,9 @@ bind_canvas (GtkWidget *canvas, std::shared_ptr<render_view> view,
                 = point.unit == GDK_SCROLL_UNIT_WHEEL ? .25 : .01;
             zoom_canvas (canvas, { point.x, point.y }, std::exp2 (-dy * step));
             return true;
-          } });
+          },
+        .drag_secondary = [canvas]
+          { return bool (_state (canvas).tool ()->secondary_drag); } });
 }
 
 GtkWidget *

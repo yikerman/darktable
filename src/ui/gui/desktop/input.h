@@ -27,6 +27,7 @@ struct pointer_sample
   GdkModifierType modifiers{};
   GdkInputSource source = GDK_SOURCE_MOUSE;
   GdkScrollUnit unit = GDK_SCROLL_UNIT_WHEEL;
+  unsigned button = GDK_BUTTON_PRIMARY;
 };
 
 struct input_handlers
@@ -45,6 +46,8 @@ struct input_handlers
   std::function<bool (pointer_sample)> press{};
   // capture a whole shortcut including the release after modifiers change
   std::function<bool (GdkEvent *)> event{};
+  // choose the drag handler over the click handler on a secondary press
+  std::function<bool ()> drag_secondary{};
 };
 
 // one binding per widget. callbacks capture their action target by value.

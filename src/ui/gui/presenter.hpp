@@ -66,6 +66,8 @@ struct canvas_tool
   std::function<void (render_options &)> view{};
   // the canvas ended the tool: drop anything unfinished
   std::function<void ()> ended{};
+  // a secondary drag takes precedence over a secondary click
+  decltype (drag) secondary_drag{};
 };
 
 // the one owner of a canvas. another claim, escape, a new photograph or the
