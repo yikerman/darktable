@@ -170,6 +170,12 @@ spinbutton, .bauhaus-slider label {
   -gtk-icon-size: 1px;
 }
 
+.dt_warning {
+  background-color: #852a2a;
+  color: white;
+  padding: .42em;
+}
+
 .bauhaus-track {
   color: var(--dt-text);
 }
