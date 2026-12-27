@@ -1,0 +1,1 @@
+dt_operation(rawdenoise PANEL KERNELS rawdenoise_bayer rawdenoise_xtrans rawdenoise_wavelet rawdenoise_scatter)
