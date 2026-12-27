@@ -88,6 +88,10 @@ main (int argc, char **argv)
   const auto small = render (input.crop ({ -6, 2, 2, 1 }));
   _near (small (-6, 2, 1), expected[1]);
   _near (small (-5, 2, 1), expected[2]);
+  // use the same tetrahedron solve at L = 100000, with the outer pairs
+  // at squared distances 99940^2 + 200 and 99960^2 + 200
+  input (-7, 2, 0) = 100000.f;
+  _near (render (input) (-7, 2, 1), -52.076576f);
   const pinned_source original (std::array<std::uint8_t, 1>{ 1 });
   edit image{};
   image.source = original.id ();
@@ -121,6 +125,18 @@ main (int argc, char **argv)
   for (int i = -7; i < 0; ++i)
     for (int c = 0; c < 4; ++c)
       _near (part.pixels (i, 2, c), whole.pixels (i, 2, c), .00001f);
+
+  for (auto &patch : patches)
+    for (int c = 0; c < 3; ++c)
+      {
+        const float center = probes[0][c];
+        const float offset = (patch.source[c] - center) / 160.f;
+        patch.reference[c] += center + offset - patch.source[c];
+        patch.source[c] = center + offset;
+      }
+  p.fields.at ("patches") = ops::checker_values (patches);
+  input (-7, 2, 0) = 50.f;
+  _near (render (input) (-7, 2, 1), 6.f);
 
   for (const auto &choice : operation (p.name).presets)
     {
