@@ -288,9 +288,13 @@ show_preferences (desk &owner)
   std::vector<std::function<void (settings_store &)>> groups;
   for (const auto *p : owner.opened ().parts)
     for (const auto &group : p->settings)
-      groups.push_back (
-          edit_settings (files::section (dialog.body, _ (group.label)),
-                         group.values, owner.settings ()));
+      {
+        auto *section = files::section (dialog.body, _ (group.label));
+        groups.push_back (
+            edit_settings (section, group.values, owner.settings ()));
+        if (group.controls)
+          group.controls (owner, section);
+      }
   dialog.accept (_ ("apply"),
                  [&owner, groups = std::move (groups)]
                    {

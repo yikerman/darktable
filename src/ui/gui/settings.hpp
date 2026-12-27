@@ -50,6 +50,7 @@ struct settings_spec
   // make the values take effect, at start and after a change. throw to refuse
   // them
   std::function<void (desk &)> apply{};
+  std::function<void (desk &, GtkBox *)> controls{};
 };
 
 // the settings file. a value that is missing or invalid reads as its default
