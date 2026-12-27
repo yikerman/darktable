@@ -18,6 +18,10 @@ dt_device_kernels(dt_cover blend_fill blend_opacity blend_scene blend_threshold 
                   mask_value_lab mask_value_rgb mask_combine mask_tone mask_blur mask_feather mask_ellipse mask_gradient mask_stroke
                   scharr detail_mask)
 
+add_library(dt_mask_resize STATIC mask_resize.cc)
+target_link_libraries(dt_mask_resize PUBLIC dt_cover)
+dt_device_kernels(dt_mask_resize mask_offset)
+
 add_library(dt_spatial STATIC spatial.cc)
 target_link_libraries(dt_spatial PUBLIC dt_grid dt_device)
 dt_device_kernels(dt_spatial reorient resample copy_window)
