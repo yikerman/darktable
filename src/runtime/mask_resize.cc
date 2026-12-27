@@ -169,8 +169,9 @@ _flatten (const potrace_curve_t &curve)
   return samples;
 }
 
-outline
-_trace (const image_buffer &plane, bool smooth)
+auto
+_vectorize (const image_buffer &plane, float threshold, int cleanup,
+            double smoothing)
 {
   const auto bounds = plane.bounds ();
   constexpr int bytes = sizeof (potrace_word);
@@ -181,15 +182,16 @@ _trace (const image_buffer &plane, bool smooth)
       bounds.height);
   const int reverse
       = std::endian::native == std::endian::little ? bytes - 1 : 0;
-  if (dt_hl_mask_bitmap_cpu (plane.raw (), reverse, packed.raw_buffer ()))
+  if (dt_hl_mask_bitmap_cpu (plane.raw (), reverse, threshold,
+                             packed.raw_buffer ()))
     throw std::runtime_error ("mask bitmap packing failed");
   potrace_bitmap_t map{ bounds.width, bounds.height, stride, words.data () };
   std::unique_ptr<potrace_param_t, decltype (&potrace_param_free)> params (
       potrace_param_default (), potrace_param_free);
   if (!params)
     throw std::bad_alloc ();
-  params->turdsize = 2;
-  params->alphamax = smooth ? 1.3 : 0.;
+  params->turdsize = cleanup;
+  params->alphamax = smoothing;
   params->turnpolicy = POTRACE_TURNPOLICY_MINORITY;
   params->opticurve = 1;
   params->opttolerance = .8;
@@ -198,6 +200,13 @@ _trace (const image_buffer &plane, bool smooth)
   if (!result || result->status != POTRACE_STATUS_OK)
     throw std::bad_alloc ();
 
+  return result;
+}
+
+outline
+_trace (const image_buffer &plane, bool smooth)
+{
+  auto result = _vectorize (plane, .5f, 2, smooth ? 1.3 : 0.);
   // after a split keep the most detailed exterior, not the largest area.
   // a corner contributes two nodes (common/ras2vect.c:207-230)
   const potrace_curve_t *best = nullptr;
@@ -217,6 +226,52 @@ _trace (const image_buffer &plane, bool smooth)
       }
   return best && nodes >= 2 ? _flatten (*best) : outline{};
 }
+}
+
+std::vector<contour>
+trace_coverage (const image_buffer &plane, float threshold, int cleanup,
+                double smoothing, float feather)
+{
+  if (!(threshold >= .3f && threshold <= .9f && cleanup >= 0 && cleanup <= 100
+        && smoothing >= 0 && smoothing <= 1.3 && feather >= .0005f
+        && feather <= 1))
+    throw std::invalid_argument ("invalid object mask tracing settings");
+  auto result = _vectorize (plane, threshold, cleanup, smoothing);
+  const auto bounds = plane.bounds ();
+  auto normalize = [&] (potrace_dpoint_t p)
+    {
+      return mask_point{ float (p.x / bounds.width),
+                         float (p.y / bounds.height) };
+    };
+  std::vector<contour> contours;
+  for (auto *p = result->plist; p; p = p->next)
+    {
+      auto &curve = p->curve;
+      stroke path{ .knots = {}, .closed = true };
+      for (int i = 0; i < curve.n; ++i)
+        {
+          const auto *node = curve.c[i];
+          if (curve.tag[i] == POTRACE_CORNER)
+            path.knots.push_back ({ normalize (node[1]), feather });
+          path.knots.push_back ({ normalize (node[2]), feather });
+        }
+      std::size_t index = 0;
+      for (int i = 0; i < curve.n; ++i)
+        {
+          if (curve.tag[i] == POTRACE_CORNER)
+            ++index;
+          else
+            {
+              path.knots[index ? index - 1 : path.knots.size () - 1].out
+                  = normalize (curve.c[i][0]);
+              path.knots[index].in = normalize (curve.c[i][1]);
+            }
+          ++index;
+        }
+      if (valid_shape (path))
+        contours.push_back ({ std::move (path), p->sign == '-' });
+    }
+  return contours;
 }
 
 std::optional<stroke>

@@ -28,6 +28,16 @@ image_buffer offset_plane (device_chain &chain, const image_buffer &input,
 image_buffer offset_plane (device_chain &chain, const stroke &path,
                            const trace_grid &grid, double shift);
 
+struct contour
+{
+  stroke path;
+  bool hole;
+};
+std::vector<contour> trace_coverage (const image_buffer &plane,
+                                     float threshold = .5f, int cleanup = 10,
+                                     double smoothing = 0,
+                                     float feather = .0005f);
+
 struct path_quality
 {
   int resolution = 2048;

@@ -23,3 +23,5 @@ if(BUILD_DESKTOP)
   target_compile_definitions(test_NEURAL_PANEL PRIVATE DT_NETWORKS="${CMAKE_CURRENT_SOURCE_DIR}")
   dt_gtk_run(NEURAL_PANEL_2X env GDK_SCALE=2 $<TARGET_FILE:test_NEURAL_PANEL>)
 endif()
+
+dt_test(NEURAL_CONTOURS contours.cc dt_mask_resize)
