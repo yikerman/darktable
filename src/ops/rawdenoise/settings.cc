@@ -7,6 +7,7 @@
 
 #include "ops/rawdenoise/settings.h"
 #include "core/decoded_image.h"
+#include "core/denoise_curve.h"
 #include "ir/operation_definition.hpp"
 
 #include <cmath>
@@ -18,24 +19,13 @@ using s = rawdenoise_settings;
 float
 rawdenoise_curve (const s::curve &values, double x)
 {
-  const int i = std::min (int (4 * x), 3);
-  const double u = 4 * x - i;
-  const float a = values[std::max (0, i - 1)], b = values[i],
-              c = values[i + 1], d = values[std::min (4, i + 2)];
-  const double cubic = 3 * (b - c) + d - a;
-  const double quadratic = 2 * a - 5 * b + 4 * c - d;
-  const double value = b + .5 * u * ((c - a) + u * (quadratic + u * cubic));
-  return float (std::clamp (value, 0., 1.));
+  return denoise_curve (values, x);
 }
 
 s::curve
 rawdenoise_adjust (s::curve values, double x, double y, double radius)
 {
-  for (int i = 0; i < 5; ++i)
-    {
-      const double t = (x - i * .25) / radius;
-      values[i] = float (std::lerp (double (values[i]), y, std::exp (-t * t)));
-    }
+  brush_denoise (values, x, y, radius);
   return values;
 }
 
