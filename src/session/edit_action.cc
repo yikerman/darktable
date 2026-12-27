@@ -167,19 +167,25 @@ edit_actions::apply (const edit_command &command)
       auto *item = find (turn->target);
       if (turn->camera < 1 || turn->camera > 8
           || turn->transform < ops::orientation::upright
-          || turn->transform >= ops::orientation::automatic
+          || turn->transform > ops::orientation::automatic
           || (turn->insert ? item != nullptr
                            : !item || !item->params.is<ops::flip_settings> ()))
         return edit_result::rejected;
       const auto before = item && item->enabled
                               ? item->params.as<ops::flip_settings> ()
                               : ops::flip_settings{};
-      const auto after = before.then (turn->transform, turn->camera);
+      const bool reset = turn->transform == ops::orientation::automatic;
+      if (reset && (!item || !item->enabled))
+        return edit_result::unchanged;
+      const auto step
+          = reset ? before.reset_step (turn->camera) : turn->transform;
+      const auto after
+          = reset ? ops::flip_settings{} : before.then (step, turn->camera);
       // a turn and its crop adjustment are a single edit
       for (auto &other : next.stack)
         if (auto crop = other.params.find<crop_settings> ())
           {
-            ops::orient_crop (*crop, turn->transform);
+            ops::orient_crop (*crop, step);
             other.params = *crop;
           }
       if (item)

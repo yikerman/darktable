@@ -34,6 +34,14 @@ _compose (orientation first, orientation next)
 }
 }
 
+orientation
+flip_settings::reset_step (int exif) const
+{
+  return value == automatic
+             ? upright
+             : _compose (_in_axes (value, value), from_exif.at (exif - 1));
+}
+
 flip_settings
 flip_settings::then (orientation change, int exif) const
 {

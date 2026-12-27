@@ -38,6 +38,7 @@ struct flip_settings
   orientation value = orientation::automatic;
 
   grid_map mapping (const operation_frame &frame) const;
+  orientation reset_step (int exif) const;
   flip_settings then (orientation change, int exif) const;
   bool operator== (const flip_settings &) const = default;
 };
