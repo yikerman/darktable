@@ -149,21 +149,6 @@ _properties (masks::tree &t, masks::row at, const auto &edit)
     edit (t.write (at.id));
 }
 
-bool
-_has_elements (const edit &doc, std::optional<mask_id> root)
-{
-  return std::ranges::any_of (
-      masks::rows (doc, root),
-      [&] (const masks::entry &node)
-        {
-          const auto &part = doc.masks.at (node.at.id);
-          return !std::holds_alternative<mask_group> (part.value)
-                 || (node.at.parent
-                     && doc.masks.at (*node.at.parent).producer
-                            != part.producer);
-        });
-}
-
 void
 _cancel_job (auto &pending)
 {
@@ -179,12 +164,12 @@ mask_editor::mask_editor (GtkWidget *canvas,
                           std::shared_ptr<const decoded_image> original,
                           std::shared_ptr<render_view> view,
                           std::shared_ptr<render_dispatch> engine,
-                          action reveal)
+                          action reveal, settings_store *preferences)
     : canvas (canvas), image (std::move (image)),
       editor (this->image->document.editor), database (store.file ()),
       workers (workers), original (std::move (original)),
       primary (std::move (view)), engine (std::move (engine)),
-      reveal (std::move (reveal)),
+      reveal (std::move (reveal)), preferences (preferences),
       root (gtk::hold (GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 1))))
 {
   auto *panel = GTK_WIDGET (root.get ());
@@ -197,6 +182,16 @@ mask_editor::mask_editor (GtkWidget *canvas,
   gtk_widget_set_visible (GTK_WIDGET (error), false);
   body = _box (root.get (), false);
   links.push_back (gtk::connect (panel, "unmap", [this] { cancel (); }));
+  library = masks::load_presets ();
+  if (preferences)
+    {
+      default_layout = preferences->text ("plugins/darkroom/masks",
+                                          "default_group_preset", "drawn");
+      show_notes = preferences->text ("plugins/darkroom/masks",
+                                      "show_preset_notes", "true")
+                   != "false";
+      read_layouts ();
+    }
   subscription = events.subscribe (
       [this] (const edit_event &e)
         {
@@ -209,6 +204,7 @@ mask_editor::mask_editor (GtkWidget *canvas,
 mask_editor::~mask_editor ()
 {
   subscription.reset ();
+  close_presets ();
   binding.reset ();
   cancel ();
   headers.clear ();
@@ -367,7 +363,7 @@ mask_editor::enable_mask (bool display)
         return false;
       tree t (*doc, *op, last_id);
       if (!op->coverage)
-        t.root ();
+        focus_one (default_group (t));
       return send (std::move (t.change));
     }
   return !display || op->enabled || send (set_enabled{ op->id, true });
@@ -483,24 +479,46 @@ mask_editor::select (std::optional<row> next)
     use (tool::pan);
 }
 
-std::optional<mask_id>
+bool
+mask_editor::has_elements (std::optional<mask_id> root) const
+{
+  const auto &doc = *editor.current ();
+  return std::ranges::any_of (
+      masks::rows (doc, root),
+      [&] (const masks::entry &node)
+        {
+          const auto &part = doc.masks.at (node.at.id);
+          return !std::holds_alternative<mask_group> (part.value)
+                 || (node.at.parent
+                     && doc.masks.at (*node.at.parent).producer
+                            != part.producer);
+        });
+}
+
+std::optional<mask_editor::row>
 mask_editor::selected_group () const
 {
   if (!focus)
     return {};
-  const auto &part = editor.current ()->masks.at (focus->id);
+  const auto &doc = *editor.current ();
+  const auto &part = doc.masks.at (focus->id);
   if (part.producer == target
       && std::holds_alternative<mask_group> (part.value))
-    return focus->id;
-  return focus->parent;
+    return focus;
+  if (!focus->parent)
+    return {};
+  const auto rows = masks::rows (doc, item ()->coverage);
+  return std::ranges::find_if (rows, [&] (const auto &node)
+                                 { return node.at.id == *focus->parent; })
+      ->at;
 }
 
 mask_id
 mask_editor::destination (tree &t) const
 {
   if (const auto group = selected_group ())
-    return *group;
-  return t.root ();
+    return group->id;
+  return t.change.coverage ? t.root () : default_group (t).id;
 }
 
 void
@@ -531,16 +549,8 @@ mask_editor::reset_mask ()
     return;
   const auto reset = bound_action (
       [this]
-        {
-          change (
-              [this] (tree &t)
-                {
-                  const auto id = t.root ();
-                  t.write (id) = mask{ t.change.target, mask_group{} };
-                  focus_one (row{ id });
-                });
-        });
-  if (_has_elements (**binding, item ()->coverage))
+        { change ([this] (tree &t) { focus_one (default_group (t)); }); });
+  if (has_elements (item ()->coverage))
     confirm (GTK_WIDGET (root.get ()), _ ("reset the mask?"),
              _ ("this removes every member from this module's mask, starting "
                 "over from the default group layout. continue?"),
@@ -682,6 +692,7 @@ mask_editor::refresh ()
   binding = std::make_shared<const valid_edit> (doc);
   dragged.reset ();
   controls.clear ();
+  close_presets ();
   menu = nullptr;
   while (auto *w = gtk_widget_get_first_child (GTK_WIDGET (body)))
     gtk_box_remove (body, w);
@@ -717,7 +728,8 @@ mask_editor::refresh ()
   if (list.empty ())
     {
       auto *line = _box (area);
-      auto create = [this] { change ([] (tree &t) { t.root (); }); };
+      auto create = [this]
+        { change ([this] (tree &t) { focus_one (default_group (t)); }); };
       button (line, "pan-end-symbolic", _ ("show group"), create);
       auto *label = _title (line, _ ("whole mask"));
       controls.push_back (gtk::connect (label, "clicked", create));
@@ -1614,6 +1626,8 @@ mask_editor::settings (GtkBox *box, row at, const mask &part)
                                    [=] (auto &m) { m.opacity = v / 100; });
                     });
             });
+  if (const auto *g = std::get_if<mask_group> (&part.value))
+    preset_notes (box, *g);
   if (const auto *p = std::get_if<parametric> (&part.value))
     parametric_panel (box, at, *p);
   if (const auto shape = dt::drawing (part))
@@ -1928,39 +1942,6 @@ mask_editor::external (GtkWidget *receiver)
 }
 
 void
-mask_editor::presets ()
-{
-  _cancel_job (layouts);
-  listing = binding;
-  layouts = workers.submit (
-      [path = database] (std::stop_token)
-        {
-          auto store = catalog_store::read_only (path);
-          return saved_settings (store, "mask layouts");
-        },
-      done.remote ());
-}
-
-void
-mask_editor::save_layout (std::string name)
-{
-  if (name.empty () || !item () || !item ()->coverage)
-    return;
-  const auto data = masks::encode_layout (
-      masks::groups (*editor.current (), *item ()->coverage));
-  _cancel_job (layouts);
-  listing.reset ();
-  layouts = workers.submit (
-      [path = database, name = std::move (name), data] (std::stop_token)
-        {
-          auto store = catalog_store::existing (path);
-          save_setting (store, "mask layouts", name, data);
-          return saved{};
-        },
-      done.remote ());
-}
-
-void
 mask_editor::finish ()
 {
   try
@@ -1984,66 +1965,15 @@ mask_editor::finish ()
         }
       if (auto work = take_finished (layouts))
         {
-          const auto all = work->get ();
-          if (listing.expired () || !menu || !item ()
-              || !gtk_widget_get_mapped (menu))
-            return;
-          std::vector<menu_action> choices;
-          if (item ()->coverage)
-            choices.push_back (
-                { _ ("save group layout"), [this]
-                    {
-                      auto *entry = gtk_entry_new ();
-                      gtk_entry_set_placeholder_text (GTK_ENTRY (entry),
-                                                      _ ("layout name"));
-                      gtk_box_prepend (body, entry);
-                      controls.push_back (gtk::connect (
-                          entry, "activate",
-                          [this, entry]
-                            {
-                              save_layout (gtk_editable_get_text (
-                                  GTK_EDITABLE (entry)));
-                              update ();
-                            }));
-                      gtk_widget_grab_focus (entry);
-                    } });
-          using enum masks::apply_mode;
-          for (const auto &[name, data] : all)
-            for (auto how : { add, merge, replace })
-              {
-                const char *label = how == add     ? _ ("add")
-                                    : how == merge ? _ ("merge")
-                                                   : _ ("replace");
-                choices.push_back (
-                    { std::string (label) + " - " + name,
-                      [this, name, data, how]
-                        {
-                          auto apply = [this, name, data, how]
-                            {
-                              const auto layout = masks::decode_layout (data);
-                              change (
-                                  [&] (tree &t)
-                                    {
-                                      masks::apply_layout (t, destination (t),
-                                                           layout, how, name);
-                                    });
-                            };
-                          const auto group = selected_group ().or_else (
-                              [this] { return item ()->coverage; });
-                          if (how == masks::apply_mode::replace
-                              && _has_elements (*editor.current (), group))
-                            confirm (menu, _ ("apply mask layout preset?"),
-                                     _ ("replace this group and remove its "
-                                        "elements?"),
-                                     bound_action (apply));
-                          else
-                            apply ();
-                        } });
-              }
-          choices.push_back ({ _ ("reset mask"), [this] { reset_mask (); } });
-          for (auto &choice : choices)
-            choice.activate = bound_action (std::move (choice.activate));
-          popup_menu (menu, std::move (choices));
+          writing_layout = false;
+          auto loaded = work->get ();
+          const bool changed = loaded.notes != library.notes;
+          library = std::move (loaded);
+          if (!listing.expired () && menu && item ()
+              && gtk_widget_get_mapped (menu))
+            show_presets ();
+          else if (changed && !token)
+            update ();
         }
     }
   catch (const std::exception &e)

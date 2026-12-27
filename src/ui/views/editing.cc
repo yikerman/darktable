@@ -468,7 +468,8 @@ struct editing : std::enable_shared_from_this<editing>
                 if (d.actions ().cancel)
                   d.actions ().cancel ();
               },
-            .unavailable = [&d] { d.show ("lighttable"); } },
+            .unavailable = [&d] { d.show ("lighttable"); },
+            .preferences = &d.settings () },
         d.store (), d.events (), d.workers (), d.engine ());
     room->set_monitor (d.monitor ());
     room->assess_second (d.settings ().get (assessment));

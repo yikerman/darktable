@@ -79,37 +79,50 @@ decode_layout (const std::string &value)
   return out;
 }
 
-void
-apply_layout (tree &edit, mask_id parent, const layout &nodes, apply_mode mode,
+layout
+preset_library::initial (std::string_view id) const
+{
+  const auto p = std::ranges::find (presets, id, &preset::id);
+  if (p == presets.end ())
+    return { { -1, DT_MASKS_COMBINE_MAXIMUM, 1, {} } };
+  return p->nodes;
+}
+
+row
+apply_layout (tree &edit, row target, const layout &nodes, apply_mode mode,
               const std::string &name)
 {
-  auto group = parent;
+  auto group = target;
   if (mode == apply_mode::add)
-    group = edit.add (parent, mask{ edit.change.target, mask_group{} }).id;
+    group = edit.add (target.id, mask{ edit.change.target, mask_group{} });
   if (mode == apply_mode::replace)
-    edit.group (group).members.clear ();
+    edit.group (group.id).members.clear ();
   if (mode != apply_mode::merge)
     {
-      edit.combine (group, nodes.front ().rule);
-      auto &m = edit.write (group);
+      edit.combine (group.id, nodes.front ().rule);
+      edit.group (group.id).note = nodes.front ().note;
+      auto &m = edit.write (group.id);
       m.opacity = nodes.front ().opacity;
       if (mode == apply_mode::add)
         m.name = name;
     }
-  std::vector<mask_id> ids{ group };
+  std::vector<row> ids{ group };
   for (std::size_t i = 1; i < nodes.size (); ++i)
     {
       const auto &n = nodes[i];
       mask_group child;
       child.combine = n.rule;
-      ids.push_back (edit.add (ids[n.parent], mask{ edit.change.target,
-                                                    std::move (child),
-                                                    n.opacity,
-                                                    false,
-                                                    true,
-                                                    {},
-                                                    n.name })
-                         .id);
+      child.note = n.note;
+      ids.push_back (edit.add (ids[n.parent].id, mask{ edit.change.target,
+                                                       std::move (child),
+                                                       n.opacity,
+                                                       false,
+                                                       true,
+                                                       {},
+                                                       n.name }));
     }
+  return mode == apply_mode::replace && !target.parent && ids.size () > 1
+             ? ids[1]
+             : group;
 }
 }

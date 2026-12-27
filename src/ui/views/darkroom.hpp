@@ -24,6 +24,7 @@ class desk;
 void proof_in_darkroom (desk &d, version_id id, const bound_target &printer,
                         bool override_output);
 class mask_editor;
+class settings_store;
 // where a hosted darkroom reports to. it borrows the window
 struct editor_host
 {
@@ -40,6 +41,7 @@ struct editor_host
   std::function<bool (GdkEvent *)> shortcut_event{};
   std::function<void ()> cancel_shortcut{};
   std::function<void ()> unavailable{};
+  settings_store *preferences = nullptr;
 };
 
 // the application owns catalog, events and workers. completed edits are saved

@@ -28,6 +28,9 @@ add_library(dt_thumbtable STATIC dtgtk/thumbtable.cc dtgtk/thumbnail_overlay.cc 
 target_link_libraries(dt_thumbtable PUBLIC dt_thumbnails dt_canvas dt_focus dt_transfer)
 
 # editing
+add_library(dt_settings STATIC gui/settings.cc)
+target_link_libraries(dt_settings PUBLIC PkgConfig::GTK4)
+
 add_library(dt_control STATIC panels/imageop_gui.cc)
 target_link_libraries(dt_control PUBLIC dt_bauhaus dt_action)
 
@@ -46,9 +49,16 @@ target_link_libraries(dt_panels PUBLIC dt_quick dt_canvas dt_switch dt_style dt_
 add_library(dt_picker STATIC gui/color_picker_proxy.cc)
 target_link_libraries(dt_picker PUBLIC dt_switch dt_views dt_cpu)
 
-add_library(dt_darkroom STATIC views/darkroom.cc masks/editor.cc masks/tree.cc masks/shape_tool.cc masks/layouts.cc masks/parametric_panel.cc)
-target_link_libraries(dt_darkroom PUBLIC dt_transfer dt_switch dt_control dt_canvas dt_shell dt_picker dt_panels dt_dispatch dt_originals
-  PRIVATE dt_input_image)
+set(mask_presets "${PROJECT_SOURCE_DIR}/data/masks_group_presets.json")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${mask_presets}")
+file(READ "${mask_presets}" preset_json)
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/mask_presets.inc"
+  CONTENT [=[R"json(@preset_json@)json"]=] @ONLY)
+add_library(dt_darkroom STATIC views/darkroom.cc masks/editor.cc masks/tree.cc masks/shape_tool.cc
+  masks/layouts.cc masks/parametric_panel.cc masks/presets.cc masks/preset_menu.cc)
+target_include_directories(dt_darkroom PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+target_link_libraries(dt_darkroom PUBLIC dt_settings dt_transfer dt_switch dt_control dt_canvas dt_shell dt_picker dt_panels dt_dispatch dt_originals
+  PRIVATE dt_input_image PkgConfig::JSON_GLIB)
 
 # files, metadata and the other views
 add_library(dt_files STATIC gui/import_metadata.cc gui/profile_fields.cc
@@ -79,7 +89,7 @@ target_link_libraries(dt_chart_view PUBLIC dt_chart dt_shell dt_theme dt_dialogs
 
 # the host and the parts that register with it
 add_library(dt_desk STATIC gui/view_router.cc gui/actions.cc gui/messages.cc
-  gui/settings.cc libs/utility.cc libs/backgroundjobs.cc)
+  libs/utility.cc libs/backgroundjobs.cc)
 target_link_libraries(dt_desk PUBLIC dt_library dt_thumbtable dt_darkroom dt_files)
 execute_process(COMMAND git describe --tags --always --dirty WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
   OUTPUT_VARIABLE version OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)

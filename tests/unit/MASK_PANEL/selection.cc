@@ -42,6 +42,8 @@ _wait (auto ready, std::source_location at = std::source_location::current ())
 GtkWidget *
 _find (GtkWidget *widget, std::string_view text)
 {
+  if (text == gtk_widget_get_name (widget))
+    return widget;
   if (GTK_IS_BUTTON (widget))
     {
       auto *label = gtk_button_get_label (GTK_BUTTON (widget));
@@ -233,24 +235,29 @@ main (int argc, char **argv)
         save_setting (store, "mask layouts", "sample",
                       masks::encode_layout (
                           { { -1, DT_MASKS_COMBINE_PRODUCT, 1, "" } }));
-        const auto choose = [&] (unsigned index)
+        const auto choose = [&] (const char *name)
           {
             click ("mask layouts");
             auto *anchor = button ("mask layouts");
             _wait ([&] { return _popover (anchor); });
-            _check (gtk_widget_activate_action (
-                _popover (anchor), "prompt.activate", "u", index));
+            for (const auto *id : { "preset-drawn", "preset-parametric",
+                                    "preset-drawn_parametric",
+                                    "preset-mask_intersect_subtract" })
+              _check (_find (_popover (anchor), id));
+            auto *command = _find (_popover (anchor), name);
+            _check (command);
+            g_signal_emit_by_name (command, "clicked");
             settle ();
             _check (_dialog (window));
           };
-        choose (3);
+        choose ("replace-user:sample");
         _check (send (set_enabled{ first, false }) == action_result::changed);
         auto changed = session.current ();
         if (auto *d = _dialog (window))
           gtk_widget_activate_action (d, "prompt.activate", "u", 0);
         settle ();
         _check (session.current () == changed);
-        choose (4);
+        choose ("reset-layout");
         g_signal_emit_by_name (
             _find (GTK_WIDGET (other), "blending and masks"), "clicked");
         if (auto *d = _dialog (window))

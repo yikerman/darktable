@@ -59,7 +59,7 @@ main ()
           == layout{ { -1, DT_MASKS_COMBINE_PRODUCT, 1, "" },
                      { 0, DT_MASKS_COMBINE_DIFFERENCE, .65f, "border" } });
   tree restored (image, image.stack.front (), last);
-  apply_layout (restored, root, preset, apply_mode::replace, "");
+  apply_layout (restored, row{ root }, preset, apply_mode::replace, "");
   send (restored);
   const auto added = rows (image, root).back ().at.id;
   _check (added != sub && groups (image, root) == preset

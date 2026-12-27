@@ -619,7 +619,7 @@ darkroom::bind_panels ()
   masks = std::make_unique<mask_editor> (
       primary.canvas.get (), image, events, store, workers,
       shown->originals.first (), primary.view, execution,
-      [this] { modules->show (panel_page::masks); });
+      [this] { modules->show (panel_page::masks); }, host.preferences);
   hooks.blend = [this] (GtkBox *header, GtkBox *body, instance_id id)
     { masks->attach (header, body, id); };
   modules = std::make_unique<panel_stack> (
@@ -1044,7 +1044,7 @@ bool
 darkroom::busy () const
 {
   return images.requested () || images.saving () || depart
-         || (shown && shown->originals.busy ())
+         || (masks && masks->busy ()) || (shown && shown->originals.busy ())
          || (primary.view && primary.view->busy ())
          || (second.view && second.view->busy ());
 }

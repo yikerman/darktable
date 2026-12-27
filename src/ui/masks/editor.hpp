@@ -12,6 +12,7 @@
 #include "ui/bauhaus/controls.h"
 #include "ui/gtk_ffi.hpp"
 #include "ui/gui/desktop/dialogs.h"
+#include "ui/gui/settings.hpp"
 #include "ui/masks/layouts.h"
 #include "ui/masks/shape_tool.hpp"
 
@@ -25,13 +26,19 @@ public:
                std::shared_ptr<const decoded_image> original,
                std::shared_ptr<render_view> view,
                std::shared_ptr<render_dispatch> engine,
-               std::function<void ()> reveal);
+               std::function<void ()> reveal,
+               settings_store *preferences = nullptr);
   ~mask_editor ();
   mask_editor (const mask_editor &) = delete;
 
   void attach (GtkBox *header, GtkBox *body, instance_id id);
   void place (GtkBox *page);
   bool key (guint key, GdkModifierType mods);
+  bool
+  busy () const
+  {
+    return layouts || imported || picked;
+  }
 
 private:
   using row = masks::row;
@@ -74,6 +81,7 @@ private:
   std::shared_ptr<render_view> primary;
   std::shared_ptr<render_dispatch> engine;
   action reveal;
+  settings_store *preferences;
   std::optional<instance_id> target;
   std::map<instance_id, strip> headers;
   GtkBox *page = nullptr;
@@ -121,8 +129,14 @@ private:
   std::optional<pick_target> armed;
   std::optional<job<range_result>> picked;
   std::optional<job<raster_result>> imported;
-  using saved = std::map<std::string, std::string>;
-  std::optional<job<saved>> layouts;
+  masks::preset_library library;
+  std::optional<job<masks::preset_library>> layouts;
+  gtk::owned<GtkPopover> preset_menu;
+  std::string default_layout = "drawn";
+  std::string note;
+  std::size_t note_page = 0;
+  bool show_notes = true;
+  bool writing_layout = false;
   gtk::wakeup done{ [this] { finish (); } };
   gtk::wakeup update{ [this] { refresh (); } };
   edit_events::subscription subscription;
@@ -140,7 +154,8 @@ private:
   void select (std::optional<row> next);
   action bound_action (action run) const;
   void reset_mask ();
-  std::optional<mask_id> selected_group () const;
+  std::optional<row> selected_group () const;
+  bool has_elements (std::optional<mask_id> root) const;
   mask_id destination (tree &t) const;
   void add (mask form);
   void remove ();
@@ -158,7 +173,14 @@ private:
   void sources (GtkWidget *button);
   void external (GtkWidget *button);
   void presets ();
+  void close_presets ();
+  void read_layouts (std::string name = {},
+                     std::optional<std::string> data = {});
+  void show_presets ();
   void save_layout (std::string name);
+  void apply_preset (const masks::preset &preset, masks::apply_mode mode);
+  void preset_notes (GtkBox *box, const mask_group &group);
+  row default_group (tree &t) const;
   void finish ();
   void use (tool next);
   void take_canvas ();
