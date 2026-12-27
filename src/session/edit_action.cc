@@ -136,8 +136,11 @@ edit_actions::apply (const edit_command &command)
       if (!item || !allows (change->drag, change->target)
           || change->params.name != item->params.name)
         return edit_result::rejected;
+      if (change->enable == activation::always
+          || (change->enable == activation::on_change
+              && item->params != change->params))
+        item->enabled = true;
       item->params = change->params;
-      item->enabled = item->enabled || change->enable;
       return store (std::move (next), change->drag);
     }
   if (const auto *set = std::get_if<set_exposure> (&command))
@@ -151,6 +154,8 @@ edit_actions::apply (const edit_command &command)
                    : std::nullopt;
       if (!value)
         return edit_result::rejected;
+      if (*value != *params)
+        item->enabled = true;
       item->params = *value;
       return store (std::move (next), set->drag);
     }

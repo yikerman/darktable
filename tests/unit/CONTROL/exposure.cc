@@ -66,8 +66,8 @@ main ()
   gtk_init ();
   const instance_id a{ 9 }, b{ 2 };
   edit initial{};
-  initial.stack
-      = { { a, exposure_settings{ 1 } }, { b, exposure_settings{ -1 } } };
+  initial.stack = { { a, exposure_settings{ 1 }, false },
+                    { b, exposure_settings{ -1 } } };
   edit_session session (cases::valid (initial)),
       reopened (cases::valid (initial));
   edit_events events;
@@ -112,7 +112,9 @@ main ()
   _send (_move (first, 70) + " mouseup 1");
   _wait ([&] { return !session.dragging (); });
   const auto committed = session.accepted ();
-  if (committed->stack[0].params.as<exposure_settings> ().ev != _shown (first)
+  if (!committed->stack[0].enabled
+      || committed->stack[0].params.as<exposure_settings> ().ev
+             != _shown (first)
       || committed->stack[1] != initial.stack[1] || _shown (second) != -1)
     return 3;
 

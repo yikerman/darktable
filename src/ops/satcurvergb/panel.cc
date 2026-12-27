@@ -206,10 +206,11 @@ struct controls : std::enable_shared_from_this<controls>
   void
   submit (const satcurvergb_settings &p)
   {
-    context.actions.send (
-        context.editor.id (),
-        replace_settings{
-            .target = id, .params = p, .drag = drag, .enable = true });
+    context.actions.send (context.editor.id (),
+                          replace_settings{ .target = id,
+                                            .params = p,
+                                            .drag = drag,
+                                            .enable = activation::always });
   }
   void
   edit (drag_phase phase, pointer_sample point)

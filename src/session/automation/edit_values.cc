@@ -487,7 +487,9 @@ change (edit_session &session, edit_actions &actions, const list &changes)
           continue;
         }
       if (!fields.empty ())
-        send (replace_settings{ id, patch (item->params, fields) });
+        send (replace_settings{ .target = id,
+                                .params = patch (item->params, fields),
+                                .enable = activation::preserve });
       if (const auto *enabled = find<bool> (*c, "enabled"))
         send (set_enabled{ id, *enabled });
       if (c->contains ("opacity"))

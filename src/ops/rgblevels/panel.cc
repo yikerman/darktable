@@ -112,7 +112,8 @@ struct levels_panel : std::enable_shared_from_this<levels_panel>
   }
 
   void
-  submit (const rgblevels_settings &p, bool enable = false)
+  submit (const rgblevels_settings &p,
+          activation enable = activation::on_change)
   {
     if (context.find (id))
       context.actions.send (
@@ -263,7 +264,7 @@ struct levels_panel : std::enable_shared_from_this<levels_panel>
                   return;
                 points = *adjusted;
               }
-            s->submit (*settings, true);
+            s->submit (*settings, activation::always);
           });
   }
 

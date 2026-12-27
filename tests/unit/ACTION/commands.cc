@@ -10,9 +10,44 @@
 #include "tests/unit/support/edits.h"
 using namespace dt;
 
+static bool
+_activation ()
+{
+  using enum action_result;
+  constexpr instance_id target{ 2 };
+  edit image{};
+  image.stack.push_back ({ target, exposure_settings{}, false });
+  edit_session session (cases::valid (image));
+  edit_events events;
+  edit_actions actions (session, events);
+  const auto id = session.id ();
+  return actions.send (id, replace_settings{ target, exposure_settings{} })
+             == unchanged
+         && actions.send (id,
+                          replace_settings{ target, exposure_settings{ 1 } })
+                == changed
+         && session.current ()->stack.front ().enabled
+         && actions.send (id, undo{}) == changed
+         && *session.current () == image
+         && actions.send (id,
+                          replace_settings{ .target = target,
+                                            .params = exposure_settings{ 1 },
+                                            .enable = activation::preserve })
+                == changed
+         && !session.current ()->stack.front ().enabled
+         && actions.send (id,
+                          replace_settings{ .target = target,
+                                            .params = exposure_settings{ 1 },
+                                            .enable = activation::always })
+                == changed
+         && session.current ()->stack.front ().enabled;
+}
+
 int
 main ()
 {
+  if (!_activation ())
+    return 8;
   constexpr instance_id a{ 31 }, b{ 12 };
   constexpr mask_id shared{ 2 };
   edit image{};

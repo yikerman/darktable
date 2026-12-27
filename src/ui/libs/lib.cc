@@ -362,7 +362,9 @@ struct panel_stack::state : std::enable_shared_from_this<state>
       return false;
     const auto result = context.actions.send (
         context.editor.id (),
-        replace_settings{ id, r->definition->defaults (context, id) });
+        replace_settings{ .target = id,
+                          .params = r->definition->defaults (context, id),
+                          .enable = activation::always });
     if (result == action_result::changed || result == action_result::unchanged)
       if (const auto *current = find (id); current && current->content.reset)
         current->content.reset ();

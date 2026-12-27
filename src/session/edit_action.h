@@ -34,6 +34,13 @@ struct end_drag
   gesture token;
   bool cancel = false;
 };
+enum class activation
+{
+  on_change,
+  always,
+  preserve
+};
+
 // operation-local correction produces one complete replacement, including
 // any coupled fields. preserve the target instance and its mask bindings.
 struct replace_settings
@@ -41,7 +48,7 @@ struct replace_settings
   instance_id target;
   settings params;
   std::optional<gesture> drag{};
-  bool enable = false;
+  activation enable = activation::on_change;
 };
 struct apply_revision
 {

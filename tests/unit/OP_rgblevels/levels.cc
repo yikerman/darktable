@@ -425,9 +425,10 @@ _settings ()
   p = {};
   p.mode = levels_mode::independent;
   p.levels[1] = automatic_levels (.125f, .75f).value ();
-  _check (actions.send (
-              editor.id (),
-              replace_settings{ .target = id, .params = p, .enable = true })
+  _check (actions.send (editor.id (),
+                        replace_settings{ .target = id,
+                                          .params = p,
+                                          .enable = activation::always })
           == action_result::changed);
   const auto adjusted = editor.accepted ();
   _check (adjusted->stack.front ().enabled
