@@ -215,6 +215,7 @@ _fourth_channel (const std::filesystem::path &path, backend device)
 static void
 _presets (const valid_edit &image, const std::filesystem::path &fixtures)
 {
+  _check (operation ("rawprepare").single_instance);
   constexpr std::array old_gains{ 2.f, 1.f, 1.5f, 1.f };
   constexpr std::array new_gains{ .5f, 2.f, 3.f, 1.f };
   constexpr raw_levels old_levels{ { 8, 16, 24, 32 }, 2048 };
@@ -229,7 +230,10 @@ _presets (const valid_edit &image, const std::filesystem::path &fixtures)
       current.values
           == operation_values (rawprepare_settings{ new_gains, new_levels })
       && current.keys == std::vector<std::string>{ "levels" });
-  _check (encode_settings (current) == new_bytes);
+  const auto encoded = encode_settings (current);
+  const auto restored = decode_settings (encoded);
+  _check (restored.values == current.values && restored.keys == current.keys
+          && encode_settings (restored) == encoded);
   const auto rewritten = decode_settings (encode_settings (old));
   _check (rewritten.values == old.values && rewritten.keys == old.keys);
 

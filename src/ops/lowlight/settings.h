@@ -16,7 +16,6 @@ using lowlight_knots = std::array<float, 6>;
 struct lowlight_settings
 {
   static constexpr auto name = "lowlight";
-  static constexpr auto aliases = "night vision|simulate human night vision";
   float blueness = 0;
   lowlight_knots transition_x{ 0, .2f, .4f, .6f, .8f, 1 };
   lowlight_knots transition_y{ .5f, .5f, .5f, .5f, .5f, .5f };

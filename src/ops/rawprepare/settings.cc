@@ -148,7 +148,7 @@ static const field<s> _gains{
                  std::ranges::copy (saved, gains.emplace ().begin ());
                  return true;
                } },
-  .label = "sensor gains",
+  .label = N_ ("sensor gains"),
   .hidden = true
 };
 
@@ -173,12 +173,12 @@ static const field<s> _levels{
                           saved[4]);
           return true;
         } },
-  .label = "sensor levels",
+  .label = N_ ("sensor levels"),
   .hidden = true
 };
 
 extern const operation_spec rawprepare_spec = operation_definition<s>{
-  .label = "raw black/white point",
+  .label = N_ ("raw black/white point"),
   .model = color_model::none,
   .fields = { _gains, _levels },
   .needs = _needs,
@@ -196,7 +196,9 @@ extern const operation_spec rawprepare_spec = operation_definition<s>{
   .initial = _initial,
   .lacks = _lacks,
   .saturation = _saturation,
-  .presets = { { "passthrough", { .levels = raw_levels{} }, { "levels" } } },
-  .upgrades = { _add_levels }
+  .presets
+  = { { N_ ("passthrough"), { .levels = raw_levels{} }, { "levels" } } },
+  .upgrades = { _add_levels },
+  .single_instance = true
 };
 }

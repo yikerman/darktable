@@ -114,7 +114,8 @@ main (int argc, char **argv)
     "night",    "night street",  "night street dark", "night street lit",
     "twilight"
   };
-  if (spec.order != 63 || spec.model != color_model::lab || spec.initial
+  if (spec.order != 63 || spec.aliases || spec.model != color_model::lab
+      || spec.initial
       || !std::ranges::equal (spec.presets, ordered, {},
                               &operation_preset::label))
     return 1;
