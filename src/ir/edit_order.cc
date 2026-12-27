@@ -98,6 +98,8 @@ _valid (const mask &m)
   if (auto *p = std::get_if<parametric> (&m.value))
     return p->component >= mask_channel::gray
            && p->component <= mask_channel::lab_hue
+           && p->view >= range_view::automatic && p->view <= range_view::both
+           && p->boost >= 0 && p->boost <= (p->adjustable () ? 18 : 0)
            && std::ranges::all_of (
                p->bands,
                [] (const mask_band &band)
@@ -108,7 +110,7 @@ _valid (const mask &m)
   if (auto *group = std::get_if<mask_group> (&m.value))
     return group->combine >= DT_MASKS_COMBINE_MAXIMUM
            && group->combine <= DT_MASKS_COMBINE_SCREEN
-           && group->members.size () <= max_items
+           && _plain (group->note, 63) && group->members.size () <= max_items
            && std::ranges::all_of (
                group->members,
                [] (const mask_member &child)

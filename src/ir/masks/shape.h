@@ -31,10 +31,31 @@ struct mask_band
   bool operator== (const mask_band &) const = default;
 };
 
+enum class range_view
+{
+  automatic,
+  input,
+  both
+};
+
+struct channel_scale
+{
+  float start, span;
+};
+channel_scale mask_scale (mask_channel component, float boost);
+
 struct parametric
 {
   mask_channel component = mask_channel::gray;
   std::array<mask_band, 2> bands{}; // input, candidate
+
+  // the limits stay in scene units even when the displayed interval changes
+  float boost = 0;
+  range_view view = range_view::automatic;
+
+  bool adjustable () const;
+  bool show_output () const;
+  void set_boost (float ev);
 
   parametric () = default;
   parametric (guide from, mask_channel component,

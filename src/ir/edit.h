@@ -59,6 +59,7 @@ struct mask_group
   std::vector<mask_member> members;
   // the operator for new members, even when the group is empty
   dt_masks_combine_t combine = DT_MASKS_COMBINE_MAXIMUM;
+  std::string note{}; // built-in group key, independent of its editable name
   mask_group (std::initializer_list<mask_member> init = {}) : members (init) {}
   bool operator== (const mask_group &) const = default;
 };

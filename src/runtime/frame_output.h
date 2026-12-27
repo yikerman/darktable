@@ -36,5 +36,5 @@ render_frame make_frame (const render_request &request,
                          const evaluated_image &image);
 image_buffer encode_frame (const render_frame &frame);
 mask_band pick_band (const image_buffer &channel, mask_channel component,
-                     pixel_rect region);
+                     pixel_rect region, float boost = 0);
 }

@@ -7,7 +7,9 @@
 
 #include "ir/masks/shape.h"
 
+#include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace dt
 {
@@ -86,6 +88,51 @@ _side (pixel_rect domain)
 {
   return std::min (domain.width, domain.height);
 }
+}
+
+channel_scale
+mask_scale (mask_channel c, float boost)
+{
+  const bool signed_lab = c == mask_channel::lab_a || c == mask_channel::lab_b;
+  const bool jz = c == mask_channel::jz || c == mask_channel::cz;
+  const float span = std::exp2 (boost) * (jz ? .01f : 1.f);
+  return { signed_lab ? -.5f * span : 0.f, span };
+}
+
+bool
+parametric::adjustable () const
+{
+  return component <= mask_channel::blue || component == mask_channel::jz
+         || component == mask_channel::cz
+         || (component >= mask_channel::lab_l
+             && component < mask_channel::lab_hue);
+}
+
+bool
+parametric::show_output () const
+{
+  return view == range_view::both
+         || (view == range_view::automatic
+             && (bands[1].enabled || bands[1].limits != mask_band{}.limits));
+}
+
+void
+parametric::set_boost (float ev)
+{
+  const auto scale = mask_scale (component, ev);
+  const auto low = scale.start, high = low + scale.span;
+  for (auto &band : bands)
+    {
+      if (!band.enabled && band.limits == mask_band{}.limits)
+        continue;
+      auto &v = band.limits;
+      for (auto &end : v)
+        if (std::abs (end) != std::numeric_limits<float>::max ())
+          end = std::clamp (end, low, high);
+      if (v[1] <= low && v[2] >= high)
+        band.enabled = false;
+    }
+  boost = ev;
 }
 
 bool

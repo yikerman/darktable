@@ -372,6 +372,11 @@ _mask (IO &io, auto &part)
             return;
           }
       _enum (io, band->component, std::uint32_t (mask_channel::lab_hue));
+      if (io.encoding >= 6)
+        {
+          _number (io, band->boost);
+          _enum (io, band->view, std::uint32_t (range_view::both));
+        }
       for (auto &side : band->bands)
         {
           _flag (io, side.enabled);
@@ -384,6 +389,8 @@ _mask (IO &io, auto &part)
     {
       if (io.encoding >= 5)
         _enum (io, group->combine, DT_MASKS_COMBINE_SCREEN);
+      if (io.encoding >= 6)
+        _text (io, group->note, 63);
       const auto n = _count (io, group->members.size ());
       if constexpr (std::is_same_v<IO, reader>)
         group->members.resize (n);

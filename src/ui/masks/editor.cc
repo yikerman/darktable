@@ -1624,18 +1624,22 @@ mask_editor::settings (GtkBox *box, row at, const mask &part)
       change ([&] (tree &t)
                 { _properties (t, at, [&] (auto &m) { fn (m.refine); }); });
     };
-  auto *expander = gtk_expander_new (_ ("refinement"));
+  auto *expander = gtk_expander_new (_ ("refinements"));
   auto *controls_box = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 1));
   gtk_expander_set_child (GTK_EXPANDER (expander), GTK_WIDGET (controls_box));
   gtk_expander_set_expanded (GTK_EXPANDER (expander), true);
   gtk_box_append (box, expander);
-  const auto control =
-      [&] (const char *label, float refinement::*field, bauhaus::limits limits)
+  const auto control = [&] (const char *label, float refinement::*field,
+                            bauhaus::limits limits, double factor = 1.)
     {
-      slider (controls_box, label, limits, r.*field, [modify, field] (double v)
-                { modify ([&] (auto &r) { r.*field = v; }); });
+      slider (
+          controls_box, label, limits, factor * (r.*field),
+          [modify, field, factor] (double v)
+            { modify ([&] (auto &r) { r.*field = float (v / factor); }); });
     };
-  control (_ ("details"), &refinement::details, { -1, 1, .01, 0, 3 });
+  const bauhaus::limits percent{ -100, 100, 1, 0, 0, -100, 100, "%" };
+  if (original->facts.mosaic () || r.details)
+    control (_ ("details threshold"), &refinement::details, percent, 100);
   auto *guide = bauhaus::chooser (
       _ ("feathering guide"), { { 0, _ ("input") }, { 1, _ ("output") } },
       int (r.from),
@@ -1648,7 +1652,7 @@ mask_editor::settings (GtkBox *box, row at, const mask &part)
   gtk_box_append (controls_box, guide);
   control (_ ("feathering radius"), &refinement::feather,
            { 0, 1000, .1, 0, 1, 0, 250, " px" });
-  control (_ ("blur radius"), &refinement::blur,
+  control (_ ("blurring radius"), &refinement::blur,
            { 0, 1000, .1, 0, 1, 0, 100, " px" });
   auto *order = bauhaus::chooser (
       _ ("order"), { { 0, _ ("blur first") }, { 1, _ ("feather first") } },
@@ -1660,9 +1664,8 @@ mask_editor::settings (GtkBox *box, row at, const mask &part)
         },
       1);
   gtk_box_append (controls_box, order);
-  control (_ ("mask brightness"), &refinement::brightness,
-           { -1, 1, .01, 0, 2 });
-  control (_ ("mask contrast"), &refinement::contrast, { -1, 1, .01, 0, 2 });
+  control (_ ("mask brightness"), &refinement::brightness, percent, 100);
+  control (_ ("mask contrast"), &refinement::contrast, percent, 100);
 }
 
 void

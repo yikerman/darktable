@@ -386,7 +386,7 @@ make_frame (const render_request &request, const evaluated_image &image)
 
 mask_band
 pick_band (const image_buffer &channel, mask_channel component,
-           pixel_rect region)
+           pixel_rect region, float boost)
 {
   auto sample = channel.crop (region);
   Halide::Runtime::Buffer<float, 1> range (4);
@@ -399,17 +399,12 @@ pick_band (const image_buffer &channel, mask_channel component,
                     && range (2) < .5f && range (3) > .5f;
   const float low = wrap ? range (3) - .5f : range (0);
   const float high = wrap ? range (2) + .5f : range (1);
-  const bool signed_lab
-      = component == mask_channel::lab_a || component == mask_channel::lab_b;
-  const bool jz
-      = component == mask_channel::jz || component == mask_channel::cz;
-  const float span = jz ? .01f : 1.f;
+  const auto [start, span] = mask_scale (component, boost);
   const float edge = span * .01f;
   const float inner = high - low < 2 * edge ? 0 : edge;
   mask_band band{ { low - edge, low + inner, high - inner, high + edge },
                   true,
                   wrap };
-  const float start = signed_lab ? -.5f : 0.f;
   for (auto &limit : band.limits)
     limit = std::clamp (limit, start, start + span);
   return band;
