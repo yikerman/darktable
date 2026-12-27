@@ -89,6 +89,9 @@ changes (where available).
 
 ## Other Changes
 
+- Use photo metadata, dates, labels and text from a neighboring
+  .txt file in thumbnail overlays and tooltips.
+
 - Export PQ and HLG images to TIFF and XCF with embedded color
   profiles. TIFF also supports 16-bit floating-point samples.
 
