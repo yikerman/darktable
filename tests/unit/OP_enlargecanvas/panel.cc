@@ -102,9 +102,10 @@ main ()
   const auto expected = operation_values (
       enlargecanvas_settings{ 13.25, 33.5, 21.5, 10.75, canvas_color::blue });
   _check (state () == expected);
+  constexpr auto left_text = "13.25%";
   gtk_test_accessible_assert_property (
       bauhaus::track (control ("percent_left")),
-      GTK_ACCESSIBLE_PROPERTY_VALUE_TEXT, "13.25%");
+      GTK_ACCESSIBLE_PROPERTY_VALUE_TEXT, left_text);
   gtk_test_accessible_assert_property (color, GTK_ACCESSIBLE_PROPERTY_LABEL,
                                        "color");
   bauhaus::reset (control ("percent_left"));
