@@ -18,6 +18,7 @@ int
 main ()
 {
   profile paths;
+  g_set_application_name ("darktable");
   g_autoptr (GtkApplication) app = gtk_application_new (
       "org.darktable.test.shoot", G_APPLICATION_NON_UNIQUE);
   check (g_application_register (G_APPLICATION (app), nullptr, nullptr));
@@ -65,14 +66,32 @@ main ()
     press ("tethered shoot");
     wait ([&] { return d.view () == "tethering" && ready ("capture"); });
     check (source->opened == 1 && attempts == 2);
+    auto *tools = d.view_tools ();
+    check (tools && d.panels ().widget ("filmstrip"));
+    find (tools,
+          [] (GtkWidget *child)
+            {
+              if (GTK_IS_EXPANDER (child))
+                gtk_expander_set_expanded (GTK_EXPANDER (child), true);
+              return false;
+            });
+    gtk_test_widget_wait_for_draw (tools);
+    auto *scroll = GTK_SCROLLED_WINDOW (
+        gtk_widget_get_ancestor (tools, GTK_TYPE_SCROLLED_WINDOW));
+    auto *width = gtk_scrolled_window_get_hadjustment (scroll);
+    check (gtk_adjustment_get_upper (width)
+           <= gtk_adjustment_get_page_size (width));
     auto *capture = button (window, "capture");
     g_object_ref (capture);
+    check (gtk_widget_grab_focus (capture));
     source->block_file = true;
     click (window, "capture");
     wait ([&] { return source->clicks == 1; });
     check (source->entered.try_acquire_for (1s));
     check (!gtk_widget_get_sensitive (capture));
-    check (d.show ("lighttable"));
+    check (GTK_IS_DRAWING_AREA (gtk_window_get_focus (d.window ())));
+    send ("windowfocus --sync key l");
+    wait ([&] { return d.view () == "lighttable"; });
     g_signal_emit_by_name (capture, "clicked");
     g_object_unref (capture);
     check (d.panels ().reveal ("import"));
@@ -83,6 +102,31 @@ main ()
     wait ([&] { return d.browse ().size () == 1 && source->closed == 1; });
     check (source->clicks == 1 && source->downloaded == 1);
     check (d.show ("tethering"));
+    wait ([&] { return ready ("browse"); });
+    auto *directory = find (gtk_widget_get_parent (button (window, "browse")),
+                            [] (GtkWidget *w) { return GTK_IS_ENTRY (w); });
+    check (directory);
+    gtk_editable_set_text (GTK_EDITABLE (directory), paths.output.c_str ());
+    press ("browse");
+    wait ([] { return cases::window ("directory"); });
+    auto *dialog = GTK_WIDGET (cases::window ("directory"));
+    // GTK 4.24 may finish constructing the path bar after it is destroyed
+    wait (
+        [&]
+          {
+            return find (dialog,
+                         [&] (GtkWidget *w)
+                           {
+                             return GTK_IS_LABEL (w)
+                                    && gtk_widget_get_mapped (w)
+                                    && gtk_label_get_text (GTK_LABEL (w))
+                                           == paths.output.filename ();
+                           });
+          });
+    check (d.show ("lighttable"));
+    wait ([] { return !cases::window ("directory"); });
+    check (d.show ("tethering"));
+    wait ([&] { return ready ("capture"); });
     source->stall = true;
     press ("live view");
     wait ([&] { return source->frames == 1; });

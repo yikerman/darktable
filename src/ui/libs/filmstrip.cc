@@ -31,7 +31,13 @@ _filmstrip (desk &d)
         : owner (d),
           table (
               d.browse (), d.workers (), d.thumbnails (),
-              [&d] (version_id id) { d.open (id); },
+              [&d] (version_id id)
+                {
+                  if (d.view () == "print" || d.view () == "tethering")
+                    d.browse ().activate ({ d.browse ().generation (), id });
+                  else
+                    d.open (id);
+                },
               d.editor () ? browse_mode::editing : browse_mode::collection)
     {
       bind_board (d, table, true);
@@ -166,13 +172,14 @@ _filmstrip (desk &d)
 namespace parts
 {
 extern const part filmstrip{
-  .panels = { { .name = "filmstrip",
-                .label = N_ ("filmstrip"),
-                .views = { "darkroom", "map", "lighttable" },
-                .side = panel_side::bottom,
-                .position = 0,
-                .build = _filmstrip,
-                .heading = false } }
+  .panels
+  = { { .name = "filmstrip",
+        .label = N_ ("filmstrip"),
+        .views = { "darkroom", "map", "lighttable", "print", "tethering" },
+        .side = panel_side::bottom,
+        .position = 0,
+        .build = _filmstrip,
+        .heading = false } }
 };
 }
 }

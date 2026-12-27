@@ -26,26 +26,31 @@ _print (desk &d, version_id id, printing::service device,
     throw std::invalid_argument (_ ("photo left the current collection"));
   auto view = std::make_shared<print_view> (
       d.opened ().catalog, d.browse (), d.events (), d.workers (), d.engine (),
-      d.output ().device, std::move (device));
-  view->prepare (
-      id, std::move (printers),
-      [&d] (version_id selected, const bound_target &printer, bool replace)
-        { proof_in_darkroom (d, selected, printer, replace); });
+      d.output ().device, std::move (device),
+      print_view::entry{
+          id, std::move (printers),
+          [&d] (version_id selected, const bound_target &printer, bool replace)
+            { proof_in_darkroom (d, selected, printer, replace); } });
   return { .widget = view->widget (),
            .owner = view,
            .update =
-               [&d, v = view.get (),
-                generation = d.browse ().generation ()] () mutable
+               [&d, v = view.get (), generation = d.browse ().generation (),
+                anchor = d.browse ().anchor ()] () mutable
              {
                if (d.browse ().generation () != generation)
                  {
                    generation = d.browse ().generation ();
                    v->refresh ();
                  }
+               else if (auto next = d.browse ().anchor ();
+                        next && next != anchor)
+                 v->select (*next);
+               anchor = d.browse ().anchor ();
              },
            .display
            = [&d, v = view.get ()] { v->set_monitor (d.output ().device); },
-           .busy = [v = view.get ()] { return v->busy (); } };
+           .busy = [v = view.get ()] { return v->busy (); },
+           .tools = view->tools () };
 }
 
 bool
@@ -132,18 +137,21 @@ _tether (desk &owner, view_spec::enter enter)
             .widget = view->widget (),
             .owner = view,
             .update =
-                [&d, v = view.get (),
-                 generation = d.browse ().generation ()] () mutable
+                [&d, v = view.get (), generation = d.browse ().generation (),
+                 anchor = d.browse ().anchor ()] () mutable
               {
-                if (d.browse ().generation () != generation)
+                if (d.browse ().generation () != generation
+                    || d.browse ().anchor () != anchor)
                   {
                     generation = d.browse ().generation ();
+                    anchor = d.browse ().anchor ();
                     v->refresh ();
                   }
               },
             .display = [&d, v = view.get ()]
               { v->set_monitor (d.output ().device, d.thumbnails ()); },
-            .busy = [v = view.get ()] { return v->busy (); }
+            .busy = [v = view.get ()] { return v->busy (); },
+            .tools = view->tools ()
           };
         });
 }
@@ -189,7 +197,24 @@ attach_cameras (desk &d, GtkBox *panel)
 part
 handoff_part (printing::service printers, camera::provider cameras)
 {
+  const auto tools
+      = [] (desk &d) { return panel_instance{ d.view_tools () }; };
   return {
+    .panels
+    = { { .name = "print_settings",
+          .label = N_ ("print settings"),
+          .views = { "print" },
+          .side = panel_side::right,
+          .position = 10,
+          .build = tools,
+          .expanded = false,
+          .help = "module-reference/utility-modules/print/print-settings/" },
+        { .name = "camera",
+          .label = N_ ("camera settings"),
+          .views = { "tethering" },
+          .side = panel_side::right,
+          .position = 10,
+          .build = tools } },
     .views
     = { { "print",
           N_ ("print"),

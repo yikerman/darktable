@@ -413,7 +413,7 @@ window > box:not(.workspace) > box:last-child {
   background: color-mix(in srgb, var(--dt-bar) 65%, transparent);
 }
 
-.workspace #bottom, .workspace gridview.thumbnails {
+.workspace #bottom, .workspace gridview.thumbnails, .workspace #print-page {
   background: var(--dt-board, var(--dt-surround));
 }
 

@@ -356,16 +356,22 @@ extern const part file_export{
       state->options = d.actions ().add (
           { "export/options",
             N_ ("export settings"),
-            [s = state.get ()] (const action_call &c)
+            [weak = std::weak_ptr (state)] (const action_call &c)
               {
+                const auto current = weak.lock ();
+                if (!current)
+                  return;
                 const auto live = c.host.editor ()
                                       ? c.host.editor ()->current ()
                                       : nullptr;
-                show_export (c.host.window (), s->last,
-                             [s, live, &d = c.host,
+                show_export (c.host.window (), current->last,
+                             [weak, live, &d = c.host,
                               targets = c.photos] (export_settings settings,
                                                    export_destination where)
                                {
+                                 const auto s = weak.lock ();
+                                 if (!s)
+                                   return;
                                  _export (d, targets, live, settings, where);
                                  if (where == export_destination::disk)
                                    s->last = std::move (settings);

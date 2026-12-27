@@ -78,23 +78,14 @@ _find (const std::vector<std::string> &names, const std::string &name,
   const auto it = std::ranges::find (names, name);
   return it == names.end () ? missing : it - names.begin ();
 }
-
-GtkBox *
-_group (GtkBox *parent, const char *label, bool expanded = false)
-{
-  auto *fold = gtk_expander_new (label);
-  gtk_expander_set_expanded (GTK_EXPANDER (fold), expanded);
-  gtk_box_append (parent, fold);
-  auto *box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 6);
-  gtk_expander_set_child (GTK_EXPANDER (fold), box);
-  return GTK_BOX (box);
-}
 }
 
 controls::controls (GtkBox *root, std::vector<std::string> names,
-                    std::function<void (action)> callback)
+                    std::function<void (action)> callback, bool hosted)
     : styles (std::move (names)), respond (std::move (callback))
 {
+  if (hosted)
+    files::compact (root);
   const auto button = [&] (GtkBox *row, const char *text, action a)
     { return files::button (row, text, [a, call = respond] { call (a); }); };
   auto *buttons = GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6));
@@ -104,15 +95,20 @@ controls::controls (GtkBox *root, std::vector<std::string> names,
   cancel = button (buttons, _ ("cancel"), action::cancel);
   button (buttons, _ ("refresh proof"), action::preview);
 
-  auto *scroll = GTK_SCROLLED_WINDOW (gtk_scrolled_window_new ());
-  gtk_widget_set_vexpand (GTK_WIDGET (scroll), true);
-  gtk_scrolled_window_set_policy (scroll, GTK_POLICY_NEVER,
-                                  GTK_POLICY_AUTOMATIC);
-  gtk_box_append (root, GTK_WIDGET (scroll));
   settings = gtk_box_new (GTK_ORIENTATION_VERTICAL, 12);
-  gtk_scrolled_window_set_child (scroll, settings);
+  if (hosted)
+    gtk_box_append (root, settings);
+  else
+    {
+      auto *scroll = GTK_SCROLLED_WINDOW (gtk_scrolled_window_new ());
+      gtk_widget_set_vexpand (GTK_WIDGET (scroll), true);
+      gtk_scrolled_window_set_policy (scroll, GTK_POLICY_NEVER,
+                                      GTK_POLICY_AUTOMATIC);
+      gtk_box_append (root, GTK_WIDGET (scroll));
+      gtk_scrolled_window_set_child (scroll, settings);
+    }
 
-  auto *device = _group (GTK_BOX (settings), _ ("printer"), true);
+  auto *device = files::group (GTK_BOX (settings), _ ("printer"), true);
   discover = button (device, _ ("find printers"), action::discover);
   queue = files::choice (device, _ ("printer"), { _ ("no printer selected") },
                          0);
@@ -123,7 +119,24 @@ controls::controls (GtkBox *root, std::vector<std::string> names,
   dpi = files::number (device, _ ("resolution (dpi)"), 1, 5000, 300);
   force = files::toggle (device, _ ("send orientation to driver"), false);
 
-  auto *sheet = _group (GTK_BOX (settings), _ ("page"), true);
+  auto *profile_box
+      = files::group (GTK_BOX (settings), _ ("printer color"), hosted);
+  profile = files::path (profile_box, _ ("printer ICC profile"),
+                         file_choice::open, {});
+  gtk_entry_set_placeholder_text (profile, _ ("managed by driver"));
+  intent = files::choice (profile_box, _ ("intent"),
+                          { _ ("perceptual"), _ ("relative colorimetric"),
+                            _ ("saturation"), _ ("absolute colorimetric") },
+                          1);
+  bpc = files::toggle (profile_box, _ ("black point compensation"), true);
+  simulate = files::toggle (profile_box, _ ("simulate paper"), false);
+  bits = files::choice (profile_box, _ ("precision"),
+                        { _ ("8 bit"), _ ("16 bit"), _ ("automatic") }, 2);
+  proof = button (profile_box, _ ("softproof"), action::proof);
+  gtk_widget_set_tooltip_text (
+      proof, _ ("softproof in darkroom with these printer settings"));
+
+  auto *sheet = files::group (GTK_BOX (settings), _ ("page"), true);
   orientation = files::choice (sheet, _ ("orientation"),
                                { _ ("portrait"), _ ("landscape") }, 0);
   unit = files::choice (sheet, _ ("unit"), { _ ("mm"), _ ("cm"), _ ("inch") },
@@ -137,7 +150,7 @@ controls::controls (GtkBox *root, std::vector<std::string> names,
   snap = files::toggle (sheet, _ ("snap to grid"), false);
   pitch = files::number (sheet, _ ("grid spacing"), 1, 5080, 10);
 
-  auto *area = _group (GTK_BOX (settings), _ ("layout"), true);
+  auto *area = files::group (GTK_BOX (settings), _ ("layout"), !hosted);
   auto *row = GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6));
   gtk_box_append (area, GTK_WIDGET (row));
   button (row, _ ("use selection"), action::select);
@@ -163,22 +176,7 @@ controls::controls (GtkBox *root, std::vector<std::string> names,
   for (int i = 0; i < 4; ++i)
     bounds[i] = files::number (box, positions[i], 0, 5080, 0);
 
-  auto *profile_box = _group (GTK_BOX (settings), _ ("printer color"));
-  profile = files::path (profile_box, _ ("printer ICC profile"),
-                         file_choice::open, {});
-  gtk_entry_set_placeholder_text (profile, _ ("managed by driver"));
-  intent = files::choice (profile_box, _ ("intent"),
-                          { _ ("perceptual"), _ ("relative colorimetric"),
-                            _ ("saturation"), _ ("absolute colorimetric") },
-                          1);
-  bpc = files::toggle (profile_box, _ ("black point compensation"), true);
-  simulate = files::toggle (profile_box, _ ("simulate paper"), false);
-  bits = files::choice (profile_box, _ ("precision"),
-                        { _ ("8 bit"), _ ("16 bit"), _ ("automatic") }, 2);
-  proof = button (profile_box, _ ("softproof"), action::proof);
-  gtk_widget_set_tooltip_text (
-      proof, _ ("softproof in darkroom with these printer settings"));
-  auto *color = _group (GTK_BOX (settings), _ ("image output"));
+  auto *color = files::group (GTK_BOX (settings), _ ("image output"));
   output = std::make_unique<files::profile_fields> (
       color,
       dt_color_target_t{ DT_COLORSPACE_NONE, "", DT_INTENT_PERCEPTUAL, 0,
@@ -190,7 +188,7 @@ controls::controls (GtkBox *root, std::vector<std::string> names,
   style = files::choice (color, _ ("print style"), choices, 0);
   append = files::toggle (color, _ ("append style to the edit"), true);
 
-  auto *saved = _group (GTK_BOX (settings), _ ("presets"));
+  auto *saved = files::group (GTK_BOX (settings), _ ("presets"));
   preset = files::choice (saved, _ ("preset"), {}, 0);
   row = GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6));
   gtk_box_append (saved, GTK_WIDGET (row));

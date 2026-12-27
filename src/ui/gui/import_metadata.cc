@@ -15,6 +15,41 @@ namespace dt::files
 {
 using action = std::function<void ()>;
 
+namespace
+{
+struct sidebar
+{
+};
+bool
+_compact (GtkBox *body)
+{
+  for (auto *w = GTK_WIDGET (body); w; w = gtk_widget_get_parent (w))
+    if (gtk::attached<sidebar> (w))
+      return true;
+  return false;
+}
+}
+
+void
+compact (GtkBox *body)
+{
+  gtk::attach<sidebar> (body);
+}
+
+GtkBox *
+group (GtkBox *parent, const char *label, bool expanded)
+{
+  auto *fold = gtk_expander_new (label);
+  gtk_expander_set_expanded (GTK_EXPANDER (fold), expanded);
+  gtk_box_append (parent, fold);
+  auto *box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 6);
+  gtk_expander_set_child (GTK_EXPANDER (fold), box);
+  // a collapsed expander keeps its child unparented
+  if (_compact (parent))
+    compact (GTK_BOX (box));
+  return GTK_BOX (box);
+}
+
 void
 clicked (GtkWidget *control, action run)
 {
@@ -25,6 +60,12 @@ GtkWidget *
 button (GtkBox *row, const char *label, action run)
 {
   auto *control = gtk_button_new_with_label (label);
+  if (_compact (row))
+    {
+      auto *caption = GTK_LABEL (gtk_button_get_child (GTK_BUTTON (control)));
+      gtk_label_set_wrap (caption, true);
+      gtk_label_set_wrap_mode (caption, PANGO_WRAP_WORD_CHAR);
+    }
   clicked (control, std::move (run));
   gtk_box_append (row, control);
   return control;
@@ -116,13 +157,21 @@ section (GtkBox *body, const char *label)
 static GtkWidget *
 _field (GtkBox *body, const char *title, GtkWidget *control)
 {
-  auto *row = GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 8));
+  const bool narrow = _compact (body);
+  auto *row = GTK_BOX (gtk_box_new (narrow ? GTK_ORIENTATION_VERTICAL
+                                           : GTK_ORIENTATION_HORIZONTAL,
+                                    narrow ? 2 : 8));
   auto *label = GTK_LABEL (gtk_label_new (title));
   gtk_label_set_mnemonic_widget (label, control);
   gtk_label_set_xalign (label, 0);
   gtk_label_set_wrap (label, true);
-  gtk_label_set_width_chars (label, 20);
-  gtk_label_set_max_width_chars (label, 20);
+  if (narrow)
+    gtk_label_set_wrap_mode (label, PANGO_WRAP_WORD_CHAR);
+  else
+    {
+      gtk_label_set_width_chars (label, 20);
+      gtk_label_set_max_width_chars (label, 20);
+    }
   gtk_accessible_update_property (GTK_ACCESSIBLE (control),
                                   GTK_ACCESSIBLE_PROPERTY_LABEL, title, -1);
   gtk_widget_set_hexpand (control, true);
@@ -140,6 +189,28 @@ choice (GtkBox *body, const char *label,
   for (auto *name : names)
     gtk_string_list_append (items, name);
   auto *widget = gtk_drop_down_new (G_LIST_MODEL (items), nullptr);
+  if (_compact (body))
+    {
+      auto *factory = gtk_signal_list_item_factory_new ();
+      gtk::on (factory, "setup",
+               [] (GtkListItemFactory *, GtkListItem *item)
+                 {
+                   auto *label = GTK_LABEL (gtk_label_new (nullptr));
+                   gtk_label_set_ellipsize (label, PANGO_ELLIPSIZE_END);
+                   gtk_list_item_set_child (item, GTK_WIDGET (label));
+                 });
+      gtk::on (factory, "bind",
+               [] (GtkListItemFactory *, GtkListItem *item)
+                 {
+                   auto *label = gtk_list_item_get_child (item);
+                   auto *value = gtk_string_object_get_string (
+                       GTK_STRING_OBJECT (gtk_list_item_get_item (item)));
+                   gtk_label_set_text (GTK_LABEL (label), value);
+                   gtk_widget_set_tooltip_text (label, value);
+                 });
+      gtk_drop_down_set_factory (GTK_DROP_DOWN (widget), factory);
+      g_object_unref (factory);
+    }
   gtk_drop_down_set_selected (GTK_DROP_DOWN (widget), index);
   return GTK_DROP_DOWN (_field (body, label, widget));
 }

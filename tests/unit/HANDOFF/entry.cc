@@ -13,9 +13,9 @@
 #include "ui/libs/camera.hpp"
 #include "ui/libs/print_settings.hpp"
 #include <atomic>
-#include <semaphore>
-
+#include <format>
 #include <fstream>
+#include <semaphore>
 
 using namespace dt;
 using namespace dt::cases;
@@ -83,9 +83,11 @@ main (int argc, char **)
         release.acquire ();
         if (!available)
           return std::vector<printing::printer>{};
-        return std::vector<printing::printer>{
-          { "studio", { { "small", 76.2, 101.6 } }, {}, 75, true }
-        };
+        return std::vector<printing::printer>{ { std::string (140, 'x'),
+                                                 { { "small", 76.2, 101.6 } },
+                                                 {},
+                                                 75,
+                                                 true } };
       },
     [] (const printing::ticket &, const pinned_asset &,
         std::stop_token) -> handoff_status
@@ -172,13 +174,43 @@ main (int argc, char **)
            && d.editor ()->current ()->document.version ().id == ids.back ());
     check (d.show ("lighttable"));
     settle ();
-    choose (0);
+    choose (1);
     send ("windowfocus --sync key p");
     wait ([&] { return calls == 5; });
     release.release ();
     settle ();
     check (d.view () == "print" && calls == 5);
+    check (d.panels ().widget ("filmstrip")
+           && d.panels ().reveal ("print_settings"));
+    wait ([&] { return gtk_widget_get_mapped (d.view_tools ()); });
     auto *window = GTK_WIDGET (d.window ());
+    check (d.table ());
+    wait ([&] { return d.table ()->picture (ids[0]); });
+    auto *other = GTK_WIDGET (d.table ()->picture (ids[0]));
+    gtk_test_widget_wait_for_draw (other);
+    graphene_rect_t bounds;
+    check (gtk_widget_compute_bounds (other, window, &bounds));
+    const auto scale = gtk_widget_get_scale_factor (other);
+    auto pointer = [&] (unsigned button)
+      {
+        send (std::format (
+            "windowfocus --sync mousemove --window %1 {} {} click {}",
+            int ((bounds.origin.x + bounds.size.width / 2) * scale),
+            int ((bounds.origin.y + bounds.size.height / 2) * scale), button));
+      };
+    const auto start = bounds.origin.x;
+    pointer (4);
+    wait (
+        [&]
+          {
+            return gtk_widget_compute_bounds (other, window, &bounds)
+                   && bounds.origin.x > start;
+          });
+    check (d.browse ().anchor () == ids[1]);
+    pointer (1);
+    wait ([&] { return d.browse ().anchor () == ids[0] && !d.busy (); });
+    check (d.view () == "print"
+           && d.browse ().selection () == std::set{ ids[0] });
     auto *entry = GTK_EDITABLE (_field (window, "printer ICC profile"));
     auto *intent = GTK_DROP_DOWN (_field (window, "intent"));
     auto *button = cases::button (window, "softproof");
@@ -195,6 +227,27 @@ main (int argc, char **)
     gtk_drop_down_set_selected (GTK_DROP_DOWN (_field (window, "profile")), 1);
     settle ();
     check (gtk_widget_is_sensitive (button));
+    auto *tools = d.view_tools ();
+    gtk_test_widget_wait_for_draw (tools);
+    auto *scroll = GTK_SCROLLED_WINDOW (
+        gtk_widget_get_ancestor (tools, GTK_TYPE_SCROLLED_WINDOW));
+    auto *width = gtk_scrolled_window_get_hadjustment (scroll);
+    check (gtk_adjustment_get_upper (width)
+           <= gtk_adjustment_get_page_size (width));
+    click (gtk_widget_get_parent (GTK_WIDGET (entry)), "browse");
+    wait (
+        []
+          {
+            auto *chooser = cases::window ("printer ICC profile");
+            auto *open
+                = chooser ? gtk_window_get_default_widget (chooser) : nullptr;
+            return open && gtk_widget_is_sensitive (open);
+          });
+    d.panels ().reset ();
+    wait ([] { return !cases::window ("printer ICC profile"); });
+    check (d.view_tools () == tools && d.panels ().reveal ("print_settings"));
+    wait ([&] { return gtk_widget_get_mapped (tools); });
+    check (gtk_editable_get_text (entry) == icc.string ());
     std::filesystem::remove (icc);
     click (window, "softproof");
     settle ();

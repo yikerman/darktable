@@ -15,17 +15,22 @@ namespace dt
 class print_view
 {
 public:
+  struct entry
+  {
+    version_id image;
+    std::vector<printing::printer> devices;
+    std::function<void (version_id, const bound_target &, bool)> show;
+  };
   print_view (std::filesystem::path database, browse_session &browse,
               edit_events &events, work_queue &queue,
               std::shared_ptr<render_dispatch> engine, bound_target monitor,
-              printing::service device = printing::cups_service ());
+              printing::service device = printing::cups_service (),
+              std::optional<entry> host = {});
   ~print_view ();
   print_view (const print_view &) = delete;
 
-  using softproof
-      = std::function<void (version_id, const bound_target &, bool)>;
-  void prepare (version_id image, std::vector<printing::printer> devices,
-                softproof show);
+  GtkWidget *tools () const;
+  void select (version_id id);
   GtkWidget *widget () const;
   bool busy () const;
   void refresh ();

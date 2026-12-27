@@ -36,6 +36,7 @@ struct view_instance
   std::function<bool ()> busy{};
   darkroom *editor = nullptr;
   thumb_table *table = nullptr;
+  GtkWidget *tools = nullptr; // borrowed by a utility panel until unmount
 };
 
 struct view_spec
@@ -165,6 +166,11 @@ public:
   table () const
   {
     return shown.table ? shown.table : strip;
+  }
+  GtkWidget *
+  view_tools () const
+  {
+    return shown.tools;
   }
   void
   set_filmstrip (thumb_table *table)

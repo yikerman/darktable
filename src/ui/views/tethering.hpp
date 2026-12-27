@@ -49,6 +49,7 @@ public:
 
   GtkWidget *widget () const;
   GtkWidget *canvas () const;
+  GtkWidget *tools () const;
   bool busy () const;
   bool connected () const;
   void refresh ();

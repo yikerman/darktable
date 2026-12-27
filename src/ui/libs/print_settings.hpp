@@ -38,7 +38,7 @@ class controls
 {
 public:
   controls (GtkBox *root, std::vector<std::string> styles,
-            std::function<void (action)> respond);
+            std::function<void (action)> respond, bool hosted = false);
   ~controls ();
   controls (const controls &) = delete;
 

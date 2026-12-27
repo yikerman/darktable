@@ -59,12 +59,12 @@ struct canvas_map
 {
   double left, top, scale;
 
-  canvas_map (GtkWidget *canvas, const geometry &page)
+  canvas_map (GtkWidget *canvas, const geometry &page, int padding)
   {
     const auto w = gtk_widget_get_width (canvas),
                h = gtk_widget_get_height (canvas);
-    scale = std::min (std::max (1, w - 36) / page.width,
-                      std::max (1, h - 36) / page.height);
+    scale = std::min (std::max (1, w - padding) / page.width,
+                      std::max (1, h - padding) / page.height);
     left = (w - page.width * scale) / 2;
     top = (h - page.height * scale) / 2;
   }
@@ -117,9 +117,11 @@ struct print_view::state : std::enable_shared_from_this<state>
   std::shared_ptr<render_dispatch> engine;
   bound_target monitor;
   printing::service device;
-  softproof simulate{};
+  std::function<void (version_id, const bound_target &, bool)> simulate{};
   std::optional<version_id> initial;
 
+  gtk::owned<GtkBox> side
+      = gtk::hold (GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 8)));
   GtkWidget *root = gtk_box_new (GTK_ORIENTATION_VERTICAL, 6);
   GtkWidget *canvas
       = GTK_WIDGET (g_object_new (dt_sheet_get_type (), nullptr));
@@ -168,7 +170,7 @@ struct print_view::state : std::enable_shared_from_this<state>
     auto *left = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 4));
     gtk_box_append (content, GTK_WIDGET (left));
     gtk_box_append (left, canvas);
-    gtk_box_append (left, GTK_WIDGET (info));
+
     gtk_label_set_ellipsize (info, PANGO_ELLIPSIZE_END);
     gtk_widget_set_focusable (canvas, true);
     gtk_widget_set_hexpand (canvas, true);
@@ -198,20 +200,38 @@ struct print_view::state : std::enable_shared_from_this<state>
   }
 
   void
-  mount ()
+  mount (std::optional<entry> host)
   {
-    auto *side = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 8));
-    gtk_widget_set_size_request (GTK_WIDGET (side), 360, -1);
-    gtk_box_append (GTK_BOX (gtk_widget_get_first_child (root)),
-                    GTK_WIDGET (side));
+    if (host)
+      {
+        initial = host->image;
+        simulate = std::move (host->show);
+        gtk_label_set_wrap_mode (status, PANGO_WRAP_WORD_CHAR);
+        gtk_box_append (side.get (), GTK_WIDGET (info));
+        gtk::owned<GtkWidget> message = gtk::hold (GTK_WIDGET (status));
+        gtk_box_remove (GTK_BOX (root), message.get ());
+        gtk_box_append (side.get (), message.get ());
+      }
+    else
+      {
+        gtk_widget_set_size_request (GTK_WIDGET (side.get ()), 360, -1);
+        auto *content = GTK_BOX (gtk_widget_get_first_child (root));
+        gtk_box_append (
+            GTK_BOX (gtk_widget_get_first_child (GTK_WIDGET (content))),
+            GTK_WIDGET (info));
+        gtk_box_append (content, GTK_WIDGET (side.get ()));
+      }
     auto store = catalog_store::read_only (path);
     controls = std::make_unique<printing::controls> (
-        side, style_names (store),
+        side.get (), style_names (store),
         [weak = weak_from_this ()] (action a)
           {
             if (auto s = weak.lock (); s && s->mapped)
               s->command (a);
-          });
+          },
+        host.has_value ());
+    if (host)
+      controls->destinations (std::move (host->devices));
     const auto answer = [&] (const char *label, handoff_status outcome)
       {
         files::button (notice, label,
@@ -223,7 +243,8 @@ struct print_view::state : std::enable_shared_from_this<state>
       };
     answer (_ ("it was printed"), handoff_status::delivered);
     answer (_ ("it was not printed"), handoff_status::undelivered);
-    filmstrip ();
+    if (!host)
+      filmstrip ();
     bind_input (root, { .key = [this] (guint key, GdkModifierType mods)
                           {
                             if (key != GDK_KEY_p || mods != GDK_CONTROL_MASK)
@@ -264,7 +285,8 @@ struct print_view::state : std::enable_shared_from_this<state>
             if (!drop || drop->session.value != browse.generation ()
                 || drop->versions.empty ())
               return false;
-            const auto point = canvas_map (canvas, page).paper (p->x, p->y);
+            const auto point = canvas_map (canvas, page, simulate ? 0 : 36)
+                                   .paper (p->x, p->y);
             selected = hit (point);
             return insert (drop->versions.front (), point);
           });
@@ -451,7 +473,8 @@ struct print_view::state : std::enable_shared_from_this<state>
         bool (searching), bool (printing), busy (),
         simulate && accepted && accepted->plan.color.printer
             && selected < boxes.size () && boxes[selected].version);
-    gtk_widget_set_sensitive (strip->widget (), !printing);
+    if (strip)
+      gtk_widget_set_sensitive (strip->widget (), !printing);
     gtk_widget_queue_draw (canvas);
   }
 
@@ -812,7 +835,8 @@ struct print_view::state : std::enable_shared_from_this<state>
   {
     if (printing || !mapped || drag)
       return;
-    const auto at = hit (canvas_map (canvas, page).paper (p.x, p.y));
+    const auto at
+        = hit (canvas_map (canvas, page, simulate ? 0 : 36).paper (p.x, p.y));
     if (at == boxes.size ())
       return;
     selected = at;
@@ -843,7 +867,7 @@ struct print_view::state : std::enable_shared_from_this<state>
   {
     if (printing || !mapped)
       return;
-    const canvas_map map (canvas, page);
+    const canvas_map map (canvas, page, simulate ? 0 : 36);
     const auto point = map.paper (sample.x, sample.y);
     if (phase == drag_phase::begin)
       {
@@ -981,10 +1005,10 @@ struct print_view::state : std::enable_shared_from_this<state>
   void
   snapshot (GtkSnapshot *snapshot)
   {
-    const canvas_map map (canvas, page);
+    const canvas_map map (canvas, page, simulate ? 0 : 36);
     const auto paper = map.screen ({ 0, 0, page.width, page.height });
-    const GdkRGBA white{ 1, 1, 1, 1 };
-    gtk_snapshot_append_color (snapshot, &white, &paper);
+    const GdkRGBA page_color{ .9f, .9f, .9f, 1 };
+    gtk_snapshot_append_color (snapshot, &page_color, &paper);
     for (const auto &tile : frames)
       {
         const auto clip = map.screen (tile.position.clip);
@@ -1018,9 +1042,12 @@ struct print_view::state : std::enable_shared_from_this<state>
       }
     for (std::size_t i = 0; i < boxes.size (); ++i)
       {
+        if (!drag && boxes[i].version && boxes.size () == 1
+            && boxes[i].area == rect{ 0, 0, 1, 1 })
+          continue;
         const auto b = physical (page, boxes[i].area);
         if (i == selected)
-          cairo_set_source_rgba (cr, .18, .5, .9, 1);
+          cairo_set_source_rgba (cr, .4, .4, .4, 1);
         else
           cairo_set_source_rgba (cr, .4, .4, .4, .8);
         cairo_rectangle (cr, b.x, b.y, b.width, b.height);
@@ -1048,23 +1075,30 @@ struct print_view::state : std::enable_shared_from_this<state>
 print_view::print_view (std::filesystem::path database, browse_session &browse,
                         edit_events &events, work_queue &queue,
                         std::shared_ptr<render_dispatch> engine,
-                        bound_target monitor, printing::service device)
+                        bound_target monitor, printing::service device,
+                        std::optional<entry> host)
     : data (std::make_shared<state> (std::move (database), browse, events,
                                      queue, std::move (engine),
                                      std::move (monitor), std::move (device)))
 {
-  data->mount ();
+  data->mount (std::move (host));
 }
 
 print_view::~print_view () = default;
 
-void
-print_view::prepare (version_id image, std::vector<printing::printer> devices,
-                     softproof show)
+GtkWidget *
+print_view::tools () const
 {
-  data->controls->destinations (std::move (devices));
-  data->initial = image;
-  data->simulate = std::move (show);
+  return GTK_WIDGET (data->side.get ());
+}
+
+void
+print_view::select (version_id id)
+{
+  if (!data->mapped || data->printing || data->boxes.size () != 1)
+    return;
+  data->selected = 0;
+  data->insert (id);
 }
 
 GtkWidget *
@@ -1075,13 +1109,14 @@ print_view::widget () const
 bool
 print_view::busy () const
 {
-  return data->busy () || data->strip->busy ();
+  return data->busy () || (data->strip && data->strip->busy ());
 }
 
 void
 print_view::refresh ()
 {
-  data->strip->refresh ();
+  if (data->strip)
+    data->strip->refresh ();
   if (!data->mapped || data->printing)
     return;
   for (auto &photo : data->boxes)
@@ -1094,7 +1129,8 @@ void
 print_view::set_monitor (bound_target monitor)
 {
   data->monitor = std::move (monitor);
-  data->filmstrip ();
+  if (data->strip)
+    data->filmstrip ();
   if (data->mapped)
     data->command (action::preview);
 }
