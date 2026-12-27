@@ -12,6 +12,9 @@ namespace dt::laws
 extern const statement diffuse_laws{
   .half_size = { 2.1f, "a coarser grid omits fine wavelet bands, and repeated "
                        "sharpening amplifies these sampling differences" },
+  .channel_drift = bound{ 0x1p64f, "repeated sharpening can overflow squared "
+                                   "detail and spread the resulting resets "
+                                   "across all scales" },
   .negative
   = "the reference clips in the active region at every synthesis step"
 };

@@ -11,6 +11,7 @@
 #include "tests/laws/generate.hpp"
 #include "tests/laws/pictures.hpp"
 
+#include <cmath>
 #include <cstdio>
 #include <format>
 #include <functional>
@@ -408,10 +409,11 @@ _geometry (const trial &t, record &seen)
 
 // the same trial with the last digits of its samples and settings changed
 trial
-_disturbed (const trial &t, dice &d)
+_disturbed (const trial &t, dice &d, bool one_ulp)
 {
   auto result = t;
-  result.values = other_digits (d, t.values);
+  if (!one_ulp)
+    result.values = other_digits (d, t.values);
   const auto r = t.input->bounds ();
   auto input
       = image_buffer::allocate (r, t.input->format (), t.input->grid ());
@@ -422,7 +424,8 @@ _disturbed (const trial &t, dice &d)
           // like every limit relative to one, or to a larger value
           const float v = (*t.input) (x, y, c),
                       unit = std::max (1.f, std::abs (v));
-          input (x, y, c) = v + unit * d.among ({ -1e-6f, 1e-6f });
+          const float near = v + unit * d.among ({ -1e-6f, 1e-6f });
+          input (x, y, c) = one_ulp ? std::nextafter (v, near) : near;
         }
   result.input = std::move (input);
   return result;
@@ -435,23 +438,37 @@ _disturbed (const trial &t, dice &d)
 // the brightest sample that it adds and takes away
 image_buffer
 _without_ties (const trial &t, const image_buffer &host,
-               const image_buffer &out)
+               const image_buffer &out, const statement &said)
 {
+  const auto r = host.bounds ();
+  const float peak = largest (host);
+  const bool one_ulp = said.channel_drift && peak >= said.channel_drift->limit;
+  std::vector<float> drift (host.channels ());
   std::vector<image_buffer> others;
   auto d = t.own (6);
   for (int i = 0; i < 8; ++i)
     {
-      const auto other = _disturbed (t, d);
+      const auto other = _disturbed (t, d, one_ulp);
       others.push_back (_whole (other, other.bind (), *other.input));
+      if (one_ulp)
+        for (int y = r.y; y < r.y + r.height; ++y)
+          for (int x = r.x; x < r.x + r.width; ++x)
+            for (int c = 0; c < host.channels (); ++c)
+              {
+                const float change
+                    = std::abs (others.back () (x, y, c) - host (x, y, c));
+                if (std::isfinite (change)
+                    && change >= said.channel_drift->limit)
+                  drift[c] = std::max (drift[c], change);
+              }
     }
-  const auto r = host.bounds ();
-  const float rounding = 1e-5f * largest (host);
+  const float rounding = 1e-5f * peak;
   auto result = image_buffer::allocate (r, host.format (), host.grid ());
   for (int y = r.y; y < r.y + r.height; ++y)
     for (int x = r.x; x < r.x + r.width; ++x)
       for (int c = 0; c < host.channels (); ++c)
         {
-          float unsure = 0;
+          float unsure = drift[c];
           for (const auto &other : others)
             for (int j = std::max (r.y, y - 1);
                  j <= std::min (r.y + r.height - 1, y + 1); ++j)
@@ -460,7 +477,11 @@ _without_ties (const trial &t, const image_buffer &host,
                 unsure = std::max (
                     unsure, std::abs (other (i, j, c) - host (i, j, c)));
           const float a = host (x, y, c), b = out (x, y, c);
-          result (x, y, c) = std::abs (b - a) <= rounding + 2 * unsure ? a : b;
+          result (x, y, c)
+              = std::isfinite (b) && !(one_ulp && c == 3)
+                        && std::abs (b - a) <= rounding + 2 * unsure
+                    ? a
+                    : b;
         }
   return result;
 }
@@ -475,7 +496,7 @@ _device (const trial &t, record &seen)
   auto out = _whole (t, op, *t.input, seen.device);
   const auto limit = seen.said.device.limit;
   if (!(difference (host, out, host.bounds ()).relative <= limit))
-    out = _without_ties (t, host, out);
+    out = _without_ties (t, host, out, seen.said);
   return _compare (seen, "device", host, out, host.bounds (), limit);
 }
 

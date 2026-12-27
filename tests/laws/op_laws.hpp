@@ -48,6 +48,9 @@ struct statement
   bound window{ 1e-6f, "the end of a row does not round like its middle" };
   // a device against the host
   bound device{ 4e-4f, "other rounding, and faster functions" };
+  // when changing the input by one ulp moves a sample this far, measure
+  // rounding across its channel instead of its immediate neighbors
+  std::optional<bound> channel_drift{};
   // why a picture has another alpha than the operation got
   const char *alpha = nullptr;
   // why the default settings give the same for different light above white, or
