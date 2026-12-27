@@ -56,7 +56,7 @@ main ()
     { instance_id{ 8 }, sigmoid_settings{ 2, .5f } },
     { instance_id{ 9 },
       channelmixerrgb_settings{ scene_illuminant::custom, .35f, .375f } },
-    { instance_id{ 10 }, blurs_settings{ 3 } },
+    { instance_id{ 10 }, blurs_settings{ 5 } },
     { instance_id{ 11 }, crop_settings{ .25f, .125f, .75f, .625f } },
     { instance_id{ 12 }, overlay_settings{ { {}, first } } },
     { instance_id{ 13 },

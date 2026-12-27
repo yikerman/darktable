@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <utility>
 
 // marks a text for the translators. the desktop looks it up, and the headless
@@ -127,7 +128,7 @@ describe (const std::vector<field<T>> &fields)
   for (const auto &f : fields)
     {
       pre (!f.value.enumerated || !f.choices.empty ());
-      pre (f.display_scale > 0 && f.step >= 0);
+      pre (std::abs (f.display_scale) > 0 && f.step >= 0);
       auto &spec = result.emplace_back (
           f.key, f.label, f.value.write (initial), f.min, f.max, f.step,
           f.digits, f.choices, f.display_scale, f.tooltip, f.soft_min,

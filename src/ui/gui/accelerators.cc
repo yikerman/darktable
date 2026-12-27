@@ -28,7 +28,9 @@ double
 display_value (const field_spec &field, double authored)
 {
   // valid_fields admits float (max), which can exceed the double bound
-  return std::clamp (authored, field.min, field.max) * field.display_scale;
+  const auto shown
+      = std::clamp (authored, field.min, field.max) * field.display_scale;
+  return shown == 0 ? 0 : shown;
 }
 
 bauhaus::limits
@@ -40,10 +42,17 @@ field_limits (const field_spec &field)
   const auto *f = std::get_if<float> (&field.initial);
   const double reset
       = f ? double (*f) : std::get<std::int32_t> (field.initial);
-  return { field.min * scale,      field.max * scale,
-           field.step * scale,     display_value (field, reset),
-           field.digits,           field.soft_min * scale,
-           field.soft_max * scale, field.suffix ? field.suffix : "" };
+  const auto [lo, hi] = std::minmax ({ field.min * scale, field.max * scale });
+  const auto [soft_lo, soft_hi]
+      = std::minmax ({ field.soft_min * scale, field.soft_max * scale });
+  return { lo,
+           hi,
+           field.step * std::abs (scale),
+           display_value (field, reset),
+           field.digits,
+           soft_lo,
+           soft_hi,
+           field.suffix ? field.suffix : "" };
 }
 
 static const char *

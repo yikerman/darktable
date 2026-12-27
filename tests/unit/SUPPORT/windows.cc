@@ -25,7 +25,7 @@ main ()
   const memory_budget pool (1 << 20);
   const auto apply = [&] (const settings &p, const image_buffer &input)
     { return cases::apply (p, input, backend::cpu, pool, frame).pixels; };
-  const auto filtered = apply (blurs_settings{}, image);
+  const auto filtered = apply (blurs_settings{ .legacy_radius = 1 }, image);
   if (filtered (3, 5) != .5625f || filtered (4, 6) != .0625f
       || filtered (4, 6, 3) != .25f)
     return 1;
@@ -33,7 +33,7 @@ main ()
   // rows with what they need are rows of the whole
   for (int radius : { 1, 2 })
     {
-      const blurs_settings blur{ radius };
+      const blurs_settings blur{ .legacy_radius = radius };
       const auto all = apply (blur, filtered);
       for (int y = 11; y >= 5; --y)
         {
@@ -50,7 +50,7 @@ main ()
     }
   edit value{};
   value.stack = { { instance_id{ 1 }, blurs_settings{} },
-                  { instance_id{ 2 }, blurs_settings{ 2 } } };
+                  { instance_id{ 2 }, blurs_settings{ .legacy_radius = 2 } } };
   if (*decode_edit (encode_edit (cases::valid (value))) != value)
     return 4;
 }

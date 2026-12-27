@@ -169,7 +169,8 @@ main (int argc, char **argv)
     }
   // samples around an edge of the picture are needed across all three frames
   auto soft = image;
-  soft.stack.push_back ({ instance_id{ 7 }, blurs_settings{ 2 } });
+  soft.stack.push_back (
+      { instance_id{ 7 }, blurs_settings{ .legacy_radius = 2 } });
   soft.masks.at (bright).refine = { guide::input, 3 };
   check (cases::same (photo.render (soft).pixels,
                       evaluate_tiled (photo.request (soft), photo.image,

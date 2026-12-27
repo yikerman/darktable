@@ -92,7 +92,7 @@ main ()
   const mask_id shared{ 1 };
   image.stack
       = { { producer, exposure_settings{ .25f }, true, shared },
-          { instance_id{ 2 }, blurs_settings{ 2 } },
+          { instance_id{ 2 }, blurs_settings{ .legacy_radius = 2 } },
           { instance_id{ 3 }, defaults ("velvia") },
           { instance_id{ 4 }, defaults ("colorize") },
           { instance_id{ 5 }, exposure_settings{ -.25f }, true, shared } };
@@ -206,7 +206,7 @@ main ()
   image = *initial_edit (decoded);
   image.stack[1].params = demosaic_settings{ reconstruction::ppg };
   image.stack[2].params = exposure_settings{ 0, 0, true, 45, -3 };
-  image.stack.push_back ({ instance_id{ 5 }, blurs_settings{} });
+  image.stack.push_back ({ instance_id{ 5 }, blurs_settings{ 4 } });
   options = {};
   options.detail = true;
   for (int orientation = 1; orientation <= 8; ++orientation)

@@ -103,7 +103,8 @@ main ()
   edit value = **ticket->root;
   value.stack.push_back (
       { instance_id{ 100 }, crop_settings{ .5f, 0, 1, 1 } });
-  value.stack.push_back ({ instance_id{ 101 }, blurs_settings{ 2 } });
+  value.stack.push_back (
+      { instance_id{ 101 }, blurs_settings{ .legacy_radius = 2 } });
   modified->root = cases::valid (value);
   modified->detect = true;
   const auto result = render_thumbnail (modified);
