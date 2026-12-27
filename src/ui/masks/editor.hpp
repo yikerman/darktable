@@ -14,6 +14,7 @@
 #include "ui/gui/desktop/dialogs.h"
 #include "ui/gui/settings.hpp"
 #include "ui/masks/layouts.h"
+#include "ui/masks/options.hpp"
 #include "ui/masks/shape_tool.hpp"
 
 namespace dt
@@ -32,7 +33,10 @@ public:
   mask_editor (const mask_editor &) = delete;
 
   void attach (GtkBox *header, GtkBox *body, instance_id id);
-  void place (GtkBox *page);
+  void place (GtkBox *page, GtkBox *stage = nullptr,
+              GtkOverlay *surface = nullptr, std::function<void ()> hide = {});
+  void configure ();
+  void sides (bool left, bool right);
   bool key (guint key, GdkModifierType mods);
   bool
   busy () const
@@ -85,6 +89,27 @@ private:
   std::optional<instance_id> target;
   std::map<instance_id, strip> headers;
   GtkBox *page = nullptr;
+  GtkBox *stage = nullptr;
+  GtkOverlay *surface = nullptr;
+  action hide;
+  gtk::owned<GtkWidget> dock;
+  GtkBox *column = nullptr, *lower = nullptr;
+  GtkWidget *handle = nullptr;
+  std::array<bool, 2> visible_sides{ true, true };
+  gtk::owned<GtkPopover> options_popup;
+  gtk::connections options_links;
+  void close_options ();
+  std::array<GtkWidget *, 2> pins{};
+  masks::placement position = masks::placement::embedded;
+  int width = 300;
+  bool right = true, always = false, focused_row = true, show_handle = true;
+  gtk::source place_later;
+  void mount_dock ();
+  void remove_dock ();
+  void configure_dock ();
+  void move_panel (masks::placement next);
+  void fold (bool folded);
+  void options (GtkWidget *button);
   gtk::owned<GtkBox> root;
   GtkBox *body = nullptr;
   GtkLabel *error;

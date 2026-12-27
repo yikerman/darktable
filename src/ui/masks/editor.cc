@@ -187,9 +187,6 @@ mask_editor::mask_editor (GtkWidget *canvas,
     {
       default_layout = preferences->text ("plugins/darkroom/masks",
                                           "default_group_preset", "drawn");
-      show_notes = preferences->text ("plugins/darkroom/masks",
-                                      "show_preset_notes", "true")
-                   != "false";
       read_layouts ();
     }
   subscription = events.subscribe (
@@ -205,6 +202,8 @@ mask_editor::~mask_editor ()
 {
   subscription.reset ();
   close_presets ();
+  close_options ();
+  remove_dock ();
   binding.reset ();
   cancel ();
   headers.clear ();
@@ -264,12 +263,7 @@ mask_editor::attach (GtkBox *header, GtkBox *parent, instance_id id)
                     if (life.expired ())
                       return;
                     activate (id);
-                    popup_menu (weak.get (), { { _ ("masking panel"), reveal },
-                                               { _ ("inside module"), [this]
-                                                   {
-                                                     expanded = true;
-                                                     relocate ();
-                                                   } } });
+                    options (weak.get ());
                   } });
   _space (bar);
   h.show = button (bar, "view-reveal-symbolic", _ ("show mask"),
@@ -310,38 +304,32 @@ mask_editor::attach (GtkBox *header, GtkBox *parent, instance_id id)
                        send (set_mask_lock{ id, !locked });
                      });
   h.expand = button (bar, "pan-start-symbolic", _ ("blending and masks"),
-                     [this]
-                       {
-                         expanded = !expanded;
-                         relocate ();
-                       });
+                     [this] { fold (expanded); });
   h.body = _box (parent, false);
-  auto *controller = gtk_event_controller_focus_new ();
-  h.links.push_back (
-      gtk::connect (controller, "enter", [this, id] { activate (id); }));
-  gtk_widget_add_controller (GTK_WIDGET (parent), controller);
+  for (const char *signal : { "map", "unmap" })
+    h.links.push_back (gtk::connect (
+        parent, signal,
+        [this, id]
+          {
+            if (target == id && position == masks::placement::canvas
+                && !always)
+              place_later = gtk::idle ([this] { relocate (); });
+          }));
+  for (auto *part : { header, parent })
+    {
+      auto *controller = gtk_event_controller_focus_new ();
+      h.links.push_back (
+          gtk::connect (controller, "enter",
+                        [this, id]
+                          {
+                            if (find_instance (*editor.current (), id))
+                              activate (id);
+                          }));
+      gtk_widget_add_controller (GTK_WIDGET (part), controller);
+    }
   if (!target)
     target = id;
   update ();
-}
-
-void
-mask_editor::place (GtkBox *host)
-{
-  page = host;
-  links.push_back (gtk::connect (page, "map",
-                                 [this]
-                                   {
-                                     relocate ();
-                                     take_canvas ();
-                                   }));
-  links.push_back (gtk::connect (page, "unmap",
-                                 [this]
-                                   {
-                                     cancel ();
-                                     update ();
-                                   }));
-  refresh ();
 }
 
 const instance *
@@ -380,34 +368,9 @@ mask_editor::activate (instance_id id)
   focus_one ({});
   collapsed.clear ();
   target = id;
-  expanded = false;
+  if (position == masks::placement::embedded)
+    expanded = false;
   relocate ();
-}
-
-void
-mask_editor::relocate ()
-{
-  const bool separate = page && gtk_widget_get_mapped (GTK_WIDGET (page));
-  auto *to = separate             ? page
-             : target && expanded ? headers.at (*target).body.get ()
-                                  : nullptr;
-  auto *widget = GTK_WIDGET (root.get ());
-  auto *old = gtk_widget_get_parent (widget);
-  if (old != GTK_WIDGET (to))
-    {
-      if (old)
-        gtk_box_remove (GTK_BOX (old), widget);
-      if (to)
-        gtk_box_append (to, widget);
-    }
-  for (const auto &[id, h] : headers)
-    if (h.body)
-      gtk_button_set_icon_name (GTK_BUTTON (h.expand),
-                                target == id && (expanded || separate)
-                                    ? "pan-down-symbolic"
-                                    : "pan-start-symbolic");
-  if (to)
-    update ();
 }
 
 bool
@@ -657,7 +620,8 @@ mask_editor::refresh ()
       cancel ();
       focus_one ({});
       collapsed.clear ();
-      expanded = false;
+      if (position == masks::placement::embedded)
+        expanded = false;
       relocate ();
     }
   for (const auto &op : doc->stack)
@@ -694,8 +658,10 @@ mask_editor::refresh ()
   controls.clear ();
   close_presets ();
   menu = nullptr;
-  while (auto *w = gtk_widget_get_first_child (GTK_WIDGET (body)))
-    gtk_box_remove (body, w);
+  for (auto *section : { body, lower })
+    if (section)
+      while (auto *w = gtk_widget_get_first_child (GTK_WIDGET (section)))
+        gtk_box_remove (section, w);
   const auto *op = item ();
   if (!op)
     return;
@@ -717,10 +683,22 @@ mask_editor::refresh ()
     focus = row{ *op->coverage };
   if (!mask_active (*op))
     overlay = false;
-  if (!gtk_widget_get_parent (GTK_WIDGET (root.get ())) && expanded)
+  if (!gtk_widget_get_parent (GTK_WIDGET (root.get ())) && expanded
+      && position == masks::placement::embedded)
     {
       relocate ();
       return;
+    }
+  if (focused_row
+      && (position != masks::placement::embedded
+          || (page && gtk_widget_get_mapped (GTK_WIDGET (page)))))
+    {
+      const auto label = std::string (_ (operation (op->params.name).label))
+                         + (op->name.empty () ? "" : " - " + op->name);
+      auto *title = gtk_label_new (label.c_str ());
+      gtk_widget_set_name (title, "mask-module");
+      gtk_label_set_ellipsize (GTK_LABEL (title), PANGO_ELLIPSIZE_END);
+      gtk_box_append (body, title);
     }
   blending (*op);
   auto *area = _box (body, false);
@@ -749,6 +727,11 @@ mask_editor::refresh ()
           branch (area, node);
           hidden = collapsed.contains (node.at.id) ? node.depth : INT_MAX;
         }
+    }
+  if (position == masks::placement::canvas)
+    {
+      area = _box (lower, false);
+      gtk_widget_set_sensitive (GTK_WIDGET (area), !op->mask_locked);
     }
   toolbar (area);
   if (focus && picks.empty ())

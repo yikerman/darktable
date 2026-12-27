@@ -101,7 +101,8 @@ main ()
             }
         };
       check (room.panels ()->focus (op));
-      press ("blending and masks");
+      if (!restart)
+        press ("blending and masks");
       wait ([&] { return get ("mask layouts"); });
       const auto menu = [&] (const char *choice)
         {

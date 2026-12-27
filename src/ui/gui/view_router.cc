@@ -364,6 +364,9 @@ desk::remember_sizes ()
 void
 desk::arrange_sides ()
 {
+  if (shown.editor && !alone)
+    shown.editor->mask_sides (side_visible (panel_side::left),
+                              side_visible (panel_side::right));
   for (auto side : panel_sides)
     shell.show (side, side_visible (side));
   shell.controls (spec && !spec->bare

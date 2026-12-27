@@ -55,7 +55,7 @@ file(READ "${mask_presets}" preset_json)
 file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/mask_presets.inc"
   CONTENT [=[R"json(@preset_json@)json"]=] @ONLY)
 add_library(dt_darkroom STATIC views/darkroom.cc masks/editor.cc masks/tree.cc masks/shape_tool.cc
-  masks/layouts.cc masks/parametric_panel.cc masks/presets.cc masks/preset_menu.cc)
+  masks/layouts.cc masks/parametric_panel.cc masks/presets.cc masks/preset_menu.cc masks/host.cc)
 target_include_directories(dt_darkroom PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_link_libraries(dt_darkroom PUBLIC dt_settings dt_transfer dt_switch dt_control dt_canvas dt_shell dt_picker dt_panels dt_dispatch dt_originals
   PRIVATE dt_input_image PkgConfig::JSON_GLIB)

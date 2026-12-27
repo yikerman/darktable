@@ -42,6 +42,7 @@ struct editor_host
   std::function<void ()> cancel_shortcut{};
   std::function<void ()> unavailable{};
   settings_store *preferences = nullptr;
+  std::function<void ()> hide_masks{};
 };
 
 // the application owns catalog, events and workers. completed edits are saved
@@ -113,7 +114,7 @@ public:
   GtkWidget *
   widget () const
   {
-    return GTK_WIDGET (center.get ());
+    return GTK_WIDGET (stage.get ());
   }
   GtkWidget *
   scopes () const
@@ -136,6 +137,8 @@ public:
                   const std::string &name = {});
   void assess_second (bool enabled);
   void toggle_second ();
+  void configure_masks ();
+  void mask_sides (bool left, bool right);
   void add_exposure ();
   void orient (ops::orientation step);
   bool add_operation (std::string_view name);
@@ -194,6 +197,7 @@ private:
   std::optional<bound_target> simulation;
   bool simulate_paper = false;
   std::string proof_name;
+  gtk::owned<GtkBox> stage;
   gtk::owned<GtkOverlay> center;
   gtk::owned<GtkBox> controls;
   std::array<gtk::owned<GtkBox>, 4> pages; // by panel_page
@@ -223,6 +227,7 @@ private:
   std::vector<panel_definition> definitions;
   std::unique_ptr<panel_stack> modules;
   std::unique_ptr<mask_editor> masks;
+  std::array<bool, 2> sides{ true, true };
   GtkLabel *loading;
   std::string filename;
   int attempts = 0;

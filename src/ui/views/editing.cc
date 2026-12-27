@@ -10,6 +10,7 @@
 #include "ui/bauhaus/controls.h"
 #include "ui/gui/preferences_dialogs.hpp"
 #include "ui/gui/view_router.hpp"
+#include "ui/masks/options.hpp"
 #include "ui/panels/color_boundary.hpp"
 #include "ui/views/darkroom.hpp"
 
@@ -469,7 +470,8 @@ struct editing : std::enable_shared_from_this<editing>
                   d.actions ().cancel ();
               },
             .unavailable = [&d] { d.show ("lighttable"); },
-            .preferences = &d.settings () },
+            .preferences = &d.settings (),
+            .hide_masks = [&d] { d.panels ().show ("masks", false); } },
         d.store (), d.events (), d.workers (), d.engine ());
     room->set_monitor (d.monitor ());
     room->assess_second (d.settings ().get (assessment));
@@ -803,7 +805,16 @@ extern const part history{
 extern const part masks{
   .panels
   = { _page (panel_page::masks, N_ ("masking"), panel_side::left, 20, false,
-             "module-reference/utility-modules/darkroom/mask-manager/") }
+             "module-reference/utility-modules/darkroom/mask-manager/") },
+  .settings = { { "mask tools",
+                  N_ ("masking"),
+                  { &dt::masks::position, &dt::masks::always,
+                    &dt::masks::focus_row, &dt::masks::notes },
+                  [] (desk &d)
+                    {
+                      if (d.editor ())
+                        d.editor ()->configure_masks ();
+                    } } }
 };
 }
 }

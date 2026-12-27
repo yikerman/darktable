@@ -52,10 +52,14 @@ darkroom::darkroom (editor_host place, catalog_store &store,
       images (store, events, workers, progress.remote ()), owned (false),
       primary{ host.window, nullptr, {}, _profile (DT_COLORSPACE_LIN_REC709) },
       second{ nullptr, nullptr, {}, primary.monitor },
+      stage (
+          gtk::hold (GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0)))),
       center (gtk::hold (GTK_OVERLAY (gtk_overlay_new ()))),
       controls (_column ()),
       pages{ _column (), _column (), _column (), _column () }
 {
+  gtk_widget_set_hexpand (GTK_WIDGET (center.get ()), true);
+  gtk_box_append (stage.get (), GTK_WIDGET (center.get ()));
   follow_display (primary);
   proof_label = gtk_drawing_area_new ();
   gtk::attach<std::string> (proof_label);
@@ -650,7 +654,24 @@ darkroom::bind_panels ()
     modules->place (
         { pages[0].get (), pages[1].get (), pages[2].get (), pages[3].get () },
         host.reveal ? host.reveal : [] (panel_page) {});
-  masks->place (modules->mask_tools ());
+  masks->place (modules->mask_tools (), stage.get (), center.get (),
+                host.hide_masks);
+  masks->sides (sides[0], sides[1]);
+}
+
+void
+darkroom::mask_sides (bool left, bool right)
+{
+  sides = { left, right };
+  if (masks)
+    masks->sides (left, right);
+}
+
+void
+darkroom::configure_masks ()
+{
+  if (masks)
+    masks->configure ();
 }
 
 void
