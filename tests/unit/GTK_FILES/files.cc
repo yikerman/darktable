@@ -237,15 +237,7 @@ _workflow (GtkApplication *app, const cases::profile &paths)
   _select (dialog, "profile", "sRGB (web-safe)");
   gtk_editable_set_text (GTK_EDITABLE (_field (dialog, "folder")),
                          paths.output.c_str ());
-  auto *artist
-      = _find (GTK_WIDGET (dialog),
-               [] (GtkWidget *w)
-                 {
-                   return GTK_IS_CHECK_BUTTON (w)
-                          && !g_strcmp0 ("artist", gtk_check_button_get_label (
-                                                       GTK_CHECK_BUTTON (w)));
-                 });
-  gtk_check_button_set_active (GTK_CHECK_BUTTON (artist), true);
+  _select (dialog, "on conflict", "skip");
   _click (GTK_WIDGET (dialog), "export");
 
   library.browse ().hover ({});
@@ -312,7 +304,11 @@ _workflow (GtkApplication *app, const cases::profile &paths)
   wait ();
   const auto direct = paths.output / "direct.tif";
   export_output output{ direct };
-  output.metadata["artist"] = "first";
+  output.selected_metadata
+      = export_metadata{ .text = { { "artist", "first" } },
+                         .rating = 0,
+                         .exif = true,
+                         .resolution = 300 };
   output.compression = 0;
   render_options request{ { 0, 0, 5, 3 } };
   request.depth = precision::u16;

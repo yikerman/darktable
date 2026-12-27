@@ -473,7 +473,7 @@ _numbered (const std::filesystem::path &path, unsigned number)
 std::vector<photo_batch>
 capture_exports (catalog_store &store, std::span<const version_id> ids,
                  std::span<const export_settings> settings,
-                 const live_export *live, bool sidecars)
+                 const live_export *live, bool sidecars, std::stop_token stop)
 {
   namespace fs = std::filesystem;
   original_bindings originals;
@@ -484,6 +484,7 @@ capture_exports (catalog_store &store, std::span<const version_id> ids,
   std::vector<photo_batch> result;
   for (const auto &s : settings)
     {
+      check_canceled (stop);
       const auto &info = _format (s.output.format);
       const bool copy = info.format == export_format::copy;
       auto &batch = result.emplace_back ();
@@ -516,6 +517,7 @@ capture_exports (catalog_store &store, std::span<const version_id> ids,
       unsigned sequence = 0;
       for (const auto id : ids)
         {
+          check_canceled (stop);
           auto v = capture_variables (store, id,
                                       { s.omit_hierarchy.value_or (false),
                                         s.include_private, s.synonyms });
@@ -567,7 +569,10 @@ capture_exports (catalog_store &store, std::span<const version_id> ids,
               if (!doc.resources.originals.at (doc.root->source))
                 throw std::invalid_argument (
                     _ ("original is offline or has changed"));
-              const auto decoded = decode_original (*doc.root, doc.resources);
+              const auto decoded = decode_original (
+                  *doc.root, doc.resources,
+                  [stop] (std::size_t) { check_canceled (stop); });
+              check_canceled (stop);
               const auto crop = photo_bounds (*doc.root, decoded);
               const auto bounds = delivery_options (batch.delivery, *doc.root,
                                                     decoded, color_model::rgb)
@@ -600,6 +605,7 @@ capture_exports (catalog_store &store, std::span<const version_id> ids,
             throw std::invalid_argument (_ ("empty export pattern"));
           for (const auto &name : expand_paths (pattern, v))
             {
+              check_canceled (stop);
               fs::path path (name);
               if (name.empty () || name.contains ('\0')
                   || path.filename () == "." || path.filename () == "..")
@@ -622,6 +628,8 @@ capture_exports (catalog_store &store, std::span<const version_id> ids,
               for (unsigned n = 0;; ++n)
                 {
                   output.path = _numbered (path, n);
+                  if (batch.unique && fs::exists (output.path))
+                    continue;
                   if (reserved.insert (output.path.lexically_normal ()).second)
                     break;
                 }

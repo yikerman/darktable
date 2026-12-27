@@ -162,12 +162,15 @@ main ()
          && styled_files[1].file
          && styled_files[0].file->status == file_status::delivered
          && styled_files[1].file->status == file_status::delivered);
+  const auto folder = paths.home / "darktable_exported";
+  check (styled_files[0].path == folder / "pic & me.jpg");
+  check (styled_files[1].path == folder / "pic & me_01.jpg");
   check (pinned_source::read (styled_files[0].path)->id ()
          == pinned_source::read (styled_files[1].path)->id ());
 
   const auto named = capture_exports (store, ids, std::array{ base });
   check (named.front ().items.front ().output.path
-         == paths.home / "darktable_exported/pic & me.jpg");
+         == folder / "pic & me_02.jpg");
   auto settings = base;
   settings.conflict = export_conflict::replace;
   settings.output.path = paths.output;

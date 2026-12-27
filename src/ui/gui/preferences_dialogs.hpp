@@ -127,11 +127,6 @@ struct metadata_inputs
   metadata_fields get () const;
 };
 
-struct metadata_selection
-{
-  std::map<std::string, GtkCheckButton *> fields;
-  explicit metadata_selection (GtkBox *body,
-                               const std::set<std::string> &defaults);
-  std::set<std::string> get () const;
-};
+std::function<void (export_settings &)>
+metadata_selection (GtkBox *body, const export_settings &initial);
 }

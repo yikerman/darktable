@@ -1,1 +1,8 @@
 dt_test(DELIVER delivery.cc dt_batch dt_import TIFF::TIFF PkgConfig::EXIV2)
+if(BUILD_DESKTOP)
+  dt_gtk_test(DELIVER_DESKTOP desktop.cc TIFF::TIFF PkgConfig::EXIV2)
+  dt_desktop(test_DELIVER_DESKTOP)
+  add_dependencies(test_DELIVER_DESKTOP darktable-cli)
+  target_compile_definitions(test_DELIVER_DESKTOP PRIVATE DT_CLI_PATH="$<TARGET_FILE:darktable-cli>")
+  dt_gtk_run(DELIVER_DESKTOP_2X env GDK_SCALE=2 $<TARGET_FILE:test_DELIVER_DESKTOP>)
+endif()

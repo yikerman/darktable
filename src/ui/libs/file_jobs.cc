@@ -10,12 +10,14 @@
 #include "ui/gui/import_metadata.hpp"
 #include "ui/gui/metadata_tags.hpp"
 #include "ui/gui/preferences.hpp"
+#include "ui/gui/preferences_dialogs.hpp"
 #include "ui/libs/camera.hpp"
 #include "ui/libs/share_panel.hpp"
 #include "ui/views/darkroom.hpp"
 
-#include <format>
+#include <algorithm>
 #include <glib/gi18n.h>
+#include <ranges>
 
 namespace dt
 {
@@ -91,132 +93,126 @@ _outcome (const batch_outcome &outcome)
   return text;
 }
 
-static batch_outcome
-_deliver (photo_export item, const photo_batch &batch, bool beside_original,
-          std::stop_token stop)
+namespace
 {
-  const auto path = item.output.path;
-  for (unsigned number = 0;; ++number)
-    {
-      if (stop.stop_requested ())
-        return { item.version, path };
-      if (number)
-        item.output.path = path.parent_path ()
-                           / std::format ("{}_{:02}{}", path.stem ().string (),
-                                          number, path.extension ().string ());
-      if (beside_original && std::filesystem::exists (item.output.path))
-        continue;
-      auto result = run_batch (photo_batch{ { item },
-                                            batch.delivery,
-                                            batch.execution,
-                                            beside_original },
-                               stop)
-                        .front ();
-      // publication can lose the name to a concurrent export
-      if (!beside_original || !result.file
-          || result.file->status != file_status::skipped)
-        return result;
-    }
-}
+constexpr const char *export_group = "plugins/lighttable/export";
+const setting<bool> ask_replace{ export_group, "ask_before_export_overwrite",
+                                 N_ ("ask before exporting in overwrite mode"),
+                                 true };
 
-static void
-_export (desk &owner, const browse_targets &targets,
-         const std::shared_ptr<bound_image> &live, export_settings settings,
-         export_destination where = export_destination::disk)
+void
+_submit (desk &owner, const browse_targets &targets,
+         const std::shared_ptr<bound_image> &live,
+         std::vector<export_settings> settings, bool sidecars = false)
 {
-  labels::filter_metadata (owner.settings (), settings);
-  const bool beside_original = settings.output.path.empty ();
-  photo_batch batch{ {}, settings.delivery, owner.engine () };
-  original_bindings originals;
-  std::set<std::filesystem::path> paths;
-  auto &store = owner.store ();
-  for (const auto id : targets.versions)
+  bool ask = false;
+  for (auto &s : settings)
     {
-      const auto item = read_item (store, id);
-      auto output
-          = file_destination (settings, item, owner.browse ().filename (id));
-      if (beside_original)
-        {
-          const auto location = version_location (store, id);
-          if (!location)
-            throw std::invalid_argument (
-                _ ("choose an export folder for an original without a primary "
-                   "location"));
-          output.path
-              = location->parent_path () / "darktable_exported" / output.path;
-        }
-      else if (!paths.emplace (output.path).second)
+      labels::filter_metadata (owner.settings (), s);
+      if (!s.omit_hierarchy)
+        s.omit_hierarchy = owner.settings ().get (labels::omit_hierarchy);
+      ask |= s.conflict == export_conflict::replace
+             || s.conflict == export_conflict::newer;
+      if (!sidecars && settings.size () > 1
+          && s.destination != export_destination::disk)
         throw std::invalid_argument (
-            _ ("duplicate filenames - include {version} in the name"));
-      if (live && id == live->document.version ().id)
-        batch.items.push_back ({ id, live->document.editor.accepted (),
-                                 live->document.resources,
-                                 std::move (output) });
-      else
-        {
-          if (!item.version.head)
-            throw std::invalid_argument (_ ("version has no saved edit"));
-          auto document = load_revision (store, *item.version.head, originals);
-          batch.items.push_back ({ id, std::move (document.root),
-                                   std::move (document.resources),
-                                   std::move (output) });
-        }
+            _ ("choose disk presets for multi-preset export"));
     }
-  if (where != export_destination::disk)
-    return share::show (owner.window (), owner.workers (),
-                        owner.opened ().catalog, std::move (batch), {},
-                        share::desktop_keyring (), where);
-  std::vector<batch_outcome> planned;
-  for (const auto &item : batch.items)
-    planned.push_back ({ item.version, item.output.path });
-  owner.jobs ().start (
-      _ ("export photographs"),
-      [batch = std::move (batch), beside_original] (std::stop_token stop,
-                                                    job_progress &progress)
+  std::optional<live_export> active;
+  if (live)
+    active.emplace (live->document.version ().id,
+                    live->document.editor.accepted (),
+                    live->document.resources);
+  const auto where
+      = sidecars ? export_destination::disk : settings.front ().destination;
+  struct exported_files
+  {
+    std::vector<batch_outcome> outcomes{};
+    std::vector<bool> clipboard{};
+    std::optional<photo_batch> share{};
+  };
+  auto prepare = [catalog = owner.store ().file (), engine = owner.engine (),
+                  active = std::move (active), ids = targets.versions,
+                  settings = std::move (settings), where,
+                  sidecars] (std::stop_token stop, job_progress &progress)
+    {
+      check_canceled (stop);
+      auto batches = [&]
         {
-          std::vector<batch_outcome> done;
-          for (const auto &item : batch.items)
-            {
-              progress (done.size (), batch.items.size ());
-              try
-                {
-                  done.push_back (
-                      _deliver (item, batch, beside_original, stop));
-                }
-              catch (const std::filesystem::filesystem_error &error)
-                {
-                  done.push_back ({ item.version, item.output.path,
-                                    file_result{ file_status::failed,
-                                                 {},
-                                                 error.what () } });
-                }
-            }
-          return done;
-        },
-      [&owner, planned = std::move (planned), clipboard = settings.clipboard] (
-          std::optional<std::vector<batch_outcome>> result,
-          bool canceled) -> job_report
+          auto store = catalog_store::read_only (catalog);
+          return capture_exports (store, ids, settings,
+                                  active ? &*active : nullptr, sidecars, stop);
+        }();
+      check_canceled (stop);
+      exported_files result;
+      for (std::size_t i = 0; i < batches.size (); ++i)
         {
-          job_report report;
-          local_files delivered;
-          for (const auto &item : result ? *result : planned)
+          batches[i].execution = engine;
+          result.clipboard.insert (result.clipboard.end (),
+                                   batches[i].items.size (),
+                                   settings[i].clipboard && !sidecars);
+        }
+      if (where == export_destination::disk)
+        result.outcomes = run_exports (batches, stop, std::ref (progress));
+      else
+        result.share = std::move (batches.front ());
+      return result;
+    };
+  auto finish
+      = [&owner, sidecars, where] (std::optional<exported_files> result,
+                                   bool canceled) -> job_report
+    {
+      if (!result || (canceled && result->share))
+        return { _ ("export canceled") };
+      if (result->share)
+        {
+          share::show (owner.window (), owner.workers (),
+                       owner.opened ().catalog, std::move (*result->share), {},
+                       share::desktop_keyring (), where);
+          return { _ ("photographs ready to share") };
+        }
+      job_report report;
+      local_files copy;
+      std::vector<version_id> exported;
+      for (const auto &[item, clipboard] :
+           std::views::zip (result->outcomes, result->clipboard))
+        {
+          report.details.push_back (_outcome (item));
+          if (!item.file)
+            continue;
+          if (item.file->status == file_status::delivered)
             {
-              report.details.push_back (_outcome (item));
-              if (!item.file)
-                continue;
-              if (item.file->status == file_status::delivered)
-                delivered.push_back (item.path);
-              else if (item.file->status != file_status::skipped)
-                report.level = severity::warning;
+              exported.push_back (item.version);
+              if (clipboard)
+                copy.push_back (item.path);
             }
-          if (clipboard && !canceled && !delivered.empty () && owner.window ()
-              && !copy_export (GTK_WIDGET (owner.window ()), delivered))
-            report.details.push_back (_ ("could not copy files to clipboard"));
-          report.summary = std::to_string (delivered.size ()) + " / "
-                           + std::to_string (report.details.size ()) + " "
-                           + _ ("delivered");
-          return report;
-        });
+          else if (item.file->status != file_status::skipped)
+            report.level = severity::warning;
+        }
+      if (!sidecars && !exported.empty ())
+        record_delivery (owner.store (), owner.events (), exported,
+                         delivery::exported);
+      if (!canceled && !copy.empty () && owner.window ()
+          && !copy_export (GTK_WIDGET (owner.window ()), copy))
+        report.details.push_back (_ ("could not copy files to clipboard"));
+      report.summary = std::to_string (exported.size ()) + " / "
+                       + std::to_string (result->outcomes.size ()) + " "
+                       + _ ("delivered");
+      return report;
+    };
+  auto start
+      = [&owner, prepare = std::move (prepare), finish, sidecars] () mutable
+    {
+      owner.jobs ().start (sidecars ? _ ("write XMP sidecars")
+                                    : _ ("export photographs"),
+                           std::move (prepare), finish);
+    };
+  if (ask && !sidecars && owner.settings ().get (ask_replace))
+    confirm (GTK_WIDGET (owner.window ()), _ ("overwrite existing files?"),
+             _ ("export will replace existing files"), std::move (start));
+  else
+    start ();
+}
 }
 
 static panel_instance
@@ -248,11 +244,187 @@ _files_buttons (desk &owner, const char *name, const char *label,
              } };
 }
 
-static panel_instance
+namespace
+{
+std::string
+_stored (desk &d)
+{
+  return d.settings ().text (export_group, "current");
+}
+
+export_settings
+_options (desk &d)
+{
+  const auto saved = _stored (d);
+  return saved.empty () ? default_export () : decode_export (saved);
+}
+
+struct export_panel
+{
+  desk &d;
+  GtkBox *body, *list;
+  export_reader read{};
+  std::string saved{};
+  std::map<std::string, std::string> presets{};
+  std::map<std::string, GtkCheckButton *> rows{};
+  GtkWidget *send, *multiple;
+  std::vector<std::string> styles{};
+  std::weak_ptr<export_panel> weak{};
+
+  void
+  apply (const export_settings &value)
+  {
+    while (auto *child = gtk_widget_get_first_child (GTK_WIDGET (body)))
+      gtk_box_remove (body, child);
+    read = export_controls (
+        body, value, d.settings ().get (files::allow_lab_output), styles,
+        [self = weak]
+          {
+            if (const auto panel = self.lock ())
+              try
+                {
+                  panel->save ();
+                }
+              catch (const std::invalid_argument &)
+                { /* incomplete entry */
+                }
+          });
+    save ();
+  }
+
+  void
+  save ()
+  {
+    saved = encode_export (read ());
+    d.settings ().set_text (export_group, "current", saved);
+  }
+
+  void
+  update ()
+  {
+    auto names = style_names (d.store ());
+    if (!read || saved != _stored (d) || names != styles)
+      {
+        styles = std::move (names);
+        apply (_options (d));
+      }
+    auto available = saved_settings (d.store (), "export");
+    if (available != presets)
+      {
+        presets = std::move (available);
+        rows.clear ();
+        while (auto *child = gtk_widget_get_first_child (GTK_WIDGET (list)))
+          gtk_box_remove (list, child);
+        for (const auto &[name, value] : presets)
+          {
+            g_autofree char *key
+                = g_uri_escape_string (name.c_str (), nullptr, false);
+            auto *row = files::toggle (list, name.c_str (),
+                                       d.settings ().text ("export/batch", key)
+                                           == "1");
+            rows.emplace (name, row);
+            gtk::on (
+                row, "toggled",
+                [self = weak, k = std::string (key)] (GtkCheckButton *control)
+                  {
+                    if (auto panel = self.lock ())
+                      {
+                        panel->d.settings ().set_text (
+                            "export/batch", k,
+                            files::read (control) ? "1" : "0");
+                        panel->sensitivity ();
+                      }
+                  });
+          }
+      }
+    sensitivity ();
+  }
+
+  void
+  sensitivity ()
+  {
+    const bool photos = !d.targets ().versions.empty ();
+    gtk_widget_set_sensitive (send, photos);
+    gtk_widget_set_sensitive (
+        multiple,
+        photos
+            && std::ranges::any_of (rows, [] (const auto &entry)
+                                      { return files::read (entry.second); }));
+  }
+
+  void
+  batch ()
+  {
+    std::vector<export_settings> settings;
+    for (const auto &[name, control] : rows)
+      if (files::read (control))
+        settings.push_back (decode_export (presets.at (name)));
+    _submit (d, d.targets (), d.editor () ? d.editor ()->current () : nullptr,
+             std::move (settings));
+  }
+};
+
+export_settings
+_current (desk &d)
+{
+  if (auto *w
+      = d.panels ().widget (d.editor () ? "darkroom_export" : "export"))
+    if (auto *active = gtk::attached<std::weak_ptr<export_panel>> (w))
+      if (auto panel = active->lock (); panel && panel->saved == _stored (d))
+        return panel->read ();
+  return _options (d);
+}
+
+panel_instance
 _export_panel (desk &d)
 {
-  return _files_buttons (d, "export/options", _ ("export settings..."),
-                         "export", _ ("export"));
+  auto *box = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 3));
+  files::compact (box, true);
+  auto *body = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 3));
+  gtk_box_append (box, GTK_WIDGET (body));
+  auto *send = gtk_button_new_with_label (_ ("export"));
+  gtk_box_append (box, send);
+  auto *batch = files::group (box, _ ("multi-preset export"));
+  auto *list = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 2));
+  gtk_box_append (batch, GTK_WIDGET (list));
+  auto state = std::make_shared<export_panel> (d, body, list);
+  state->weak = state;
+  state->send = send;
+  gtk::on (send, "clicked",
+           [weak = state->weak]
+             {
+               if (const auto panel = weak.lock ())
+                 panel->d.run ("export");
+             });
+  state->multiple = files::button (batch, _ ("start batch export"),
+                                   [weak = state->weak]
+                                     {
+                                       if (auto panel = weak.lock ())
+                                         panel->batch ();
+                                     });
+  files::button (box, _ ("write XMP sidecars"),
+                 [weak = state->weak]
+                   {
+                     if (const auto panel = weak.lock ())
+                       panel->d.run ("export/xmp");
+                   });
+  files::button (box, _ ("export settings..."),
+                 [weak = state->weak]
+                   {
+                     if (const auto panel = weak.lock ())
+                       panel->d.run ("export/options");
+                   });
+  gtk::attach<std::weak_ptr<export_panel>> (box, state);
+  state->update ();
+  return { .widget = GTK_WIDGET (box),
+           .owner = state,
+           .update = [state] { state->update (); },
+           .reset = [state] { state->apply (default_export ()); },
+           .presets
+           = { "export", [state] { return encode_export (state->read ()); },
+               [state] (const std::string &json)
+                 { state->apply (decode_export (json)); } } };
+}
 }
 
 static action_spec
@@ -303,19 +475,6 @@ extern const part import{
 };
 }
 
-namespace
-{
-struct exporter
-{
-  export_settings last{ .output = { .path = {},
-                                    .format = export_format::jpeg,
-                                    .discard_alpha = true },
-                        .delivery = { .depth = precision::u8 },
-                        .pattern = "{name}" };
-  action_list::handle action, options;
-};
-}
-
 namespace parts
 {
 extern const part file_export{
@@ -331,62 +490,67 @@ extern const part file_export{
                 .label = N_ ("export"),
                 .views = { "darkroom" },
                 .side = panel_side::left,
-                .position = 100,
+                .position = 300,
                 .build = _export_panel,
                 .expanded = false,
                 .help = "module-reference/utility-modules/shared/export/" } },
-  .start = [] (desk &d) -> std::shared_ptr<void>
-    {
-      auto state = std::make_shared<exporter> ();
-      state->action = d.actions ().add (
-          { "export",
-            N_ ("export"),
-            [s = state.get ()] (const action_call &c)
-              {
-                _export (c.host, c.photos,
-                         c.host.editor () ? c.host.editor ()->current ()
-                                          : nullptr,
-                         s->last);
-              },
-            { "lighttable", "darkroom" },
-            { { GDK_KEY_e, GDK_CONTROL_MASK } },
-            {},
-            20,
-            [] (const action_call &c)
-              { return !c.photos.versions.empty (); } });
-      state->options = d.actions ().add (
-          { "export/options",
-            N_ ("export settings"),
-            [weak = std::weak_ptr (state)] (const action_call &c)
-              {
-                const auto current = weak.lock ();
-                if (!current)
-                  return;
-                const auto live = c.host.editor ()
-                                      ? c.host.editor ()->current ()
-                                      : nullptr;
-                show_export (c.host.window (), current->last,
-                             c.host.settings ().get (files::allow_lab_output),
-                             [weak, live, &d = c.host,
-                              targets = c.photos] (export_settings settings,
-                                                   export_destination where)
-                               {
-                                 const auto s = weak.lock ();
-                                 if (!s)
-                                   return;
-                                 _export (d, targets, live, settings, where);
-                                 if (where == export_destination::disk)
-                                   s->last = std::move (settings);
-                               });
-              },
-            { "lighttable", "darkroom" },
-            {},
-            action_place::menu,
-            20,
-            [] (const action_call &c)
-              { return !c.photos.versions.empty (); } });
-      return state;
-    }
+  .actions
+  = { { "export",
+        N_ ("export"),
+        [] (const action_call &c)
+          {
+            _submit (c.host, c.photos,
+                     c.host.editor () ? c.host.editor ()->current () : nullptr,
+                     { _current (c.host) });
+          },
+        { "lighttable", "darkroom" },
+        { { GDK_KEY_e, GDK_CONTROL_MASK } },
+        {},
+        20,
+        [] (const action_call &c) { return !c.photos.versions.empty (); } },
+      { "export/xmp",
+        N_ ("write XMP sidecars"),
+        [] (const action_call &c)
+          {
+            _submit (c.host, c.photos, nullptr, { _current (c.host) }, true);
+          },
+        { "lighttable", "darkroom" },
+        {},
+        action_place::menu,
+        21,
+        [] (const action_call &c) { return !c.photos.versions.empty (); } },
+      { "export/options",
+        N_ ("export settings"),
+        [] (const action_call &c)
+          {
+            auto &d = c.host;
+            files::form dialog (d.window (), _ ("export photographs"));
+            auto read
+                = export_controls (dialog.body, _current (d),
+                                   d.settings ().get (files::allow_lab_output),
+                                   style_names (d.store ()));
+            dialog.accept (
+                _ ("export"),
+                [&d, read,
+                 live = d.editor () ? d.editor ()->current () : nullptr,
+                 targets = c.photos]
+                  {
+                    auto options = read ();
+                    _submit (d, targets, live, { options });
+                    if (options.destination == export_destination::disk)
+                      {
+                        d.settings ().set_text (export_group, "current",
+                                                encode_export (options));
+                        d.changed ();
+                      }
+                  });
+          },
+        { "lighttable", "darkroom" },
+        {},
+        action_place::menu,
+        20,
+        [] (const action_call &c) { return !c.photos.versions.empty (); } } },
+  .settings = { { "export", N_ ("export"), { &ask_replace } } }
 };
 }
 }

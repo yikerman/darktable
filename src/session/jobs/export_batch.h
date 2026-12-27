@@ -198,7 +198,8 @@ struct live_export
 std::vector<photo_batch>
 capture_exports (catalog_store &store, std::span<const version_id> ids,
                  std::span<const export_settings> settings,
-                 const live_export *live = nullptr, bool sidecars = false);
+                 const live_export *live = nullptr, bool sidecars = false,
+                 std::stop_token stop = {});
 
 struct batch_outcome
 {

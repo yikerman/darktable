@@ -172,12 +172,12 @@ _files (desk &d, const cases::profile &paths)
   check (first.has_value ());
   const auto reference = decode_source (*first);
   check (reference.facts.full.width == 1);
-  check (browse.hover (page.cell (0)));
+  check (browse.hover (browse.page (0, 3).cell (0)));
   send ("key d");
   wait ([&] { return d.editor () && !d.busy () && d.editor ()->current (); });
   auto &room = *d.editor ();
   check (room.current ()->document.version ().id == page.cell (0).id);
-  check (browse.hover (page.cell (1)));
+  check (browse.hover (browse.page (0, 3).cell (1)));
   check (d.targets ().versions == std::vector{ page.cell (1).id }
          && d.run ("export"));
   check (browse.hover ({}));

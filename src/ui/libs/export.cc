@@ -6,6 +6,7 @@
 */
 
 #include "ui/gtk_ffi.hpp"
+#include "ui/gui/desktop/input.h"
 #include "ui/gui/preferences_dialogs.hpp"
 
 #include <algorithm>
@@ -25,18 +26,21 @@ using configure = std::function<void (export_settings &)>;
 
 configure
 _format (GtkBox *body, const export_format_info &selected,
-         const export_settings &initial, bool allow_xyz)
+         const export_settings &initial, bool allow_xyz,
+         const std::vector<std::string> &styles)
 {
   while (auto *child = gtk_widget_get_first_child (GTK_WIDGET (body)))
     gtk_box_remove (body, child);
   const auto f = selected.format;
   if (f == copy)
     return [] (export_settings &s) { s.output.format = copy; };
-  auto *group = section (body, _ ("encoding"));
+  auto *group = body;
   const bool restore = initial.output.format == f;
   const export_output defaults = restore ? initial.output : export_output{};
-  const char *names[]{ _ ("8-bit"),  _ ("10-bit"),       _ ("12-bit"),
-                       _ ("16-bit"), _ ("16-bit float"), _ ("32-bit float") };
+  const std::array names{
+    _ ("8-bit"),  _ ("10-bit"),       _ ("12-bit"),
+    _ ("16-bit"), _ ("16-bit float"), _ ("32-bit float")
+  };
   std::vector<const char *> labels;
   unsigned index = 0;
   for (auto depth : selected.depths)
@@ -54,6 +58,8 @@ _format (GtkBox *body, const export_format_info &selected,
                gtk_widget_set_sensitive (GTK_WIDGET (dithering),
                                          !floating_point (selected.depths[n]));
              });
+  if (selected.depths.size () == 1)
+    gtk_widget_set_visible (gtk_widget_get_parent (GTK_WIDGET (depth)), false);
   const bool drop_alpha = selected.opaque;
   if (drop_alpha)
     gtk_box_append (group,
@@ -180,16 +186,29 @@ _format (GtkBox *body, const export_format_info &selected,
     }
   if (f == tiff || f == exr || f == xcf)
     {
-      auto *id = text (group, _ ("optional mask ID"),
+      auto *masks = files::group (group, _ ("store masks"));
+      auto *source = text (masks, _ ("mask name"),
+                           restore ? initial.delivery.mask : "");
+      auto *id = text (masks, _ ("optional mask ID"),
                        defaults.mask_name && initial.delivery.plane
                            ? std::to_string (initial.delivery.plane->value)
                            : "");
-      auto *name = text (group, _ ("mask layer name"),
+      auto *name = text (masks, _ ("mask layer name"),
                          defaults.mask_name.value_or (""));
       settings.push_back (
           [=] (auto &s)
             {
               auto value = read (id);
+              if (!read (source).empty ())
+                {
+                  if (!value.empty ())
+                    throw std::invalid_argument (
+                        _ ("choose a mask by name or ID"));
+                  s.delivery.mask = read (source);
+                  if (!read (name).empty ())
+                    s.output.mask_name = read (name);
+                  return;
+                }
               if (value.empty () && read (name).empty ())
                 return;
               mask_id mask;
@@ -204,75 +223,250 @@ _format (GtkBox *body, const export_format_info &selected,
             });
     }
 
-  auto *size = section (body, _ ("fit within bounds (0 for unlimited)"));
-  auto *width = number (size, _ ("width (pixels)"), 0, 1000000,
-                        initial.delivery.max_width);
-  auto *height = number (size, _ ("height (pixels)"), 0, 1000000,
-                         initial.delivery.max_height);
+  auto *size = section (body, _ ("global options"));
+  auto *unit
+      = choice (size, _ ("set size"),
+                { _ ("in pixels (for file)"), _ ("in cm (for print)"),
+                  _ ("in inch (for print)"), _ ("by scale (for file)") },
+                unsigned (initial.size.unit));
+  auto *row = GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 2));
+  gtk_box_append (size, GTK_WIDGET (row));
+  const auto extent = [&] (const char *name, double v)
+    {
+      auto *spin
+          = GTK_SPIN_BUTTON (gtk_spin_button_new_with_range (0, 1000000, .01));
+      gtk_spin_button_set_value (spin, v);
+      gtk_editable_set_width_chars (GTK_EDITABLE (spin), 4);
+      gtk_widget_set_hexpand (GTK_WIDGET (spin), true);
+      gtk_accessible_update_property (GTK_ACCESSIBLE (spin),
+                                      GTK_ACCESSIBLE_PROPERTY_LABEL, name, -1);
+      bind_input (GTK_WIDGET (spin),
+                  { .middle = [spin] (pointer_sample)
+                      { gtk_spin_button_set_value (spin, 0); } });
+      gtk_box_append (row, GTK_WIDGET (spin));
+      return spin;
+    };
+  auto *width = extent (_ ("width"), initial.size.width);
+  gtk_box_append (row, gtk_label_new ("x"));
+  auto *height = extent (_ ("height"), initial.size.height);
+  auto *dpi = number (size, _ ("dpi"), 72, 9600, initial.size.dpi);
+  auto *scale = text (size, _ ("scale"), initial.size.factor);
+  bind_input (GTK_WIDGET (scale),
+              { .middle = [scale] (pointer_sample)
+                  { gtk_editable_set_text (GTK_EDITABLE (scale), "1"); } });
+  changed (
+      unit,
+      [=, previous = initial.size.unit] (unsigned n) mutable
+        {
+          const auto selected_unit = size_unit (n);
+          const auto dimensions = convert_export_size (
+              { previous, gtk_spin_button_get_value (width),
+                gtk_spin_button_get_value (height), read (dpi), read (scale) },
+              selected_unit);
+          previous = selected_unit;
+          gtk_spin_button_set_value (width, dimensions.width);
+          gtk_spin_button_set_value (height, dimensions.height);
+          bool ratio = n == unsigned (size_unit::scale);
+          gtk_widget_set_visible (GTK_WIDGET (row), !ratio);
+          gtk_widget_set_visible (gtk_widget_get_parent (GTK_WIDGET (dpi)),
+                                  n && !ratio);
+          gtk_widget_set_visible (gtk_widget_get_parent (GTK_WIDGET (scale)),
+                                  ratio);
+          for (auto *spin : { width, height })
+            {
+              gtk_spin_button_set_digits (spin, n ? 2 : 0);
+              gtk_spin_button_set_increments (spin, n ? .01 : 1, n ? 1 : 10);
+            }
+        });
   auto *upscale
-      = toggle (size, _ ("allow enlargement"), initial.delivery.upscale);
+      = toggle (size, _ ("allow upscaling"), initial.delivery.upscale);
   const bool netpbm = f == ppm || f == pfm;
-  auto target = initial.delivery.profile ? initial.delivery.profile->settings
-                                         : DT_COLOR_TARGET_NONE;
+  auto target = initial.target;
   if (selected.profile && (netpbm || !restore))
     target = *selected.profile;
-  auto *color = section (body, _ ("output color"));
-  profile_fields profile (color, target, true, allow_xyz);
+  profile_fields profile (size, target, true,
+                          allow_xyz || target.type == DT_COLORSPACE_XYZ);
   gtk_widget_set_sensitive (GTK_WIDGET (profile.type), !netpbm);
-  if (!netpbm)
+  const auto update_profile
+      = [=, active = gtk::weak (GTK_WIDGET (profile.type))]
     {
-      metadata_selection metadata (section (body, _ ("include metadata")),
-                                   initial.metadata);
-      settings.push_back ([=] (auto &s) { s.metadata = metadata.get (); });
+      if (!active)
+        return;
+      const auto value = profile.settings ();
+      const auto icc = value.type == DT_COLORSPACE_FILE
+                           ? pinned_asset::read (value.filename)
+                           : std::nullopt;
+      const bool intents = icc && profile_has_intents (*icc);
+      gtk_widget_set_visible (
+          gtk_widget_get_parent (GTK_WIDGET (profile.intent)), intents);
+      gtk_widget_set_visible (
+          GTK_WIDGET (profile.bpc),
+          intents && value.intent == DT_INTENT_RELATIVE_COLORIMETRIC);
+      const bool pq = dt_colorspaces_hdr_transfer (value.type) == DT_HDR_PQ;
+      gtk_widget_set_visible (
+          gtk_widget_get_parent (GTK_WIDGET (profile.peak)),
+          pq || linear_working (value.type) || (icc && linear_profile (*icc)));
+      gtk_spin_button_set_range (profile.peak, pq ? 204 : 203, 10000);
+    };
+  gtk::on (profile.type, "notify::selected",
+           [=]
+             {
+               const auto t = profile.settings ().type;
+               gtk_spin_button_set_range (profile.peak, 203, 10000);
+               gtk_spin_button_set_value (
+                   profile.peak,
+                   dt_colorspaces_hdr_transfer (t) == DT_HDR_PQ ? 1000 : 203);
+               update_profile ();
+             });
+  gtk::on (profile.intent, "notify::selected", update_profile);
+  gtk::on (profile.icc, "changed", update_profile);
+  if (!target.peak && dt_colorspaces_hdr_transfer (target.type) != DT_HDR_PQ)
+    gtk_spin_button_set_value (profile.peak, 203);
+  update_profile ();
+  auto names_of_styles = styles;
+  if (!initial.style.empty ()
+      && !std::ranges::contains (names_of_styles, initial.style))
+    names_of_styles.push_back (initial.style);
+  std::vector<const char *> names_for_style{ _ ("none") };
+  unsigned style_index = 0;
+  for (const auto &name : names_of_styles)
+    {
+      if (name == initial.style)
+        style_index = names_for_style.size ();
+      names_for_style.push_back (name.c_str ());
     }
-
+  auto *style = choice (size, _ ("style"), names_for_style, style_index);
+  auto *mode = choice (size, _ ("mode"),
+                       { _ ("replace history"), _ ("append history") },
+                       initial.style_mode == paste_mode::append);
+  changed (style,
+           [=] (unsigned n)
+             {
+               gtk_widget_set_visible (
+                   gtk_widget_get_parent (GTK_WIDGET (mode)), n != 0);
+             });
+  if (supported_metadata (f).xmp)
+    {
+      auto fields = supported_metadata (initial.output.format).xmp
+                        ? initial
+                        : default_export (f);
+      fields.output.format = f;
+      settings.push_back (
+          metadata_selection (files::group (body, _ ("metadata")), fields));
+    }
   return [=] (export_settings &s)
     {
       s.output.format = f;
       s.output.discard_alpha = drop_alpha;
-      s.delivery.profile = profile.target ();
+      s.target = profile.settings ();
+      if (s.target.type == DT_COLORSPACE_FILE
+          && read (profile.icc).size () >= sizeof s.target.filename)
+        throw std::invalid_argument (_ ("ICC filename too long"));
       s.delivery.depth = selected.depths[read (depth)];
       s.delivery.dithering
           = read (dithering) && !floating_point (s.delivery.depth)
                 ? dither::automatic
                 : dither::none;
-      s.delivery.max_width = read (width);
-      s.delivery.max_height = read (height);
+      s.size
+          = { size_unit (read (unit)), gtk_spin_button_get_value (width),
+              gtk_spin_button_get_value (height), read (dpi), read (scale) };
       s.delivery.upscale = read (upscale);
+      if (read (style))
+        s.style = names_of_styles.at (read (style) - 1);
+      s.style_mode = read (mode) ? paste_mode::append : paste_mode::overwrite;
       for (const auto &get : settings)
         get (s);
     };
 }
-}
 
 void
-show_export (GtkWindow *parent, const export_settings &initial, bool allow_xyz,
-             std::function<void (export_settings, export_destination)> submit)
+_watch (GtkWidget *w, const std::function<void ()> &change)
+{
+  if (GTK_IS_SPIN_BUTTON (w))
+    gtk::on (w, "value-changed", change);
+  else if (GTK_IS_ENTRY (w))
+    gtk::on (w, "changed", change);
+  else if (GTK_IS_DROP_DOWN (w))
+    gtk::on (w, "notify::selected", change);
+  else if (GTK_IS_CHECK_BUTTON (w))
+    gtk::on (w, "toggled", change);
+  else if (GTK_IS_TEXT_VIEW (w))
+    gtk::on (gtk_text_view_get_buffer (GTK_TEXT_VIEW (w)), "changed", change);
+  else if (GTK_IS_EXPANDER (w))
+    _watch (gtk_expander_get_child (GTK_EXPANDER (w)), change);
+  else if (GTK_IS_BOX (w))
+    for (auto *child = gtk_widget_get_first_child (w); child;
+         child = gtk_widget_get_next_sibling (child))
+      _watch (child, change);
+}
+}
+
+export_reader
+export_controls (GtkBox *parent, const export_settings &initial,
+                 bool allow_xyz, const std::vector<std::string> &styles,
+                 std::function<void ()> change)
 {
   using namespace files;
-  form dialog (parent, _ ("export photographs"));
-  auto *destination = section (dialog.body, _ ("destination"));
+  auto *destination = section (parent, _ ("storage options"));
   auto *where = choice (destination, _ ("target storage"),
                         { _ ("file on disk"), _ ("website gallery"),
                           _ ("LaTeX book"), _ ("email"), "Piwigo" },
-                        0);
-  auto *folder = path (destination, _ ("folder"), file_choice::folder,
-                       initial.output.path);
-  auto *pattern = text (destination, _ ("filename"), initial.pattern);
+                        unsigned (initial.destination));
+  const bool inline_panel = bool (change);
+  auto *folder = inline_panel
+                     ? nullptr
+                     : path (destination, _ ("folder"), file_choice::folder,
+                             initial.output.path);
+  auto *pattern
+      = text (destination, _ ("filename"),
+              inline_panel ? (initial.output.path / initial.pattern).string ()
+                           : initial.pattern);
+  if (inline_panel)
+    {
+      auto *row = GTK_BOX (gtk_widget_get_parent (GTK_WIDGET (pattern)));
+      auto *browse = gtk_button_new_from_icon_name ("folder-open-symbolic");
+      gtk_widget_set_tooltip_text (browse, _ ("choose folder"));
+      gtk_box_append (row, browse);
+      clicked (
+          browse,
+          [pattern]
+            {
+              choose_files (
+                  GTK_WIDGET (pattern), file_choice::folder,
+                  _ ("choose folder"),
+                  [pattern] (file_reply reply)
+                    {
+                      if (!reply.error.empty ())
+                        throw std::runtime_error (reply.error);
+                      if (!reply.paths.empty ())
+                        gtk_editable_set_text (
+                            GTK_EDITABLE (pattern),
+                            (reply.paths.front () / "$(FILE_NAME)").c_str ());
+                    });
+            });
+    }
   gtk_widget_set_tooltip_text (
       GTK_WIDGET (pattern),
-      _ ("use {name} and {version}, the extension is added automatically"));
-  auto *replace
-      = toggle (destination, _ ("replace existing exports"),
-                initial.output.collision == collision_policy::replace);
+      _ ("use $(FILE_NAME), $(SEQUENCE) or metadata variables - the extension "
+         "is added automatically"));
+  if (folder)
+    gtk::on (
+        folder, "changed",
+        [=]
+          {
+            if (!read (folder).empty ()
+                && read (pattern)
+                       == "$(FILE_FOLDER)/darktable_exported/$(FILE_NAME)")
+              gtk_editable_set_text (GTK_EDITABLE (pattern), "$(FILE_NAME)");
+          });
+  auto *replace = choice (destination, _ ("on conflict"),
+                          { _ ("create unique filename"), _ ("overwrite"),
+                            _ ("overwrite if changed"), _ ("skip") },
+                          unsigned (initial.conflict));
   auto *clipboard = toggle (
       destination, _ ("copy delivered files to clipboard"), initial.clipboard);
-  changed (where,
-           [weak = gtk::weak (GTK_WIDGET (clipboard))] (unsigned index)
-             {
-               if (weak)
-                 gtk_widget_set_sensitive (weak.get (), index == 0);
-             });
+  changed (where, [=] (unsigned n)
+             { gtk_widget_set_sensitive (GTK_WIDGET (clipboard), n == 0); });
   std::vector<const export_format_info *> choices;
   std::vector<const char *> labels;
   unsigned current = 0;
@@ -285,31 +479,92 @@ show_export (GtkWindow *parent, const export_settings &initial, bool allow_xyz,
         labels.push_back (f.format == export_format::copy ? _ ("copy original")
                                                           : f.name);
       }
-  auto *format = choice (destination, _ ("format"), labels, current);
-  auto *body = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 12));
-  gtk_box_append (dialog.body, GTK_WIDGET (body));
+  auto *formats = section (parent, _ ("format options"));
+  auto *format
+      = choice (formats, inline_panel ? _ ("file format") : _ ("format"),
+                labels, current);
+  auto *body = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 3));
+  gtk_box_append (parent, GTK_WIDGET (body));
   auto configure
       = std::make_shared<std::function<void (export_settings &)>> ();
-  changed (
-      format, [=] (unsigned n)
-        { *configure = _format (body, *choices[n], initial, allow_xyz); });
-
-  dialog.accept (_ ("export"),
-                 [=]
-                   {
-                     export_settings s;
-                     s.output.path = read (folder);
-                     if (!std::filesystem::is_directory (s.output.path))
-                       throw std::invalid_argument (
-                           _ ("choose an existing export folder"));
-                     s.output.path = std::filesystem::absolute (s.output.path);
-                     s.output.collision = read (replace)
-                                              ? collision_policy::replace
-                                              : collision_policy::skip;
-                     s.pattern = read (pattern);
-                     s.clipboard = read (where) == 0 && read (clipboard);
-                     (*configure) (s);
-                     submit (std::move (s), export_destination (read (where)));
-                   });
+  changed (format,
+           [=, state = initial, previous = current,
+            remembered
+            = std::map<export_format, export_settings>{}] (unsigned n) mutable
+             {
+               if (*configure)
+                 {
+                   if (n == previous)
+                     return;
+                   export_settings last;
+                   try
+                     {
+                       (*configure) (last);
+                     }
+                   catch (const std::invalid_argument &)
+                     {
+                       gtk_drop_down_set_selected (format, previous);
+                       throw;
+                     }
+                   if (last.output.format != export_format::copy)
+                     {
+                       remembered.insert_or_assign (last.output.format, last);
+                       const auto support
+                           = supported_metadata (last.output.format);
+                       if (support.xmp)
+                         {
+                           if (!support.exif)
+                             last.exif = state.exif;
+                           if (!support.iptc)
+                             last.iptc = state.iptc;
+                           state = std::move (last);
+                         }
+                       else
+                         {
+                           state.size = last.size;
+                           state.delivery.upscale = last.delivery.upscale;
+                           state.style = last.style;
+                           state.style_mode = last.style_mode;
+                         }
+                     }
+                 }
+               previous = n;
+               auto selected = state;
+               if (const auto it = remembered.find (choices.at (n)->format);
+                   it != remembered.end ())
+                 {
+                   selected.output = it->second.output;
+                   selected.delivery.depth = it->second.delivery.depth;
+                   selected.delivery.plane = it->second.delivery.plane;
+                   selected.delivery.mask = it->second.delivery.mask;
+                 }
+               *configure = _format (body, *choices.at (n), selected,
+                                     allow_xyz, styles);
+               if (change)
+                 _watch (GTK_WIDGET (body), change);
+             });
+  if (change)
+    {
+      _watch (GTK_WIDGET (destination), change);
+      _watch (GTK_WIDGET (format), change);
+    }
+  return [=]
+    {
+      export_settings s;
+      if (folder)
+        s.output.path = read (folder);
+      s.conflict = export_conflict (read (replace));
+      s.pattern = read (pattern);
+      if (!folder
+          && s.pattern == (initial.output.path / initial.pattern).string ())
+        {
+          s.pattern = initial.pattern;
+          s.output.path = initial.output.path;
+        }
+      s.destination = export_destination (read (where));
+      s.clipboard = read (where) == 0 && read (clipboard);
+      (*configure) (s);
+      return s;
+    };
 }
 }

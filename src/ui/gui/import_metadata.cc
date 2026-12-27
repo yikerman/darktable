@@ -19,21 +19,22 @@ namespace
 {
 struct sidebar
 {
+  bool inline_fields;
 };
-bool
+sidebar *
 _compact (GtkBox *body)
 {
   for (auto *w = GTK_WIDGET (body); w; w = gtk_widget_get_parent (w))
-    if (gtk::attached<sidebar> (w))
-      return true;
-  return false;
+    if (auto *style = gtk::attached<sidebar> (w))
+      return style;
+  return nullptr;
 }
 }
 
 void
-compact (GtkBox *body)
+compact (GtkBox *body, bool inline_fields)
 {
-  gtk::attach<sidebar> (body);
+  gtk::attach<sidebar> (body, inline_fields);
 }
 
 GtkBox *
@@ -45,8 +46,8 @@ group (GtkBox *parent, const char *label, bool expanded)
   auto *box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 6);
   gtk_expander_set_child (GTK_EXPANDER (fold), box);
   // a collapsed expander keeps its child unparented
-  if (_compact (parent))
-    compact (GTK_BOX (box));
+  if (auto *style = _compact (parent))
+    compact (GTK_BOX (box), style->inline_fields);
   return GTK_BOX (box);
 }
 
@@ -157,15 +158,25 @@ section (GtkBox *body, const char *label)
 static GtkWidget *
 _field (GtkBox *body, const char *title, GtkWidget *control)
 {
-  const bool narrow = _compact (body);
+  const auto *style = _compact (body);
+  const bool narrow = style && !style->inline_fields;
+  const bool row_layout = style && style->inline_fields;
   auto *row = GTK_BOX (gtk_box_new (narrow ? GTK_ORIENTATION_VERTICAL
                                            : GTK_ORIENTATION_HORIZONTAL,
-                                    narrow ? 2 : 8));
+                                    style ? 2 : 8));
   auto *label = GTK_LABEL (gtk_label_new (title));
   gtk_label_set_mnemonic_widget (label, control);
   gtk_label_set_xalign (label, 0);
   gtk_label_set_wrap (label, true);
-  if (narrow)
+  if (row_layout)
+    {
+      gtk_label_set_max_width_chars (label, 14);
+      gtk_label_set_ellipsize (label, PANGO_ELLIPSIZE_END);
+      gtk_widget_set_tooltip_text (GTK_WIDGET (label), title);
+      if (GTK_IS_EDITABLE (control))
+        gtk_editable_set_width_chars (GTK_EDITABLE (control), 5);
+    }
+  else if (narrow)
     gtk_label_set_wrap_mode (label, PANGO_WRAP_WORD_CHAR);
   else
     {
