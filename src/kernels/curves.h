@@ -8,9 +8,20 @@
 #pragma once
 
 #include "color.h"
+#include <limits>
+#include <vector>
 
 namespace dt
 {
+// a steep last segment can raise legal scene light beyond the float range
+inline Halide::Expr
+finite_curve (Halide::Expr value)
+{
+  using namespace Halide;
+  constexpr float maximum = std::numeric_limits<float>::max ();
+  return select (is_finite (value), value, value < 0.f, -maximum, maximum);
+}
+
 // coefficients fitted by dt_iop_estimate_exp in develop/imageop_math.h
 template <typename Coefficients>
 Halide::Expr
@@ -129,6 +140,23 @@ apply_trc (const RGB &rgb, const Tables &luts, const Coefficients &coeff)
       result[c] = trc (luts[c], fit, rgb[c]);
     }
   return result;
+}
+
+// a chart calibration maps its measured interval and leaves other light alone
+template <typename Table>
+Halide::Func
+chart_curve (const Table &curve, Halide::Expr y,
+             const std::vector<Halide::Var> &position)
+{
+  using namespace Halide;
+  RDom j (0, curve.dim (1).extent () - 1);
+  Func mapped;
+  mapped (position) = y;
+  const Expr t = (y - curve (0, j)) / (curve (0, j + 1) - curve (0, j));
+  mapped (position)
+      = select (y >= curve (0, j) && y <= curve (0, j + 1),
+                lerp (curve (1, j), curve (1, j + 1), t), mapped (position));
+  return mapped;
 }
 }
 // clang-format off

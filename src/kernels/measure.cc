@@ -5,7 +5,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
-#include "kernels/color.h"
+#include "kernels/curves.h"
 #include "kernels/pointwise.h"
 
 namespace
@@ -121,12 +121,7 @@ public:
     auto xyz = dt::lab_to_xyz (
         { source (i, 0, 0), source (i, 0, 1), source (i, 0, 2) });
     const Expr y = xyz[1];
-    RDom j (0, curve.dim (1).extent () - 1);
-    Func mapped;
-    mapped (i) = y;
-    const Expr t = (y - curve (0, j)) / (curve (0, j + 1) - curve (0, j));
-    mapped (i) = select (y >= curve (0, j) && y <= curve (0, j + 1),
-                         lerp (curve (1, j), curve (1, j + 1), t), mapped (i));
+    auto mapped = dt::chart_curve (curve, y, { i });
     // as an rgb curve that keeps colors by their luminance
     for (auto &light : xyz)
       light *= select (y > 0.f, mapped (i) / y, 1.f);

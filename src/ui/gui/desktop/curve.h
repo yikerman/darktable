@@ -7,18 +7,12 @@
 
 #pragma once
 
+#include "core/curve.h"
+#include "ui/dtgtk/paint.hpp"
 #include "ui/gui/desktop/input.h"
-#include <vector>
 
 namespace dt
 {
-struct knot
-{
-  double x, y;
-  bool operator== (const knot &) const = default;
-};
-
-using curve_points = std::vector<knot>;
 using curve_change = std::function<void (drag_phase, std::size_t selected,
                                          const curve_points &)>;
 
@@ -26,5 +20,23 @@ using curve_change = std::function<void (drag_phase, std::size_t selected,
 GtkWidget *curve_editor (const char *label, curve_points points,
                          curve_change changed);
 void set_curve (GtkWidget *curve, curve_points points);
+
+struct curve_view
+{
+  interpolation method = interpolation::monotone_hermite;
+  bool lab = false;
+  double minimum = 0, maximum = 255, log_x = 0, log_y = 0;
+  painter background{};
+};
+
+struct curve_actions
+{
+  curve_change changed;
+  std::function<void ()> reset;
+};
+
+GtkWidget *curve_editor (const char *label, curve_points points,
+                         curve_actions actions, curve_view view);
+void set_curve (GtkWidget *curve, curve_points points, curve_view view);
 void unbind_curve (GtkWidget *curve);
 }
