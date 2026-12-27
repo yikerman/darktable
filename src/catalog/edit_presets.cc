@@ -315,7 +315,8 @@ set_workflow (catalog_store &store, pixel_workflow choice, bool per_camera)
 
 settings
 preferred_settings (catalog_store &store, const operation_spec &spec,
-                    const metadata_fields &facts, bool secondary)
+                    const metadata_fields &facts, bool secondary,
+                    input_kind kind)
 {
   if (!spec.preferred)
     return defaults (spec.name);
@@ -331,7 +332,10 @@ preferred_settings (catalog_store &store, const operation_spec &spec,
     get ("exif_model"),
     secondary,
     saved_settings (store, "workflow").contains ("per_camera"),
-    float (fact_number (get ("exposure_bias")).value_or (0))
+    float (fact_number (get ("exposure_bias")).value_or (0)),
+    kind,
+    kind != input_kind::rgb && workflow (store) < pixel_workflow::display,
+    float (fact_number (get ("baseline_exposure")).value_or (0))
   };
   return { spec.name, spec.preferred (context) };
 }

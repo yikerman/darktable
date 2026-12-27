@@ -618,6 +618,20 @@ std::vector<std::uint8_t>
 encode_fragment (const valid_fragment &parts)
 {
   writer out;
+  const auto &options = parts.choices ();
+  if (!options.order.empty () || !options.reset.empty ())
+    {
+      out.tag ("darktable-style-1");
+      _count (out, options.order.size ());
+      for (const auto &[operation, name] : options.order)
+        {
+          _text (out, operation, 255);
+          _text (out, name, 4096);
+        }
+      _count (out, options.reset.size ());
+      for (const auto id : options.reset)
+        _number (out, id.value);
+    }
   edit image{};
   image.stack = parts->stack;
   image.masks = parts->masks;
@@ -628,9 +642,27 @@ encode_fragment (const valid_fragment &parts)
 valid_fragment
 decode_fragment (std::span<const std::uint8_t> bytes)
 {
-  auto image = _decode<edit> (bytes, _edit);
-  return checked (validate_fragment (
-      { std::move (image.stack), std::move (image.masks) }));
+  reader in{ bytes };
+  fragment_choices options;
+  if (in.tag ("darktable-style-1"))
+    {
+      options.order.resize (_count (in, 0));
+      for (auto &[operation, name] : options.order)
+        {
+          _text (in, operation, 255);
+          _text (in, name, 4096);
+        }
+      for (auto n = _count (in, 0); n; --n)
+        {
+          instance_id id{};
+          _number (in, id.value);
+          _require (options.reset.insert (id).second);
+        }
+    }
+  auto image = _decode<edit> (in.data, _edit);
+  return checked (
+      validate_fragment ({ std::move (image.stack), std::move (image.masks) },
+                         std::move (options)));
 }
 
 std::vector<std::uint8_t>

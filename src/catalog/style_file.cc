@@ -33,8 +33,8 @@ _transfer (catalog_store &from, catalog_store &to, const recipe_name &recipe,
           = catalog_detail::copy_references (tx, resources, false, change);
       for (auto &item : fragment.stack)
         catalog_detail::rebind_layer (item.params, ids);
-      bytes = encode_fragment (
-          checked (validate_fragment (std::move (fragment))));
+      bytes = encode_fragment (checked (validate_fragment (
+          std::move (fragment), style.fragment.choices ())));
     }
   else if (operation == input_color_panel || operation == output_color_panel)
     {

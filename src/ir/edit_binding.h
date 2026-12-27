@@ -284,6 +284,9 @@ struct preset_context
   std::string_view maker, model, alternate_maker, alternate_model;
   bool secondary = false, per_camera = false;
   float exposure_bias = 0;
+  input_kind kind = input_kind::rgb;
+  bool scene = false;
+  float baseline = 0;
 };
 
 struct operation_preset

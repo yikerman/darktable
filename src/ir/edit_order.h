@@ -116,6 +116,17 @@ private:
   std::shared_ptr<const contents> data;
 };
 
+// order covers the whole source stack, including rows left out of the style
+using module_order = std::vector<std::pair<std::string, std::string>>;
+struct fragment_choices
+{
+  module_order order{};
+  std::set<instance_id> reset{};
+  bool operator== (const fragment_choices &) const = default;
+};
+
+module_order order_of (const edit_fragment &parts);
+
 // a fragment that keeps every rule which does not depend on the original
 class valid_fragment
 {
@@ -131,12 +142,22 @@ public:
     return &parts;
   }
 
+  const fragment_choices &
+  choices () const
+  {
+    return options;
+  }
+
 private:
-  explicit valid_fragment (edit_fragment parts) : parts (std::move (parts)) {}
+  valid_fragment (edit_fragment parts, fragment_choices options)
+      : parts (std::move (parts)), options (std::move (options))
+  {
+  }
   friend std::expected<valid_fragment, edit_error>
-  validate_fragment (edit_fragment parts);
+  validate_fragment (edit_fragment parts, fragment_choices options);
 
   edit_fragment parts;
+  fragment_choices options;
 };
 
 // whether the profile can replace what such an original says of its colors
@@ -147,12 +168,26 @@ bool assignable (dt_colorspaces_color_profile_type_t profile,
 [[nodiscard]] std::expected<valid_edit, edit_error>
 validate_order (edit image);
 [[nodiscard]] std::expected<valid_fragment, edit_error>
-validate_fragment (edit_fragment parts);
+validate_fragment (edit_fragment parts, fragment_choices options = {});
 
 // what another original can take over: all but the steps that turn the codes
 // of the sensor into rgb. fails if something refers to these
 [[nodiscard]] std::expected<valid_fragment, edit_error>
 detach (const valid_edit &image);
+
+struct part_selection
+{
+  std::set<instance_id> include{}, reset{};
+  bool order = false;
+};
+
+// current history IDs to their matching style IDs
+std::map<instance_id, instance_id> match_parts (const valid_fragment &style,
+                                                const valid_fragment &history);
+
+[[nodiscard]] std::expected<valid_fragment, edit_error>
+update_fragment (const valid_fragment &style, const part_selection &keep,
+                 const valid_fragment &history, const part_selection &update);
 
 // follow all stored links, including disabled members and inactive forms
 std::set<mask_id> mask_closure (const std::map<mask_id, mask> &forms,

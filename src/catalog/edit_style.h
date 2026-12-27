@@ -83,6 +83,15 @@ copy_parts (const valid_edit &root, const revision_resources &resources,
             const std::optional<std::set<instance_id>> &selection = {});
 edit_style choose_parts (const edit_style &style,
                          const std::set<instance_id> &selection);
+edit_style select_style (const edit_style &style, const part_selection &keep,
+                         const edit_style *history = nullptr,
+                         const part_selection &update = {});
+
+// bind reset instructions at capture, before leaving the catalog
+[[nodiscard]] std::expected<edit_style, edit_error>
+resolve_style (catalog_store &store, version_id version,
+               const valid_edit &root, const edit_style &style,
+               paste_mode mode);
 [[nodiscard]] edit_change preview_style (const valid_edit &root,
                                          const valid_fragment &style,
                                          paste_mode mode);
@@ -91,6 +100,11 @@ edit_style choose_parts (const edit_style &style,
                                           std::span<const edit_style> styles,
                                           paste_mode mode,
                                           revision_resources &available);
+
+[[nodiscard]] edit_change
+preview_styles (catalog_store &store, version_id version,
+                const valid_edit &root, std::span<const edit_style> styles,
+                paste_mode mode, revision_resources &available);
 
 struct style_change
 {

@@ -25,7 +25,7 @@ std::vector<std::uint8_t> encode_edit (const valid_edit &image);
 // any readable version becomes a current edit. stored bytes stay as they are.
 // damaged, invalid or unsupported ones throw std::invalid_argument
 valid_edit decode_edit (std::span<const std::uint8_t> bytes);
-// a fragment is saved as an edit of no original
+// an optional style header followed by an edit of no original
 std::vector<std::uint8_t> encode_fragment (const valid_fragment &parts);
 valid_fragment decode_fragment (std::span<const std::uint8_t> bytes);
 

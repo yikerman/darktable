@@ -30,6 +30,7 @@ camera_fields ()
                                           { "lens", false },
                                           { "exposure", true },
                                           { "exposure_bias", true },
+                                          { "baseline_exposure", true },
                                           { "aperture", true },
                                           { "iso", true },
                                           { "focal_length", true },

@@ -106,6 +106,12 @@ extern const operation_spec exposure_spec = operation_definition<s>{
   .presets = { { N_ ("magic lantern defaults"),
                  { .deflicker = true, .compensate_highlights = false } } },
   .upgrades = { _keep_gain },
-  .scene_default = true
+  .scene_default = true,
+  .preferred =
+      [] (const preset_context &c)
+    {
+      return default_exposure (!c.secondary, c.scene,
+                               c.kind == input_kind::monochrome, c.baseline);
+    }
 };
 }

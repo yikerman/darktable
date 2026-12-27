@@ -61,7 +61,10 @@ prepare_import (const std::filesystem::path &file, std::stop_token stop)
   fields["full_height"] = std::to_string (facts.full.height);
   fields["monochrome"] = facts.kind () == input_kind::monochrome ? "1" : "0";
   if (facts.raw ())
-    fields["kind"] = "raw";
+    {
+      fields["kind"] = "raw";
+      fields["baseline_exposure"] = fact_text (facts.baseline_exposure);
+    }
   else if (facts.decoder == image_decoder::pfm
            || facts.decoder == image_decoder::rgbe
            || facts.decoder == image_decoder::exr

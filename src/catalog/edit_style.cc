@@ -151,38 +151,129 @@ freeze_style_targets (catalog_store &store, const browse_targets &targets)
   return result;
 }
 
-static edit_style
-_parts (edit_fragment parts, const revision_resources &resources,
-        const std::optional<std::set<instance_id>> &selection)
-{
-  std::set<instance_id> excluded;
-  std::erase_if (parts.stack,
-                 [&] (const auto &item)
-                   {
-                     if (selection ? !selection->contains (item.id)
-                                   : operation (item.params.name).unsafe_copy)
-                       return excluded.insert (item.id).second;
-                     return false;
-                   });
-  std::erase_if (parts.masks, [&] (const auto &part)
-                   { return excluded.contains (part.second.producer); });
-  if (parts.stack.empty ())
-    throw std::invalid_argument ("no edits to copy");
-  auto fragment = checked (validate_fragment (std::move (parts)));
-  return { fragment, resolve_fragment (fragment, resources) };
-}
-
 edit_style
 copy_parts (const valid_edit &root, const revision_resources &resources,
             const std::optional<std::set<instance_id>> &selection)
 {
-  return _parts (*checked (detach (root)), resources, selection);
+  edit_style source{ checked (detach (root)), resources };
+  if (selection)
+    return choose_parts (source, *selection);
+  part_selection chosen;
+  for (const auto &item : source.fragment->stack)
+    if (!operation (item.params.name).unsafe_copy)
+      chosen.include.insert (item.id);
+  return select_style (source, chosen);
 }
 
 edit_style
 choose_parts (const edit_style &style, const std::set<instance_id> &selection)
 {
-  return _parts (*style.fragment, style.resources, selection);
+  auto reset = style.fragment.choices ().reset;
+  std::erase_if (reset,
+                 [&] (instance_id id) { return !selection.contains (id); });
+  return select_style (style, { selection, std::move (reset),
+                                !style.fragment.choices ().order.empty () });
+}
+
+static void
+_include (revision_resources &all, const revision_resources &added)
+{
+  all.revisions.insert_range (added.revisions);
+  all.assets.insert_range (added.assets);
+  all.originals.insert_range (added.originals);
+}
+
+edit_style
+select_style (const edit_style &style, const part_selection &keep,
+              const edit_style *history, const part_selection &update)
+{
+  auto fragment = checked (
+      update_fragment (style.fragment, keep,
+                       history ? history->fragment : style.fragment, update));
+  if (fragment->stack.empty ())
+    throw std::invalid_argument ("no edits to copy");
+  auto available = style.resources;
+  if (history)
+    _include (available, history->resources);
+  return { fragment, resolve_fragment (fragment, available) };
+}
+
+std::expected<edit_style, edit_error>
+resolve_style (catalog_store &store, version_id version,
+               const valid_edit &root, const edit_style &style,
+               paste_mode mode)
+{
+  const auto &choices = style.fragment.choices ();
+  if (choices.reset.empty ())
+    return style;
+  auto parts = *style.fragment;
+  auto available = style.resources;
+  const auto facts = read_metadata (store, root->source);
+  const bool sensor = root->input.kind != input_kind::rgb;
+  std::optional<revision_closure> initial;
+  const auto from_initial = [&] (const operation_spec &spec)
+    {
+      return spec.initial
+             && (!spec.preferred
+                 || (spec.scene_default
+                     && !facts.contains ("baseline_exposure")
+                     && workflow (store) < pixel_workflow::display));
+    };
+  if (sensor
+      && std::ranges::any_of (parts.stack,
+                              [&] (const auto &item)
+                                {
+                                  return choices.reset.contains (item.id)
+                                         && from_initial (
+                                             operation (item.params.name));
+                                }))
+    {
+      statement row (store,
+                     "SELECT initial FROM versions WHERE id=? AND source=? "
+                     "AND initial IS NOT NULL",
+                     version.value, root->source.bytes);
+      if (row.step ())
+        initial = load_owned_revision (store, revision_id{ row.integer (0) });
+    }
+  std::set<std::string> seen;
+  if (mode == paste_mode::append)
+    for (const auto &item : root->stack)
+      seen.insert (item.params.name);
+  for (auto &item : parts.stack)
+    {
+      const auto &spec = operation (item.params.name);
+      const bool secondary
+          = !seen.insert (spec.name).second && !spec.single_instance;
+      if (!choices.reset.contains (item.id))
+        continue;
+      item.params = preferred_settings (store, spec, facts, secondary,
+                                        root->input.kind);
+      // older originals have no recorded baseline. The initial edit still
+      // carries the settings derived from that sensor
+      if (initial && from_initial (spec)
+          && (!spec.scene_default || !secondary))
+        if (const auto it = std::ranges::find_if (
+                initial->root->stack, [&] (const instance &i)
+                  { return i.params.name == spec.name; });
+            it != initial->root->stack.end ())
+          {
+            item.params = it->params;
+            _include (available, initial->resources);
+          }
+      if (const auto preset = automatic_preset (store, spec.name, facts))
+        {
+          operation_fields patch;
+          for (const auto &key : preset->settings.keys)
+            patch.emplace (key, preset->settings.values.fields.at (key));
+          item.params.patch (patch);
+          _include (available, preset->resources);
+        }
+    }
+  const auto resolved
+      = validate_fragment (std::move (parts), { .order = choices.order });
+  if (!resolved)
+    return std::unexpected (resolved.error ());
+  return edit_style{ *resolved, resolve_fragment (*resolved, available) };
 }
 
 edit_change
@@ -221,11 +312,35 @@ preview_styles (const valid_edit &root, std::span<const edit_style> styles,
       mode = paste_mode::append;
     }
   for (const auto &style : styles)
+    _include (available, style.resources);
+  return result;
+}
+
+edit_change
+preview_styles (catalog_store &store, version_id version,
+                const valid_edit &root, std::span<const edit_style> styles,
+                paste_mode mode, revision_resources &available)
+{
+  auto result = root;
+  revision_resources captured;
+  for (const auto &style : styles)
     {
-      available.revisions.insert_range (style.resources.revisions);
-      available.assets.insert_range (style.resources.assets);
-      available.originals.insert_range (style.resources.originals);
+      std::optional<edit_style> bound;
+      if (!style.fragment.choices ().reset.empty ())
+        {
+          auto ready = resolve_style (store, version, result, style, mode);
+          if (!ready)
+            return std::unexpected (ready.error ());
+          bound = *std::move (ready);
+        }
+      auto next = preview_styles (result, { bound ? &*bound : &style, 1 },
+                                  mode, captured);
+      if (!next)
+        return next;
+      result = *next;
+      mode = paste_mode::append;
     }
+  _include (available, captured);
   return result;
 }
 
@@ -257,7 +372,8 @@ _apply (catalog_store &store, catalog_write &tx,
           available = std::move (loaded.resources);
           return loaded.root;
         }();
-      const auto styled = preview_styles (root, styles, mode, available);
+      const auto styled
+          = preview_styles (store, target.id, root, styles, mode, available);
       if (!styled)
         {
           change.refused.push_back ({ target, styled.error () });

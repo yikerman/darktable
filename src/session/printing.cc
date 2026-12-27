@@ -234,7 +234,10 @@ capture (catalog_store &store, layout plan, std::stop_token stop)
       auto photo = load_revision (store, *v.head, originals);
       if (result.style)
         {
-          const auto &style = *result.style;
+          const auto style = checked (
+              resolve_style (store, v.id, photo.root, *result.style,
+                             result.plan.append ? paste_mode::append
+                                                : paste_mode::overwrite));
           edit root = *photo.root;
           if (!result.plan.append)
             {

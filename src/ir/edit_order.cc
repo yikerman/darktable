@@ -379,12 +379,80 @@ validate_order (edit image)
                        std::move (check.children_first) });
 }
 
-std::expected<valid_fragment, edit_error>
-validate_fragment (edit_fragment parts)
+module_order
+order_of (const edit_fragment &parts)
 {
-  if (auto error = checker{ parts.stack, parts.masks, {} }())
+  module_order order;
+  for (const auto &item : parts.stack)
+    order.emplace_back (item.params.name, item.name);
+  return order;
+}
+
+// reorder only the RGB slots named by the source. Extra instances keep
+// their relative order at the last matching position
+static void
+_arrange (std::vector<instance> &stack, const module_order &order,
+          input_kind kind)
+{
+  if (order.empty ())
+    return;
+  std::map<module_order::value_type, std::deque<std::size_t>> ranks;
+  std::map<std::string, std::size_t> last;
+  for (std::size_t i = 0; i < order.size (); ++i)
+    {
+      ranks[order[i]].push_back (i);
+      last[order[i].first] = i;
+    }
+  std::vector<std::size_t> slots;
+  std::vector<std::pair<std::size_t, instance>> items;
+  for (std::size_t i = 0; i < stack.size (); ++i)
+    {
+      auto &item = stack[i];
+      const auto found = last.find (item.params.name);
+      if (found == last.end ()
+          || operation (item.params.name).formats (kind).reads != picture::rgb)
+        continue;
+      auto &matches = ranks[{ item.params.name, item.name }];
+      auto rank = matches.empty () ? found->second : matches.front ();
+      if (matches.size () > 1)
+        matches.pop_front ();
+      slots.push_back (i);
+      items.emplace_back (rank, std::move (item));
+    }
+  std::ranges::stable_sort (items, {}, &decltype (items)::value_type::first);
+  for (auto [slot, item] : std::views::zip (slots, items))
+    stack[slot] = std::move (item.second);
+}
+
+std::expected<valid_fragment, edit_error>
+validate_fragment (edit_fragment parts, fragment_choices options)
+{
+  if (options.order.size () > max_items)
+    return std::unexpected (edit_error{ edit_problem::document });
+  std::set<std::string> singles;
+  for (const auto &[name, label] : options.order)
+    {
+      const auto *spec = find_operation (name);
+      if (!spec)
+        return std::unexpected (
+            edit_error{ edit_problem::unknown_operation, {}, {}, name });
+      if (spec->formats (input_kind::rgb).reads != picture::rgb
+          || !_plain (label, 4096))
+        return std::unexpected (
+            edit_error{ edit_problem::settings, {}, {}, name });
+      if (spec->single_instance && !singles.insert (name).second)
+        return std::unexpected (
+            edit_error{ edit_problem::duplicate_instance, {}, {}, name });
+    }
+  _arrange (parts.stack, options.order, input_kind::rgb);
+  checker check{ parts.stack, parts.masks, {} };
+  if (auto error = check ())
     return std::unexpected (*std::move (error));
-  return valid_fragment (std::move (parts));
+  for (auto id : options.reset)
+    if (!check.position.contains (id))
+      return std::unexpected (
+          edit_error{ edit_problem::missing_instance, id });
+  return valid_fragment (std::move (parts), std::move (options));
 }
 
 std::expected<valid_fragment, edit_error>
@@ -501,31 +569,20 @@ _fresh (const std::vector<Id> &originals, Id first)
   return ids;
 }
 
-// the taken copies replace the instances that they name
-static edit_change
-_copy (edit image, const std::vector<instance> &copies,
-       const std::map<mask_id, mask> &source, std::size_t position,
-       instance_id first_new, mask_id first_new_mask,
-       const std::map<instance_id, instance_id> &taken = {})
+// only local references into the copied range change. A layer of another
+// revision names instances in that revision
+static std::optional<edit_error>
+_remap (edit_fragment &copies,
+        const std::map<instance_id, instance_id> &instances,
+        const std::map<mask_id, mask> &source, mask_id first_new_mask)
 {
-  std::vector<instance_id> authors;
-  for (const auto &item : copies)
-    if (!taken.contains (item.id))
-      authors.push_back (item.id);
-  auto instances = _fresh (authors, first_new);
-  if (instances)
-    instances->insert (taken.begin (), taken.end ());
   std::vector<mask_id> produced;
-  if (instances)
-    for (const auto &[id, part] : source)
-      if (instances->contains (part.producer))
-        produced.push_back (id);
+  for (const auto &[id, part] : source)
+    if (instances.contains (part.producer))
+      produced.push_back (id);
   const auto masks = _fresh (produced, first_new_mask);
-  if (!instances || !masks)
-    return std::unexpected (edit_error{ edit_problem::identities });
-
-  // only local references into the copied range change. shared upstream
-  // masks and other revisions retain their original identities
+  if (!masks)
+    return edit_error{ edit_problem::identities };
   const auto renew = [] (const auto &ids, auto &id)
     {
       if (const auto it = ids.find (id); it != ids.end ())
@@ -533,29 +590,54 @@ _copy (edit image, const std::vector<instance> &copies,
     };
   for (const auto &[id, replacement] : *masks)
     {
-      const auto [it, added]
-          = image.masks.emplace (replacement, source.at (id));
-      if (!added)
-        return std::unexpected (
-            edit_error{ edit_problem::duplicate_mask, {}, replacement });
-      auto &part = it->second;
-      renew (*instances, part.producer);
+      auto &part
+          = copies.masks.emplace (replacement, source.at (id)).first->second;
+      renew (instances, part.producer);
       if (auto *group = std::get_if<mask_group> (&part.value))
         for (auto &member : group->members)
           renew (*masks, member.child);
     }
-  std::vector<instance> added;
-  std::size_t after = 0;
-  for (auto item : copies)
+  for (auto &item : copies.stack)
     {
-      const bool replaces = taken.contains (item.id);
-      item.mask_locked = false;
-      renew (*instances, item.id);
+      renew (instances, item.id);
       if (item.coverage)
         renew (*masks, *item.coverage);
       if (auto *layer = layer_of (item.params);
           layer && !layer->revision && layer->through)
-        renew (*instances, *layer->through);
+        renew (instances, *layer->through);
+    }
+  return {};
+}
+
+// the taken copies replace the instances that they name
+static edit_change
+_copy (edit image, const std::vector<instance> &copies,
+       const std::map<mask_id, mask> &source, std::size_t position,
+       instance_id first_new, mask_id first_new_mask,
+       const std::map<instance_id, instance_id> &taken = {},
+       const module_order &order = {})
+{
+  std::vector<instance_id> authors;
+  for (const auto &item : copies)
+    if (!taken.contains (item.id))
+      authors.push_back (item.id);
+  auto instances = _fresh (authors, first_new);
+  if (!instances)
+    return std::unexpected (edit_error{ edit_problem::identities });
+  instances->insert_range (taken);
+  edit_fragment remapped{ copies, {} };
+  if (auto error = _remap (remapped, *instances, source, first_new_mask))
+    return std::unexpected (*error);
+  image.masks.merge (remapped.masks);
+  if (!remapped.masks.empty ())
+    return std::unexpected (edit_error{
+        edit_problem::duplicate_mask, {}, remapped.masks.begin ()->first });
+  std::vector<instance> added;
+  std::size_t after = 0;
+  for (auto [original, item] : std::views::zip (copies, remapped.stack))
+    {
+      const bool replaces = taken.contains (original.id);
+      item.mask_locked = false;
       // the style prefix through its transfer belongs before the profile.
       // do not move an existing transfer or precede an earlier matched item
       const auto *spec = find_operation (item.params.name);
@@ -609,6 +691,7 @@ _copy (edit image, const std::vector<instance> &copies,
     }
   image.stack.insert (image.stack.begin () + position, added.begin (),
                       added.end ());
+  _arrange (image.stack, order, image.input.kind);
   return validate_order (std::move (image));
 }
 
@@ -664,9 +747,10 @@ _unique (const std::vector<instance> &stack, const std::set<instance_id> &skip)
 // the nth unnamed instance matches the nth, counting unlocked ones too
 namespace
 {
-struct destinations
+template <class Stack> struct destinations
 {
-  std::map<std::pair<std::string, std::string>, std::deque<instance *>> slots;
+  using pointer = decltype (std::declval<Stack &> ().data ());
+  std::map<module_order::value_type, std::deque<pointer>> slots;
 
   static std::pair<std::string, std::string>
   key (const instance &item)
@@ -676,13 +760,13 @@ struct destinations
              spec && spec->single_instance ? "" : item.name };
   }
 
-  explicit destinations (edit &image)
+  explicit destinations (Stack &stack)
   {
-    for (auto &item : image.stack)
+    for (auto &item : stack)
       slots[key (item)].push_back (&item);
   }
 
-  instance *
+  pointer
   take (const instance &item)
   {
     auto &matches = slots[key (item)];
@@ -695,10 +779,106 @@ struct destinations
 };
 }
 
+std::map<instance_id, instance_id>
+match_parts (const valid_fragment &style, const valid_fragment &history)
+{
+  std::map<instance_id, instance_id> matches;
+  destinations slots (style->stack);
+  for (const auto &item : history->stack)
+    if (auto *match = slots.take (item))
+      matches.emplace (item.id, match->id);
+  return matches;
+}
+
+std::expected<valid_fragment, edit_error>
+update_fragment (const valid_fragment &style, const part_selection &keep,
+                 const valid_fragment &history, const part_selection &update)
+{
+  fragment_choices options{ .reset = keep.reset };
+  if (update.order)
+    options.order = order_of (*history);
+  else if (keep.order)
+    options.order = style.choices ().order.empty () ? order_of (*style)
+                                                    : style.choices ().order;
+  auto matches = match_parts (style, history);
+  std::int64_t last = 0;
+  for (const auto &item : style->stack)
+    last = std::max (last, item.id.value);
+  edit_fragment added{};
+  std::map<instance_id, std::size_t> replacements;
+  std::vector<mask_id> roots;
+  for (const auto &item : history->stack)
+    if (update.include.contains (item.id))
+      {
+        if (!matches.contains (item.id))
+          {
+            if (last == INT64_MAX)
+              return std::unexpected (edit_error{ edit_problem::identities });
+            matches.emplace (item.id, instance_id{ ++last });
+          }
+        else
+          replacements.emplace (matches.at (item.id), added.stack.size ());
+        const auto id = matches.at (item.id);
+        added.stack.push_back (item);
+        if (update.reset.contains (item.id))
+          options.reset.insert (id);
+        if (item.coverage)
+          roots.push_back (*item.coverage);
+        if (const auto *layer = layer_of (item.params);
+            layer && !layer->revision && layer->through
+            && !matches.contains (*layer->through))
+          return std::unexpected (edit_error{ edit_problem::layer, item.id });
+      }
+  for (const auto &[id, part] : history->masks)
+    if (update.include.contains (part.producer))
+      roots.push_back (id);
+  std::map<mask_id, mask> forms;
+  for (auto id : mask_closure (history->masks, std::move (roots)))
+    {
+      const auto &part = history->masks.at (id);
+      if (!matches.contains (part.producer))
+        return std::unexpected (
+            edit_error{ edit_problem::missing_instance, part.producer, id });
+      forms.emplace (id, part);
+    }
+  const auto mask_end
+      = style->masks.empty () ? 0 : style->masks.rbegin ()->first.value;
+  if (mask_end == INT64_MAX && !forms.empty ())
+    return std::unexpected (edit_error{ edit_problem::identities });
+  if (auto error = _remap (added, matches, forms,
+                           mask_id{ forms.empty () ? 0 : mask_end + 1 }))
+    return std::unexpected (*error);
+
+  edit_fragment result{};
+  std::vector<mask_id> kept;
+  for (const auto &item : style->stack)
+    if (auto i = replacements.find (item.id); i != replacements.end ())
+      result.stack.push_back (std::move (added.stack[i->second]));
+    else if (keep.include.contains (item.id))
+      {
+        result.stack.push_back (item);
+        if (item.coverage)
+          kept.push_back (*item.coverage);
+      }
+  for (const auto &[id, part] : style->masks)
+    if (keep.include.contains (part.producer))
+      kept.push_back (id);
+  for (auto id : mask_closure (style->masks, std::move (kept)))
+    result.masks.emplace (id, style->masks.at (id));
+  result.masks.merge (added.masks);
+  for (auto &item : added.stack)
+    if (!replacements.contains (item.id))
+      result.stack.push_back (std::move (item));
+  return validate_fragment (std::move (result), std::move (options));
+}
+
 static edit_change
 _merge (edit image, const valid_fragment &added, bool replace,
         std::int64_t reserved = 0)
 {
+  if (!added.choices ().reset.empty ())
+    return std::unexpected (edit_error{ edit_problem::settings,
+                                        *added.choices ().reset.begin () });
   std::int64_t last = 0;
   for (const auto &item : image.stack)
     last = std::max (last, item.id.value);
@@ -720,7 +900,7 @@ _merge (edit image, const valid_fragment &added, bool replace,
     for (const auto id : mask_closure (image.masks, std::move (locked)))
       retain.insert (image.masks.at (id).producer);
 
-  destinations existing (image);
+  destinations existing (image.stack);
   std::set<instance_id> replaced, matched;
   std::set<std::string> operations;
   std::vector<mask_id> roots;
@@ -772,7 +952,8 @@ _merge (edit image, const valid_fragment &added, bool replace,
   const auto copy = [&] (const auto &forms)
     {
       return _copy (std::move (image), added->stack, forms, position,
-                    instance_id{ last + 1 }, mask_id{ last_mask + 1 }, taken);
+                    instance_id{ last + 1 }, mask_id{ last_mask + 1 }, taken,
+                    added.choices ().order);
     };
   if (!omit)
     return copy (added->masks);
@@ -816,7 +997,7 @@ overwrite_operations (edit fresh, const valid_edit &destination,
 
   // restore omitted producers before their first retained user. a
   // contradictory order explicitly requested by the style fails validation
-  destinations slots (next);
+  destinations slots (next.stack);
   std::int64_t last = 0;
   for (const auto &item : next.stack)
     last = std::max (last, item.id.value);
@@ -871,6 +1052,7 @@ overwrite_operations (edit fresh, const valid_edit &destination,
   const auto reachable = mask_closure (next.masks, std::move (used));
   std::erase_if (next.masks, [&] (const auto &entry)
                    { return !reachable.contains (entry.first); });
+  _arrange (next.stack, style.choices ().order, next.input.kind);
   return validate_order (std::move (next));
 }
 
