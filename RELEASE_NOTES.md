@@ -89,6 +89,10 @@ changes (where available).
 
 ## Other Changes
 
+- Select several styles, preview them on a photograph and apply them
+  in order. Make a separate copy for each style or undo the batch
+  together. Choose how to handle duplicate names on import.
+
 - Use photo metadata, dates, labels and text from a neighboring
   .txt file in thumbnail overlays and tooltips.
 
