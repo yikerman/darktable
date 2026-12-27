@@ -8,6 +8,7 @@
 #pragma once
 
 #include "color.h"
+#include <cfloat>
 
 namespace dt
 {
@@ -139,9 +140,14 @@ jzazbz_to_xyz (const RGB &jab)
   RGB lms = transform (izab_to_lms, { jz_to_iz (jab[0]), jab[1], jab[2] });
   for (auto &cone : lms)
     {
-      const Expr t = pow (max (cone, 0.f), 1.f / jz_p);
-      cone = 10000.f
-             * pow (max ((jz_c1 - t) / (jz_c3 * t - jz_c2), 0.f), 1.f / jz_n);
+      // t = cone^(1/p) is close to one. compute (t-1)/(t+1) directly
+      // with the [3/4] Pade approximation of tanh on |v| < .34
+      const Expr v = log (max (cone, FLT_MIN)) * (.5f / jz_p);
+      const Expr w = v * v;
+      const Expr q = v * (105.f + 10.f * w) / (105.f + w * (45.f + w));
+      const Expr top = (1.f - jz_c1) + (1.f + jz_c1) * q;
+      const Expr bottom = (jz_c2 - jz_c3) - (jz_c2 + jz_c3) * q;
+      cone = 10000.f * pow (max (top / bottom, 0.f), 1.f / jz_n);
     }
   const RGB xyz = transform (matrix, lms);
   const Expr x = (xyz[0] + (jz_b - 1.f) * xyz[2]) / jz_b;
