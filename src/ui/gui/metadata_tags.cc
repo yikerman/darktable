@@ -366,12 +366,8 @@ struct panel : std::enable_shared_from_this<panel>
     if (!version || !version->head)
       throw std::invalid_argument (_ ("save the edit first"));
     auto owned = load_owned_revision (store, *version->head);
-    // the destination retains its own sensor setup
-    auto body = checked (detach (owned.root));
-    if (body->stack.empty ())
-      throw std::invalid_argument (_ ("no edits to copy"));
-    return std::make_shared<const edit_style> (std::move (body),
-                                               std::move (owned.resources));
+    return std::make_shared<const edit_style> (
+        copy_parts (owned.root, owned.resources));
   }
 
   void
