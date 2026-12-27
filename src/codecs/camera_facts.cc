@@ -6,6 +6,8 @@
 */
 
 #include "codecs/camera_facts.h"
+#include "codecs/lens_correction.h"
+#include "core/decoded_image.h"
 
 #include <algorithm>
 #include <array>
@@ -433,7 +435,7 @@ struct reader
 }
 
 metadata_fields
-read_camera (std::span<const std::uint8_t> original)
+read_camera (std::span<const std::uint8_t> original, input_facts *facts)
 {
   const neutral_locale scope;
   try
@@ -451,13 +453,32 @@ read_camera (std::span<const std::uint8_t> original)
                              "Exif.Image.ExposureBiasValue" });
           t && std::isfinite (t->toFloat ()))
         r.put ("exposure_bias", fact_text (t->toFloat ()));
-      r.put ("aperture", r.aperture ());
+      const auto aperture = r.aperture ();
+      r.put ("aperture", aperture);
       r.put ("iso", r.iso (r.fields["make"]));
       const auto focal = r.focal_length ();
       r.put ("focal_length", focal);
-      r.put ("crop_factor", r.crop_factor (r.fields["model"], focal));
-      r.put ("focus_distance", r.focus_distance ());
-      r.put ("lens", r.lens ());
+      const auto crop = r.crop_factor (r.fields["model"], focal);
+      const auto distance = r.focus_distance ();
+      const auto lens = r.lens ();
+      r.put ("crop_factor", crop);
+      r.put ("focus_distance", distance);
+      r.put ("lens", lens);
+      if (facts)
+        {
+          const auto positive
+              = [] (float v) { return std::isfinite (v) && v > 0 ? v : 0.f; };
+          facts->aperture = positive (aperture);
+          facts->focal_length = positive (focal);
+          facts->crop_factor = positive (crop);
+          facts->focus_distance = positive (distance);
+          facts->lens = lens;
+          if (auto shading
+              = r.find ({ "Exif.Panasonic.0x008a", "Exif.OlympusCs.0x050c" }))
+            facts->shading_compensation
+                = shading->count () == 1 && shading->toInt64 () == 1;
+          read_lens_correction (r.tags, facts->correction);
+        }
       r.put_mode ("white_balance", r.find (Exiv2::whiteBalance));
       r.put ("flash", r.text (r.find ({ "Exif.Photo.Flash" })));
       if (auto t = r.find ({ "Exif.Photo.ExposureProgram" });

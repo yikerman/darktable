@@ -50,6 +50,43 @@ read_post_gain (input_facts &facts, encoded_bytes bytes,
       const auto flags = integer (bytes);
       const auto size = integer (bytes);
       auto op = take (bytes, size);
+      // a lens instance can be disabled or removed. it cannot fulfill a
+      // mandatory correction, even for an opcode that it recognizes
+      if ((flags & 1) && (code == 1 || code == 3))
+        {
+          if (!std::holds_alternative<dng_lens> (facts.correction))
+            facts.correction.emplace<dng_lens> ();
+          auto &lens = std::get<dng_lens> (facts.correction);
+          const auto coefficient = [&]
+            {
+              const float v = number (op);
+              if (!std::isfinite (v) || std::abs (v) > 1e6f)
+                throw std::invalid_argument ("invalid DNG lens coefficient");
+              return v;
+            };
+          if (code == 1)
+            {
+              const auto planes = integer (op);
+              if ((planes != 1 && planes != 3)
+                  || op.size () != (6 * planes + 2) * 8)
+                throw std::invalid_argument ("invalid DNG rectilinear warp");
+              lens.warp.resize (planes);
+              for (auto &plane : lens.warp)
+                {
+                  for (auto &v : plane)
+                    v = coefficient ();
+                  take (op, 16); // tangential terms
+                }
+            }
+          else
+            {
+              if (op.size () != 7 * 8)
+                throw std::invalid_argument ("invalid DNG radial vignette");
+              for (auto &v : lens.vignette.emplace ())
+                v = coefficient ();
+            }
+          continue;
+        }
       if (code != 9)
         {
           if (flags & 1)

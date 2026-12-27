@@ -7,8 +7,8 @@
 
 #pragma once
 
+#include "core/metadata.h"
 #include <cstdint>
-#include <map>
 #include <optional>
 #include <span>
 #include <string>
@@ -16,9 +16,7 @@
 
 namespace dt
 {
-// numbers are plain decimal text without a unit. fact_number is their value in
-// C++, photo_metadata.number the same in SQL. never compare the text itself
-using metadata_fields = std::map<std::string, std::string>;
+struct input_facts;
 
 struct camera_field
 {
@@ -31,12 +29,15 @@ struct camera_field
 // of the photograph as displayed, full_width and full_height of the sensor
 // data. kind is raw, standard or hdr
 std::span<const camera_field> camera_fields ();
+// numbers are plain decimal text without a unit. fact_number is their value in
+// C++, photo_metadata.number the same in SQL. never compare the text itself
 std::optional<double> fact_number (std::string_view text);
 std::string fact_text (float value);
 std::string fact_text (double value);
 
 // what the camera wrote. lens and mode names are in English in every locale
-metadata_fields read_camera (std::span<const std::uint8_t> original);
+metadata_fields read_camera (std::span<const std::uint8_t> original,
+                             input_facts *facts = nullptr);
 
 // either a text, where * stands for anything and ASCII case is ignored, or a
 // range including its bounds

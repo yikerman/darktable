@@ -34,10 +34,10 @@ prepare_import (const std::filesystem::path &file, std::stop_token stop)
   if (!bytes)
     throw std::invalid_argument ("unavailable original");
   check_canceled (stop);
-  const auto decoded = decode_source (*bytes);
+  auto decoded = decode_source (*bytes);
   check_canceled (stop);
   photo_import photo{ path, initial_edit (decoded),
-                      read_camera (bytes->bytes ()) };
+                      std::move (decoded.metadata) };
   const auto &facts = decoded.facts;
   auto &fields = photo.metadata;
   fields.merge (geo::read_fields (bytes->bytes ()));

@@ -9,6 +9,8 @@
 
 #include "core/grid.h"
 #include "core/input_kind.h"
+#include "core/lens_correction.h"
+#include "core/metadata.h"
 #include "core/source.h"
 
 #include <functional>
@@ -150,6 +152,12 @@ struct input_facts
   // left vertex of the SuperCCD diamond in the Bayer lattice
   int fuji_rotation_pos = 0;
 
+  std::string lens{};
+  float focal_length = 0, aperture = 0, focus_distance = 0,
+        crop_factor = 0; // mm, f-number, m, ratio
+  lens_correction correction{};
+  bool shading_compensation = false;
+
   transform<space::input, space::output>
   sensor_geometry (pixel_rect frame) const;
 
@@ -192,6 +200,8 @@ struct decoded_image
   source_id source;
   input_facts facts;
   std::variant<image_buffer, sample_buffer<std::uint16_t>> pixels;
+
+  metadata_fields metadata{};
 
   // RGB is oriented. RAW retains the original sensor lattice until demosaic,
   // as integer codes or, for floating DNGs, in the first alternative.
