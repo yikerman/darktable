@@ -132,7 +132,7 @@ extern const operation_spec blurs_spec = operation_definition<s>{
   .memory = _memory,
   .valid = [] (const s &p)
     { return !p.legacy_radius || p == s{ .legacy_radius = p.legacy_radius }; },
-  .order = 28.5,
+  .order = 28.55,
   .upgrades = { _add_shapes }
 };
 }

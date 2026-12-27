@@ -63,6 +63,6 @@ extern const operation_spec censorize_spec = operation_definition<s>{
         .tooltip = N_ ("amount of noise to add at the end") } },
   .needs = _needs,
   .memory = _memory,
-  .order = 28.5
+  .order = 28.53
 };
 }

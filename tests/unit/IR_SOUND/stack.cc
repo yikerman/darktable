@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <numeric>
 #include <random>
+#include <ranges>
 #include <source_location>
 
 using namespace dt;
@@ -204,10 +205,30 @@ _frames ()
       }
 }
 
+// 568e41788a src/common/iop_order.c:347-355,597-603 gives these
+// entries the same number but assigns positions in table order
+static void
+_default_order ()
+{
+  constexpr std::string_view expected[]{ "channelmixerrgb", "contrastntexture",
+                                         "diffuse",         "censorize",
+                                         "negadoctor",      "blurs",
+                                         "primaries" };
+  edit image;
+  std::int64_t id = 0;
+  for (auto name : std::views::reverse (expected))
+    image = *present (
+        insert_default (image, { instance_id{ ++id }, defaults (name) }));
+  _check (std::ranges::equal (image.stack, expected, {},
+                              [] (const instance &item)
+                                { return item.params.name; }));
+}
+
 int
 main ()
 {
   _pictures ();
   _initial ();
+  _default_order ();
   _frames ();
 }

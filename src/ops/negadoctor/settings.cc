@@ -132,7 +132,7 @@ extern const operation_spec negadoctor_spec = operation_definition<s>{
         = N_ ("correct the printing exposure after inversion to adjust\n"
               "the global contrast and avoid clipping highlights"),
         .suffix = N_ (" EV") } },
-  .order = 28.5,
+  .order = 28.54,
   .presets
   = { { N_ ("color film"), { .base = { 1.13f, .49f, .27f }, .dmax = 1.6f } },
       { N_ ("black and white film"),

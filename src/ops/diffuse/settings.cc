@@ -210,7 +210,7 @@ extern const operation_spec diffuse_spec
                   .suffix = "%" } },
             .needs = _needs,
             .memory = _memory,
-            .order = 28.5,
+            .order = 28.52,
             .presets = {
                 { N_ ("lens deblur | soft"),
                   { .iterations = 8,
