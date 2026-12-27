@@ -65,9 +65,6 @@ add_library(dt_files STATIC gui/import_metadata.cc gui/profile_fields.cc
   libs/import.cc libs/export.cc libs/export_metadata.cc)
 target_link_libraries(dt_files PUBLIC dt_import dt_batch dt_dialogs dt_transfer dt_theme dt_input)
 
-add_library(dt_metadata STATIC gui/metadata_tags.cc)
-target_link_libraries(dt_metadata PUBLIC dt_catalog_history dt_library dt_dialogs)
-
 add_library(dt_map STATIC views/map.cc)
 target_link_libraries(dt_map PUBLIC dt_catalog_history dt_geography dt_input dt_paint dt_transfer dt_dialogs dt_thumbtable dt_files
   PRIVATE dt_map_tiles)
@@ -115,7 +112,7 @@ dt_part(help)
 dt_part(catalogs SOURCES gui/welcome.cc LIBRARIES dt_retention)
 dt_part(welcome)
 dt_part(backup SOURCES gui/backups.cc LIBRARIES dt_backup)
-dt_part(metadata SOURCES libs/metadata.cc LIBRARIES dt_metadata)
+dt_part(metadata SOURCES gui/metadata_tags.cc libs/metadata.cc libs/metadata_view.cc libs/tagging.cc)
 dt_part(map SOURCES views/mounts.cc LIBRARIES dt_map dt_slideshow)
 dt_part(slideshow)
 dt_part(import SOURCES libs/file_jobs.cc LIBRARIES dt_files)

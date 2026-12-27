@@ -1,0 +1,25 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    SPDX-License-Identifier: GPL-3.0-or-later
+*/
+
+#pragma once
+
+#include "catalog/catalog_facts.h"
+
+namespace dt
+{
+// Lightroom keyword lists carry categories and synonyms, but no privacy flags
+std::vector<tag_definition> read_keywords (const std::filesystem::path &file);
+void write_keywords (const std::filesystem::path &file,
+                     std::span<const listed_tag> tags);
+
+// missing values participate in a mixed field as the empty string
+using field_values = std::map<std::string, std::set<std::string>>;
+field_values selected_metadata (catalog_store &store,
+                                std::span<const version_id> photos);
+std::map<std::string, std::size_t>
+selected_tags (catalog_store &store, std::span<const version_id> photos);
+}

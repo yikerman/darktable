@@ -7,18 +7,12 @@
 
 #pragma once
 
-#include "session/catalog_history.hpp"
+#include "ui/libs/utility.hpp"
 
-#include <functional>
-#include <gtk/gtk.h>
-
-namespace dt
+namespace dt::labels
 {
-// the panel owns pending edits and forgets them on unmap. refresh after
-// changing the selection.
-GtkWidget *metadata_panel (catalog_store &store, edit_events &events,
-                           browse_session &browse, catalog_history &history,
-                           std::function<browse_targets ()> targets,
-                           std::function<void (std::string)> report = {});
-void refresh_metadata (GtkWidget *panel);
+extern const setting<bool> omit_hierarchy, ask_delete, pretty_location;
+panel_instance metadata (desk &d);
+panel_instance information (desk &d);
+panel_instance tagging (desk &d);
 }

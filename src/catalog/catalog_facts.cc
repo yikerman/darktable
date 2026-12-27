@@ -534,13 +534,23 @@ std::vector<listed_tag>
 list_tags (catalog_store &store)
 {
   std::vector<listed_tag> tags;
-  statement rows (store,
-                  "SELECT t.id,(SELECT count(*) FROM version_tags JOIN "
-                  "versions v ON v.id=version"
-                  " WHERE tag=t.id AND removed=0) FROM tags t ORDER BY name");
+  statement rows (store, R"(
+    WITH usage AS (
+      SELECT tag, count(*) AS n FROM version_tags JOIN versions ON id=version
+      WHERE removed=0 GROUP BY tag)
+    SELECT t.id,t.name,t.category,t.private,usage.n,s.name
+    FROM tags t LEFT JOIN usage ON usage.tag=t.id
+      LEFT JOIN tag_synonyms s ON s.tag=t.id ORDER BY t.name)");
   while (rows.step ())
-    tags.push_back ({ rows.integer (0), *_tag (store, rows.integer (0)),
-                      rows.integer (1) });
+    {
+      if (tags.empty () || tags.back ().id != rows.integer (0))
+        tags.push_back (
+            { rows.integer (0),
+              { rows.text (1), rows.integer (2) != 0, rows.integer (3) != 0 },
+              rows.integer (4) });
+      if (!rows.is_null (5))
+        tags.back ().tag.synonyms.insert (rows.text (5));
+    }
   return tags;
 }
 
