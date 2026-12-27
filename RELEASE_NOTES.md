@@ -89,6 +89,25 @@ changes (where available).
 
 ## Other Changes
 
+- Correct lens distortion and perspective, reshape an area with
+  *liquify*, or position a second photograph with *composite*.
+  Perspective adjustments that would send part of the image to
+  infinity leave the previous crop in place.
+
+- Use camera noise profiles for denoising, adjust illuminants and
+  channel mixing with *color calibration*, and edit colors with
+  *color zones*. In *color zones*, Ctrl-click adds a point to the
+  visible curve.
+
+- Import PNG and PFM raster masks or trace their outlines into
+  editable paths. The original mask channels can be kept with the
+  edit for later use.
+
+- Create HDR images from a bracket. With the optional inference
+  runtime and installed models, select objects, reduce noise or
+  enlarge a photograph. Generated images are imported as new
+  originals.
+
 - Save presets for a camera or lens, apply styles and copy selected
   edits between photos. The history filter distinguishes basic,
   automatically applied and manually altered edits after reopening
