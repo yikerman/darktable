@@ -25,7 +25,9 @@ public:
     Var x, y, c;
     const dt::RGB rgb = dt::transform (
         matrix, { input (x, y, 0), input (x, y, 1), input (x, y, 2) });
-    output (x, y, c) = mux (c, { rgb[0], rgb[1], rgb[2], input (x, y, 3) });
+    // extreme primary rotations amplify cancellation at scalar tile tails
+    output (x, y, c) = mux (c, { strict_float (rgb[0]), strict_float (rgb[1]),
+                                 strict_float (rgb[2]), input (x, y, 3) });
     dt::schedule_rgba (get_target (), input, output, x, y, c);
   }
 };
