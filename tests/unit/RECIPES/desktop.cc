@@ -18,6 +18,22 @@
 using namespace dt;
 using namespace dt::cases;
 
+static GtkCheckButton *
+_option (GtkWidget *dialog, const char *label)
+{
+  auto *widget = find (
+      dialog,
+      [&] (GtkWidget *w)
+        {
+          return GTK_IS_CHECK_BUTTON (w)
+                 && (!g_strcmp0 (label, gtk_check_button_get_label (
+                                            GTK_CHECK_BUTTON (w)))
+                     || !g_strcmp0 (label, gtk_widget_get_tooltip_text (w)));
+        });
+  check (widget);
+  return GTK_CHECK_BUTTON (widget);
+}
+
 int
 main ()
 {
@@ -33,6 +49,7 @@ main ()
   write_chart (second, 2);
   auto a = prepare_import (first);
   a.metadata["model"] = "specific";
+  a.metadata["baseline_exposure"] = ".25";
   a.metadata["exif_make"] = "source maker";
   a.metadata["exif_model"] = "source model";
   save_preset (
@@ -58,8 +75,8 @@ main ()
   (void)transfer_metadata (d.store (), d.events (), std::array{ ids.back () },
                            ids.front (), { .metadata = true }, true);
   const auto metadata = effective_metadata (d.store (), ids.back ());
-  check (!metadata.contains ("exif_make")
-         && !metadata.contains ("exif_model"));
+  check (!metadata.contains ("exif_make") && !metadata.contains ("exif_model")
+         && !metadata.contains ("baseline_exposure"));
   check (find_version (d.store (), ids.front ())->source
          == a.defaults->source);
   wait ([&] { return !d.busy (); });
@@ -85,6 +102,21 @@ main ()
   auto *entry = find (dialog, [] (GtkWidget *w) { return GTK_IS_ENTRY (w); });
   check (entry);
   gtk_editable_set_text (GTK_EDITABLE (entry), "saved look");
+  auto *order = _option (dialog, "module order");
+  auto *reset = _option (dialog, "reset exposure");
+  auto *include = _option (dialog, "exposure");
+  check (gtk_check_button_get_active (order)
+         && !gtk_check_button_get_active (reset));
+  click (dialog, "select none");
+  check (!gtk_check_button_get_active (order));
+  gtk_check_button_set_active (order, true);
+  click (dialog, "save");
+  check (window ("create style") && style_names (d.store ()).empty ());
+  gtk_check_button_set_active (reset, true);
+  check (gtk_check_button_get_active (include));
+  gtk_check_button_set_active (include, false);
+  check (!gtk_check_button_get_active (reset));
+  gtk_check_button_set_active (reset, true);
   click (dialog, "save");
   wait (
       [&]
@@ -103,8 +135,74 @@ main ()
   check (gtk_widget_get_has_tooltip (
       GTK_WIDGET (gtk_list_box_get_row_at_index (list, 0))));
   click (styles, "apply");
-  check (read ()->stack.size () == 2);
+  check (read ()->stack.size () == 2
+         && read ()->stack.back ().params.get ("ev") == 0);
   check (d.run ("catalog/undo") && read ()->stack.size () == 1);
+  wait ([&] { return !d.busy (); });
+  const auto before_edit = read_document (d.store (), ids.back ());
+  auto revised = *before_edit.root;
+  revised.stack.front ().params = exposure_settings{ 3 };
+  check (save_revision (d.store (), d.events (), before_edit.version,
+                        checked (validate_order (revised)),
+                        before_edit.resources)
+             .has_value ());
+  wait ([&] { return !d.busy (); });
+  const auto edit_saved = [&]
+    {
+      gtk_list_box_select_row (list, gtk_list_box_get_row_at_index (list, 0));
+      click (styles, "edit...");
+      wait ([] { return window ("edit style"); });
+      return GTK_WIDGET (window ("edit style"));
+    };
+  dialog = edit_saved ();
+  order = _option (dialog, "module order");
+  reset = _option (dialog, "reset exposure");
+  check (gtk_check_button_get_active (order)
+         && gtk_check_button_get_active (reset));
+  gtk_check_button_set_active (order, false);
+  gtk_check_button_set_active (reset, false);
+  gtk_check_button_set_active (_option (dialog, "update exposure"), true);
+  check (!gtk_check_button_get_active (_option (dialog, "exposure")));
+  click (dialog, "save");
+  const auto updated = load_style (d.store (), "saved look");
+  check (updated.fragment->stack.front ().params.get ("ev") == 3
+         && updated.fragment.choices () == fragment_choices{});
+  wait ([&] { return !d.busy (); });
+  dialog = edit_saved ();
+  gtk_check_button_set_active (_option (dialog, "update module order"), true);
+  gtk_check_button_set_active (_option (dialog, "reset exposure"), true);
+  check (gtk_check_button_get_active (_option (dialog, "update exposure")));
+  click (dialog, "save");
+  const auto choices
+      = load_style (d.store (), "saved look").fragment.choices ();
+  check (choices.reset.size () == 1 && choices.order.size () == 1);
+
+  wait ([&] { return !d.busy (); });
+  select (ids.front ());
+  click (history, "selective copy...");
+  wait ([] { return window ("select parts to copy"); });
+  dialog = GTK_WIDGET (window ("select parts to copy"));
+  gtk_check_button_set_active (_option (dialog, "reset exposure"), true);
+  click (dialog, "ok");
+  select (ids.back ());
+  wait ([&] { return !d.busy (); });
+  click (history, "paste");
+  check (read ()->stack.size () == 2
+         && read ()->stack.back ().params.get ("ev") == 0);
+  check (d.run ("catalog/undo"));
+  wait ([&] { return !d.busy (); });
+  click (history, "selective paste...");
+  wait ([] { return window ("select parts to paste"); });
+  dialog = GTK_WIDGET (window ("select parts to paste"));
+  reset = _option (dialog, "reset exposure");
+  check (gtk_check_button_get_active (reset));
+  gtk_check_button_set_active (reset, false);
+  gtk_check_button_set_active (_option (dialog, "module order"), false);
+  click (dialog, "append");
+  check (read ()->stack.size () == 2
+         && read ()->stack.back ().params.get ("ev") == 2);
+  check (d.run ("catalog/undo"));
+  wait ([&] { return !d.busy (); });
   check (d.run ("copy_history/discard"));
   wait ([] { return window ("discard history"); });
   click (GTK_WIDGET (window ("discard history")), "yes");

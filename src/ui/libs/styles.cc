@@ -273,8 +273,9 @@ struct style_panel
             auto document = live ? *live : read_document (store, version.id);
             auto &resources = document.resources;
             const auto style = load_style (store, name);
-            const auto result = checked (
-                preview_styles (document.root, { &style, 1 }, how, resources));
+            const auto result
+                = checked (preview_styles (store, version.id, document.root,
+                                           { &style, 1 }, how, resources));
             for (auto &[id, binding] : resources.originals)
               if (!binding)
                 {

@@ -22,6 +22,7 @@ struct camera_field
 {
   std::string_view key;
   bool number;
+  bool preset_criterion = true;
 };
 
 // everything recorded about an original. exposure is in seconds, focal_length

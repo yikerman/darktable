@@ -26,7 +26,7 @@ struct clipboard
 {
   version_id origin;
   edit_style source;
-  std::set<instance_id> selection;
+  part_selection selection;
 };
 
 void
@@ -35,18 +35,19 @@ _copy (const action_call &call, bool selective)
   auto *window = call.host.window ();
   auto source = source_parts (call.host, call.photos);
   auto done = [&d = call.host, id = call.photos.versions.front (),
-               source] (const std::set<instance_id> &chosen, paste_mode)
+               source] (const part_selection &chosen, paste_mode)
     {
-      choose_parts (source, chosen);
+      select_style (source, chosen);
       gtk::attach<clipboard> (d.window (), id, source, chosen);
       d.changed ();
     };
   if (selective)
-    return select_parts (GTK_WIDGET (window), source, {}, false, done);
-  std::set<instance_id> chosen;
+    return select_parts (GTK_WIDGET (window), source, { .order = true }, false,
+                         done);
+  part_selection chosen{ .order = true };
   for (const auto &item : source.fragment->stack)
     if (!operation (item.params.name).unsafe_copy)
-      chosen.insert (item.id);
+      chosen.include.insert (item.id);
   done (chosen, paste_mode::append);
 }
 
@@ -64,14 +65,14 @@ _paste (const action_call &call, bool selective)
                     {
                       apply_parts (
                           d, targets,
-                          std::array{ choose_parts (copy.source, chosen) },
+                          std::array{ select_style (copy.source, chosen) },
                           mode);
                       gtk::attach<clipboard> (d.window (), copy.origin,
                                               copy.source, chosen);
                     });
   else
     apply_parts (d, targets,
-                 std::array{ choose_parts (copy.source, copy.selection) },
+                 std::array{ select_style (copy.source, copy.selection) },
                  paste_mode::append);
 }
 

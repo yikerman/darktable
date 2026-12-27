@@ -47,10 +47,10 @@ GtkEditable *recipe_entry (GtkBox *box, const char *label,
 GtkCheckButton *recipe_check (GtkBox *box, const char *label, bool active);
 class desk;
 edit_style source_parts (desk &d, const browse_targets &targets);
-void select_parts (
-    GtkWidget *parent, const edit_style &source,
-    const std::set<instance_id> &selection, bool paste,
-    std::function<void (const std::set<instance_id> &, paste_mode)> accept);
+void
+select_parts (GtkWidget *parent, const edit_style &source,
+              const part_selection &selection, bool paste,
+              std::function<void (const part_selection &, paste_mode)> accept);
 GtkWidget *edit_style_dialog (desk &d, GtkWidget *receiver, edit_style source,
                               const std::string &name = {},
                               std::function<void (const std::string &)> saved

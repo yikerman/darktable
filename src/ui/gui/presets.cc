@@ -187,7 +187,7 @@ _criteria (GtkBox *box, const recipe_options &options)
   std::vector<criterion> fields;
   for (const auto &field : camera_fields ())
     {
-      if (field.key == "flash_fired" || field.key == "neural_restore")
+      if (!field.preset_criterion)
         continue;
       const auto add = [&] (const fact_condition &c)
         {
