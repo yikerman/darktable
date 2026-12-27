@@ -33,6 +33,7 @@ struct pointer_sample
 struct input_handlers
 {
   std::function<void (drag_phase, pointer_sample)> drag{};
+  std::function<void (pointer_sample, int)> click{};
   std::function<void (pointer_sample)> motion{};
   std::function<void ()> leave{};
   std::function<void (pointer_sample)> secondary{};

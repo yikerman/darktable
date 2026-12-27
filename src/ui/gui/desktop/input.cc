@@ -166,6 +166,12 @@ static void
 _primary (GtkGestureClick *gesture, int count, double x, double y,
           const owner &state)
 {
+  if (state->handlers.click)
+    {
+      gtk_gesture_set_state (GTK_GESTURE (gesture),
+                             GTK_EVENT_SEQUENCE_CLAIMED);
+      return;
+    }
   if (state->handlers.press
       && state->handlers.press (
           _sample (GTK_EVENT_CONTROLLER (gesture), x, y)))
@@ -340,7 +346,8 @@ bind_input (GtkWidget *widget, input_handlers handlers)
         }
       link (widget, "unmap", [widget] { _binding (widget)->cancel (); });
     }
-  if (state->handlers.double_click || state->handlers.press)
+  if (state->handlers.click || state->handlers.double_click
+      || state->handlers.press)
     {
       // group at the same propagation phase so claiming a drag cannot reset
       // the click count. GTK delivers to the last controller first
@@ -348,6 +355,14 @@ bind_input (GtkWidget *widget, input_handlers handlers)
       link (click, "pressed",
             [widget] (GtkGestureClick *from, int count, double x, double y)
               { _primary (from, count, x, y, _binding (widget)); });
+      if (state->handlers.click)
+        link (click, "released",
+              [widget] (GtkGestureClick *from, int count, double x, double y)
+                {
+                  if (gtk_widget_contains (widget, x, y))
+                    _binding (widget)->handlers.click (
+                        _sample (GTK_EVENT_CONTROLLER (from), x, y), count);
+                });
       add (click);
       if (primary)
         gtk_gesture_group (primary, click);

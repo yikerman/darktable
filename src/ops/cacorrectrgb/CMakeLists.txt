@@ -1,0 +1,1 @@
+dt_operation(cacorrectrgb KERNELS cacorrectrgb cacorrectrgb_refined PANEL)

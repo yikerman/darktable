@@ -88,7 +88,8 @@ public:
   template <typename V>
   GtkWidget *
   choose (const char *label, V T::*field,
-          const std::vector<bauhaus::option> &options)
+          const std::vector<bauhaus::option> &options,
+          std::optional<int> reset = {})
   {
     auto *w = bauhaus::chooser (
         label, options, int (present (owner->current ()).*field),
@@ -103,7 +104,8 @@ public:
             s->context.actions.send (
                 s->context.editor.id (),
                 replace_settings{ s->id, std::move (params) });
-          });
+          },
+        reset);
     owner->refresh.emplace_back (
         [field, w] (const T &p) { bauhaus::set_choice (w, int (p.*field)); });
     return append (w);

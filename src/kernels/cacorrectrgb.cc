@@ -9,6 +9,7 @@
 #include "model_grid.h"
 #include "pointwise.h"
 #include <cfloat>
+#include <variant>
 
 namespace
 {
@@ -59,7 +60,15 @@ public:
   GeneratorInput<int> guide{ "guide" }, mode{ "mode" };
   GeneratorInput<float> safety{ "safety" };
   dt::ModelGrid grid;
-  dt::Gaussian coarse{ "coarse" }, fine{ "fine" }, artifacts{ "artifacts" };
+  using Coarse = std::conditional_t<Refine, dt::Gaussian, std::monostate>;
+  Coarse coarse{ []
+                   {
+                     if constexpr (Refine)
+                       return dt::Gaussian{ "coarse" };
+                     else
+                       return std::monostate{};
+                   }() };
+  dt::Gaussian fine{ "fine" }, artifacts{ "artifacts" };
   GeneratorOutput<Buffer<float, 3>> output{ "output" };
 
   Manifolds
@@ -130,9 +139,16 @@ public:
     source (x, y, c) = input (x, y, (guide + c) % 3);
     reduced (x, y, c) = dt::resize_grid (source, input, grid) (x, y, c);
     dt::schedule_channels (device_target, reduced, x, y, c, 3);
-    Manifolds model = estimate (reduced, Refine ? coarse : fine);
-    if constexpr (Refine)
-      model = estimate (reduced, fine, &model);
+    const Manifolds model = [&]
+      {
+        if constexpr (Refine)
+          {
+            const auto prior = estimate (reduced, coarse);
+            return estimate (reduced, fine, &prior);
+          }
+        else
+          return estimate (reduced, fine);
+      }();
 
     const Func high = dt::resize_grid (model.high, grid, input);
     const Func low = dt::resize_grid (model.low, grid, input);
@@ -145,10 +161,13 @@ public:
           / std::log (2.f);
     const Expr position = distance / max (span, 1e-6f);
     // closer than a quarter stop, the relative position becomes unreliable
+    // fallback to the local average can reverse the two levels, but a
+    // geometric mean must stay between its two ratios
     const Expr w_low
-        = select (span < .25f, lerp (.5f, position, span / .25f),
-                  value <= lower, 1.f, value >= upper, 0.f, position);
-    const Expr w_high = max (1.f - w_low, 0.f);
+        = clamp (select (span < .25f, lerp (.5f, position, span / .25f),
+                         value <= lower, 1.f, value >= upper, 0.f, position),
+                 0.f, 1.f);
+    const Expr w_high = 1.f - w_low;
 
     Func pairs;
     const Expr i = 1 + c / 2;
