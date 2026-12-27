@@ -17,528 +17,567 @@ static std::vector<field<s>>
 _fields ()
 {
   return {
-    { .key = "pack", .value = &s::pack, .label = "pack", .hidden = true },
-    { .key = "film", .value = &s::film, .label = "film", .hidden = true },
-    { .key = "paper", .value = &s::paper, .label = "paper", .hidden = true },
+    { .key = "pack", .value = &s::pack, .label = N_ ("pack"), .hidden = true },
+    { .key = "film", .value = &s::film, .label = N_ ("film"), .hidden = true },
+    { .key = "paper",
+      .value = &s::paper,
+      .label = N_ ("paper"),
+      .hidden = true },
     { .key = "upsampling",
       .value = &s::upsampling,
-      .label = "upsampling",
+      .label = N_ ("upsampling"),
       .hidden = true },
     { .key = "exposure_ev",
       .value = &s::exposure_ev,
-      .label = "film exposure",
+      .label = N_ ("film exposure"),
       .min = -12.0,
       .max = 12.0,
-      .tooltip = "film exposure compensation. with auto print exposure on, "
-                 "the print\ncompensates, so brightness only changes when "
-                 "there is no print stage",
+      .tooltip
+      = N_ ("film exposure compensation. with auto print exposure on, "
+            "the print\ncompensates, so brightness only changes when "
+            "there is no print stage"),
       .soft_min = -4.0,
       .soft_max = 4.0,
       .suffix = " EV" },
     { .key = "print_exposure_ev",
       .value = &s::print_exposure_ev,
-      .label = "print exposure compensation",
+      .label = N_ ("print exposure compensation"),
       .min = -3.0,
       .max = 3.0,
-      .tooltip = "enlarger exposure - positive values darken the "
-                 "print.\noffsets the automatic exposure when that is on",
+      .tooltip = N_ ("enlarger exposure - positive values darken the "
+                     "print.\noffsets the automatic exposure when that is on"),
       .suffix = " EV" },
     { .key = "print_auto_exposure",
       .value = &s::print_auto_exposure,
-      .label = "auto print exposure",
+      .label = N_ ("auto print exposure"),
       .tooltip
-      = "compensate print exposure for film exposure changes, printing to "
-        "a\nfixed density. disable to let film exposure change brightness" },
+      = N_ ("compensate print exposure for film exposure changes, printing to "
+            "a\nfixed density. disable to let film exposure change "
+            "brightness") },
     { .key = "print_contrast",
       .value = &s::print_contrast,
-      .label = "print gamma",
+      .label = N_ ("print gamma"),
       .min = 0.5,
       .max = 2.0,
-      .tooltip = "print contrast (morphs the paper's density curves)" },
+      .tooltip = N_ ("print contrast (morphs the paper's density curves)") },
     { .key = "filter_m",
       .value = &s::filter_m,
-      .label = "filtration M",
+      .label = N_ ("filtration M"),
       .min = -60.0,
       .max = 60.0,
-      .tooltip = "magenta enlarger filtration, Kodak CC units from neutral",
+      .tooltip
+      = N_ ("magenta enlarger filtration, Kodak CC units from neutral"),
       .suffix = " CC" },
     { .key = "filter_y",
       .value = &s::filter_y,
-      .label = "filtration Y",
+      .label = N_ ("filtration Y"),
       .min = -60.0,
       .max = 60.0,
-      .tooltip = "yellow enlarger filtration, Kodak CC units from neutral",
+      .tooltip
+      = N_ ("yellow enlarger filtration, Kodak CC units from neutral"),
       .suffix = " CC" },
     { .key = "couplers_amount",
       .value = &s::couplers_amount,
-      .label = "DIR couplers",
+      .label = N_ ("DIR couplers"),
       .min = 0.0,
       .max = 1.0,
       .tooltip
-      = "overall coupler strength: inter-layer inhibition drives "
-        "saturation\nand edge effects (1.0 = film-accurate, 0 = off)" },
+      = N_ ("overall coupler strength: inter-layer inhibition drives "
+            "saturation\nand edge effects (1.0 = film-accurate, 0 = off)") },
     { .key = "couplers_diffusion_um",
       .value = &s::couplers_diffusion_um,
-      .label = "inhibitor spread",
+      .label = N_ ("inhibitor spread"),
       .min = 0.0,
       .max = 60.0,
-      .tooltip = "how far the released inhibitor spreads. a wide spread adds "
-                 "an edge\neffect that reads as clarity - a short one keeps "
-                 "the response tonal.\nresets to the film stock's own value",
+      .tooltip
+      = N_ ("how far the released inhibitor spreads. a wide spread adds "
+            "an edge\neffect that reads as clarity - a short one keeps "
+            "the response tonal.\nresets to the film stock's own value"),
       .suffix = " \302\265m" },
     { .key = "couplers_tail_um",
       .value = &s::couplers_tail_um,
-      .label = "spread tail",
+      .label = N_ ("spread tail"),
       .min = 0.0,
       .max = 400.0,
-      .tooltip = "length of the long, faint tail of the inhibitor spread, "
-                 "which gives\nlarge bright areas a broad, gentle falloff",
+      .tooltip
+      = N_ ("length of the long, faint tail of the inhibitor spread, "
+            "which gives\nlarge bright areas a broad, gentle falloff"),
       .suffix = " \302\265m" },
     { .key = "couplers_tail_weight",
       .value = &s::couplers_tail_weight,
-      .label = "tail weight",
+      .label = N_ ("tail weight"),
       .min = 0.0,
       .max = 1.0,
-      .tooltip = "the share of the inhibitor that travels in the long tail. 0 "
-                 "removes the tail" },
+      .tooltip
+      = N_ ("the share of the inhibitor that travels in the long tail. 0 "
+            "removes the tail") },
     { .key = "couplers_inhibition_same",
       .value = &s::couplers_inhibition_same,
-      .label = "same-layer inhibition",
+      .label = N_ ("same-layer inhibition"),
       .min = 0.0,
       .max = 3.0,
-      .tooltip = "how strongly a layer inhibits its own development. raising "
-                 "it\nflattens contrast within each channel" },
+      .tooltip
+      = N_ ("how strongly a layer inhibits its own development. raising "
+            "it\nflattens contrast within each channel") },
     { .key = "couplers_inhibition_inter",
       .value = &s::couplers_inhibition_inter,
-      .label = "interlayer inhibition",
+      .label = N_ ("interlayer inhibition"),
       .min = 0.0,
       .max = 3.0,
-      .tooltip = "how strongly each layer inhibits the other two. this is "
-                 "what\nproduces the saturation couplers are known for" },
+      .tooltip = N_ ("how strongly each layer inhibits the other two. this is "
+                     "what\nproduces the saturation couplers are known for") },
     { .key = "preflash_exposure",
       .value = &s::preflash_exposure,
-      .label = "preflash exposure",
+      .label = N_ ("preflash exposure"),
       .min = 0.0,
       .max = 2.0,
       .tooltip
-      = "brief, uniform pre-exposure of the paper before the main "
-        "print\nexposure. tones the highlights and reduces contrast (0 = off)",
+      = N_ ("brief, uniform pre-exposure of the paper before the main "
+            "print\nexposure. tones the highlights and reduces contrast (0 = "
+            "off)"),
       .soft_min = 0.0,
       .soft_max = 0.5 },
     { .key = "preflash_m_shift",
       .value = &s::preflash_m_shift,
-      .label = "preflash M filter shift",
+      .label = N_ ("preflash M filter shift"),
       .min = -60.0,
       .max = 60.0,
-      .tooltip = "magenta filtration for the preflash only, Kodak CC units "
-                 "from neutral",
+      .tooltip
+      = N_ ("magenta filtration for the preflash only, Kodak CC units "
+            "from neutral"),
       .suffix = " CC" },
     { .key = "preflash_y_shift",
       .value = &s::preflash_y_shift,
-      .label = "preflash Y filter shift",
+      .label = N_ ("preflash Y filter shift"),
       .min = -60.0,
       .max = 60.0,
-      .tooltip
-      = "yellow filtration for the preflash only, Kodak CC units from neutral",
+      .tooltip = N_ ("yellow filtration for the preflash only, Kodak CC units "
+                     "from neutral"),
       .suffix = " CC" },
     { .key = "scan_film",
       .value = &s::scan_film,
-      .label = "scan the film (skip print)",
+      .label = N_ ("scan the film (skip print)"),
       .hidden = true },
     { .key = "halation_on",
       .value = &s::halation_on,
-      .label = "enable halation and scatter",
-      .tooltip = "switches the in-emulsion scatter on and off together with "
-                 "halation.\nthe highlight boost is not affected" },
+      .label = N_ ("enable halation and scatter"),
+      .tooltip
+      = N_ ("switches the in-emulsion scatter on and off together with "
+            "halation.\nthe highlight boost is not affected") },
     { .key = "scatter_amount",
       .value = &s::scatter_amount,
-      .label = "scatter amount",
+      .label = N_ ("scatter amount"),
       .min = 0.0,
       .max = 1.0,
-      .tooltip = "fraction of light scattered inside the emulsion (1.0 = "
-                 "film-accurate\nand the maximum). softens the whole frame - "
-                 "lower for a sharper result" },
+      .tooltip
+      = N_ ("fraction of light scattered inside the emulsion (1.0 = "
+            "film-accurate\nand the maximum). softens the whole frame - "
+            "lower for a sharper result") },
     { .key = "scatter_scale",
       .value = &s::scatter_scale,
-      .label = "scatter size",
+      .label = N_ ("scatter size"),
       .min = 0.2,
       .max = 4.0,
-      .tooltip
-      = "scales the in-emulsion scatter radius (1.0 = film-accurate).\nhigher "
-        "values soften the whole frame quickly",
+      .tooltip = N_ ("scales the in-emulsion scatter radius (1.0 = "
+                     "film-accurate).\nhigher "
+                     "values soften the whole frame quickly"),
       .soft_min = 0.2,
       .soft_max = 1.5 },
     { .key = "halation_amount",
       .value = &s::halation_amount,
-      .label = "halation strength",
+      .label = N_ ("halation strength"),
       .min = 0.0,
       .max = 8.0,
-      .tooltip = "halation strength. 1.0 is film-accurate",
+      .tooltip = N_ ("halation strength. 1.0 is film-accurate"),
       .soft_min = 0.0,
       .soft_max = 2.0 },
     { .key = "halation_scale",
       .value = &s::halation_scale,
-      .label = "halation size",
+      .label = N_ ("halation size"),
       .min = 0.2,
       .max = 4.0,
       .tooltip
-      = "halation size: scales the glow radius (1.0 = film-accurate)" },
+      = N_ ("halation size: scales the glow radius (1.0 = film-accurate)") },
     { .key = "boost_ev",
       .value = &s::boost_ev,
-      .label = "highlight boost",
+      .label = N_ ("highlight boost"),
       .min = 0.0,
       .max = 10.0,
-      .tooltip = "brightens the highlights above the protect threshold so "
-                 "they bloom\ninto halation and diffusion (0 = off)",
+      .tooltip = N_ ("brightens the highlights above the protect threshold so "
+                     "they bloom\ninto halation and diffusion (0 = off)"),
       .suffix = " EV" },
     { .key = "boost_range",
       .value = &s::boost_range,
-      .label = "boost range",
+      .label = N_ ("boost range"),
       .min = 0.0,
       .max = 1.0,
-      .tooltip = "how sharply the boost rises above the protect "
-                 "threshold.\nlower confines it to the brightest highlights" },
+      .tooltip
+      = N_ ("how sharply the boost rises above the protect "
+            "threshold.\nlower confines it to the brightest highlights") },
     { .key = "protect_ev",
       .value = &s::protect_ev,
-      .label = "boost protect",
+      .label = N_ ("boost protect"),
       .min = 0.0,
       .max = 6.0,
-      .tooltip
-      = "protect tones below this many stops over mid-grey from the boost",
+      .tooltip = N_ (
+          "protect tones below this many stops over mid-grey from the boost"),
       .suffix = " EV" },
     { .key = "diffusion_on",
       .value = &s::diffusion_on,
-      .label = "enable diffusion filter" },
+      .label = N_ ("enable diffusion filter") },
     { .key = "diffusion_filter_family",
       .value = &s::diffusion_filter_family,
-      .label = "diffusion filter type",
-      .choices = { "black pro-mist", "glimmerglass", "pro-mist", "cinebloom" },
-      .tooltip = "diffusion filter type: black pro-mist (punchy halo, deep "
-                 "blacks),\nglimmerglass (tight, subtle), pro-mist (broad, "
-                 "pastel),\ncinebloom (frame-wide veil)" },
+      .label = N_ ("diffusion filter type"),
+      .choices = { N_ ("black pro-mist"), N_ ("glimmerglass"), N_ ("pro-mist"),
+                   N_ ("cinebloom") },
+      .tooltip
+      = N_ ("diffusion filter type: black pro-mist (punchy halo, deep "
+            "blacks),\nglimmerglass (tight, subtle), pro-mist (broad, "
+            "pastel),\ncinebloom (frame-wide veil)") },
     { .key = "diffusion_strength",
       .value = &s::diffusion_strength,
-      .label = "diffusion strength",
+      .label = N_ ("diffusion strength"),
       .min = 0.0,
       .max = 2.0,
       .step = 0.125,
       .digits = 3,
-      .tooltip = "light diverted into the diffusion halo, in filter stops "
-                 "(1/8 = 0.125 -\n0 = off). glows the highlights, lifts "
-                 "shadows and lowers contrast" },
+      .tooltip = N_ ("light diverted into the diffusion halo, in filter stops "
+                     "(1/8 = 0.125 -\n0 = off). glows the highlights, lifts "
+                     "shadows and lowers contrast") },
     { .key = "diffusion_scale",
       .value = &s::diffusion_scale,
-      .label = "diffusion size",
+      .label = N_ ("diffusion size"),
+      .min = 0.2,
+      .max = 4.0,
+      .tooltip = N_ (
+          "radius of the diffusion halo. the amount of light is unchanged") },
+    { .key = "diffusion_warmth",
+      .value = &s::diffusion_warmth,
+      .label = N_ ("diffusion halo warmth"),
+      .min = -1.5,
+      .max = 1.5,
+      .tooltip
+      = N_ ("diffusion halo warmth: >0 warm outer halo, <0 cool (added "
+            "on top of\nthe selected filter's own warmth bias)") },
+    { .key = "print_diffusion_on",
+      .value = &s::print_diffusion_on,
+      .label = N_ ("enable print diffusion") },
+    { .key = "print_diffusion_filter_family",
+      .value = &s::print_diffusion_filter_family,
+      .label = N_ ("print diffusion filter type"),
+      .choices = { N_ ("black pro-mist"), N_ ("glimmerglass"), N_ ("pro-mist"),
+                   N_ ("cinebloom") },
+      .tooltip
+      = N_ ("print diffusion filter type (same presets as the film-stage "
+            "filter)") },
+    { .key = "print_diffusion_strength",
+      .value = &s::print_diffusion_strength,
+      .label = N_ ("print diffusion strength"),
+      .min = 0.0,
+      .max = 2.0,
+      .step = 0.125,
+      .digits = 3,
+      .tooltip
+      = N_ ("light diverted into the print diffusion halo, in filter "
+            "stops\n(1/8 = 0.125 - 0 = off). spreads the print's dark "
+            "areas into lighter ones") },
+    { .key = "print_diffusion_scale",
+      .value = &s::print_diffusion_scale,
+      .label = N_ ("print diffusion size"),
       .min = 0.2,
       .max = 4.0,
       .tooltip
-      = "radius of the diffusion halo. the amount of light is unchanged" },
-    { .key = "diffusion_warmth",
-      .value = &s::diffusion_warmth,
-      .label = "diffusion halo warmth",
-      .min = -1.5,
-      .max = 1.5,
-      .tooltip = "diffusion halo warmth: >0 warm outer halo, <0 cool (added "
-                 "on top of\nthe selected filter's own warmth bias)" },
-    { .key = "print_diffusion_on",
-      .value = &s::print_diffusion_on,
-      .label = "enable print diffusion" },
-    { .key = "print_diffusion_filter_family",
-      .value = &s::print_diffusion_filter_family,
-      .label = "print diffusion filter type",
-      .choices = { "black pro-mist", "glimmerglass", "pro-mist", "cinebloom" },
-      .tooltip = "print diffusion filter type (same presets as the film-stage "
-                 "filter)" },
-    { .key = "print_diffusion_strength",
-      .value = &s::print_diffusion_strength,
-      .label = "print diffusion strength",
-      .min = 0.0,
-      .max = 2.0,
-      .step = 0.125,
-      .digits = 3,
-      .tooltip = "light diverted into the print diffusion halo, in filter "
-                 "stops\n(1/8 = 0.125 - 0 = off). spreads the print's dark "
-                 "areas into lighter ones" },
-    { .key = "print_diffusion_scale",
-      .value = &s::print_diffusion_scale,
-      .label = "print diffusion size",
-      .min = 0.2,
-      .max = 4.0,
-      .tooltip = "radius of the print diffusion halo. the amount of light is "
-                 "unchanged" },
+      = N_ ("radius of the print diffusion halo. the amount of light is "
+            "unchanged") },
     { .key = "print_diffusion_warmth",
       .value = &s::print_diffusion_warmth,
-      .label = "print diffusion halo warmth",
+      .label = N_ ("print diffusion halo warmth"),
       .min = -1.5,
       .max = 1.5,
-      .tooltip = "print diffusion halo warmth: >0 adds red to the halo, which "
-                 "prints\nas cyan, <0 adds blue, which prints as yellow" },
-    { .key = "grain_on", .value = &s::grain_on, .label = "enable grain" },
+      .tooltip
+      = N_ ("print diffusion halo warmth: >0 adds red to the halo, which "
+            "prints\nas cyan, <0 adds blue, which prints as yellow") },
+    { .key = "grain_on", .value = &s::grain_on, .label = N_ ("enable grain") },
     { .key = "grain_amount",
       .value = &s::grain_amount,
-      .label = "grain strength",
+      .label = N_ ("grain strength"),
       .min = 0.0,
       .max = 8.0,
-      .tooltip = "grain strength (1.0 = film-accurate, 0 = off). scales the "
-                 "drawn\ngrain only - use granularity for coarser grain",
+      .tooltip
+      = N_ ("grain strength (1.0 = film-accurate, 0 = off). scales the "
+            "drawn\ngrain only - use granularity for coarser grain"),
       .soft_min = 0.0,
       .soft_max = 2.0 },
     { .key = "grain_blur",
       .value = &s::grain_blur,
-      .label = "grain blur",
+      .label = N_ ("grain blur"),
       .min = 0.2,
       .max = 4.0,
-      .tooltip = "blur of the grained density (1.0 = 0.89 pixels). softens "
-                 "grain and\ndetail alike. raise at high magnification, lower "
-                 "for small output" },
+      .tooltip
+      = N_ ("blur of the grained density (1.0 = 0.89 pixels). softens "
+            "grain and\ndetail alike. raise at high magnification, lower "
+            "for small output") },
     { .key = "grain_granularity",
       .value = &s::grain_granularity,
-      .label = "granularity",
+      .label = N_ ("granularity"),
       .min = 0.0,
       .max = 4.0,
       .tooltip
-      = "crystal size, relative to the stock's measured granularity "
-        "(1.0).\nhigher gives coarser and stronger grain, like a faster film",
+      = N_ ("crystal size, relative to the stock's measured granularity "
+            "(1.0).\nhigher gives coarser and stronger grain, like a faster "
+            "film"),
       .soft_min = 0.25,
       .soft_max = 2.5 },
     { .key = "grain_uniformity",
       .value = &s::grain_uniformity,
-      .label = "uniformity",
+      .label = N_ ("uniformity"),
       .min = 0.5,
       .max = 1.03,
       .digits = 3,
-      .tooltip
-      = "how evenly the crystals are distributed. higher lets grain peak in "
-        "the\nmidtones - lower lets it keep growing into the densest areas",
+      .tooltip = N_ (
+          "how evenly the crystals are distributed. higher lets grain peak in "
+          "the\nmidtones - lower lets it keep growing into the densest areas"),
       .soft_min = 0.9,
       .soft_max = 1.02 },
     { .key = "grain_sublayer_scale",
       .value = &s::grain_sublayer_scale,
-      .label = "sublayer particle scale",
+      .label = N_ ("sublayer particle scale"),
       .min = 0.0,
       .max = 2.0,
       .tooltip
-      = "scales the finer crystal sub-layers against the coarsest. lower "
-        "lets\nthe coarse layer dominate. no effect on single-layer stocks" },
+      = N_ ("scales the finer crystal sub-layers against the coarsest. lower "
+            "lets\nthe coarse layer dominate. no effect on single-layer "
+            "stocks") },
     { .key = "grain_density_min",
       .value = &s::grain_density_min,
-      .label = "density floor",
+      .label = N_ ("density floor"),
       .min = 0.0,
       .max = 4.0,
-      .tooltip
-      = "density of the crystals where the film received no light, which "
-        "keeps\ngrain visible in clear areas. 1.0 is the stock's own value",
+      .tooltip = N_ (
+          "density of the crystals where the film received no light, which "
+          "keeps\ngrain visible in clear areas. 1.0 is the stock's own value"),
       .soft_min = 0.25,
       .soft_max = 2.5 },
     { .key = "grain_dye_cloud",
       .value = &s::grain_dye_cloud,
-      .label = "dye cloud size",
+      .label = N_ ("dye cloud size"),
       .min = 0.0,
       .max = 4.0,
-      .tooltip = "spread of the dye cloud around each developed "
-                 "crystal.\nonly visible at high magnification" },
+      .tooltip = N_ ("spread of the dye cloud around each developed "
+                     "crystal.\nonly visible at high magnification") },
     { .key = "film_format_mm",
       .value = &s::film_format_mm,
-      .label = "frame long edge",
+      .label = N_ ("frame long edge"),
       .min = 5.0,
       .max = 250.0,
-      .tooltip
-      = "long edge of the film frame. a smaller format shows grain,\nhalation "
-        "and diffusion larger at the same print size",
+      .tooltip = N_ ("long edge of the film frame. a smaller format shows "
+                     "grain,\nhalation "
+                     "and diffusion larger at the same print size"),
       .soft_min = 8.0,
       .soft_max = 130.0,
       .suffix = " mm" },
     { .key = "output_luminance_boost",
       .value = &s::output_luminance_boost,
-      .label = "pre-compression boost",
+      .label = N_ ("pre-compression boost"),
       .min = 0.5,
       .max = 4.0 },
     { .key = "output_scale",
       .value = &s::output_scale,
-      .label = "post-compression scale",
+      .label = N_ ("post-compression scale"),
       .min = 0.5,
       .max = 4.0,
-      .tooltip = "scales the image after the gamut compressor, like moving a "
-                 "tone\ncurve's white point. can push values past white" },
+      .tooltip
+      = N_ ("scales the image after the gamut compressor, like moving a "
+            "tone\ncurve's white point. can push values past white") },
     { .key = "grain_usm_sigma",
       .value = &s::grain_usm_sigma,
-      .label = "recovery radius",
+      .label = N_ ("recovery radius"),
       .min = 0.0,
       .max = 3.0,
-      .tooltip = "radius of the recovery sharpening, in pixels (0 = off)",
+      .tooltip = N_ ("radius of the recovery sharpening, in pixels (0 = off)"),
       .soft_min = 0.0,
       .soft_max = 3.0 },
     { .key = "grain_usm_amount",
       .value = &s::grain_usm_amount,
-      .label = "recovery strength",
+      .label = N_ ("recovery strength"),
       .min = 0.0,
       .max = 2.0,
       .tooltip
-      = "strength of the recovery sharpening, restoring what the grain "
-        "blur\nsoftened (0 = off). too much makes grain look crunchy",
+      = N_ ("strength of the recovery sharpening, restoring what the grain "
+            "blur\nsoftened (0 = off). too much makes grain look crunchy"),
       .soft_min = 0.0,
       .soft_max = 2.0 },
     { .key = "film_gamma_factor",
       .value = &s::film_gamma_factor,
-      .label = "development gamma",
+      .label = N_ ("development gamma"),
       .min = 0.25,
       .max = 4.0,
-      .tooltip = "overall development contrast (1.0 = normal development)",
+      .tooltip
+      = N_ ("overall development contrast (1.0 = normal development)"),
       .soft_min = 0.25,
       .soft_max = 2.0 },
     { .key = "film_gamma_factor_fast",
       .value = &s::film_gamma_factor_fast,
-      .label = "fast layer gamma",
+      .label = N_ ("fast layer gamma"),
       .min = 0.25,
       .max = 4.0,
-      .tooltip = "contrast of the fastest (most light-sensitive) emulsion "
-                 "sub-layer only",
+      .tooltip = N_ ("contrast of the fastest (most light-sensitive) emulsion "
+                     "sub-layer only"),
       .soft_min = 0.25,
       .soft_max = 2.0 },
     { .key = "film_gamma_factor_slow",
       .value = &s::film_gamma_factor_slow,
-      .label = "slow layer gamma",
+      .label = N_ ("slow layer gamma"),
       .min = 0.25,
       .max = 4.0,
-      .tooltip = "contrast of the mid and slow emulsion sub-layers",
+      .tooltip = N_ ("contrast of the mid and slow emulsion sub-layers"),
       .soft_min = 0.25,
       .soft_max = 2.0 },
     { .key = "film_developer_exhaustion",
       .value = &s::film_developer_exhaustion,
-      .label = "developer exhaustion",
+      .label = N_ ("developer exhaustion"),
       .min = 0.0,
       .max = 1.0,
-      .tooltip = "developer depletion in dense areas: rolls off the "
-                 "highlight\nshoulder without shifting mid-gray (0 = off)" },
+      .tooltip
+      = N_ ("developer depletion in dense areas: rolls off the "
+            "highlight\nshoulder without shifting mid-gray (0 = off)") },
     { .key = "push_pull_stops",
       .value = &s::push_pull_stops,
-      .label = "push/pull",
+      .label = N_ ("push/pull"),
       .min = -4.0,
       .max = 4.0,
       .tooltip
-      = "push (positive) or pull (negative) processing: an exposure "
-        "shift\ncompensated in development, which raises or lowers contrast",
+      = N_ ("push (positive) or pull (negative) processing: an exposure "
+            "shift\ncompensated in development, which raises or lowers "
+            "contrast"),
       .suffix = " stops" },
     { .key = "scan_blur",
       .value = &s::scan_blur,
-      .label = "scanner blur",
+      .label = N_ ("scanner blur"),
       .min = 0.0,
       .max = 4.0,
-      .tooltip = "scanner lens softness, in pixels (0 = off)" },
+      .tooltip = N_ ("scanner lens softness, in pixels (0 = off)") },
     { .key = "scan_usm_sigma",
       .value = &s::scan_usm_sigma,
-      .label = "scanner sharpen radius",
+      .label = N_ ("scanner sharpen radius"),
       .min = 0.0,
       .max = 3.0,
-      .tooltip = "scanner sharpening radius, in pixels" },
+      .tooltip = N_ ("scanner sharpening radius, in pixels") },
     { .key = "scan_usm_amount",
       .value = &s::scan_usm_amount,
-      .label = "scanner sharpen strength",
+      .label = N_ ("scanner sharpen strength"),
       .min = 0.0,
       .max = 2.0,
-      .tooltip = "scanner sharpening strength (0 = off). 0.7 is what a scan "
-                 "of the\nfilm normally gets - leave at 0 if you prefer to "
-                 "sharpen downstream" },
+      .tooltip
+      = N_ ("scanner sharpening strength (0 = off). 0.7 is what a scan "
+            "of the\nfilm normally gets - leave at 0 if you prefer to "
+            "sharpen downstream") },
     { .key = "glare_percent",
       .value = &s::glare_percent,
-      .label = "viewing glare",
+      .label = N_ ("viewing glare"),
       .min = 0.0,
       .max = 1.0,
-      .tooltip = "viewing glare: light reflected off the print surface, in "
-                 "percent.\nlifts the deepest blacks. not applied without a "
-                 "print stage" },
+      .tooltip
+      = N_ ("viewing glare: light reflected off the print surface, in "
+            "percent.\nlifts the deepest blacks. not applied without a "
+            "print stage") },
     { .key = "development_min",
       .value = &s::development_min,
-      .label = "development time",
+      .label = N_ ("development time"),
       .min = 0.0,
       .max = 15.0,
-      .tooltip = "development time. snaps to the nearest time the stock "
-                 "was\ncharacterized at - 0 uses the stock's own default",
+      .tooltip = N_ ("development time. snaps to the nearest time the stock "
+                     "was\ncharacterized at - 0 uses the stock's own default"),
       .suffix = " min" },
     { .key = "print_development_min",
       .value = &s::print_development_min,
-      .label = "development time",
+      .label = N_ ("development time"),
       .min = 0.0,
       .max = 15.0,
-      .tooltip = "print development time. snaps to the nearest time the paper "
-                 "was\ncharacterized at - 0 uses its own default",
+      .tooltip
+      = N_ ("print development time. snaps to the nearest time the paper "
+            "was\ncharacterized at - 0 uses its own default"),
       .suffix = " min" },
     { .key = "adaptation_bandwidth",
       .value = &s::adaptation_bandwidth,
-      .label = "bandwidth adaptation",
-      .tooltip = "rolls off the UV and IR ends of the film's sensitivities, "
-                 "as the\nstock is characterized. best left on" },
+      .label = N_ ("bandwidth adaptation"),
+      .tooltip
+      = N_ ("rolls off the UV and IR ends of the film's sensitivities, "
+            "as the\nstock is characterized. best left on") },
     { .key = "adaptation_surface",
       .value = &s::adaptation_surface,
-      .label = "surface adaptation",
+      .label = N_ ("surface adaptation"),
       .tooltip
-      = "per-color exposure correction, growing with distance from the "
-        "film's\nwhite point. shifts saturated colors substantially" },
+      = N_ ("per-color exposure correction, growing with distance from the "
+            "film's\nwhite point. shifts saturated colors substantially") },
     { .key = "gamut_compress",
       .value = &s::gamut_compress,
-      .label = "gamut compression",
+      .label = N_ ("gamut compression"),
       .tooltip
-      = "compress the colors and highlights the output profile cannot "
-        "hold.\nswitch off to see where the film exceeds the profile - those "
-        "colors\nare then clipped later in the pipeline" },
+      = N_ ("compress the colors and highlights the output profile cannot "
+            "hold.\nswitch off to see where the film exceeds the profile - "
+            "those "
+            "colors\nare then clipped later in the pipeline") },
     { .key = "print_gamma_r",
       .value = &s::print_gamma_r,
-      .label = "print gamma red",
+      .label = N_ ("print gamma red"),
       .min = 0.5,
       .max = 2.0,
-      .tooltip = "gamma of the paper's red-sensitive (cyan-forming) layer "
-                 "alone, on top\nof the overall print gamma. grades out "
-                 "crossover, which filtration cannot" },
+      .tooltip = N_ ("gamma of the paper's red-sensitive (cyan-forming) layer "
+                     "alone, on top\nof the overall print gamma. grades out "
+                     "crossover, which filtration cannot") },
     { .key = "print_gamma_g",
       .value = &s::print_gamma_g,
-      .label = "print gamma green",
+      .label = N_ ("print gamma green"),
       .min = 0.5,
       .max = 2.0,
-      .tooltip = "gamma of the paper's green-sensitive (magenta-forming) "
-                 "layer\nalone, on top of the overall print gamma" },
+      .tooltip = N_ ("gamma of the paper's green-sensitive (magenta-forming) "
+                     "layer\nalone, on top of the overall print gamma") },
     { .key = "print_gamma_b",
       .value = &s::print_gamma_b,
-      .label = "print gamma blue",
+      .label = N_ ("print gamma blue"),
       .min = 0.5,
       .max = 2.0,
-      .tooltip = "gamma of the paper's blue-sensitive (yellow-forming) layer "
-                 "alone,\non top of the overall print gamma" },
+      .tooltip
+      = N_ ("gamma of the paper's blue-sensitive (yellow-forming) layer "
+            "alone,\non top of the overall print gamma") },
     { .key = "grain_blur_base",
       .value = &s::grain_blur_base,
-      .label = "grain_blur_base",
+      .label = N_ ("grain_blur_base"),
       .min = 0.5,
       .max = 1.5,
       .hidden = true },
     { .key = "scan_black_correction",
       .value = &s::scan_black_correction,
-      .label = "black point correction",
-      .tooltip
-      = "set the darkest tone with black level below. off, the shadows\nstay "
-        "where the film puts them, often short of black" },
+      .label = N_ ("black point correction"),
+      .tooltip = N_ ("set the darkest tone with black level below. off, the "
+                     "shadows\nstay "
+                     "where the film puts them, often short of black") },
     { .key = "scan_white_correction",
       .value = &s::scan_white_correction,
-      .label = "white point correction",
-      .tooltip = "set the lightest tone of the image with white level "
-                 "below.\noff, the highlights stay where the film puts them" },
+      .label = N_ ("white point correction"),
+      .tooltip
+      = N_ ("set the lightest tone of the image with white level "
+            "below.\noff, the highlights stay where the film puts them") },
     { .key = "scan_black_level",
       .value = &s::scan_black_level,
-      .label = "black level",
+      .label = N_ ("black level"),
       .min = -0.1,
       .max = 1.0,
       .digits = 3,
       .tooltip
-      = "lift (above 0) or crush (below 0) the shadows. 0 is true black",
+      = N_ ("lift (above 0) or crush (below 0) the shadows. 0 is true black"),
       .soft_min = -0.10,
       .soft_max = 0.10 },
     { .key = "scan_white_level",
       .value = &s::scan_white_level,
-      .label = "white level",
+      .label = N_ ("white level"),
       .min = 0.0,
       .max = 1.0,
       .digits = 3,
       .tooltip
-      = "brightness of the lightest tone (1 = full white). lowering it "
-        "also\ndarkens the shadows a little, since mid-gray is held",
+      = N_ ("brightness of the lightest tone (1 = full white). lowering it "
+            "also\ndarkens the shadows a little, since mid-gray is held"),
       .soft_min = 0.80,
       .soft_max = 1.0 }
   };
@@ -550,7 +589,7 @@ _looks ()
   for (const auto &field : _fields ())
     if (std::string_view (field.key) != "pack")
       keys.emplace_back (field.key);
-  return { { "look|crisp black and white",
+  return { { N_ ("look|crisp black and white"),
              { .film = "kodak_trix",
                .exposure_ev = 1.05f,
                .couplers_diffusion_um = 5.0f,
@@ -580,7 +619,7 @@ _looks ()
                .scan_black_correction = true,
                .scan_white_correction = true },
              keys },
-           { "film|black and white",
+           { N_ ("film|black and white"),
              { .film = "kodak_trix",
                .exposure_ev = -0.7f,
                .couplers_diffusion_um = 5.0f,
@@ -602,7 +641,7 @@ _looks ()
                .scan_black_correction = true,
                .scan_white_correction = true },
              keys },
-           { "look|split-toned",
+           { N_ ("look|split-toned"),
              { .film = "kodak_doublex",
                .paper = "fujifilm_crystal_archive_typeii",
                .exposure_ev = -0.7f,
@@ -629,7 +668,7 @@ _looks ()
                .adaptation_bandwidth = false,
                .grain_blur_base = 0.8f },
              keys },
-           { "look|bleach bypass",
+           { N_ ("look|bleach bypass"),
              { .film = "kodak_vision3_200t",
                .paper = "kodak_2393",
                .exposure_ev = 1.39f,
@@ -653,7 +692,7 @@ _looks ()
                .scan_usm_sigma = 2.73f,
                .grain_blur_base = 0.8f },
              keys },
-           { "film|cinema",
+           { N_ ("film|cinema"),
              { .film = "kodak_vision3_250d",
                .exposure_ev = 0.26f,
                .filter_m = -3.75f,
@@ -666,7 +705,7 @@ _looks ()
                .output_luminance_boost = 1.19f,
                .grain_blur_base = 0.8f },
              keys },
-           { "look|kino 250D",
+           { N_ ("look|kino 250D"),
              { .film = "kodak_vision3_250d",
                .paper = "kodak_2383",
                .exposure_ev = -0.7f,
@@ -699,7 +738,7 @@ _looks ()
                .scan_usm_amount = 0.8f,
                .grain_blur_base = 0.8f },
              keys },
-           { "film|classic",
+           { N_ ("film|classic"),
              { .film = "kodak_kodachrome_64",
                .couplers_diffusion_um = 23.6f,
                .couplers_inhibition_same = 1.54f,
@@ -710,7 +749,7 @@ _looks ()
                .scan_black_correction = true,
                .scan_white_correction = true },
              keys },
-           { "film|contrast",
+           { N_ ("film|contrast"),
              { .film = "fujifilm_c200",
                .paper = "kodak_endura_premier",
                .exposure_ev = 1.05f,
@@ -723,7 +762,7 @@ _looks ()
                .adaptation_surface = true,
                .grain_blur_base = 0.8f },
              keys },
-           { "film|neutral",
+           { N_ ("film|neutral"),
              { .film = "fujifilm_xtra_400",
                .couplers_amount = 0.5f,
                .output_luminance_boost = 1.5f,
@@ -732,7 +771,7 @@ _looks ()
                .adaptation_surface = true,
                .grain_blur_base = 0.8f },
              keys },
-           { "film|soft pastel",
+           { N_ ("film|soft pastel"),
              { .film = "fujifilm_c200",
                .paper = "fujifilm_crystal_archive_typeii",
                .exposure_ev = 1.0f,
@@ -764,7 +803,7 @@ _looks ()
                .scan_usm_amount = 1.0f,
                .grain_blur_base = 0.8f },
              keys },
-           { "film|warm",
+           { N_ ("film|warm"),
              { .film = "kodak_portra_800",
                .exposure_ev = 0.53f,
                .print_exposure_ev = 0.13f,
@@ -780,7 +819,7 @@ _looks ()
                .push_pull_stops = -0.32f,
                .grain_blur_base = 0.8f },
              keys },
-           { "film|portrait",
+           { N_ ("film|portrait"),
              { .film = "kodak_portra_400",
                .paper = "kodak_endura_premier",
                .exposure_ev = 1.4f,
@@ -793,7 +832,7 @@ _looks ()
                .adaptation_surface = true,
                .grain_blur_base = 0.8f },
              keys },
-           { "film|portrait contrast",
+           { N_ ("film|portrait contrast"),
              { .film = "kodak_portra_400",
                .paper = "kodak_endura_premier",
                .couplers_amount = 0.25f,
@@ -801,7 +840,7 @@ _looks ()
                .glare_percent = 0.82f,
                .grain_blur_base = 0.8f },
              keys },
-           { "look|vivid",
+           { N_ ("look|vivid"),
              { .film = "fujifilm_velvia_100",
                .exposure_ev = 0.9f,
                .couplers_diffusion_um = 5.0f,
@@ -824,7 +863,7 @@ _looks ()
                .scan_black_correction = true,
                .scan_white_correction = true },
              keys },
-           { "look|skodachrome",
+           { N_ ("look|skodachrome"),
              { .film = "kodak_kodachrome_64",
                .exposure_ev = 1.1f,
                .couplers_amount = 0.6f,
@@ -847,7 +886,7 @@ _looks ()
                .scan_black_correction = true,
                .scan_white_correction = true },
              keys },
-           { "look|foliage",
+           { N_ ("look|foliage"),
              { .film = "kodak_gold_200",
                .paper = "kodak_endura_premier",
                .exposure_ev = -0.2f,
@@ -872,7 +911,7 @@ _looks ()
                .adaptation_bandwidth = false,
                .grain_blur_base = 0.8f },
              keys },
-           { "look|glow",
+           { N_ ("look|glow"),
              { .film = "kodak_gold_200",
                .paper = "kodak_ultra_endura",
                .exposure_ev = 0.45f,
@@ -918,7 +957,7 @@ _published_looks ()
   return looks;
 }
 extern const operation_spec spektrafilm_spec = operation_definition<s>{
-  .label = "spektrafilm",
+  .label = N_ ("spektrafilm"),
   .model = color_model::rgb,
   .fields = _fields (),
   // recursive spatial passes have full scanline support

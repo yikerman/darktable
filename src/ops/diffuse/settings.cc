@@ -186,16 +186,18 @@ extern const operation_spec diffuse_spec
                   .value = &s::regularization,
                   .label = N_ ("edge sensitivity"),
                   .max = 4,
-                  .tooltip = "increase to exclude more edges from diffusion "
-                             "when fringes or halos appear" },
+                  .tooltip
+                  = N_ ("increase to exclude more edges from diffusion "
+                        "when fringes or halos appear") },
                 { .key = "variance_threshold",
                   .value = &s::variance_threshold,
                   .label = N_ ("edge threshold"),
                   .min = -2,
                   .max = 2,
-                  .tooltip = "decrease to boost detail on smooth "
-                             "surfaces\nincrease if smooth surfaces become "
-                             "noisy or dark areas become oversharpened" },
+                  .tooltip
+                  = N_ ("decrease to boost detail on smooth "
+                        "surfaces\nincrease if smooth surfaces become "
+                        "noisy or dark areas become oversharpened") },
                 { .key = "threshold",
                   .value = &s::threshold,
                   .label = N_ ("luminance masking threshold"),
