@@ -18,15 +18,13 @@ static Expr
 _quantize (Expr value, Expr steps, Expr step)
 {
   // ties belong to the lower level
-  const Expr scaled = value * steps;
-  const Expr lower = floor (scaled);
-  return step * select (scaled > lower + .5f, lower + 1.f, lower);
+  return step * ceil (value * steps - .5f);
 }
 
 static Expr
 _clip (Expr value)
 {
-  return select (is_nan (value), .5f, clamp (value, 0.f, 1.f));
+  return clamp (value, 0.f, 1.f);
 }
 
 static Expr
@@ -47,11 +45,12 @@ public:
   generate ()
   {
     Var x, y, c;
-    const Expr seed = (y - top) * width + (x - left);
+    const Expr seed = cast<uint32_t> (y - top) * cast<uint32_t> (width)
+                      + cast<uint32_t> (x - left);
     Func noise;
     noise (x, y) = dt::tea_noise (seed, 0);
     const Expr value = input (x, y, c) + amplitude * noise (x, y);
-    output (x, y, c) = select (is_nan (value), 0.f, clamp (value, 0.f, 1.f));
+    output (x, y, c) = select (c == 3, input (x, y, c), _clip (value));
     dt::schedule_rgba (get_target (), input, output, x, y, c);
   }
 };
@@ -74,7 +73,7 @@ public:
         = _gray ({ _clip (input (x, y, 0)), _clip (input (x, y, 1)),
                    _clip (input (x, y, 2)) });
     output (x, y, c)
-        = select (gray < 0, source,
+        = select (c == 3, source,
                   _quantize (select (gray != 0, luma, value), steps, step));
     dt::schedule_rgba (get_target (), input, output, x, y, c);
   }
@@ -96,7 +95,7 @@ public:
     const Expr width = input.dim (0).extent (),
                height = input.dim (1).extent ();
     Func error;
-    error (x, y) = Tuple (0.f, 0.f, 0.f, 0.f);
+    error (x, y) = Tuple (0.f, 0.f, 0.f);
 
     const auto pixel = [&] (Expr i, Expr j, bool residual)
       {
@@ -105,8 +104,8 @@ public:
         // the paired preview initializes one down-right neighbor twice in each
         // row
         const Expr reset = row <= paired && i == left + select (lower, 2, 1);
-        std::vector<Expr> value (4);
-        for (int k = 0; k < 4; k++)
+        std::vector<Expr> value (3);
+        for (int k = 0; k < 3; k++)
           {
             Expr v = _clip (input (i, j, k));
             v += select (reset, 0.f, error (i - 1, j - 1)[k] * (1.f / 16.f));
@@ -137,10 +136,14 @@ public:
     const Expr i = left + clamp (col, 0, width - 1),
                j = top + min (row, height - 1);
     error (i, j) = Tuple (pixel (i, j, true));
-    output (x, y, c) = mux (c, pixel (x, y, false));
+    auto quantized = pixel (x, y, false);
+    quantized.push_back (input (x, y, 3));
+    output (x, y, c) = mux (c, quantized);
 
     const Target device_target = get_target ();
-    error.compute_root ();
+    error.compute_root ()
+        .bound (x, left - 1, width + 2)
+        .bound (y, top - 1, height + 1);
     error.update ().allow_race_conditions ();
     if (device_target.has_gpu_feature ())
       {

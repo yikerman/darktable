@@ -1,0 +1,1 @@
+dt_operation(dither PANEL KERNELS dither_random dither_quantize dither_diffuse)
