@@ -1,0 +1,1 @@
+dt_operation(hazeremoval KERNELS haze_channels haze_analysis hazeremoval)

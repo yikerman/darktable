@@ -54,8 +54,9 @@ template <typename Image>
 void
 _pair (Image &image)
 {
-  image.dim (0).set_stride (2);
-  image.dim (2).set_bounds (0, 2).set_stride (1);
+  image.dim (0).set_bounds (0, 2).set_stride (1);
+  image.dim (1).set_min (0).set_stride (2);
+  image.dim (2).set_min (0);
 }
 
 class HazeChannels : public Generator<HazeChannels>
@@ -69,12 +70,15 @@ public:
   generate ()
   {
     Var x, y, c;
-    const Expr r = input (x, y, 0), g = input (x, y, 1), b = input (x, y, 2);
+    const Expr ix = x + input.dim (0).min ();
+    const Expr iy = y + input.dim (1).min ();
+    const Expr r = input (ix, iy, 0), g = input (ix, iy, 1),
+               b = input (ix, iy, 2);
     Func darkest;
-    darkest (x, y) = min (r, g, b);
+    darkest (x, y) = min (input (x, y, 0), input (x, y, 1), input (x, y, 2));
     const Func dark
         = _box_extreme (get_target (), input, darkest, radius, false);
-    output (x, y, c) = select (c == 0, dark (x, y), r + g + b);
+    output (c, x, y) = select (c == 0, dark (ix, iy), r + g + b);
     dt::interleaved_rgba (input);
     _pair (output);
     _schedule (get_target (),
@@ -94,12 +98,11 @@ _percentile (const Target &target, const Image &samples, int channel,
   Expr prefix = cast<uint32_t> (0), rank;
   for (int shift = 24; shift >= 0; shift -= 8)
     {
-      RDom r (samples.dim (0).min (), samples.dim (0).extent (),
-              samples.dim (1).min (), samples.dim (1).extent ());
-      const Expr bits = reinterpret<uint32_t> (samples (r.x, r.y, channel));
+      RDom r (0, samples.dim (1).extent (), 0, samples.dim (2).extent ());
+      const Expr bits = reinterpret<uint32_t> (samples (channel, r.x, r.y));
       const Expr key = bits ^ select ((bits & sign) != 0, all, sign);
       if (channel)
-        r.where (samples (r.x, r.y, 0) >= threshold);
+        r.where (samples (0, r.x, r.y) >= threshold);
       if (shift < 24)
         r.where ((key & (all << (shift + 8))) == prefix);
       Var i;
@@ -111,7 +114,10 @@ _percentile (const Target &target, const Image &samples, int channel,
       // bin
       RDom b (0, 256);
       if (shift == 24)
-        rank = cast<int> (.95f * sum (bins (b)));
+        {
+          const Expr count = sum (bins (b));
+          rank = count / 20 * 19 + count % 20 * 19 / 20;
+        }
       Func digit ("digit");
       digit () = Tuple (rank, 0, 0);
       const Expr remaining = digit ()[0];
@@ -152,8 +158,10 @@ public:
     Var x, y, c;
     RDom rx (input.dim (0).min (), input.dim (0).extent ());
     RDom ry (input.dim (1).min (), input.dim (1).extent ());
+    const Expr sx = x - input.dim (0).min ();
+    const Expr sy = ry - input.dim (1).min ();
     const Expr selected
-        = samples (x, ry, 0) >= haze && samples (x, ry, 1) >= brightness;
+        = samples (0, sx, sy) >= haze && samples (1, sx, sy) >= brightness;
     Func column ("column"), total ("total");
     column (x, c)
         = sum (select (selected, select (c == 3, 1.f, input (x, ry, c)), 0.f));
