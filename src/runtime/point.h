@@ -11,10 +11,12 @@
 #include "core/color_types.h"
 
 #include <array>
+#include <optional>
 
 namespace dt
 {
 class device_chain;
+struct bound_target;
 // XYZ D50, with each input's three contributions adjacent as in
 // kernels/color.h
 struct working_matrices
@@ -27,6 +29,13 @@ working_profile (dt_colorspaces_color_profile_type_t working);
 
 // the linear space with the primaries of a gamut
 const working_matrices &gamut_profile (color_gamut gamut);
+
+// built-in linear primaries of an output encoding
+const working_matrices &
+output_primaries (dt_colorspaces_color_profile_type_t type);
+// a separation uses its linear RGB intermediate. no matrix for a LUT profile
+std::optional<working_matrices>
+delivery_primaries (const bound_target &target);
 
 // the columns from one linear space to another
 std::array<float, 9> matrix_between (const working_matrices &from,

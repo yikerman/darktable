@@ -9,7 +9,7 @@ foreach(backend IN LISTS DT_GPUS)
 endforeach()
 
 add_library(dt_point STATIC point.cc)
-target_link_libraries(dt_point PUBLIC dt_buffer dt_device PRIVATE PkgConfig::LCMS2)
+target_link_libraries(dt_point PUBLIC dt_buffer dt_device PRIVATE dt_target PkgConfig::LCMS2)
 dt_device_kernels(dt_point primaries clip_gamut rgb_to_lab lab_to_rgb)
 
 add_library(dt_cover STATIC coverage.cc masks/draw.cc)

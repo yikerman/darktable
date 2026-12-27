@@ -7,6 +7,8 @@
 
 #include "runtime/point.h"
 
+#include "codecs/icc.h"
+#include "core/bound_target.h"
 #include "runtime/matrix.h"
 
 #include "kernels/clip_gamut.h"
@@ -78,6 +80,67 @@ gamut_profile (color_gamut gamut)
     default:
       throw std::invalid_argument ("no primaries");
     }
+}
+
+const working_matrices &
+output_primaries (dt_colorspaces_color_profile_type_t type)
+{
+  // LittleCMS D50 colorants and inverse from common/colorspaces.c:84-88,
+  // before ICC quantization
+  static constexpr working_matrices p3{
+    { .5151158052f, .2411875877f, -.0010501055f, .2919851691f, .6922499407f,
+      .0418803932f, .1570990403f, .0665624639f, .7840697333f },
+    { 2.4040071964f, -.8422180414f, .0482060239f, -.9899332523f, 1.7988349199f,
+      -.0974090025f, -.3976365924f, .0160403661f, 1.2740074396f }
+  };
+  switch (type)
+    {
+    case DT_COLORSPACE_SRGB:
+    case DT_COLORSPACE_REC709:
+      return working_profile (DT_COLORSPACE_LIN_REC709);
+    case DT_COLORSPACE_PQ_REC2020:
+    case DT_COLORSPACE_HLG_REC2020:
+    case DT_COLORSPACE_SRGB_TRC_REC2020:
+      return working_profile (DT_COLORSPACE_LIN_REC2020);
+    case DT_COLORSPACE_PQ_P3:
+    case DT_COLORSPACE_HLG_P3:
+    case DT_COLORSPACE_DISPLAY_P3:
+      return p3;
+    case DT_COLORSPACE_ADOBERGB:
+      return gamut_profile (color_gamut::adobe_rgb);
+    default:
+      return working_profile (type);
+    }
+}
+
+std::optional<working_matrices>
+delivery_primaries (const bound_target &target)
+{
+  if (target.model == color_model::cmyk)
+    return working_profile (DT_COLORSPACE_LIN_REC2020);
+  if (!target.profile)
+    return output_primaries (target.settings.type);
+  if (profile_has_intents (*target.profile))
+    return {};
+  const auto profile = icc::open (*target.profile);
+  cmsMAT3 matrix;
+  int i = 0;
+  for (auto tag :
+       { cmsSigRedColorantTag, cmsSigGreenColorantTag, cmsSigBlueColorantTag })
+    {
+      const auto *v
+          = static_cast<const cmsCIEXYZ *> (cmsReadTag (profile.get (), tag));
+      if (!v)
+        return {};
+      matrix.v[0].n[i] = v->X;
+      matrix.v[1].n[i] = v->Y;
+      matrix.v[2].n[i] = v->Z;
+      ++i;
+    }
+  cmsMAT3 reverse;
+  if (!_cmsMAT3inverse (&matrix, &reverse))
+    return {};
+  return working_matrices{ columns (matrix), columns (reverse) };
 }
 
 std::array<float, 9>

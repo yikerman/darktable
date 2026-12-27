@@ -53,28 +53,13 @@ _linear (const bound_target &target)
     }
 }
 
-static const working_matrices &
-_primaries (profile_type type)
-{
-  if (type != DT_COLORSPACE_DISPLAY_P3)
-    return working_profile (type);
-  // LittleCMS D50 colorants and inverse from common/colorspaces.c:84-88,
-  // before ICC quantization
-  static constexpr working_matrices p3{
-    { .5151158052f, .2411875877f, -.0010501055f, .2919851691f, .6922499407f,
-      .0418803932f, .1570990403f, .0665624639f, .7840697333f },
-    { 2.4040071964f, -.8422180414f, .0482060239f, -.9899332523f, 1.7988349199f,
-      -.0974090025f, -.3976365924f, .0160403661f, 1.2740074396f }
-  };
-  return p3;
-}
-
 static std::array<float, 9>
 _matrix (profile_type source, profile_type destination)
 {
   if (source == destination)
     return { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
-  return matrix_between (_primaries (source), _primaries (destination));
+  return matrix_between (output_primaries (source),
+                         output_primaries (destination));
 }
 
 static image_buffer

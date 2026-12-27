@@ -103,6 +103,28 @@ button:disabled, entry:disabled, spinbutton:disabled, .bauhaus-slider:disabled,
   color: var(--dt-muted);
 }
 
+notebook.operation-tabs > header,
+notebook.operation-tabs > stack,
+notebook.operation-tabs > header tab {
+  padding: 0;
+  margin: 0;
+  border: none;
+  background: transparent;
+  box-shadow: none;
+  color: var(--dt-text);
+  min-width: 0;
+  min-height: 28px;
+}
+
+notebook.operation-tabs > header tab {
+  color: var(--dt-muted);
+}
+
+notebook.operation-tabs > header tab:checked {
+  color: var(--dt-text);
+  box-shadow: inset 0 -2px var(--dt-accent);
+}
+
 .bauhaus-slider {
   padding: .15em 0;
 }

@@ -1100,6 +1100,17 @@ set_range (GtkWidget *widget, std::vector<double> values)
 }
 
 void
+set_label (GtkWidget *widget, const char *label)
+{
+  auto state = _control (widget);
+  gtk_label_set_text (state->title, label);
+  for (auto *control : { state->track, GTK_WIDGET (state->spin) })
+    gtk_accessible_update_property (GTK_ACCESSIBLE (control),
+                                    GTK_ACCESSIBLE_PROPERTY_LABEL, label, -1);
+  gtk_widget_queue_draw (state->canvas);
+}
+
+void
 set_value (GtkWidget *widget, double value)
 {
   set_range (widget, { value });

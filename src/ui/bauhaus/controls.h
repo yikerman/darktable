@@ -62,6 +62,7 @@ GtkWidget *range (const char *label, limits bounds, std::vector<double> reset,
 
 // display refreshes are silent. replacing the callback cancels a drag on the
 // old binding.
+void set_label (GtkWidget *slider, const char *label);
 void set_value (GtkWidget *slider, double value);
 void set_range (GtkWidget *range, std::vector<double> values);
 void set_change (GtkWidget *slider, change changed);
