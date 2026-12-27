@@ -1328,6 +1328,15 @@ darkroom::window (bool secondary) const
 {
   return (secondary ? second : primary).window.get ();
 }
+std::optional<pixel_rect>
+darkroom::processed_bounds (version_id id) const
+{
+  const auto active = current ();
+  if (!active || active->document.version ().id != id)
+    return {};
+  return photo_bounds (*active->document.editor.current (), shown->source ());
+}
+
 GtkWidget *
 darkroom::canvas (bool secondary) const
 {

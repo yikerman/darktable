@@ -89,6 +89,47 @@ _keyword (GtkEditable *entry)
   return text;
 }
 
+void
+_extend (GtkEditable *entry, GListModel *matches)
+{
+  if (!gtk_widget_get_mapped (GTK_WIDGET (entry)))
+    return;
+  std::string_view typed = gtk_editable_get_text (entry);
+  const int start = gtk_editable_get_position (entry);
+  if (typed.empty () || typed.contains (',')
+      || start != g_utf8_strlen (typed.data (), typed.size ()))
+    return;
+
+  std::string prefix;
+  for (guint i = 0; i < g_list_model_get_n_items (matches); ++i)
+    {
+      g_autoptr (GtkStringObject) item
+          = GTK_STRING_OBJECT (g_list_model_get_item (matches, i));
+      std::string_view name = gtk_string_object_get_string (item);
+      if (!name.starts_with (typed))
+        continue;
+      if (prefix.empty ())
+        prefix = name;
+      else
+        prefix.resize (std::ranges::mismatch (prefix, name).in1
+                       - prefix.begin ());
+      if (prefix.size () == typed.size ())
+        return;
+    }
+  if (prefix.empty ())
+    return;
+  // the last common byte can be inside a multibyte character
+  const char *end;
+  g_utf8_validate (prefix.c_str (), -1, &end);
+  const auto *suffix = prefix.c_str () + typed.size ();
+  if (end > suffix)
+    {
+      int position = start;
+      gtk_editable_insert_text (entry, suffix, end - suffix, &position);
+      gtk_editable_select_region (entry, start, position);
+    }
+}
+
 std::vector<std::string>
 _recent (const settings_store &settings)
 {
@@ -850,6 +891,12 @@ struct panel : std::enable_shared_from_this<panel>
                         {
                           const bool top = key == GDK_KEY_ISO_Left_Tab;
                           auto *model = top ? s->attached : s->dictionary;
+                          if (!top)
+                            {
+                              gtk_single_selection_set_selected (
+                                  s->attached, GTK_INVALID_LIST_POSITION);
+                              gtk_widget_grab_focus (s->dictionary_view);
+                            }
                           if (g_list_model_get_n_items (G_LIST_MODEL (model)))
                             gtk_list_view_scroll_to (
                                 GTK_LIST_VIEW (top ? s->attached_view
@@ -1041,6 +1088,14 @@ tag (const action_call &call)
                    *keyword
                        && g_list_model_get_n_items (G_LIST_MODEL (matches)));
                gtk_popover_present (popup);
+             });
+  auto &extend = gtk::attach<gtk::source> (entry);
+  gtk::on (gtk_editable_get_delegate (entry), "insert-text",
+           [entry, matches, &extend]
+             {
+               extend = gtk::idle (
+                   [entry, matches]
+                     { _extend (entry, G_LIST_MODEL (matches)); });
              });
   const auto complete = [=] (guint index)
     {

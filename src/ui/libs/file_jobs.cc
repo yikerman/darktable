@@ -8,6 +8,7 @@
 #include "ui/libs/file_jobs.hpp"
 #include "ui/gui/desktop/transfer.h"
 #include "ui/gui/import_metadata.hpp"
+#include "ui/gui/metadata_tags.hpp"
 #include "ui/gui/preferences.hpp"
 #include "ui/libs/camera.hpp"
 #include "ui/libs/share_panel.hpp"
@@ -120,10 +121,10 @@ _deliver (photo_export item, const photo_batch &batch, bool beside_original,
 
 static void
 _export (desk &owner, const browse_targets &targets,
-         const std::shared_ptr<bound_image> &live,
-         const export_settings &settings,
+         const std::shared_ptr<bound_image> &live, export_settings settings,
          export_destination where = export_destination::disk)
 {
+  labels::filter_metadata (owner.settings (), settings);
   const bool beside_original = settings.output.path.empty ();
   photo_batch batch{ {}, settings.delivery, owner.engine () };
   original_bindings originals;

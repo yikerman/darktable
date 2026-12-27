@@ -7,8 +7,10 @@
 
 #include "catalog/keywords.h"
 #include "catalog/catalog_schema/sql.h"
+#include "core/geo.h"
 
 #include <algorithm>
+#include <format>
 #include <fstream>
 #include <glib/gi18n.h>
 #include <ranges>
@@ -136,14 +138,8 @@ write_keywords (const std::filesystem::path &file,
 static std::string
 _ids (std::span<const version_id> photos)
 {
-  std::string ids = "[";
-  for (auto id : photos)
-    {
-      if (ids.size () > 1)
-        ids += ',';
-      ids += std::to_string (id.value);
-    }
-  return ids + "]";
+  return std::format ("{}",
+                      photos | std::views::transform (&version_id::value));
 }
 
 field_values
@@ -252,6 +248,91 @@ suggested_tags (catalog_store &store, std::span<const version_id> photos,
             if (!--limit)
               break;
           }
+    }
+  return result;
+}
+
+selection_information
+selected_information (catalog_store &store, std::span<const version_id> photos)
+{
+  selection_information result;
+  if (photos.empty ())
+    return result;
+  const auto ids = _ids (photos);
+  auto add = [] (common_values &fields, const std::string &key,
+                 const std::string &value)
+    {
+      const auto [it, inserted] = fields.try_emplace (key, value);
+      if (!inserted && it->second != value)
+        it->second.reset ();
+    };
+  statement versions (store, R"(
+    SELECT id, photo_group, location,
+           (SELECT count(*) FROM versions w WHERE w.location=v.location AND NOT w.removed AND w.id<v.id),
+           EXISTS(SELECT 1 FROM locations WHERE source=v.source AND offline),
+           imported,changed,exported,printed, CASE WHEN rejected THEN 'x' ELSE rating END
+    FROM version_history v WHERE id IN (SELECT value FROM json_each(?)))",
+                      ids);
+  while (versions.step ())
+    {
+      int column = 0;
+      for (const auto *key :
+           { "id", "group", "path", "version", "local", "imported", "changed",
+             "exported", "printed", "rating" })
+        add (result.library, key, versions.text (column++));
+      const std::filesystem::path path (versions.text (2));
+      add (result.library, "filmroll", path.parent_path ().string ());
+      add (result.library, "filename", path.filename ().string ());
+    }
+  statement fields (store, R"(
+    WITH selected AS (SELECT id,source FROM versions WHERE id IN (SELECT value FROM json_each(?))),
+    fields AS (
+      SELECT 0 AS correction, m.key, m.value FROM selected s JOIN source_metadata m ON m.source=s.source
+      UNION ALL
+      SELECT 1, m.key, m.value FROM selected s JOIN version_metadata m ON m.version=s.id)
+    SELECT correction, key, value, count(*) FROM fields GROUP BY correction,key,value)",
+                    ids);
+  std::map<std::pair<bool, std::string>, std::size_t> seen;
+  while (fields.step ())
+    {
+      bool corrected = fields.integer (0);
+      auto &values = corrected ? result.corrections : result.camera;
+      auto field = [&] (const std::string &key, const std::string &value)
+        {
+          seen[{ corrected, key }] += fields.integer (3);
+          add (values, key, value);
+        };
+      const auto value = fields.text (2);
+      if (fields.text (1) != "gps")
+        field (fields.text (1), value);
+      else if (!value.empty ())
+        {
+          const auto point = geo::parse_point (value);
+          field ("latitude", fact_text (point.latitude));
+          field ("longitude", fact_text (point.longitude));
+          if (point.elevation)
+            field ("elevation", fact_text (*point.elevation));
+        }
+      else
+        for (auto key : { "latitude", "longitude", "elevation" })
+          field (key, "");
+    }
+  for (const auto &[id, count] : seen)
+    if (count < photos.size ())
+      (id.first ? result.corrections : result.camera).at (id.second).reset ();
+
+  statement tags (store, R"(
+    SELECT name,category,count(*) FROM version_tags JOIN tags ON id=tag
+    WHERE version IN (SELECT value FROM json_each(?)) AND name NOT GLOB 'darktable|*'
+    GROUP BY tag ORDER BY name)",
+                  ids);
+  while (tags.step ())
+    {
+      auto &names = tags.integer (1) ? result.categories : result.tags;
+      if (std::size_t (tags.integer (2)) != photos.size ())
+        names.reset ();
+      else if (names)
+        names->push_back (tags.text (0));
     }
   return result;
 }

@@ -38,4 +38,16 @@ std::set<std::string> suggested_tags (catalog_store &store,
                                       int confidence,
                                       std::span<const std::string> recent,
                                       int limit);
+
+// absent key: no value. nullopt: more than one, including absent values
+using common_values = std::map<std::string, std::optional<std::string>>;
+struct selection_information
+{
+  common_values library, camera, corrections;
+  std::optional<std::vector<std::string>> tags{ std::in_place },
+      categories{ std::in_place };
+};
+selection_information
+selected_information (catalog_store &store,
+                      std::span<const version_id> photos);
 }

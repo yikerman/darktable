@@ -6,12 +6,14 @@
 */
 
 #include "catalog/keywords.h"
+#include "session/jobs/export_batch.h"
 #include "session/prepare_import.h"
 #include "tests/unit/DESK/steps.h"
 #include "tests/unit/INPUT/fixtures.h"
 #include "tests/unit/RECIPES/menu.h"
 #include "tests/unit/support/gtk_x11.h"
 #include "tests/unit/support/profile.h"
+#include "ui/gui/metadata_tags.hpp"
 
 #include <format>
 
@@ -160,7 +162,7 @@ _tags (desk &d, version_id first, version_id second)
   auto *prefs = _preferences (panel, "tagging settings");
   click (prefs, "cancel");
   auto popup = [&] { return _named (root, "tag-completion"); };
-  auto complete = [&]
+  auto open = [&]
     {
       run_for (.2);
       gtk_widget_grab_focus (GTK_WIDGET (suggest));
@@ -168,6 +170,28 @@ _tags (desk &d, version_id first, version_id second)
              == d.actions ().find ("tagging/tag"));
       send ("windowfocus --sync key ctrl+t");
       wait (popup);
+    };
+  open ();
+  send ("type --delay 30 wa");
+  wait (
+      [&]
+        {
+          return popup ()
+                 && std::string_view (
+                        gtk_editable_get_text (GTK_EDITABLE (popup ())))
+                        == "water";
+        });
+  int start, end;
+  check (
+      gtk_editable_get_selection_bounds (GTK_EDITABLE (popup ()), &start, &end)
+      && start == 2 && end == 5);
+  send ("key Return");
+  wait ([&] { return !popup (); });
+  check (facts (second) == std::set<std::string>{ "water" }
+         && d.run ("catalog/undo"));
+  auto complete = [&]
+    {
+      open ();
       gtk_editable_set_text (GTK_EDITABLE (popup ()), "rivière, ");
       gtk_editable_set_position (GTK_EDITABLE (popup ()), -1);
       send ("type --delay 30 ba");
@@ -223,6 +247,131 @@ _tags (desk &d, version_id first, version_id second)
   d.panels ().expand ("tagging", false);
 }
 
+static GtkCheckButton *
+_option (GtkWidget *row, const char *caption)
+{
+  check (row);
+  auto *w
+      = find (row,
+              [caption] (GtkWidget *w)
+                {
+                  return GTK_IS_CHECK_BUTTON (w)
+                         && !g_strcmp0 (caption, gtk_check_button_get_label (
+                                                     GTK_CHECK_BUTTON (w)));
+                });
+  check (w);
+  return GTK_CHECK_BUTTON (w);
+}
+
+static std::string
+_detail (GtkWidget *grid, const char *label)
+{
+  for (int row = 0;; ++row)
+    {
+      auto *key = gtk_grid_get_child_at (GTK_GRID (grid), 0, row);
+      if (!key)
+        return {};
+      if (std::string_view (gtk_label_get_text (GTK_LABEL (key))) == label)
+        return gtk_label_get_text (
+            GTK_LABEL (gtk_grid_get_child_at (GTK_GRID (grid), 1, row)));
+    }
+}
+
+static void
+_metadata (desk &d, version_id first, version_id second)
+{
+  auto *info = _reveal (d, "metadata_view");
+  auto select = [&] (version_id id)
+    {
+      check (d.browse ().select ({ d.browse ().generation (), id }));
+      d.panels ().update ();
+    };
+  select (first);
+  check (_detail (info, "filename") == "a.tif"
+         && _detail (info, "model") == "A"
+         && _detail (info, "correction (model)") == "X"
+         && _detail (info, "flags") == "0....h......."
+         && _detail (info, "exposure") == "1/2"
+         && _detail (info, "35mm equiv focal length") == "45.0 mm"
+         && _detail (info, "latitude") == "N 08° 30.000'"
+         && _detail (info, "export width") == "-");
+  check (d.run ("select/all"));
+  d.panels ().update ();
+  check (_detail (info, "image id") == "<various values>"
+         && _detail (info, "filename") == "<various values>"
+         && _detail (info, "model") == "A"
+         && _detail (info, "correction (model)") == "<various values>"
+         && _detail (info, "latitude") == "N 08° 30.000'"
+         && _detail (info, "longitude") == "<various values>"
+         && _detail (info, "tags") == "<various values>");
+  check (d.run ("select/none"));
+  d.panels ().update ();
+  check (_detail (info, "model") == "-" && _detail (info, "filename") == "-"
+         && _detail (info, "tags") == "-");
+  select (second);
+  auto *dialog = _preferences (info, "metadata settings");
+  gtk_check_button_set_active (_option (_named (dialog, "group"), "visible"),
+                               false);
+  click (dialog, "cancel");
+  check (!_detail (info, "group id").empty ());
+  dialog = _preferences (info, "metadata settings");
+  gtk_check_button_set_active (_option (_named (dialog, "group"), "visible"),
+                               false);
+  _drag (_label (dialog, "filmroll"), _label (dialog, "filename"));
+  click (dialog, "save");
+  wait ([&] { return _detail (info, "group id").empty (); });
+  check (std::string_view (gtk_label_get_text (
+             GTK_LABEL (gtk_grid_get_child_at (GTK_GRID (info), 0, 0))))
+         == "image id");
+  auto *editor = _reveal (d, "metadata");
+  save_setting (d.store (), "metadata_fields", "credit", "credit");
+  d.panels ().update ();
+  dialog = _preferences (editor, "metadata settings");
+  gtk_check_button_set_active (_option (_named (dialog, "title"), "visible"),
+                               false);
+  gtk_check_button_set_active (_option (_named (dialog, "credit"), "private"),
+                               true);
+  auto *description = _named (dialog, "description");
+  auto *entry
+      = find (description, [] (GtkWidget *w) { return GTK_IS_ENTRY (w); });
+  check (entry);
+  gtk_editable_set_text (GTK_EDITABLE (entry), "caption");
+  _drag (_label (dialog, "creator"), _label (dialog, "title"));
+  click (dialog, "save");
+  wait ([&] { return _label (editor, "caption"); });
+  check (!gtk_widget_get_mapped (_named (editor, "title")));
+  const auto fields = labels::editor_fields (d);
+  check (std::ranges::find (fields, "creator", &labels::metadata_field::key)
+         < std::ranges::find (fields, "description",
+                              &labels::metadata_field::key));
+  const settings_store saved (d.settings ().file ());
+  export_settings output;
+  output.metadata = { "credit", "title", "description" };
+  output.output.metadata = { { "credit", "stale" }, { "title", "stale" } };
+  labels::filter_metadata (saved, output);
+  auto packet
+      = file_destination (output, read_item (d.store (), first), "a.tif");
+  check (packet.metadata == metadata_fields{ { "description", "visible" } });
+  const auto reopened
+      = labels::ordered_fields (saved, false, labels::information_fields (d));
+  check (
+      reopened.front ().key == "id"
+      && !std::ranges::find (reopened, "group", &labels::metadata_field::key)
+              ->visible);
+  check (d.open (first));
+  wait ([&] { return d.editor () && d.editor ()->current () && !d.busy (); });
+  auto *dark = _reveal (d, "metadata_view");
+  d.panels ().update ();
+  check (_detail (dark, "export width") == _detail (dark, "width")
+         && _detail (dark, "export width") != "-"
+         && !d.editor ()->processed_bounds (second));
+  check (d.show ("lighttable"));
+  wait ([&] { return !d.busy () && d.view () == "lighttable"; });
+  auto *restored = _reveal (d, "metadata_view");
+  check (_detail (restored, "group id").empty ()
+         && _label (restored, "caption"));
+}
+
 int
 main ()
 {
@@ -239,10 +388,21 @@ main ()
   const auto a = paths.output / "a.tif", b = paths.output / "b.tif";
   write_chart (a, 1);
   write_chart (b, 2);
+  auto one = prepare_import (a), two = prepare_import (b);
+  one.metadata["model"] = two.metadata["model"] = "A";
+  one.metadata["focal_length"] = "30";
+  one.metadata["crop_factor"] = "1.5";
+  one.metadata["gps"] = "8.5,-17";
+  two.metadata["gps"] = "8.5,12";
+  one.metadata["exposure"] = "0.5";
+  one.initial.metadata = { { "model", "X" },
+                           { "title", "hidden" },
+                           { "credit", "private" },
+                           { "description", "visible" } };
   const auto ids
-      = import_photos (d.store (), d.events (),
-                       std::array{ prepare_import (a), prepare_import (b) });
+      = import_photos (d.store (), d.events (), std::array{ one, two });
   wait ([&] { return d.browse ().size () == 2 && !d.busy (); });
   _tags (d, ids.front (), ids.back ());
+  _metadata (d, ids.front (), ids.back ());
   wait ([&] { return !d.busy (); });
 }

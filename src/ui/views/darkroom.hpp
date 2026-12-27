@@ -107,6 +107,7 @@ public:
   {
     return !requested () && shown ? shown->edit : nullptr;
   }
+  std::optional<pixel_rect> processed_bounds (version_id id) const;
   GtkWindow *window (bool secondary = false) const;
   GtkWidget *canvas (bool secondary = false) const;
   std::shared_ptr<render_view> view (bool secondary = false) const;

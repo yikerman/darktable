@@ -6,6 +6,8 @@
 */
 
 #include "ui/gui/metadata_tags.hpp"
+#include "session/jobs/export_batch.h"
+#include "ui/gui/preferences_dialogs.hpp"
 #include "ui/gui/view_router.hpp"
 
 #include <glib/gi18n.h>
@@ -55,6 +57,193 @@ bind_row_move (GtkWidget *row, GtkWidget *container,
   gtk_widget_add_controller (row, GTK_EVENT_CONTROLLER (target));
 }
 
+namespace
+{
+const char *
+_group (bool editor)
+{
+  return editor ? "plugins/lighttable/metadata"
+                : "plugins/lighttable/metadata_view";
+}
+
+field_list
+_saved (const settings_store &settings, bool editor)
+{
+  const auto text = settings.text (_group (editor), "fields", "[]");
+  g_autoptr (GVariant) data = g_variant_parse (
+      G_VARIANT_TYPE ("a(ssbb)"), text.c_str (), nullptr, nullptr, nullptr);
+  if (!data)
+    throw std::invalid_argument (_ ("invalid metadata preferences"));
+  field_list result;
+  for (std::size_t i = 0; i < g_variant_n_children (data); ++i)
+    {
+      const char *key, *label;
+      gboolean visible, hidden;
+      g_variant_get_child (data, i, "(&s&sbb)", &key, &label, &visible,
+                           &hidden);
+      result.push_back ({ key, label, bool (visible), bool (hidden) });
+    }
+  return result;
+}
+
+field_list
+_defaults (desk &d)
+{
+  field_list fields{ { "title", _ ("title") },
+                     { "description", _ ("description") },
+                     { "creator", _ ("creator") },
+                     { "publisher", _ ("publisher") },
+                     { "rights", _ ("rights") },
+                     { "notes", _ ("notes") },
+                     { "version_name", _ ("version name") },
+                     { "preserved_filename", _ ("preserved filename") } };
+  for (const auto &[key, label] :
+       saved_settings (d.store (), "metadata_fields"))
+    if (std::ranges::find (fields, key, &metadata_field::key) == fields.end ())
+      fields.push_back ({ key, label });
+  return fields;
+}
+
+struct controls
+{
+  std::string key;
+  GtkCheckButton *visible;
+  GtkEntry *name = nullptr;
+  GtkCheckButton *privacy = nullptr;
+};
+}
+
+field_list
+ordered_fields (const settings_store &settings, bool editor, field_list fields)
+{
+  auto pos = fields.begin ();
+  for (const auto &item : _saved (settings, editor))
+    {
+      const auto found = std::ranges::find (pos, fields.end (), item.key,
+                                            &metadata_field::key);
+      if (found == fields.end ())
+        continue;
+      std::rotate (pos, found, found + 1);
+      pos->visible = item.visible;
+      pos->is_private = item.is_private;
+      if (!item.label.empty ())
+        pos->label = item.label;
+      ++pos;
+    }
+  return fields;
+}
+
+field_list
+editor_fields (desk &d)
+{
+  return ordered_fields (d.settings (), true, _defaults (d));
+}
+
+void
+filter_metadata (const settings_store &settings, export_settings &output)
+{
+  for (const auto &field : _saved (settings, true))
+    if (!field.visible || field.is_private)
+      {
+        output.metadata.erase (field.key);
+        output.output.metadata.erase (field.key);
+      }
+}
+
+void
+metadata_preferences (desk &d, bool editor)
+{
+  files::form dialog (d.window (), _ ("metadata settings"));
+  const auto defaults = editor ? _defaults (d) : information_fields (d);
+  auto *rows = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 4));
+  gtk_box_append (dialog.body, GTK_WIDGET (rows));
+  auto fill = [rows, editor] (const field_list &fields)
+    {
+      while (auto *child = gtk_widget_get_first_child (GTK_WIDGET (rows)))
+        gtk_box_remove (rows, child);
+      for (const auto &field : fields)
+        {
+          auto *row = GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 8));
+          gtk_widget_set_name (GTK_WIDGET (row), field.key.c_str ());
+          gtk_box_append (rows, GTK_WIDGET (row));
+          auto *handle = gtk_label_new (editor ? field.key.c_str ()
+                                               : field.label.c_str ());
+          gtk_label_set_xalign (GTK_LABEL (handle), 0);
+          gtk_label_set_ellipsize (GTK_LABEL (handle), PANGO_ELLIPSIZE_END);
+          gtk_widget_set_hexpand (handle, true);
+          gtk_widget_set_tooltip_text (handle, _ ("drag to reorder"));
+          gtk_box_append (row, handle);
+          GtkEntry *name = nullptr;
+          if (editor)
+            {
+              name = GTK_ENTRY (gtk_entry_new ());
+              gtk_editable_set_text (GTK_EDITABLE (name),
+                                     field.label.c_str ());
+              gtk_accessible_update_property (GTK_ACCESSIBLE (name),
+                                              GTK_ACCESSIBLE_PROPERTY_LABEL,
+                                              _ ("display name"), -1);
+              gtk_box_append (row, GTK_WIDGET (name));
+            }
+          auto *visible = files::toggle (row, _ ("visible"), field.visible);
+          auto *privacy
+              = editor ? files::toggle (row, _ ("private"), field.is_private)
+                       : nullptr;
+          gtk::attach<controls> (row, field.key, visible, name, privacy);
+          bind_row_move (GTK_WIDGET (row), GTK_WIDGET (rows),
+                         [row, rows] (GtkWidget *source, double y)
+                           {
+                             auto *target = GTK_WIDGET (row);
+                             if (source == target)
+                               return false;
+                             if (y < gtk_widget_get_height (target) * .5)
+                               target = gtk_widget_get_prev_sibling (target);
+                             if (target != source)
+                               gtk_box_reorder_child_after (rows, source,
+                                                            target);
+                             return true;
+                           });
+        }
+    };
+  fill (ordered_fields (d.settings (), editor, defaults));
+  if (!editor)
+    files::button (dialog.buttons, _ ("default"),
+                   [fill, defaults] { fill (defaults); });
+  dialog.accept (
+      _ ("save"),
+      [&d, editor, rows, defaults]
+        {
+          GVariantBuilder builder;
+          g_variant_builder_init (&builder, G_VARIANT_TYPE ("a(ssbb)"));
+          for (auto *row = gtk_widget_get_first_child (GTK_WIDGET (rows)); row;
+               row = gtk_widget_get_next_sibling (row))
+            {
+              const auto &c = *gtk::attached<controls> (row);
+              const auto initial
+                  = std::ranges::find (defaults, c.key, &metadata_field::key);
+              auto name = c.name ? files::read (c.name) : "";
+              if (name == initial->label)
+                name.clear ();
+              g_variant_builder_add (&builder, "(ssbb)", c.key.c_str (),
+                                     name.c_str (), files::read (c.visible),
+                                     c.privacy && files::read (c.privacy));
+            }
+          // custom keys belong to one catalog, privacy survives switching
+          // catalogs
+          for (const auto &field : _saved (d.settings (), editor))
+            if (std::ranges::find (defaults, field.key, &metadata_field::key)
+                == defaults.end ())
+              g_variant_builder_add (&builder, "(ssbb)", field.key.c_str (),
+                                     field.label.c_str (), field.visible,
+                                     field.is_private);
+          g_autoptr (GVariant) data
+              = g_variant_ref_sink (g_variant_builder_end (&builder));
+          g_autofree char *text = g_variant_print (data, false);
+          d.change_settings (
+              [&] (settings_store &settings)
+                { settings.set_text (_group (editor), "fields", text); });
+        });
+}
+
 const setting<bool> omit_hierarchy{ "tagging", "omit_tag_hierarchy",
                                     N_ ("omit hierarchy in simple tag lists"),
                                     false };
@@ -78,7 +267,9 @@ extern const part metadata{
         .position = 30,
         .build = labels::metadata,
         .expanded = false,
-        .help = "module-reference/utility-modules/shared/metadata-editor/" },
+        .help = "module-reference/utility-modules/shared/metadata-editor/",
+        .preferences
+        = [] (desk &d) { labels::metadata_preferences (d, true); } },
       { .name = "tagging",
         .label = N_ ("tagging"),
         .views = { "lighttable", "darkroom", "map", "tethering" },
@@ -95,8 +286,9 @@ extern const part metadata{
         .position = 299,
         .build = labels::information,
         .expanded = false,
-        .help
-        = "module-reference/utility-modules/shared/image-information/" } },
+        .help = "module-reference/utility-modules/shared/image-information/",
+        .preferences
+        = [] (desk &d) { labels::metadata_preferences (d, false); } } },
   .actions = { { "tagging/tag",
                  N_ ("tag"),
                  labels::tag,

@@ -114,4 +114,33 @@ main ()
       || !history.undo () || history.can_undo ()
       || !list_tags (store).empty ())
     return 10;
+
+  const auto other = paths.home / "same.tif";
+  std::filesystem::copy_file (a, other);
+  const auto copy = import_source (store, events, other);
+  const auto duplicate = duplicate_version (store, events, copy);
+  auto version = [&] (version_id id)
+    {
+      return selected_information (store, std::array{ id })
+          .library.at ("version");
+    };
+  if (version (ids.front ()) != "0" || version (copy) != "0"
+      || version (duplicate) != "1")
+    return 13;
+
+  attach_tag (store, events, std::array{ ids.front (), copy, duplicate },
+              "coast");
+  attach_tag (store, events, std::array{ copy }, "harbor");
+  if (suggested_tags (store, first, 50, {}, 0)
+          != std::set<std::string>{ "harbor" }
+      || !suggested_tags (store, first, 51, {}, 0).empty ())
+    return 14;
+
+  const std::array<listed_tag, 2> dictionary{
+    listed_tag{ 1, { "darktable|format|tif" }, 2 },
+    listed_tag{ 2, { "harbor" }, 1 }
+  };
+  write_keywords (file, dictionary);
+  if (read_keywords (file) != std::vector<tag_definition>{ { "harbor" } })
+    return 15;
 }

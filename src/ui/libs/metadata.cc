@@ -19,7 +19,7 @@ namespace
 struct field
 {
   GtkTextBuffer *buffer;
-  GtkWidget *placeholder;
+  GtkWidget *placeholder, *label, *overlay;
   std::string original;
   bool mixed = false;
 
@@ -42,6 +42,7 @@ struct editor : std::enable_shared_from_this<editor>
   GtkWidget *buttons = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 2);
   std::map<std::string, field> fields;
   field_values values;
+  field_list layout;
   std::vector<version_id> photos;
   metadata_patch patch;
   bool loading = false, dirty = true;
@@ -87,6 +88,27 @@ struct editor : std::enable_shared_from_this<editor>
   void
   update ()
   {
+    if (auto order = editor_fields (d); order != layout)
+      {
+        layout = std::move (order);
+        auto *manager = gtk_widget_get_layout_manager (GTK_WIDGET (grid));
+        int row = 0;
+        for (const auto &item : layout)
+          {
+            add (item.key, item.label.c_str ());
+            const auto &f = fields.at (item.key);
+            gtk_label_set_text (GTK_LABEL (f.label), item.label.c_str ());
+            gtk_widget_set_tooltip_text (f.label, item.label.c_str ());
+            for (auto *cell : { f.label, f.overlay })
+              {
+                auto *child = GTK_GRID_LAYOUT_CHILD (
+                    gtk_layout_manager_get_layout_child (manager, cell));
+                gtk_grid_layout_child_set_row (child, row);
+                gtk_widget_set_visible (cell, item.visible);
+              }
+            ++row;
+          }
+      }
     auto next = d.targets ().versions;
     if (next == photos && (!dirty || !patch.empty ()))
       return;
@@ -171,7 +193,7 @@ struct editor : std::enable_shared_from_this<editor>
     gtk_overlay_add_overlay (GTK_OVERLAY (overlay), hint);
     gtk_grid_attach (grid, overlay, 1, row, 1, 1);
     auto *buffer = gtk_text_view_get_buffer (GTK_TEXT_VIEW (view));
-    fields.emplace (key, field{ buffer, hint, {} });
+    fields.emplace (key, field{ buffer, hint, label, overlay, {} });
     links.push_back (gtk::connect (
         buffer, "changed",
         [this, key]
@@ -189,6 +211,7 @@ struct editor : std::enable_shared_from_this<editor>
               patch[key] = std::move (value);
             gtk_widget_set_sensitive (buttons, !patch.empty ());
           }));
+    load (key, fields.at (key));
     bind_input (
         view,
         { .secondary =
@@ -226,11 +249,8 @@ struct editor : std::enable_shared_from_this<editor>
                 if (name.empty ())
                   throw std::invalid_argument (_ ("missing metadata key"));
                 save_setting (s->d.store (), "metadata_fields", name, name);
-                if (!s->fields.contains (name))
-                  {
-                    s->add (name, name.c_str ());
-                    s->load (name, s->fields.at (name));
-                  }
+                s->update ();
+                s->d.changed ();
               }
           });
   }
@@ -251,17 +271,6 @@ struct editor : std::enable_shared_from_this<editor>
     gtk_grid_set_column_spacing (grid, 10);
     gtk_grid_set_row_spacing (grid, 6);
     gtk_box_append (box, GTK_WIDGET (grid));
-    add ("title", _ ("title"));
-    add ("description", _ ("description"));
-    add ("creator", _ ("creator"));
-    add ("publisher", _ ("publisher"));
-    add ("rights", _ ("rights"));
-    add ("notes", _ ("notes"));
-    add ("version_name", _ ("version name"));
-    add ("preserved_filename", _ ("preserved filename"));
-    for (const auto &[key, title] :
-         saved_settings (d.store (), "metadata_fields"))
-      add (key, title.c_str ());
     auto *row = GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 2));
     gtk_box_append (box, GTK_WIDGET (row));
     gtk_box_append (row, buttons);

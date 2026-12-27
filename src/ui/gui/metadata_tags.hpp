@@ -12,11 +12,25 @@
 namespace dt
 {
 struct action_call;
+struct export_settings;
 }
 
 namespace dt::labels
 {
 extern const setting<bool> omit_hierarchy, ask_delete, pretty_location;
+struct metadata_field
+{
+  std::string key, label;
+  bool visible = true, is_private = false;
+  bool operator== (const metadata_field &) const = default;
+};
+using field_list = std::vector<metadata_field>;
+field_list editor_fields (desk &d);
+void filter_metadata (const settings_store &settings, export_settings &output);
+field_list information_fields (desk &d);
+void metadata_preferences (desk &d, bool editor);
+field_list ordered_fields (const settings_store &settings, bool editor,
+                           field_list fields);
 panel_instance metadata (desk &d);
 panel_instance information (desk &d);
 panel_instance tagging (desk &d);
