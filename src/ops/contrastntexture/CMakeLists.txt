@@ -1,0 +1,1 @@
+dt_operation(contrastntexture PANEL KERNELS contrastntexture_luminance contrastntexture_level contrastntexture)

@@ -10,6 +10,8 @@
 #include "pointwise.h"
 #include "rgb_norms.h"
 
+#include <limits>
+
 namespace
 {
 using namespace Halide;
@@ -17,14 +19,6 @@ using namespace Halide;
 constexpr float norm_min = 0x1p-16f;
 
 // each level carries the lowpass and accumulated correction, both in EV
-template <typename Image>
-void
-_layout (Image &image)
-{
-  image.dim (0).set_stride (2);
-  image.dim (2).set_bounds (0, 2).set_stride (1);
-}
-
 Expr
 _ev (Expr linear)
 {
@@ -46,7 +40,6 @@ public:
     const Expr rms = dt::rgb_norm (rgb, 5, 0.f) / std::sqrt (3.f);
     output (x, y, c) = select (c == 0, _ev (rms + noise), 0.f);
     dt::interleaved_rgba (input);
-    _layout (output);
     dt::schedule_channels (get_target (), output, x, y, c, 2);
   }
 };
@@ -65,8 +58,6 @@ public:
   {
     Var x, y, c;
     const Target device_target = get_target ();
-    _layout (input);
-    _layout (output);
 
     // centering limits cancellation when the variance is small
     const Expr value = input (x, y, 0), centered = value - pivot;
@@ -126,15 +117,21 @@ public:
   generate ()
   {
     Var x, y, c;
-    _layout (base);
     const Expr ev = base (x, y, 0) - pivot, detail = base (x, y, 1);
     const Expr shifted = ev + width;
     const Expr tone
         = select (ev <= -width, shadows * ev, ev >= width, highlights * ev,
                   shadows * ev + curvature * shifted * shifted);
     const Expr pixel = input (x, y, c);
+    // a highlight slope of 32 can overflow even on ordinary scene values.
+    // limit all three channels by the same factor to preserve their ratios
+    const Expr peak = max (max (abs (input (x, y, 0)), abs (input (x, y, 1))),
+                           max (abs (input (x, y, 2)), 1.f));
+    constexpr float largest = std::numeric_limits<float>::max ();
+    const Expr gain = exp ((detail + (tone - ev)) * std::log (2.f));
     const Expr adjusted
-        = pixel * exp ((detail + (tone - ev)) * std::log (2.f));
+        = select (gain >= strict_float (largest / peak),
+                  strict_float ((pixel / peak) * largest), pixel * gain);
 
     const Expr gray = .5f + .5f * detail / sqrt (detail * detail + 1.f);
     const Expr intensity = 1.f / (1.f + exp (-ev * std::log (2.f)));
