@@ -1069,6 +1069,7 @@ mask_editor::toolbar (GtkBox *box)
       make (tool::circle, _ ("add circle"), "mask-circle");
       make (tool::ellipse, _ ("add ellipse"), "mask-ellipse");
       make (tool::gradient, _ ("add gradient"), "mask-gradient");
+      object_button (bar);
     }
   auto *channels = _box (box);
   _space (channels);
@@ -1123,6 +1124,7 @@ mask_editor::cancel ()
 {
   resizing.cancel ();
   end (true);
+  clear_object ();
   _cancel_job (picked);
   _cancel_job (imported);
   armed.reset ();
@@ -1143,6 +1145,7 @@ mask_editor::use (tool next)
 {
   resizing.cancel ();
   end (true);
+  clear_object ();
   _cancel_job (picked);
   _cancel_job (imported);
   if (next != tool::pick)
@@ -1188,6 +1191,11 @@ mask_editor::take_canvas ()
         .key =
             [this] (tool_key key)
           {
+            if (key == tool_key::accept && mode == tool::object)
+              {
+                apply_object ();
+                return true;
+              }
             if (key == tool_key::accept && mode == tool::path)
               {
                 close_path ();
@@ -1251,6 +1259,12 @@ mask_editor::drag (drag_phase phase, pointer_sample p,
       || (phase == drag_phase::begin
           && (!binding || *binding != editor.accepted ())))
     return false;
+  if (mode == tool::object)
+    {
+      if (phase == drag_phase::end)
+        object_point (p, frame);
+      return true;
+    }
   const auto current = editor.accepted ();
   if (mode == tool::pick)
     {
@@ -1407,6 +1421,11 @@ mask_editor::secondary (pointer_sample p, const canvas_frame &frame)
 {
   if (!item () || item ()->mask_locked)
     return;
+  if (mode == tool::object)
+    {
+      apply_object ();
+      return;
+    }
   if (mode == tool::path)
     {
       close_path ();
@@ -1467,6 +1486,8 @@ mask_editor::resize (const stroke &shape, pixel_rect bounds, int value,
 bool
 mask_editor::scroll (pointer_sample p, double dy, const canvas_frame &frame)
 {
+  if (mode == tool::object && dy && item () && !item ()->mask_locked)
+    return object_scroll (p, dy);
   if (!focus || !item () || item ()->mask_locked || mode != tool::edit || token
       || !binding || *binding != editor.accepted ())
     return false;
@@ -1589,6 +1610,8 @@ mask_editor::draw (GtkSnapshot *snapshot, const canvas_frame &frame)
           paint_trace (cr);
         }
     }
+  else if (mode == tool::object)
+    draw_object (cr, frame);
   else if (mode == tool::path)
     {
       const auto where = frame.project (*target);
@@ -1988,6 +2011,7 @@ mask_editor::finish ()
 {
   try
     {
+      object_ready ();
       if (auto work = take_finished (imported))
         {
           auto result = work->get ();

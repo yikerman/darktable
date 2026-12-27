@@ -25,3 +25,10 @@ if(BUILD_DESKTOP)
 endif()
 
 dt_test(NEURAL_CONTOURS contours.cc dt_mask_resize)
+
+if(BUILD_DESKTOP)
+  dt_gtk_test(NEURAL_OBJECT object.cc dt_restore TIFF::TIFF)
+  dt_desktop(test_NEURAL_OBJECT)
+  target_compile_definitions(test_NEURAL_OBJECT PRIVATE DT_NETWORKS="${CMAKE_CURRENT_SOURCE_DIR}")
+  dt_gtk_run(NEURAL_OBJECT_2X env GDK_SCALE=2 $<TARGET_FILE:test_NEURAL_OBJECT>)
+endif()

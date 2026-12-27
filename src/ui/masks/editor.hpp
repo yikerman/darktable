@@ -42,7 +42,7 @@ public:
   bool
   busy () const
   {
-    return layouts || imported || picked || resizing.busy ();
+    return layouts || imported || picked || object.pending || resizing.busy ();
   }
 
 private:
@@ -58,6 +58,7 @@ private:
     ellipse,
     gradient,
     path,
+    object,
     pick
   };
   struct strip
@@ -152,6 +153,30 @@ private:
     std::optional<row> at;
     pinned_asset asset;
   };
+  struct object_result
+  {
+    valid_edit root;
+    instance_id id;
+    std::optional<row> at;
+    std::variant<pinned_asset, std::vector<masks::contour>> value;
+  };
+  struct selection
+  {
+    std::vector<std::pair<mask_point, bool>> points;
+    std::optional<job<object_result>> pending;
+    std::optional<row> selected;
+    std::optional<asset_id> transient;
+    bool apply = false;
+    float opacity = 1;
+  } object;
+  void object_button (GtkBox *bar);
+  void clear_object ();
+  void object_point (pointer_sample p, const canvas_frame &frame);
+  void analyze_object ();
+  void object_ready ();
+  void apply_object ();
+  bool object_scroll (pointer_sample p, double delta);
+  void draw_object (cairo_t *cr, const canvas_frame &frame);
   std::optional<pick_target> armed;
   std::optional<job<range_result>> picked;
   std::optional<job<raster_result>> imported;
