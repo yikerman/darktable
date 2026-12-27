@@ -620,6 +620,7 @@ darkroom::bind_panels ()
   for (const auto &item : image->document.editor.current ()->stack)
     last_id = std::max (last_id, item.id.value);
   auto hooks = host.modules;
+  hooks.preferences = host.preferences;
   masks = std::make_unique<mask_editor> (
       primary.canvas.get (), image, events, store, workers,
       shown->originals.first (), primary.view, execution,

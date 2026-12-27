@@ -11,7 +11,10 @@
 #include "runtime/point.h"
 #include "ui/dtgtk/paint.hpp"
 #include "ui/gtk_ffi.hpp"
+#include "ui/masks/options.hpp"
 #include "ui/masks/outline.hpp"
+#include "ui/masks/resize.hpp"
+#include "ui/masks/shape_tool.hpp"
 #include "ui/panels/operation_gui.hpp"
 
 #include <algorithm>
@@ -95,6 +98,29 @@ struct retoucher : std::enable_shared_from_this<retoucher>
     draw
   };
 
+  struct handle_drag
+  {
+    retouch_settings base;
+    pixel_rect domain;
+    std::size_t selected;
+    masks::handle handle;
+    mask_point start;
+    GdkModifierType mods;
+
+    std::optional<retouch_settings>
+    update (mask_point end, float) const
+    {
+      auto result = base;
+      masks::drag (result.strokes[selected].shape, handle, domain, start, end,
+                   mods);
+      return result;
+    }
+    std::size_t
+    index () const
+    {
+      return selected;
+    }
+  };
   panel_context context;
   instance_id id;
   mode tool = mode::off;
@@ -109,7 +135,9 @@ struct retoucher : std::enable_shared_from_this<retoucher>
   double zoom = 0;
 
   std::shared_ptr<canvas_claim> claim{};
-  std::optional<retouch_gesture> motion{};
+  using interaction = std::variant<retouch_gesture, handle_drag>;
+  std::optional<interaction> motion{};
+  masks::path_resize resizing;
   std::optional<gesture> token{};
   bool attached = true, updating = false;
 
@@ -117,8 +145,8 @@ struct retoucher : std::enable_shared_from_this<retoucher>
   std::array<GtkWidget *, 4> drawings, algorithms;
   GtkWidget *isolated, *covered, *suppressed, *cut_button, *paste_button;
   GtkWidget *preview, *range, *measured;
-  GtkWidget *shape, *list_tools, *opacity, *blur, *blur_type, *radius, *fill,
-      *fill_mode, *color, *swatch, *brightness;
+  GtkWidget *proportional, *shape, *list_tools, *opacity, *blur, *blur_type,
+      *radius, *fill, *fill_mode, *color, *swatch, *brightness;
   GdkRGBA shown{};
 
   retoucher (const panel_context &context, instance_id id)
@@ -149,16 +177,18 @@ struct retoucher : std::enable_shared_from_this<retoucher>
                : std::nullopt;
   }
 
-  void
+  bool
   send (retouch_settings v)
   {
-    context.actions.send (context.editor.id (),
-                          replace_settings{ id, std::move (v), token });
+    return context.actions.send (context.editor.id (),
+                                 replace_settings{ id, std::move (v), token })
+           != action_result::rejected;
   }
 
   void
   finish (bool cancel)
   {
+    resizing.cancel ();
     motion.reset ();
     if (const auto ending = std::exchange (token, {}))
       context.actions.send (context.editor.id (), end_drag{ *ending, cancel });
@@ -195,6 +225,12 @@ struct retoucher : std::enable_shared_from_this<retoucher>
           .scroll = with (false, [] (retoucher &s, const pointer_sample &p,
                                      double, double dy, const canvas_frame &f)
                             { return s.scroll (p, dy, f); }),
+          .secondary =
+              [weak] (pointer_sample p, const canvas_frame &f)
+            {
+              if (const auto s = weak.lock ())
+                s->secondary (p, f);
+            },
           .overlay =
               [weak] (GtkSnapshot *snapshot, const canvas_frame &f)
             {
@@ -204,6 +240,11 @@ struct retoucher : std::enable_shared_from_this<retoucher>
           .key = with (false,
                        [] (retoucher &s, tool_key key)
                          {
+                           if (key == tool_key::cancel && s.resizing.busy ())
+                             {
+                               s.resizing.cancel ();
+                               return true;
+                             }
                            if (key != tool_key::cancel || s.tool != mode::draw)
                              return false;
                            s.set_tool (mode::edit);
@@ -270,6 +311,7 @@ struct retoucher : std::enable_shared_from_this<retoucher>
   void
   set_layer (int n)
   {
+    resizing.cancel ();
     layer = std::clamp (n, 0, residual);
     selected.reset ();
     hovered.reset ();
@@ -308,6 +350,65 @@ struct retoucher : std::enable_shared_from_this<retoucher>
                        shown->normalize (f.map.reverse ({ p.x, p.y })));
   }
 
+  void
+  secondary (const pointer_sample &p, const canvas_frame &f)
+  {
+    const auto selected = chosen ();
+    const auto shown = f.project (id);
+    if (motion || tool != mode::edit || !selected || !shown)
+      return;
+    auto v = values ();
+    auto &shape = v.strokes[*selected].shape;
+    const auto hit = masks::locate (shape, { *shown, f.map }, { p.x, p.y });
+    if (!hit)
+      return;
+    resizing.cancel ();
+    if (auto *s = std::get_if<stroke> (&shape); s && masks::erase (*s, *hit))
+      send (std::move (v));
+    else if (hit->part == masks::grip::body)
+      remove ();
+  }
+
+  std::optional<interaction>
+  begin (retouch_settings base, const pointer_sample &p,
+         const masks::coordinates &view)
+  {
+    const auto at = view.normalize ({ p.x, p.y });
+    const auto bounds = view.stage.bounds;
+    if (tool == mode::draw)
+      {
+        if (at.x < 0 || at.y < 0 || at.x >= 1 || at.y >= 1)
+          return {};
+        next.values.layer = layer;
+        return retouch_gesture{ std::move (base), bounds, next, at };
+      }
+
+    if (const auto index = chosen ())
+      {
+        auto &shape = base.strokes[*index].shape;
+        if (const auto grip = masks::locate (shape, view, { p.x, p.y });
+            grip && grip->part != masks::grip::body)
+          {
+            const auto handle = masks::press (shape, *grip, at, p.modifiers);
+            if (handle.part != masks::grip::segment)
+              return handle_drag{ std::move (base), bounds, *index,
+                                  handle,           at,     p.modifiers };
+          }
+      }
+    const auto found = hit_stroke (base, layer, bounds, at);
+    selected = found ? std::optional (found->index) : std::nullopt;
+    sync ();
+    claim->redraw ();
+    if (!found)
+      return {};
+    const auto turning = p.modifiers & GDK_CONTROL_MASK;
+    return retouch_gesture{ std::move (base), bounds, *found, at,
+                            !turning ? retouch_motion::move
+                            : p.modifiers & GDK_SHIFT_MASK
+                                ? retouch_motion::turn_both
+                                : retouch_motion::turn };
+  }
+
   bool
   drag (drag_phase phase, const pointer_sample &p, const canvas_frame &f)
   {
@@ -319,34 +420,15 @@ struct retoucher : std::enable_shared_from_this<retoucher>
     const auto shown = f.project (id);
     if (phase == drag_phase::begin)
       {
+        resizing.cancel ();
         const auto accepted = context.editor.accepted ();
         const auto *entry = find_instance (*accepted, id);
         if (!shown || !item () || !entry)
           return false;
-        const auto at = shown->normalize (f.map.reverse ({ p.x, p.y }));
-        const auto base = entry->params.as<retouch_settings> ();
-        if (tool == mode::draw)
-          {
-            if (at.x < 0 || at.y < 0 || at.x >= 1 || at.y >= 1)
-              return false;
-            next.values.layer = layer;
-            motion.emplace (base, shown->bounds, next, at);
-          }
-        else
-          {
-            const auto found = hit (p, f);
-            selected = found ? std::optional (found->index) : std::nullopt;
-            sync ();
-            claim->redraw ();
-            if (!found)
-              return false;
-            const auto turning = p.modifiers & GDK_CONTROL_MASK;
-            motion.emplace (base, shown->bounds, *found, at,
-                            !turning ? retouch_motion::move
-                            : p.modifiers & GDK_SHIFT_MASK
-                                ? retouch_motion::turn_both
-                                : retouch_motion::turn);
-          }
+        motion = begin (entry->params.as<retouch_settings> (), p,
+                        { *shown, f.map });
+        if (!motion)
+          return false;
         token = context.actions.begin (context.editor.id (), id);
         if (!token)
           {
@@ -361,13 +443,18 @@ struct retoucher : std::enable_shared_from_this<retoucher>
       }
     // a pen reports no pressure when it leaves the tablet
     if (shown && (phase != drag_phase::end || p.pressure > 0))
-      if (auto v = motion->update (
-              shown->normalize (f.map.reverse ({ p.x, p.y })), p.pressure))
-        send (std::move (*v));
+      {
+        const auto end = shown->normalize (f.map.reverse ({ p.x, p.y }));
+        if (auto v = std::visit ([&] (auto &drag)
+                                   { return drag.update (end, p.pressure); },
+                                 *motion))
+          send (std::move (*v));
+      }
     // a listener of the last change can have ended it
     if (phase == drag_phase::end && motion)
       {
-        const auto index = motion->index ();
+        const auto index
+            = std::visit ([] (auto &drag) { return drag.index (); }, *motion);
         finish (false);
         const auto strokes = values ().strokes;
         if (tool == mode::edit && index < strokes.size ()
@@ -399,6 +486,8 @@ struct retoucher : std::enable_shared_from_this<retoucher>
   {
     if (!dy || !item () || motion)
       return motion.has_value ();
+    if (context.preferences && context.preferences->get (masks::scroll_down))
+      dy = -dy;
     const float factor = std::pow (1.05f, float (-dy));
     const bool control = p.modifiers & GDK_CONTROL_MASK,
                shift = p.modifiers & GDK_SHIFT_MASK;
@@ -427,7 +516,40 @@ struct retoucher : std::enable_shared_from_this<retoucher>
     auto v = values ();
     auto &s = v.strokes[found->index];
     const auto domain = shown->bounds;
-    if (control && shift)
+    selected = found->index;
+    auto *path = std::get_if<stroke> (&s.shape);
+    if (path && path->closed && !control && !shift)
+      {
+        if (!context.workers || context.editor.dragging ())
+          return false;
+        const auto options = masks::resize_options::read (context.preferences);
+        resizing.request (*context.workers, *selected, *path, domain, options,
+                          dy < 0 ? options.step : -options.step, true,
+                          [weak = weak_from_this (), index = *selected,
+                           doc = context.editor.current ()] (
+                              const std::optional<stroke> &next)
+                            {
+                              const auto self = weak.lock ();
+                              if (!next || !self || !self->attached
+                                  || self->chosen () != index
+                                  || self->context.editor.current () != doc
+                                  || self->context.editor.dragging ())
+                                return false;
+                              auto v = self->values ();
+                              v.strokes[index].shape = *next;
+                              return self->send (std::move (v));
+                            });
+        return true;
+      }
+    resizing.cancel ();
+    if (shift && path && path->closed)
+      {
+        if (control)
+          masks::scale_path (*path, std::pow (.97, dy));
+        else
+          masks::softness (s.shape, std::pow (.97, dy));
+      }
+    else if (control && shift)
       turn_stroke (s, domain, float (-dy * std::numbers::pi / 36));
     else if (control)
       s.opacity = std::clamp (s.opacity - .05f * float (dy), 0.f, 1.f);
@@ -435,7 +557,6 @@ struct retoucher : std::enable_shared_from_this<retoucher>
       soften_stroke (s, factor);
     else
       resize_stroke (s, domain, factor);
-    selected = found->index;
     send (std::move (v));
     return true;
   }
@@ -486,6 +607,10 @@ struct retoucher : std::enable_shared_from_this<retoucher>
       if (strokes[i].layer == layer)
         draw (strokes[i],
               i == selected || i == hovered || tool == mode::draw ? 1 : .5);
+    if (tool == mode::edit)
+      if (const auto index = chosen ())
+        masks::paint_handles (cr, strokes[*index].shape, { *shown, f.map },
+                              pointer);
     if (tool == mode::draw && !motion && pointer)
       {
         const auto at = shown->normalize (f.map.reverse (*pointer));
@@ -744,6 +869,9 @@ struct retoucher : std::enable_shared_from_this<retoucher>
                                        + " " + std::to_string (*selected + 1)
                                  : _ ("none")));
     gtk_widget_set_sensitive (list_tools, selected.has_value ());
+    const auto *e = selected ? std::get_if<ellipse> (&s.shape) : nullptr;
+    gtk_widget_set_visible (proportional, e != nullptr);
+    press (proportional, e && e->proportional);
     bauhaus::set_value (opacity, 100 * s.opacity);
     gtk_widget_set_visible (blur, algorithm == int (repair::blur));
     bauhaus::set_choice (blur_type, int (s.bilateral));
@@ -954,6 +1082,21 @@ retoucher::build (GtkWidget *root)
                              { 0, 100, 0, 100, 1, 0, 100, "%" }, 100,
                              slide (&retouch_stroke::opacity, 100));
   gtk_box_append (GTK_BOX (box), opacity);
+  proportional = toggle (box, _ ("proportional border"),
+                         _ ("scale the fade-out border with the shape"),
+                         [] (retoucher &s, bool)
+                           {
+                             if (const auto index = s.chosen ())
+                               {
+                                 auto values = s.values ();
+                                 if (auto *e = std::get_if<ellipse> (
+                                         &values.strokes[*index].shape))
+                                   {
+                                     masks::toggle_border (*e);
+                                     s.send (std::move (values));
+                                   }
+                               }
+                           });
 
   const auto choose
       = [weak] (const char *name, std::vector<bauhaus::option> options,

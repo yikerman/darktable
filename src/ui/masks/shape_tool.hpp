@@ -47,6 +47,9 @@ void scale_path (stroke &s, float factor);
 void smooth (stroke &s, std::size_t i);
 bool erase (stroke &s, handle hit);
 handle insert (stroke &s, std::size_t segment, mask_point p);
+handle press (drawn_shape &shape, handle hit, mask_point at,
+              GdkModifierType mods);
+void toggle_border (ellipse &e);
 void turn (drawn_shape &shape, pixel_rect domain, double angle);
 void drag (drawn_shape &shape, handle hit, pixel_rect domain, mask_point start,
            mask_point end, GdkModifierType mods);

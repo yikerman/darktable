@@ -737,6 +737,8 @@ panel_stack::panel_stack (GtkBox *parent, catalog_store &store,
                                         facts, baseline, definitions,
                                         std::move (compare)))
 {
+  binding->context.workers = workers;
+  binding->context.preferences = hooks.preferences;
   binding->context.pick = std::move (pick);
   binding->context.pick_area = std::move (pick_area);
   if (workers)

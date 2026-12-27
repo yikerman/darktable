@@ -1321,23 +1321,7 @@ mask_editor::drag (drag_phase phase, pointer_sample p,
               if (!hit)
                 continue;
               const auto point = space.normalize (pos);
-              if (hit->part == masks::grip::segment
-                  && (p.modifiers & GDK_SHIFT_MASK))
-                hit = masks::insert (std::get<stroke> (*shape), hit->index,
-                                     point);
-              else if (hit->part == masks::grip::node
-                       && (p.modifiers & GDK_CONTROL_MASK))
-                {
-                  auto &s = std::get<stroke> (*shape);
-                  auto &k = s.knots[hit->index];
-                  if (k.in || k.out)
-                    {
-                      k.in.reset ();
-                      k.out.reset ();
-                    }
-                  else
-                    masks::smooth (s, hit->index);
-                }
+              hit = masks::press (*shape, *hit, point, p.modifiers);
               active = drawing{ space,      point,   *shape,
                                 *hit,       node.at, std::move (t.change),
                                 p.modifiers };
@@ -1770,19 +1754,13 @@ mask_editor::shape_controls (GtkBox *box, const drawn_shape &shape)
       auto *toggle
           = gtk_check_button_new_with_label (_ ("proportional border"));
       gtk_check_button_set_active (GTK_CHECK_BUTTON (toggle), e->proportional);
-      controls.push_back (
-          gtk::connect (toggle, "toggled",
-                        [alter]
-                          {
-                            alter (
-                                [] (auto &next)
-                                  {
-                                    auto &e = std::get<ellipse> (next);
-                                    const float r = std::min (e.rx, e.ry);
-                                    e.border *= e.proportional ? r : 1 / r;
-                                    e.proportional = !e.proportional;
-                                  });
-                          }));
+      controls.push_back (gtk::connect (
+          toggle, "toggled",
+          [alter]
+            {
+              alter ([] (auto &next)
+                       { masks::toggle_border (std::get<ellipse> (next)); });
+            }));
       gtk_box_append (controls_box, toggle);
     }
   else if (const auto *g = std::get_if<gradient> (&shape))

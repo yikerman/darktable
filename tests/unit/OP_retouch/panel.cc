@@ -245,6 +245,55 @@ main ()
     }
     _check (pressed ("edit") && !pressed ("path"));
 
+    const auto path = [&] () -> const stroke &
+      { return std::get<stroke> (strokes ()[0].get<drawn_shape> ("shape")); };
+    {
+      const auto before = editor.current ();
+      const auto knots = path ().knots;
+      drag ({ at (24, 20), at (21, 17) });
+      _check (std::abs (path ().knots.front ().point.x - 21.5 / width) < .01
+              && path ().knots[1] == knots[1]);
+      actions.send (editor.id (), undo{});
+      _wait ([&] { return settled () && editor.current () == before; });
+      _send ("keydown shift " + at (32, 20) + "click 1 keyup shift");
+      _wait (
+          [&]
+            {
+              return settled () && path ().knots.size () == knots.size () + 1;
+            });
+      _check (std::abs (path ().knots[1].point.x - 32.5 / width) < .01);
+      _send ("keydown ctrl " + at (32, 20) + "click 1 keyup ctrl");
+      _wait ([&] { return settled () && path ().knots[1].out.has_value (); });
+      const auto old = path ().knots[1];
+      drag ({ at (old.out->x * width - .5, old.out->y * height - .5),
+              at (36, 15) },
+            "shift");
+      _check (path ().knots[1].in == old.in
+              && std::abs (path ().knots[1].out->y - 15.5 / height) < .01);
+      _send (at (32, 20) + "click 3");
+      _wait ([&] { return settled () && path ().knots == knots; });
+      _send ("keydown shift " + at (32, 27) + "click 4 keyup shift");
+      _wait (
+          [&]
+            {
+              return settled () && path ().knots[0].radius > knots[0].radius;
+            });
+      _check (path ().knots[0].point == knots[0].point);
+      actions.send (editor.id (), undo{});
+      _wait ([&] { return settled () && path ().knots == knots; });
+      _send ("keydown ctrl keydown shift " + at (32, 27)
+             + "click 4 keyup shift keyup ctrl");
+      _wait (
+          [&]
+            {
+              return settled () && path ().knots[0].point != knots[0].point;
+            });
+      _check (path ().knots.size () == knots.size ()
+              && path ().knots[0].radius == knots[0].radius);
+      actions.send (editor.id (), undo{});
+      _wait ([&] { return settled () && path ().knots == knots; });
+    }
+
     // the source and the shape move on their own terms
     auto first = strokes ()[0];
     const double offset = first.get ("source_x") * width;
@@ -273,6 +322,13 @@ main ()
                 ->width
             > shape_area (first.get<drawn_shape> ("shape"), { 0, 0, 960, 640 })
                   ->width);
+    const auto grown = strokes ()[0];
+    _check (grown.get ("source_x") == first.get ("source_x")
+            && grown.get ("source_y") == first.get ("source_y"));
+    _send (at (28, 24) + "click 5");
+    _wait ([&] { return strokes ()[0] == first && settled (); });
+    _send (at (28, 24) + "click 4");
+    _wait ([&] { return strokes ()[0] == grown && settled (); });
     _send ("keydown ctrl " + at (28, 24) + "click 5 keyup ctrl");
     _wait ([&] { return strokes ()[0].get ("opacity") < 1 && settled (); });
     _check (canvas_mapping (canvas)->scale == scale);
@@ -288,6 +344,31 @@ main ()
       const auto &e
           = std::get<ellipse> (strokes ()[1].get<drawn_shape> ("shape"));
       _check (std::abs (e.rx * height - 6) < .3 && e.rx == e.ry);
+    }
+    {
+      auto circle = [&]
+        {
+          return std::get<ellipse> (strokes ()[1].get<drawn_shape> ("shape"));
+        };
+      const auto absolute = circle ();
+      press ("proportional border");
+      _wait ([&] { return settled () && circle ().proportional; });
+      _check (std::abs (circle ().rx * circle ().border - absolute.border)
+              < 1e-6);
+      press ("proportional border", false);
+      _wait ([&] { return settled () && !circle ().proportional; });
+      _check (std::abs (circle ().border - absolute.border) < 1e-6);
+      drag ({ at (70 + (absolute.rx + absolute.border) * height, 40),
+              at (82, 40) });
+      _check (circle ().border > absolute.border
+              && circle ().rx == absolute.rx);
+      actions.send (editor.id (), undo{});
+      _wait (
+          [&]
+            {
+              return settled ()
+                     && std::abs (circle ().border - absolute.border) < 1e-6;
+            });
     }
     auto *opacity = gtk_widget_get_next_sibling (
         gtk_widget_get_parent (_find (panel, "duplicate")));

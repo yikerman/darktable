@@ -17,6 +17,7 @@ namespace dt
 {
 struct color_panel;
 class work_queue;
+class settings_store;
 struct picker_values;
 struct decoded_image;
 enum class measurement_space;
@@ -37,6 +38,8 @@ struct panel_context
   std::shared_ptr<const decoded_image> original{};
   // work on the photograph. unbinding the panel ends the tool
   std::function<std::shared_ptr<canvas_claim> (canvas_tool)> take_canvas{};
+  work_queue *workers = nullptr;
+  settings_store *preferences = nullptr;
 
   // null once the instance has left the edit. a change applies before its
   // event reaches the panel, so a callback of a bound panel can find it gone.
@@ -99,6 +102,7 @@ struct module_hooks
   // once per header, which is built again after a structural change
   std::function<void (GtkBox *header, instance_id)> header{};
   std::function<void (GtkBox *header, GtkBox *body, instance_id)> blend{};
+  settings_store *preferences = nullptr;
 };
 
 class panel_stack

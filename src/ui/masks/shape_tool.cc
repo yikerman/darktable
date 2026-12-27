@@ -320,6 +320,34 @@ erase (stroke &s, handle hit)
   return true;
 }
 
+handle
+press (drawn_shape &shape, handle hit, mask_point at, GdkModifierType mods)
+{
+  if (hit.part == grip::segment && (mods & GDK_SHIFT_MASK))
+    return insert (std::get<stroke> (shape), hit.index, at);
+  if (hit.part == grip::node && (mods & GDK_CONTROL_MASK))
+    {
+      auto &s = std::get<stroke> (shape);
+      auto &k = s.knots[hit.index];
+      if (k.in || k.out)
+        {
+          k.in.reset ();
+          k.out.reset ();
+        }
+      else
+        smooth (s, hit.index);
+    }
+  return hit;
+}
+
+void
+toggle_border (ellipse &e)
+{
+  const float r = std::min (e.rx, e.ry);
+  e.border *= e.proportional ? r : 1 / r;
+  e.proportional = !e.proportional;
+}
+
 void
 turn (drawn_shape &shape, pixel_rect domain, double angle)
 {
