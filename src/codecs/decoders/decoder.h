@@ -13,6 +13,14 @@ namespace dt
 {
 using encoded_bytes = std::span<const std::uint8_t>;
 
+void admit_rgb_samples (pixel_rect full, std::size_t extra_bytes = 0,
+                        const decode_admission &admit = {});
+image_buffer orient_samples (image_buffer pixels, int orientation);
+
+// mask samples use the file's channel codes, without color or EXIF transforms
+image_buffer png_channels (encoded_bytes bytes);
+image_buffer pfm_channels (encoded_bytes bytes);
+
 struct decode_context
 {
   const pinned_source &source;
@@ -29,7 +37,11 @@ struct decode_context
 
   // before allocating samples, reserve two float RGBA images plus any other
   // simultaneously live storage, including the retained profile
-  void admit_rgb (pixel_rect full, std::size_t extra_bytes = 0) const;
+  void
+  admit_rgb (pixel_rect full, std::size_t extra_bytes = 0) const
+  {
+    admit_rgb_samples (full, extra_bytes, admit);
+  }
 
   decoded_image finish_cmyk (input_facts facts, const void *interleaved,
                              int bits, bool inverted) const;

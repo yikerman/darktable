@@ -32,6 +32,12 @@ struct stream
 {
   std::string_view remaining;
 
+  explicit stream (encoded_bytes bytes)
+      : remaining (std::bit_cast<const char *> (bytes.data () + 2),
+                   bytes.size () - 2)
+  {
+  }
+
   std::string_view
   token ()
   {
@@ -84,8 +90,15 @@ struct stream
   }
 };
 
-decoded_image
-_pfm (const decode_context &ctx, stream &s, int channels)
+struct pfm_header
+{
+  int width, height;
+  float scale;
+  int orientation;
+};
+
+pfm_header
+_header (stream &s)
 {
   const auto width = s.number<int> ();
   const bool photoshop
@@ -94,9 +107,17 @@ _pfm (const decode_context &ctx, stream &s, int channels)
   const auto scale = s.number<float> ();
   if (!std::isfinite (scale) || scale == 0)
     throw std::invalid_argument ("invalid PFM scale");
-  auto f = ctx.facts (image_decoder::pfm, width, height);
-  const auto n = std::size_t (width) * height * channels;
-  ctx.admit_rgb (f.full, n * sizeof (float));
+  // Photoshop's separate width and height lines accompany top-down data
+  // (common/pfm.c:96-113)
+  return { width, height, scale, photoshop ? 1 : 4 };
+}
+
+image_buffer
+_pfm (stream &s, pixel_rect full, int channels, float scale,
+      const decode_admission &admit)
+{
+  const auto n = std::size_t (full.width) * full.height * channels;
+  admit_rgb_samples (full, n * sizeof (float), admit);
   const auto bytes = s.raster (n * sizeof (float));
   std::vector<float> samples (n);
   std::memcpy (samples.data (), bytes.data (), bytes.size ());
@@ -104,24 +125,23 @@ _pfm (const decode_context &ctx, stream &s, int channels)
     for (float &sample : samples)
       sample = std::bit_cast<float> (
           __builtin_bswap32 (std::bit_cast<std::uint32_t> (sample)));
-  // Photoshop's separate width and height lines accompany top-down data
-  // (common/pfm.c:96-113)
-  if (!photoshop)
-    f.exif_orientation = 4;
-  auto image
-      = unpack_samples<float> (f.full, samples, channels, std::abs (scale));
-  return ctx.finish_rgb (std::move (f), std::move (image));
+  return unpack_samples<float> (full, samples, channels, std::abs (scale));
 }
 
 decoded_image
 _read (const decode_context &ctx)
 {
   const auto bytes = ctx.bytes ();
-  stream s{ { reinterpret_cast<const char *> (bytes.data ()) + 2,
-              bytes.size () - 2 } };
+  stream s (bytes);
   const char type = bytes[1];
   if (type == 'F' || type == 'f')
-    return _pfm (ctx, s, type == 'F' ? 3 : 1);
+    {
+      const auto h = _header (s);
+      auto f = ctx.facts (image_decoder::pfm, h.width, h.height);
+      f.exif_orientation = h.orientation;
+      auto pixels = _pfm (s, f.full, type == 'F' ? 3 : 1, h.scale, ctx.admit);
+      return ctx.finish_rgb (std::move (f), std::move (pixels));
+    }
 
   int width = 0, height = 0, channels = 0, max = 0;
   if (type == '7')
@@ -217,6 +237,19 @@ _read (const decode_context &ctx)
   auto image = decode ();
   return ctx.finish_rgb (std::move (f), std::move (image), DT_COLORSPACE_SRGB);
 }
+}
+
+image_buffer
+pfm_channels (encoded_bytes bytes)
+{
+  if (!_matches (bytes) || (bytes[1] != 'F' && bytes[1] != 'f'))
+    throw std::invalid_argument ("expected a PFM file");
+  stream s (bytes);
+  const auto h = _header (s);
+  // a mask uses the sign for byte order only (common/pfm.c:144-192)
+  auto pixels = _pfm (s, { 0, 0, h.width, h.height }, bytes[1] == 'F' ? 3 : 1,
+                      std::copysign (1.f, h.scale), {});
+  return orient_samples (std::move (pixels), h.orientation);
 }
 
 extern const decoder netpbm_decoder{ _matches, _read };

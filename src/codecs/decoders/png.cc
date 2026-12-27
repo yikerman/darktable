@@ -77,6 +77,13 @@ struct png_reader
     png_read_end (png, info);
   }
 
+  image_buffer
+  channels (pixel_rect full)
+  {
+    return png_get_bit_depth (png, info) == 16 ? read<std::uint16_t> (full)
+                                               : read<std::uint8_t> (full);
+  }
+
   template <typename T>
   image_buffer
   read (pixel_rect r)
@@ -143,15 +150,24 @@ _read (const decode_context &ctx)
         throw std::invalid_argument (
             "PNG chromaticities need a transfer function");
     }
-  auto image = png_get_bit_depth (png, info) == 16
-                   ? file.read<std::uint16_t> (facts.full)
-                   : file.read<std::uint8_t> (facts.full);
+  auto image = file.channels (facts.full);
   png_bytep exif;
   png_uint_32 count;
   if (png_get_eXIf_1 (png, info, &count, &exif))
     read_exif (facts, { exif, count });
   return ctx.finish_rgb (std::move (facts), std::move (image), encoding);
 }
+}
+
+image_buffer
+png_channels (encoded_bytes bytes)
+{
+  png_reader file;
+  file.open (bytes);
+  const pixel_rect full{ 0, 0, int (png_get_image_width (file.png, file.info)),
+                         int (png_get_image_height (file.png, file.info)) };
+  admit_rgb_samples (full);
+  return file.channels (full);
 }
 
 extern const decoder png_decoder{ _matches, _read };

@@ -324,7 +324,8 @@ decode_context::facts (image_decoder decoder, int width, int height) const
 }
 
 void
-decode_context::admit_rgb (pixel_rect full, std::size_t extra_bytes) const
+admit_rgb_samples (pixel_rect full, std::size_t extra_bytes,
+                   const decode_admission &admit)
 {
   full.validate ();
   const auto pixels = std::size_t (full.width) * full.height;
@@ -426,18 +427,25 @@ _to_working (const image_buffer &image, const pinned_asset &source,
   return rgba;
 }
 
-static decoded_image
-_oriented (source_id id, input_facts f, image_buffer pixels)
+image_buffer
+orient_samples (image_buffer pixels, int orientation)
 {
-  if (f.exif_orientation != 1)
+  if (orientation != 1)
     {
-      const grid_map map (f.full, f.exif_orientation);
+      const grid_map map (pixels.bounds (), orientation);
       auto oriented = image_buffer::allocate (map.bounds (), pixels.format ());
       if (dt_hl_reorient_cpu (pixels.raw (), map.transpose, map.x0, map.y0,
                               map.dx, map.dy, oriented.raw ()))
         throw std::runtime_error ("image orientation failed");
       pixels = std::move (oriented);
     }
+  return pixels;
+}
+
+static decoded_image
+_oriented (source_id id, input_facts f, image_buffer pixels)
+{
+  pixels = orient_samples (std::move (pixels), f.exif_orientation);
   return { id, std::move (f), std::move (pixels) };
 }
 
