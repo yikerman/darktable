@@ -806,15 +806,16 @@ extern const part masks{
   .panels
   = { _page (panel_page::masks, N_ ("masking"), panel_side::left, 20, false,
              "module-reference/utility-modules/darkroom/mask-manager/") },
-  .settings = { { "mask tools",
-                  N_ ("masking"),
-                  { &dt::masks::position, &dt::masks::always,
-                    &dt::masks::focus_row, &dt::masks::notes },
-                  [] (desk &d)
-                    {
-                      if (d.editor ())
-                        d.editor ()->configure_masks ();
-                    } } }
+  .settings
+  = { { "mask tools",
+        N_ ("masking"),
+        { &dt::masks::position, &dt::masks::always, &dt::masks::focus_row,
+          &dt::masks::notes, &dt::masks::scroll_down },
+        [] (desk &d)
+          {
+            if (d.editor ())
+              d.editor ()->configure_masks ();
+          } } }
 };
 }
 }

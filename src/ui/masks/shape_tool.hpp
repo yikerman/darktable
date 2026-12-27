@@ -43,6 +43,7 @@ void paint_handles (cairo_t *cr, const drawn_shape &shape,
                     const coordinates &view,
                     std::optional<pixel_point> cursor);
 double path_size (const stroke &path);
+void scale_path (stroke &s, float factor);
 void smooth (stroke &s, std::size_t i);
 bool erase (stroke &s, handle hit);
 handle insert (stroke &s, std::size_t segment, mask_point p);

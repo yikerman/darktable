@@ -29,6 +29,10 @@ inline const setting<int> position{
     { 1, N_ ("utility module, left panel") },
     { 2, N_ ("separate panel, beside the canvas") } }
 };
+inline const setting<bool> scroll_down{
+  "masks", "masks_scroll_down_increases",
+  N_ ("scroll down to increase mask parameters"), false
+};
 inline const setting<bool> side{ "plugins/darkroom/blend",
                                  "masks_panel_side_right",
                                  N_ ("dock to the right"), true };

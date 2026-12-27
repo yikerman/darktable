@@ -154,6 +154,7 @@ mask_editor::options (GtkWidget *anchor)
                               position == masks::placement::canvas && !always);
       gtk_widget_set_visible (module, position != masks::placement::embedded);
     };
+  options_links.push_back (gtk::connect (fixed, "toggled", sync));
   auto life = std::make_shared<int> (0);
   options_links.push_back (
       gtk::connect (anchor, "unmap", [this, life] { close_options (); }));
@@ -217,13 +218,13 @@ mask_editor::mount_dock ()
   auto *box = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 1));
   gtk_widget_set_hexpand (GTK_WIDGET (box), true);
   gtk_box_append (GTK_BOX (dock.get ()), GTK_WIDGET (box));
-  auto *title = gtk_button_new_with_label (_ ("blend mask"));
+  title = gtk_button_new_with_label (_ ("blend mask"));
   gtk_widget_add_css_class (title, "flat");
   gtk_widget_set_name (title, "fold-masks");
   gtk_box_append (box, title);
   links.push_back (gtk::connect (title, "clicked", [this] { fold (true); }));
-  bind_input (title, { .secondary = [this, title] (pointer_sample)
-                         { options (title); } });
+  bind_input (title,
+              { .secondary = [this] (pointer_sample) { options (title); } });
   auto *split = GTK_PANED (gtk_paned_new (GTK_ORIENTATION_VERTICAL));
   gtk_widget_set_name (GTK_WIDGET (split), "masks-split");
   gtk_paned_set_wide_handle (split, true);
@@ -338,6 +339,7 @@ mask_editor::remove_dock ()
       gtk_overlay_remove_overlay (surface, pin);
     }
   unbind_input (handle);
+  unbind_input (title);
   const auto parent = gtk_widget_get_parent (dock.get ());
   if (parent == GTK_WIDGET (stage))
     gtk_box_remove (stage, dock.get ());

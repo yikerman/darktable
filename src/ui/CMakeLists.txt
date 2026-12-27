@@ -41,9 +41,9 @@ get_property(sources GLOBAL PROPERTY DT_PANEL_SOURCES)
 get_property(libraries GLOBAL PROPERTY DT_PANEL_LIBRARIES)
 dt_write_panels("${CMAKE_CURRENT_BINARY_DIR}/panels/operation_panels.inc")
 add_library(dt_panels STATIC libs/lib.cc gui/desktop/curve.cc panels/operation_gui.cc
-  panels/color_boundary.cc ${sources})
+  panels/color_boundary.cc masks/shape_tool.cc masks/resize.cc ${sources})
 target_include_directories(dt_panels PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/panels")
-target_link_libraries(dt_panels PUBLIC dt_quick dt_canvas dt_switch dt_style dt_theme dt_dialogs dt_paint dt_operations
+target_link_libraries(dt_panels PUBLIC dt_settings dt_mask_resize dt_quick dt_canvas dt_switch dt_style dt_theme dt_dialogs dt_paint dt_operations
   PRIVATE dt_hl_colorize_pick_cpu dt_files dt_input_image dt_camera_profile ${libraries})
 
 add_library(dt_picker STATIC gui/color_picker_proxy.cc)
@@ -54,7 +54,7 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${mask_presets}"
 file(READ "${mask_presets}" preset_json)
 file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/mask_presets.inc"
   CONTENT [=[R"json(@preset_json@)json"]=] @ONLY)
-add_library(dt_darkroom STATIC views/darkroom.cc masks/editor.cc masks/tree.cc masks/shape_tool.cc
+add_library(dt_darkroom STATIC views/darkroom.cc masks/editor.cc masks/tree.cc
   masks/layouts.cc masks/parametric_panel.cc masks/presets.cc masks/preset_menu.cc masks/host.cc)
 target_include_directories(dt_darkroom PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_link_libraries(dt_darkroom PUBLIC dt_settings dt_transfer dt_switch dt_control dt_canvas dt_shell dt_picker dt_panels dt_dispatch dt_originals

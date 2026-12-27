@@ -384,7 +384,7 @@ mask_editor::send (edit_command command)
   return ok;
 }
 
-void
+bool
 mask_editor::change (std::function<void (tree &)> modify)
 {
   const auto doc = editor.accepted ();
@@ -393,12 +393,14 @@ mask_editor::change (std::function<void (tree &)> modify)
   // an undo can replace that snapshot before the queued refresh runs
   if (!op || op->mask_locked || editor.dragging () != token || !binding
       || *binding != doc)
-    return;
+    return false;
   tree t (*doc, *op, last_id);
   t.change.drag = token;
   modify (t);
-  if (!send (std::move (t.change)))
+  const auto ok = send (std::move (t.change));
+  if (!ok)
     update ();
+  return ok;
 }
 
 bool
@@ -550,6 +552,12 @@ mask_editor::remove ()
 bool
 mask_editor::key (guint key, GdkModifierType mods)
 {
+  if (key == GDK_KEY_Escape && resizing.busy ())
+    {
+      resizing.cancel ();
+      update ();
+      return true;
+    }
   if (key != GDK_KEY_Delete || mods || !focus
       || !gtk_widget_get_mapped (GTK_WIDGET (root.get ())))
     return false;
@@ -1113,6 +1121,7 @@ mask_editor::toolbar (GtkBox *box)
 void
 mask_editor::cancel ()
 {
+  resizing.cancel ();
   end (true);
   _cancel_job (picked);
   _cancel_job (imported);
@@ -1132,6 +1141,7 @@ mask_editor::cancel ()
 void
 mask_editor::use (tool next)
 {
+  resizing.cancel ();
   end (true);
   _cancel_job (picked);
   _cancel_job (imported);
@@ -1257,6 +1267,7 @@ mask_editor::drag (drag_phase phase, pointer_sample p,
     }
   if (phase == drag_phase::begin)
     {
+      resizing.cancel ();
       const auto sample = frame.map.reverse (pos);
       const auto bounds = frame.map.bounds;
       if (sample.x < bounds.x - .5 || sample.y < bounds.y - .5
@@ -1439,6 +1450,36 @@ mask_editor::secondary (pointer_sample p, const canvas_frame &frame)
     }
 }
 
+void
+mask_editor::resize (const stroke &shape, pixel_rect bounds, int value,
+                     bool relative)
+{
+  if (!binding || *binding != editor.accepted () || editor.dragging ()
+      || item ()->mask_locked)
+    return;
+  const auto at = *focus;
+  resizing.request (
+      workers, at.id.value, shape, bounds, resize_options, value, relative,
+      [this, at, id = target,
+       doc = editor.accepted ()] (const std::optional<stroke> &next)
+        {
+          if (focus != at || target != id || editor.current () != doc
+              || !binding || *binding != doc || token || item ()->mask_locked)
+            return false;
+          if (!next)
+            {
+              gtk_label_set_text (
+                  error,
+                  _ ("shrink amount too large: the path would disappear"));
+              gtk_widget_set_visible (GTK_WIDGET (error), true);
+              update ();
+              return false;
+            }
+          update ();
+          return change ([&] (tree &t) { t.write (at.id).value = *next; });
+        });
+}
+
 bool
 mask_editor::scroll (pointer_sample p, double dy, const canvas_frame &frame)
 {
@@ -1451,7 +1492,19 @@ mask_editor::scroll (pointer_sample p, double dy, const canvas_frame &frame)
   if (!stage || !shape
       || !masks::locate (*shape, { *stage, frame.map }, { p.x, p.y }))
     return false;
-  const auto factor = std::pow (1.03, -dy);
+  if (!dy)
+    return false;
+  if (preferences && preferences->get (masks::scroll_down))
+    dy = -dy;
+  const auto *s = std::get_if<stroke> (&*shape);
+  if (s && s->closed && !(p.modifiers & (GDK_CONTROL_MASK | GDK_SHIFT_MASK)))
+    {
+      resize (*s, stage->bounds,
+              dy < 0 ? resize_options.step : -resize_options.step, true);
+      return true;
+    }
+  resizing.cancel ();
+  const auto factor = std::pow (.97, dy);
   change (
       [&] (tree &t)
         {
@@ -1466,6 +1519,8 @@ mask_editor::scroll (pointer_sample p, double dy, const canvas_frame &frame)
             {
               if (p.modifiers == GDK_SHIFT_MASK)
                 masks::softness (*shape, factor);
+              else if (s && s->closed)
+                masks::scale_path (std::get<stroke> (*shape), factor);
               else
                 scale_shape (*shape, stage->bounds, factor);
               _assign (t.write (focus->id), *shape);
@@ -1768,6 +1823,32 @@ mask_editor::shape_controls (GtkBox *box, const drawn_shape &shape)
                        for (auto &k : stroke.knots)
                          k.radius *= size / std::max (.00001f, v);
                    });
+      if (s.closed)
+        {
+          if (preferences)
+            resize_options = masks::resize_options::read (preferences);
+          const auto value
+              = resizing.amount (id.value, s, bounds, resize_options.percent);
+          const auto life = std::weak_ptr (binding);
+          masks::resize_controls (
+              controls_box, resize_options, value,
+              [this, life, id, bounds, s] (int amount)
+                {
+                  if (!life.expired () && focus && focus->id == id)
+                    resize (s, bounds, amount, false);
+                },
+              [this, life] (masks::resize_options next)
+                {
+                  if (life.expired ())
+                    return;
+                  const bool redraw = next.percent != resize_options.percent;
+                  resize_options = next;
+                  if (preferences)
+                    masks::save_resize_options (*preferences, next);
+                  if (redraw)
+                    update ();
+                });
+        }
       percent (s.closed ? _ ("fade-out border") : _ ("radius"),
                std::max (.00001f, s.knots.front ().radius),
                [] (auto &next, float v)

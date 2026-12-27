@@ -15,6 +15,7 @@
 #include "ui/gui/settings.hpp"
 #include "ui/masks/layouts.h"
 #include "ui/masks/options.hpp"
+#include "ui/masks/resize.hpp"
 #include "ui/masks/shape_tool.hpp"
 
 namespace dt
@@ -41,7 +42,7 @@ public:
   bool
   busy () const
   {
-    return layouts || imported || picked;
+    return layouts || imported || picked || resizing.busy ();
   }
 
 private:
@@ -94,7 +95,7 @@ private:
   action hide;
   gtk::owned<GtkWidget> dock;
   GtkBox *column = nullptr, *lower = nullptr;
-  GtkWidget *handle = nullptr;
+  GtkWidget *handle = nullptr, *title = nullptr;
   std::array<bool, 2> visible_sides{ true, true };
   gtk::owned<GtkPopover> options_popup;
   gtk::connections options_links;
@@ -171,7 +172,7 @@ private:
   void refresh ();
   void relocate ();
   bool send (edit_command change);
-  void change (std::function<void (tree &)> modify);
+  bool change (std::function<void (tree &)> modify);
   bool begin ();
   void end (bool cancel);
   bool enable_mask (bool display);
@@ -194,6 +195,10 @@ private:
   void settings (GtkBox *box, row at, const mask &part);
   void parametric_panel (GtkBox *box, row at, const parametric &band);
   void range (row at, guide side, mask_band band);
+  masks::path_resize resizing;
+  masks::resize_options resize_options;
+  void resize (const stroke &shape, pixel_rect bounds, int value,
+               bool relative);
   void shape_controls (GtkBox *box, const drawn_shape &shape);
   void sources (GtkWidget *button);
   void external (GtkWidget *button);

@@ -250,6 +250,39 @@ paint_handles (cairo_t *cr, const drawn_shape &shape, const coordinates &view,
 }
 
 void
+scale_path (stroke &s, float factor)
+{
+  const double area = _area (s);
+  const double size = std::sqrt (std::abs (area));
+  if (!area || (factor < 1 && size < .001) || (factor > 1 && size > 2))
+    return;
+  double x = 0, y = 0;
+  auto a = s.knots.back ().point;
+  for (const auto &k : s.knots)
+    {
+      auto b = k.point;
+      const double weight = double (a.x) * b.y - double (a.y) * b.x;
+      x += weight * (a.x + b.x);
+      y += weight * (a.y + b.y);
+      a = b;
+    }
+  const auto scale = [cx = float (x / (3 * area)), cy = float (y / (3 * area)),
+                      factor] (mask_point &p)
+    {
+      p.x = std::lerp (cx, p.x, factor);
+      p.y = std::lerp (cy, p.y, factor);
+    };
+  for (auto &k : s.knots)
+    {
+      scale (k.point);
+      if (k.in)
+        scale (*k.in);
+      if (k.out)
+        scale (*k.out);
+    }
+}
+
+void
 smooth (stroke &s, std::size_t i)
 {
   auto &k = s.knots[i];
@@ -399,7 +432,7 @@ softness (drawn_shape &shape, float factor)
     for (auto &k : s->knots)
       {
         if (s->closed)
-          k.radius = std::max (.001f, k.radius * factor);
+          k.radius = std::clamp (k.radius * factor, .0005f, .5f);
         else
           k.hardness = std::clamp (k.hardness * factor, .001f, 1.f);
       }
