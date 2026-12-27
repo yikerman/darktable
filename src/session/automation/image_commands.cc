@@ -5,6 +5,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "catalog/edit_presets.h"
 #include "codecs/input.h"
 #include "ops/sigmoid/settings.h"
 #include "runtime/dispatch.h"
@@ -314,6 +315,26 @@ get_metadata (context &c, const record &a)
   };
 }
 
+static reply
+_changed (const std::optional<style_change> &change, bool include_refused)
+{
+  if (!change)
+    throw rejection (outcome::conflict, "an image changed, nothing was saved");
+  list heads;
+  for (const auto &update : change->updates)
+    heads.push_back (record{ { "id", update.before.id.value },
+                             { "revision", update.after.value } });
+  record body{ { "images", std::move (heads) } };
+  if (include_refused)
+    {
+      list refused;
+      for (const auto &item : change->refused)
+        refused.push_back (describe (item));
+      body.emplace ("refused", std::move (refused));
+    }
+  return reply{ .body = std::move (body) };
+}
+
 // originals decode on the worker, all heads move together on the owner
 static step
 _replace (context &c, const std::vector<version_info> &versions,
@@ -335,6 +356,7 @@ _replace (context &c, const std::vector<version_info> &versions,
   return work{
     [=] (std::stop_token stop) -> finish
       {
+        std::vector<reset_target> resets;
         std::vector<photo> next;
         list refused;
         for (auto p : photos)
@@ -344,10 +366,17 @@ _replace (context &c, const std::vector<version_info> &versions,
             // the delivery target is not part of the edit history
             fresh.output = p.root->output;
             fresh.output_profile = p.root->output_profile;
-            const auto change
-                = style ? overwrite_operations (std::move (fresh), p.root,
-                                                style->fragment)
-                        : validate_order (std::move (fresh));
+            if (!style)
+              {
+                auto &target = resets.emplace_back (
+                    p.version, checked (validate_order (std::move (fresh))));
+                if (p.root->output_profile)
+                  target.output_profile
+                      = p.resources.assets.at (*p.root->output_profile);
+                continue;
+              }
+            const auto change = overwrite_operations (std::move (fresh),
+                                                      p.root, style->fragment);
             if (!change)
               {
                 refused.push_back (describe (
@@ -355,19 +384,22 @@ _replace (context &c, const std::vector<version_info> &versions,
                 continue;
               }
             p.root = *change;
-            if (style)
-              {
-                auto extra = style->resources;
-                p.resources.revisions.merge (extra.revisions);
-                p.resources.assets.merge (extra.assets);
-                p.resources.originals.merge (extra.originals);
-              }
+            auto extra = style->resources;
+            p.resources.revisions.merge (extra.revisions);
+            p.resources.assets.merge (extra.assets);
+            p.resources.originals.merge (extra.originals);
             next.push_back (std::move (p));
           }
-        return [next = std::move (next), refused, style] (context &now)
+        if (!style)
+          return [resets = std::move (resets)] (context &now)
+            {
+              return _changed (reset_edits (now.store, now.events, resets),
+                               false);
+            };
+        return [next = std::move (next), refused] (context &now)
           {
             auto result = save_all (now, next);
-            if (auto *body = std::get_if<record> (&result.body); body && style)
+            if (auto *body = std::get_if<record> (&result.body))
               body->emplace ("refused", refused);
             return result;
           };
@@ -389,18 +421,7 @@ apply_style (context &c, const record &a)
   const auto style = load_style (c.store, *find<std::string> (a, "name"));
   if (get (a, "overwrite", false))
     return _replace (c, versions, style);
-  const auto change = dt::apply_style (c.store, c.events, versions, style);
-  if (!change)
-    throw rejection (outcome::conflict, "an image changed, nothing was saved");
-  list heads;
-  for (const auto &update : change->updates)
-    heads.push_back (record{ { "id", update.before.id.value },
-                             { "revision", update.after.value } });
-  list refused;
-  for (const auto &item : change->refused)
-    refused.push_back (describe (item));
-  return reply{ .body = record{ { "images", std::move (heads) },
-                                { "refused", std::move (refused) } } };
+  return _changed (dt::apply_style (c.store, c.events, versions, style), true);
 }
 
 constexpr const char *format_names[]{ "tiff", "png", "jpeg", "ppm",  "pfm",

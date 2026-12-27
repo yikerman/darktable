@@ -402,12 +402,14 @@ apply_defaults (catalog_store &store, const valid_edit &basic,
 }
 
 revision_id
-catalog_detail::save_initial (catalog_store &store, catalog_write &tx,
-                              const version_info &version,
-                              const valid_edit &basic,
-                              const metadata_fields &facts)
+catalog_detail::save_initial (
+    catalog_store &store, catalog_write &tx, const version_info &version,
+    const valid_edit &basic, const metadata_fields &facts,
+    const std::optional<pinned_asset> &output_profile)
 {
-  const auto result = apply_defaults (store, basic, facts);
+  auto result = apply_defaults (store, basic, facts);
+  if (output_profile)
+    result.resources.assets.emplace (output_profile->id (), *output_profile);
   const auto saved
       = save_revision (tx, version, result.root, result.resources);
   if (!saved)
@@ -429,7 +431,7 @@ reset_edits (catalog_store &store, edit_events &events,
   catalog_write tx (store);
   catalog_change notice;
   style_change change;
-  for (const auto &[version, basic] : targets)
+  for (const auto &[version, basic, profile] : targets)
     {
       statement row (store,
                      "SELECT initial FROM versions WHERE id=? AND source=? "
@@ -442,7 +444,8 @@ reset_edits (catalog_store &store, edit_events &events,
                            ? std::nullopt
                            : std::optional (revision_id{ row.integer (0) });
       const auto saved = catalog_detail::save_initial (
-          store, tx, version, basic, read_metadata (store, version.source));
+          store, tx, version, basic, read_metadata (store, version.source),
+          profile);
       change.updates.push_back (
           { version, saved,
             facts_change::delta<std::optional<revision_id>>{ old, saved } });

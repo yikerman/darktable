@@ -5,6 +5,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "catalog/edit_presets.h"
 #include "codecs/input.h"
 #include "fixture.h"
 #include "ops/demosaic/settings.h"
@@ -154,12 +155,24 @@ versions (workspace &w, std::int64_t a, std::int64_t b)
   document.editor.apply (cases::valid (next));
   check (document.save (w.store, w.events));
   const auto winner = w.head (a);
+  std::vector<std::vector<version_id>> notices;
+  const auto listener = w.events.subscribe (
+      [&] (const edit_event &event)
+        { notices.push_back (std::get<catalog_change> (event).versions); });
   while (!outcome_b)
     w.service->poll ();
   check (outcome_b->status == outcome::conflict && w.head (a) == winner
-         && w.head (b) == other);
+         && w.head (b) == other && notices.empty ());
 
-  done (w.run ("reset_history", { { "images", list{ a, b } } }));
+  const auto reset
+      = done (w.run ("reset_history", { { "images", list{ b, a, b } } }));
+  check (notices == std::vector<std::vector<version_id>>{ { { b }, { a } } });
+  check (reset.body
+         == value (record{
+             { "images",
+               list{ record{ { "id", b }, { "revision", w.head (b).value } },
+                     record{ { "id", a },
+                             { "revision", w.head (a).value } } } } }));
   check (load_revision (w.store, w.head (a)).root->stack.empty ()
          && load_revision (w.store, w.head (b)).root->stack.empty ());
 
@@ -382,13 +395,22 @@ catalog (workspace &w, std::int64_t a, std::int64_t b)
   done (
       w.run ("apply_style", { { "name", "lift" }, { "images", list{ b } } }));
   const auto applied = load_revision (w.store, w.head (b)).root->stack;
+  save_preset (w.store, "auto", { exposure_settings{ 2 }, { "ev" } }, {},
+               { .automatic = true });
   done (w.run (
       "apply_style",
       { { "name", "lift" }, { "images", list{ b } }, { "overwrite", true } }));
   check (load_revision (w.store, w.head (b)).root->stack == applied);
+  check (
+      count_values (w.store, {}, collection_property::history).at ("altered")
+      == 2);
   {
     auto session = document_session::open (w.store, version_id{ b });
     auto prior = *session.editor.current ();
+    const auto profile = builtin_icc (DT_COLORSPACE_DISPLAY_P3);
+    prior.output
+        = { DT_COLORSPACE_FILE, "", DT_INTENT_RELATIVE_COLORIMETRIC, 1, 203 };
+    prior.output_profile = session.own (profile);
     auto &item = prior.stack.back ();
     item.mask_locked = true;
     item.coverage = mask_id{ 17 };
@@ -405,7 +427,18 @@ catalog (workspace &w, std::int64_t a, std::int64_t b)
         && after->stack.back ().coverage == item.coverage
         && std::get<float> (after->masks.at (*item.coverage).value) == .625f);
     done (w.run ("reset_history", { { "images", list{ b } } }));
-    check (load_revision (w.store, w.head (b)).root->masks.empty ());
+    const auto reset = load_revision (w.store, w.head (b));
+    check (reset.root->stack.size () == 1
+               && reset.root->stack.front ().params.as<exposure_settings> ().ev
+                      == 2,
+           "reset did not apply the automatic exposure preset");
+    check (count_values (w.store, {}, collection_property::history)
+               .at ("auto applied")
+           == 1);
+    check (reset.root->masks.empty () && reset.root->output == prior.output
+           && reset.root->output_profile == profile.id ()
+           && reset.resources.assets.at (profile.id ()) == profile);
+    check (remove_style (w.store, "auto", "exposure"));
   }
   done (w.run ("copy_style", { { "name", "lift" }, { "new_name", "raise" } }));
   done (w.run ("delete_style", { { "name", "lift" } }));
@@ -551,7 +584,14 @@ raw (workspace &w)
          == outcome::invalid);
 
   done (w.run ("save_style", { { "name", "raw look" }, { "image", id } }));
-  check (load_style (w.store, "raw look").fragment->stack.size () == 3);
+  const auto style = load_style (w.store, "raw look");
+  const auto rgb_start = reconstruction - imported.begin () + 1;
+  check (std::ranges::equal (style.fragment->stack,
+                             std::span (edited).subspan (rgb_start)));
+  check (std::ranges::equal (
+      style.fragment->stack,
+      std::array{ "exposure", "channelmixerrgb", "sigmoid", "velvia" }, {},
+      [] (const instance &i) { return i.params.name; }));
   // the one that lacks the histogram stays as it is, the others go on
   const auto rgb_head = w.head (1), raw_head = w.head (id);
   for (const bool overwrite : { false, true })

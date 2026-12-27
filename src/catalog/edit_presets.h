@@ -54,6 +54,7 @@ struct reset_target
 {
   version_info version;
   valid_edit defaults;
+  std::optional<pinned_asset> output_profile{};
 };
 
 [[nodiscard]] std::optional<style_change>
@@ -64,7 +65,9 @@ namespace catalog_detail
 {
 revision_id save_initial (catalog_store &store, catalog_write &tx,
                           const version_info &version, const valid_edit &basic,
-                          const metadata_fields &facts);
+                          const metadata_fields &facts,
+                          const std::optional<pinned_asset> &output_profile
+                          = {});
 void store_recipe (catalog_write &tx, std::string_view operation,
                    std::string_view name, std::span<const std::uint8_t> bytes,
                    const revision_resources &resources,
