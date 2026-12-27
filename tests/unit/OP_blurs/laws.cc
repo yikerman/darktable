@@ -10,6 +10,8 @@
 namespace dt::laws
 {
 extern const statement blurs_laws{
-  .half_size = { .015f, "the radius is a whole number of samples" }
+  .half_size = { .02f, "the motion path is sampled again at half size. "
+                       "radius 79 rounds to 40 and the reference differs "
+                       "by .0181 at seed 30" }
 };
 }

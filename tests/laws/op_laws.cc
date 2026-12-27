@@ -506,7 +506,7 @@ _half_size (const trial &given, record &seen)
   const pixel_rect frame{ 0, 0, 2 * d.from (64, 100), 2 * d.from (64, 100) };
   t.frame = tag<space::input> (frame);
   t.scale = 1;
-  const auto seeds = std::pair (d.next (), d.next ());
+  const auto seeds = std::pair{ d.next (), d.next () };
   const sample_format format{ t.spec.model, channel_role::alpha };
   auto small = t;
   small.scale = .5;
