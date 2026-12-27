@@ -29,6 +29,10 @@ GtkPopover *popup_menu (GtkWidget *receiver, std::vector<menu_action> actions,
 void ask (GtkWidget *receiver, const char *message,
           std::vector<menu_action> answers,
           std::function<void ()> dismissed = {});
+// the last answer is the default and is also sent on close
+void ask_batch (GtkWidget *receiver, const char *title, const char *message,
+                std::vector<std::string> labels,
+                std::function<void (std::size_t, bool)> reply);
 void confirm (GtkWidget *receiver, const char *title, const char *message,
               std::function<void ()> yes);
 

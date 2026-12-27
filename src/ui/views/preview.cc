@@ -772,9 +772,16 @@ update_board (desk &d, thumb_table &table, bool strip)
               {
                 auto db = catalog_store::read_only (path);
                 const auto facts = effective_metadata (db, row.id);
-                return thumbnail_details{ _expand (text, row, facts),
-                                          _expand (tip, row, facts),
-                                          voice_note (row.path) };
+                const auto mono = facts.find ("monochrome");
+                return thumbnail_details{
+                  .text = _expand (text, row, facts),
+                  .tooltip = _expand (tip, row, facts),
+                  .voice = voice_note (row.path),
+                  .monochrome = mono != facts.end () && mono->second == "1",
+                  .local_copy
+                  = std::ranges::any_of (source_locations (db, row.source),
+                                         &source_location::offline)
+                };
               },
             [&d] (int delta)
               { _size (d, d.table ()->view ().size + delta); } });

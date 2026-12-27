@@ -220,7 +220,8 @@ popup_menu (GtkWidget *receiver, std::vector<menu_action> actions,
 
 static void
 _ask (GtkWidget *receiver, const char *title, const char *message,
-      std::vector<menu_action> answers, guint cancel)
+      std::vector<menu_action> answers, guint cancel,
+      GtkWidget *option = nullptr)
 {
   const auto p = _begin (receiver);
   p->actions = std::move (answers);
@@ -239,6 +240,8 @@ _ask (GtkWidget *receiver, const char *title, const char *message,
   gtk_label_set_wrap (GTK_LABEL (label), true);
   gtk_label_set_max_width_chars (GTK_LABEL (label), 60);
   gtk_box_append (GTK_BOX (body), label);
+  if (option)
+    gtk_box_append (GTK_BOX (body), option);
   auto *buttons = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6);
   gtk_widget_set_halign (buttons, GTK_ALIGN_END);
   gtk_box_append (GTK_BOX (body), buttons);
@@ -281,6 +284,24 @@ ask (GtkWidget *receiver, const char *message,
 {
   answers.insert (answers.begin (), { _ ("cancel"), std::move (dismissed) });
   _ask (receiver, "darktable", message, std::move (answers), 0);
+}
+
+void
+ask_batch (GtkWidget *receiver, const char *title, const char *message,
+           std::vector<std::string> labels,
+           std::function<void (std::size_t, bool)> reply)
+{
+  pre (!labels.empty ());
+  auto *check = gtk_check_button_new_with_label (_ ("apply to all"));
+  auto apply = std::make_shared<bool> (false);
+  gtk::on (check, "toggled", [apply] (GtkCheckButton *button)
+             { *apply = gtk_check_button_get_active (button); });
+  std::vector<menu_action> answers;
+  for (std::size_t i = 0; i < labels.size (); ++i)
+    answers.push_back (
+        { std::move (labels[i]), [i, apply, reply] { reply (i, *apply); } });
+  _ask (receiver, title, message, std::move (answers), labels.size () - 1,
+        check);
 }
 
 void

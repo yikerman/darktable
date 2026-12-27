@@ -43,6 +43,7 @@ struct thumbnail_details
   std::string text{}, tooltip{};
   std::filesystem::path voice{};
   std::vector<focus_region> regions{};
+  bool monochrome = false, local_copy = false;
 };
 
 struct thumbnail_overlay

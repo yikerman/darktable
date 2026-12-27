@@ -198,8 +198,12 @@ thumbnail_overlay::draw (GtkDrawingArea *area, cairo_t *cr, int w, int h) const
         {
           g_autofree char *upper = g_utf8_strup (ext.c_str () + 1, -1);
           g_autofree char *safe = g_markup_escape_text (upper, -1);
-          text (std::string (upper) == "JPG" ? "JPEG" : safe, 2, 0,
-                p.width / 2);
+          std::string mode = std::string_view (upper) == "JPG"   ? "JPEG"
+                             : std::string_view (upper) == "TIF" ? "TIFF"
+                                                                 : safe;
+          if (details.monochrome)
+            mode += " B&amp;W";
+          text (mode, 2, 0, p.width / 2);
         }
     }
   if (p.block || options.mode == overlay_mode::extended
@@ -209,6 +213,14 @@ thumbnail_overlay::draw (GtkDrawingArea *area, cairo_t *cr, int w, int h) const
   if (p.block)
     text (scale ? std::format ("{:.0f}%", 100 * scale) : _ ("fit"),
           p.width - 60, 93, 58);
+  if (details.local_copy)
+    {
+      cairo_move_to (cr, p.width - u * .55, 0);
+      cairo_line_to (cr, p.width, u * .55);
+      cairo_line_to (cr, p.width, 0);
+      cairo_close_path (cr);
+      cairo_fill (cr);
+    }
   if (row.group_size > 1)
     text (row.id == row.leader ? "<b>G</b>" : "G", p.width - u, 0, u);
   if (!details.voice.empty ())
