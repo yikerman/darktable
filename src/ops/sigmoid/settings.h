@@ -11,10 +11,31 @@
 
 namespace dt::ops
 {
+enum class sigmoid_method
+{
+  per_channel,
+  rgb_ratio
+};
+enum class sigmoid_primaries
+{
+  working,
+  rec2020,
+  display_p3,
+  adobe_rgb,
+  srgb
+};
 struct sigmoid_settings
 {
   static constexpr auto name = "sigmoid";
   float contrast = 1.5f, skew = 0, white = 1, black = .000152f;
+  sigmoid_method method = sigmoid_method::per_channel;
+  float hue = 1;
+  sigmoid_primaries base = sigmoid_primaries::working;
+  float red_inset = 0, red_rotation = 0;
+  float green_inset = 0, green_rotation = 0;
+  float blue_inset = 0, blue_rotation = 0;
+  float purity = 0;
+
   bool operator== (const sigmoid_settings &) const = default;
 };
 }
