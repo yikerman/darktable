@@ -411,7 +411,7 @@ _check_input (desk &d)
   key_event ("xdotool keyup j");
   check (d.run ("second_window"));
   auto *entry = gtk_entry_new ();
-  gtk_overlay_add_overlay (GTK_OVERLAY (room->widget ()), entry);
+  gtk_overlay_add_overlay (room->canvas_overlay (), entry);
   check (gtk_widget_grab_focus (entry));
   send ("key j");
   wait (
@@ -422,7 +422,7 @@ _check_input (desk &d)
                  == "j";
         });
   check (editor.current () == root);
-  gtk_overlay_remove_overlay (GTK_OVERLAY (room->widget ()), entry);
+  gtk_overlay_remove_overlay (room->canvas_overlay (), entry);
   check (d.run ("shortcut/editor"));
   wait ([] { return window ("shortcuts"); });
   auto *receiver = GTK_WIDGET (window ("shortcuts"));

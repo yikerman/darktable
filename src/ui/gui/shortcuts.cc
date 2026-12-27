@@ -427,7 +427,7 @@ controller::open (std::shared_ptr<edit> request)
   gtk_widget_set_size_request (widget, 222, -1);
   gtk_widget_set_halign (widget, GTK_ALIGN_CENTER);
   gtk_widget_set_valign (widget, GTK_ALIGN_CENTER);
-  gtk_overlay_add_overlay (GTK_OVERLAY (room->widget ()), widget);
+  gtk_overlay_add_overlay (room->canvas_overlay (), widget);
   gtk::each_frame (widget,
                    [weak = weak_from_this (), widget]
                      {

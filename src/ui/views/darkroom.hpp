@@ -116,6 +116,11 @@ public:
   {
     return GTK_WIDGET (stage.get ());
   }
+  GtkOverlay *
+  canvas_overlay () const
+  {
+    return center.get ();
+  }
   GtkWidget *
   scopes () const
   {

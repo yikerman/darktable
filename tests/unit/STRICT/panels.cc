@@ -14,6 +14,8 @@
 #include "tests/unit/support/profile.h"
 #include "tests/unit/support/render.h"
 #include "ui/bauhaus/controls.h"
+#include "ui/gtk_ffi.hpp"
+#include "ui/gui/accelerators.hpp"
 #include "ui/panels/operation_gui.hpp"
 
 #include <algorithm>
@@ -215,14 +217,16 @@ _stack (photograph &photo)
                         editor_panels (), {});
     gtk_window_present (window);
     check (panels.focus (id));
-    std::vector<GtkCheckButton *> enabled; // one in each header
+    GtkCheckButton *enabled = nullptr;
     _each (GTK_WIDGET (box),
            [&] (GtkWidget *w)
              {
-               if (GTK_IS_CHECK_BUTTON (w))
-                 enabled.push_back (GTK_CHECK_BUTTON (w));
+               const auto *field = gtk::attached<field_address> (w);
+               if (field && field->id == id && field->key.empty ()
+                   && GTK_IS_CHECK_BUTTON (w))
+                 enabled = GTK_CHECK_BUTTON (w);
              });
-    check (enabled.size () >= 2);
+    check (enabled);
 
     bool seen = false;
     const auto first = photo.events.subscribe (
@@ -241,7 +245,7 @@ _stack (photograph &photo)
             check (before->stack.size () == 1);
             check (!panels.menu (id) && !panels.reset (id));
             gtk_check_button_set_active (
-                enabled[1], !gtk_check_button_get_active (enabled[1]));
+                enabled, !gtk_check_button_get_active (enabled));
             check (editor.current () == before);
           });
     photo.events.publish (catalog_change{});
