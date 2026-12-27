@@ -123,6 +123,8 @@ struct print_view::state : std::enable_shared_from_this<state>
       = GTK_WIDGET (g_object_new (dt_sheet_get_type (), nullptr));
   GtkLabel *status = GTK_LABEL (gtk_label_new (nullptr));
   GtkBox *notice = GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 8));
+  GtkLabel *warning = GTK_LABEL (gtk_label_new (nullptr));
+  std::optional<handoff_record> reviewing;
   GtkLabel *info = GTK_LABEL (gtk_label_new (nullptr));
   std::unique_ptr<thumb_table> strip;
   std::unique_ptr<printing::controls> controls;
@@ -176,9 +178,8 @@ struct print_view::state : std::enable_shared_from_this<state>
                                     _ ("print preview"), -1);
     gtk::attach<sheet_content> (canvas,
                                 [this] (GtkSnapshot *s) { snapshot (s); });
-    auto *warning = GTK_LABEL (
-        gtk_label_new (_ ("a print job may have been accepted - check the "
-                          "print queue before printing again")));
+    gtk_label_set_max_width_chars (warning, 52);
+    gtk_label_set_wrap_mode (warning, PANGO_WRAP_WORD_CHAR);
     gtk_widget_set_hexpand (GTK_WIDGET (warning), true);
     gtk_box_append (notice, GTK_WIDGET (warning));
     for (auto *label : { warning, status })
@@ -338,26 +339,28 @@ struct print_view::state : std::enable_shared_from_this<state>
           });
   }
 
-  std::vector<handoff_record>
-  uncertain () const
-  {
-    auto db = catalog_store::read_only (path);
-    auto records = unresolved_handoffs (db);
-    std::erase_if (records,
-                   [] (const auto &r)
-                     {
-                       return r.status != handoff_status::unknown
-                              || !r.request.destination.starts_with ("cups:");
-                     });
-    return records;
-  }
-
   void
   review ()
   {
+    if (reviewing)
+      return;
     try
       {
-        gtk_widget_set_visible (GTK_WIDGET (notice), !uncertain ().empty ());
+        auto db = catalog_store::read_only (path);
+        for (auto &record : unresolved_handoffs (db))
+          if (record.status == handoff_status::unknown
+              && record.request.destination.starts_with ("cups:"))
+            {
+              reviewing = std::move (record);
+              const auto &request = reviewing->request;
+              g_autofree auto *text = g_strdup_printf (
+                  _ ("check the print queue before printing again - %s (%s)"),
+                  request.destination.c_str () + 5, request.key.c_str ());
+              g_autofree auto *valid = g_utf8_make_valid (text, -1);
+              gtk_label_set_text (warning, valid);
+              break;
+            }
+        gtk_widget_set_visible (GTK_WIDGET (notice), reviewing.has_value ());
       }
     catch (const std::exception &e)
       {
@@ -365,18 +368,19 @@ struct print_view::state : std::enable_shared_from_this<state>
       }
   }
 
-  // CUPS cannot look up a job without its receipt. only the user can inspect
-  // the paper.
+  // confirm only the receipt the user inspected. new submissions can arrive
+  // while the question is on screen
   void
   settle (handoff_status outcome)
   {
-    if (printing)
+    if (printing || !reviewing)
       return;
     try
       {
         auto db = catalog_store::existing (path);
-        for (const auto &record : uncertain ())
-          confirm_handoff (db, record, outcome);
+        confirm_handoff (db, *reviewing, outcome);
+        reviewing.reset ();
+        gtk_widget_set_visible (GTK_WIDGET (notice), false);
       }
     catch (const std::exception &e)
       {

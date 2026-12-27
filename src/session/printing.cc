@@ -251,7 +251,8 @@ capture (catalog_store &store, layout plan, std::stop_token stop)
           const auto styled = checked (
               result.plan.append
                   ? append_fragment (std::move (root), style.fragment)
-                  : replace_operations (std::move (root), style.fragment));
+                  : overwrite_operations (std::move (root), photo.root,
+                                          style.fragment));
           auto &r = photo.resources;
           r.originals.insert (style.resources.originals.begin (),
                               style.resources.originals.end ());
