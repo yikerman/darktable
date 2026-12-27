@@ -161,6 +161,31 @@ std::set<mask_id> mask_closure (const std::map<mask_id, mask> &forms,
 // every change gives a valid edit or the reason why there is none
 using edit_change = std::expected<valid_edit, edit_error>;
 
+// mask producers are local to the saved instance
+struct preset_blend
+{
+  instance_id producer{};
+  std::optional<mask_id> coverage{};
+  std::map<mask_id, mask> masks{};
+  float opacity = 1;
+  dt_develop_blend_mode_t mode = DEVELOP_BLEND_NORMAL2;
+  float blend_ev = 0;
+  bool enabled = true;
+  bool operator== (const preset_blend &) const = default;
+};
+
+// keys select explicit assignments from a complete, validated operation
+struct partial_settings
+{
+  operation_values values;
+  std::vector<std::string> keys;
+  bool enabled = true;
+  std::optional<preset_blend> blend{};
+};
+
+[[nodiscard]] edit_change apply_preset (edit image, instance_id target,
+                                        const partial_settings &preset);
+
 // a missing destination means the end of the stack
 [[nodiscard]] edit_change
 insert_instance (edit image, instance item,

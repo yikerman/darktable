@@ -238,11 +238,16 @@ template <operation_settings T> struct operation_definition
     const char *label;
     T settings;
     std::vector<std::string> keys{}; // empty applies all fields
+    preset_options options{};
   };
   std::vector<preset> presets{};
   std::vector<operation_upgrade> upgrades{};
   std::optional<parameter_spec> view{};
   bool single_instance = false;
+  bool unsafe_copy = false;
+  bool scene_default = false;
+  std::optional<pixel_workflow> workflow{};
+  T (*preferred) (const preset_context &) = nullptr;
   bool (*preview_variant) (const T &) = nullptr;
   bool input_transfer = false;
   void (*couple) (operation_values &, const operation_fields &) = nullptr;
@@ -262,6 +267,13 @@ template <operation_settings T> struct operation_definition
     spec.single_instance = single_instance;
     spec.input_transfer = input_transfer;
     spec.couple = couple;
+    spec.unsafe_copy = unsafe_copy;
+    spec.scene_default = scene_default;
+    spec.workflow = workflow;
+    if (preferred)
+      spec.preferred
+          = [f = preferred, write = spec.write] (const preset_context &context)
+        { return write (typed_settings (f (context))); };
     spec.model = model;
     spec.reads = reads.value_or (model == color_model::none ? picture::mosaic
                                                             : picture::rgb);
@@ -332,7 +344,7 @@ template <operation_settings T> struct operation_definition
         for (const auto &key : keys)
           pre (saved.contains (key));
         spec.presets.push_back (
-            { p.label, std::move (saved), std::move (keys) });
+            { p.label, std::move (saved), std::move (keys), p.options });
       }
     return spec;
   }

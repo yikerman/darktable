@@ -57,7 +57,7 @@ _aspect ()
 
 // a version has one visible location even if its bytes occur in several rolls
 constexpr auto _location
-    = " FROM versions v LEFT JOIN locations l ON l.path=v.location ";
+    = " FROM version_history v LEFT JOIN locations l ON l.path=v.location ";
 const std::string _labels
     = "(SELECT sum(1 << label) FROM version_labels WHERE version=v.id)";
 const std::string _leader
@@ -125,7 +125,8 @@ _field (property p, std::string_view key)
              "AND offline) THEN 'copied locally' ELSE 'not copied locally' "
              "END)";
     case history:
-      return "(CASE WHEN v.edited THEN 'altered' ELSE 'basic' END)";
+      return "(CASE WHEN v.edited THEN 'altered' WHEN v.automatic THEN 'auto "
+             "applied' ELSE 'basic' END)";
     case module:
     case order:
       return "(SELECT edit FROM revisions WHERE id=v.head)";

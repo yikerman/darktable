@@ -23,6 +23,8 @@ camera_fields ()
 {
   static constexpr camera_field fields[]{ { "make", false },
                                           { "model", false },
+                                          { "exif_make", false },
+                                          { "exif_model", false },
                                           { "lens", false },
                                           { "exposure", true },
                                           { "exposure_bias", true },

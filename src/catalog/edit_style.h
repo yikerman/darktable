@@ -15,13 +15,24 @@
 
 namespace dt
 {
+struct recipe_options
+{
+  std::string description{};
+  bool automatic = false, matching_only = false;
+  std::int64_t rank = 0;
+  std::vector<fact_condition> conditions{};
+  bool operator== (const recipe_options &) const = default;
+};
+
 // a preset changes some settings of an instance of its operation
 void save_preset (catalog_store &store, std::string_view name,
-                  const partial_settings &preset);
+                  const partial_settings &preset,
+                  const revision_resources &resources = {},
+                  const recipe_options &options = {},
+                  std::string_view replace = {});
 partial_settings load_preset (catalog_store &store, std::string_view operation,
-                              std::string_view name);
-[[nodiscard]] edit_change apply_preset (edit image, instance_id target,
-                                        const partial_settings &preset);
+                              std::string_view name,
+                              revision_resources *resources = nullptr);
 std::vector<std::string> preset_names (catalog_store &store,
                                        std::string_view operation);
 
@@ -49,12 +60,30 @@ struct edit_style
 
 void save_style (catalog_store &store, std::string_view name,
                  const valid_fragment &fragment,
-                 const revision_resources &resources = {});
+                 const revision_resources &resources = {},
+                 const recipe_options &options = {},
+                 std::string_view replace = {});
 edit_style load_style (catalog_store &store, std::string_view name);
-bool remove_style (catalog_store &store, std::string_view name);
+bool remove_style (catalog_store &store, std::string_view name,
+                   std::string_view operation = {});
 std::vector<std::string> style_names (catalog_store &store);
 std::vector<version_info> freeze_style_targets (catalog_store &store,
                                                 const browse_targets &targets);
+
+enum class paste_mode
+{
+  append,
+  overwrite
+};
+
+edit_style
+copy_parts (const valid_edit &root, const revision_resources &resources,
+            const std::optional<std::set<instance_id>> &selection = {});
+edit_style choose_parts (const edit_style &style,
+                         const std::set<instance_id> &selection);
+[[nodiscard]] edit_change preview_style (const valid_edit &root,
+                                         const valid_fragment &style,
+                                         paste_mode mode);
 
 struct style_change
 {
@@ -62,6 +91,7 @@ struct style_change
   {
     version_info before;
     revision_id after;
+    std::optional<facts_change::delta<std::optional<revision_id>>> initial{};
   };
   struct refusal
   {
@@ -76,7 +106,12 @@ struct style_change
 // a conflict leaves all heads unchanged and publishes nothing
 [[nodiscard]] std::optional<style_change>
 apply_style (catalog_store &store, edit_events &events,
-             std::span<const version_info> targets, const edit_style &style);
+             std::span<const version_info> targets, const edit_style &style,
+             paste_mode mode = paste_mode::append);
+[[nodiscard]] facts_change
+duplicate_with_style (catalog_store &store, edit_events &events,
+                      std::span<const version_info> targets,
+                      const edit_style &style, paste_mode mode);
 [[nodiscard]] bool redo_style (catalog_store &store, edit_events &events,
                                const style_change &change);
 [[nodiscard]] bool undo_style (catalog_store &store, edit_events &events,

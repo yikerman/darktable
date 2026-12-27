@@ -15,7 +15,7 @@ read_activity (catalog_store &store, version_id id)
 {
   statement row (store,
                  "SELECT imported,changed,exported,printed,edited FROM "
-                 "versions WHERE id=? AND removed=0",
+                 "version_history WHERE id=? AND removed=0",
                  id.value);
   if (!row.step ())
     throw std::invalid_argument ("version is unavailable");

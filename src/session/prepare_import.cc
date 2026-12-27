@@ -41,6 +41,15 @@ prepare_import (const std::filesystem::path &file, std::stop_token stop)
   const auto &facts = decoded.facts;
   auto &fields = photo.metadata;
   fields.merge (geo::read_fields (bytes->bytes ()));
+  // camera rules can match either complete pair, even when the decoder uses a
+  // canonical name
+  if ((!facts.make.empty () && fields.contains ("make")
+       && fields.at ("make") != facts.make)
+      || (!facts.model.empty () && fields.contains ("model")
+          && fields.at ("model") != facts.model))
+    for (const auto *key : { "make", "model" })
+      if (const auto i = fields.find (key); i != fields.end ())
+        fields[std::string ("exif_") + key] = i->second;
   if (!facts.make.empty ())
     fields["make"] = facts.make;
   if (!facts.model.empty ())

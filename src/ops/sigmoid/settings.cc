@@ -157,6 +157,7 @@ extern const operation_spec sigmoid_spec = operation_definition<s>{
           .green_rotation = -std::numbers::pi_v<float> / 180,
           .blue_inset = .15f,
           .blue_rotation = -3 * std::numbers::pi_v<float> / 180 } } },
-  .upgrades = { _keep_ratio }
+  .upgrades = { _keep_ratio },
+  .workflow = pixel_workflow::sigmoid
 };
 }

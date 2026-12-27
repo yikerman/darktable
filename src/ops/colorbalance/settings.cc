@@ -6,6 +6,7 @@
 */
 
 #include "ops/colorbalance/settings.h"
+#include "ir/edit_order.h"
 #include "ir/operation_definition.hpp"
 
 namespace dt::ops
@@ -14,6 +15,44 @@ namespace
 {
 using s = colorbalance_settings;
 using definition = operation_definition<s>;
+
+preset_blend
+_teal_orange (bool second)
+{
+  using enum mask_channel;
+  preset_blend blend{ .mode = DEVELOP_BLEND_AVERAGE };
+  mask_group group;
+  group.combine = DT_MASKS_COMBINE_PRODUCT;
+  auto add = [&] (parametric band)
+    {
+      const mask_id id{ std::int64_t (group.members.size () + 1) };
+      blend.masks.emplace (id, mask{ {}, band });
+      group.members.push_back ({ id, group.combine });
+    };
+  // Lab a and b are signed in the mask plane, centered at zero
+  if (second)
+    add ({ guide::input, lab_l, { 0, .25f, 1, 1 } });
+  for (const auto axis : { lab_a, lab_b })
+    add ({ guide::input, axis,
+           second ? std::array{ -.078125f, .0390625f, .5f, .5f }
+                  : std::array{ -.5f, -.5f, .00390625f, .078125f } });
+  add ({ guide::input, chroma,
+         second ? std::array{ 0.f, 0.f, .05f, 1.f }
+                : std::array{ 0.f, 0.f, .03f, .51f } });
+  parametric h{ guide::input, lab_hue,
+                second
+                    ? std::array{ 100.f / 360, 177.f / 360, 286.f / 360, 1.f }
+                    : std::array{ 0.f, 84.f / 360, 282.f / 360, 1.f } };
+  h.bands[0].invert = second;
+  if (!second)
+    h.bands[1] = { { 35.f / 360, 84.f / 360, 305.f / 360, 1.f }, true };
+  add (h);
+  blend.coverage = mask_id{ 0 };
+  mask root{ {}, std::move (group) };
+  root.refine = { guide::input, 250, 2, second ? 0.f : .090000033f };
+  blend.masks.emplace (*blend.coverage, std::move (root));
+  return blend;
+}
 
 std::vector<field<s>>
 _fields ()
@@ -122,12 +161,16 @@ extern const operation_spec colorbalance_spec
                         { .lift = { .98f, 1.005f, 1.0005f, .995f },
                           .gamma = { 1, 1.03f, .97f, .99f },
                           .gain = { 1.2f, 1.024f, 1.03f, .97f },
-                          .saturation_out = .8f } },
+                          .saturation_out = .8f },
+                        {},
+                        { .blend = [] { return _teal_orange (true); } } },
                       { N_ ("split-toning teal-orange (1st instance)"),
                         { .lift = { 1, .995f, .99891f, 1.005f },
                           .gamma = { 1, .985f, 1.015f, 1.00809f },
                           .gain = { .8f, .9985f, .985f, 1.015f },
-                          .saturation = .9f } },
+                          .saturation = .9f },
+                        {},
+                        { .blend = [] { return _teal_orange (false); } } },
                       { N_ ("generic film"),
                         { .lift = { 1, 1.0000964f, .9999f, 1.0001f },
                           .gamma = { 1, 1.0056187f, 1.0098f, .9902f },

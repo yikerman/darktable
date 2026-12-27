@@ -30,11 +30,6 @@ std::vector<std::uint8_t> encode_fragment (const valid_fragment &parts);
 valid_fragment decode_fragment (std::span<const std::uint8_t> bytes);
 
 // some settings of an operation, chosen from complete and valid ones
-struct partial_settings
-{
-  operation_values values;
-  std::vector<std::string> keys;
-};
 std::vector<std::uint8_t> encode_settings (const partial_settings &preset);
 partial_settings decode_settings (std::span<const std::uint8_t> bytes);
 

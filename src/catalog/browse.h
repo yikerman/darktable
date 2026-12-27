@@ -151,7 +151,7 @@ public:
   }
   void select (selection_set which);
   void clear_selection ();
-  void revise (version_id id, revision_id head);
+  void revise (version_id id, revision_id head, bool edited);
   // one observer of the collection, selection and anchor, but not of hovering
   void
   observe (std::function<void ()> changed)

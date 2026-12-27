@@ -118,6 +118,7 @@ extern const operation_spec scalepixels_spec = operation_definition<s>{
   .needs = _needs,
   .geometry = _geometry,
   .order = 12,
-  .single_instance = true
+  .single_instance = true,
+  .unsafe_copy = true
 };
 }

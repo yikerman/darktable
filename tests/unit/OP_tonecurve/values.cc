@@ -76,7 +76,7 @@ main (int argc, char **argv)
   auto p = initial.as<tonecurve_settings> ();
   if (spec.order != 48 || spec.initial || spec.model != color_model::lab
       || spec.aliases || std::string_view (spec.label) != "tone curve"
-      || spec.presets.size () != 10 || p.space != tone_space::rgb
+      || spec.presets.size () != 17 || p.space != tone_space::rgb
       || p.preserve_colors != 3
       || p.methods[0] != interpolation::monotone_hermite
       || p.curves[0].size () != 2 || p.curves[1].size () != 3

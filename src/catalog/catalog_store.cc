@@ -51,8 +51,8 @@ catalog_store::closer::operator() (sqlite3 *db) const
 static void
 _require_catalog (catalog_store &store)
 {
-  if (statement (store,
-                 "SELECT 1 FROM sqlite_schema WHERE name='portable_document'")
+  if (statement (store, "SELECT 1 FROM sqlite_schema WHERE name IN "
+                        "('portable_document','portable_recipe')")
           .step ())
     throw catalog_error (SQLITE_READONLY,
                          "import a portable document into a catalog");

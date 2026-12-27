@@ -108,6 +108,7 @@ extern const operation_spec flip_spec = operation_definition<s>{
                { N_ ("rotate by -90 degrees"), { right } },
                { N_ ("rotate by  90 degrees"), { left } },
                { N_ ("rotate by 180 degrees"), { half } } },
-  .single_instance = true
+  .single_instance = true,
+  .unsafe_copy = true
 };
 }

@@ -116,6 +116,7 @@ main ()
     return 4;
   auto preset = load_preset (reopened, "exposure", "boost");
   auto expected = fragment;
+  expected.stack[1].enabled = true;
   cases::set (expected.stack[1].params, &exposure_settings::ev, 2);
   if (*present (apply_preset (fragment, instance_id{ 7 }, preset)) != expected
       || apply_preset (fragment, instance_id{ 9 }, preset))

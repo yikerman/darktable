@@ -156,13 +156,13 @@ browse_session::project (std::vector<browse_row> rows, bool grouped,
 }
 
 void
-browse_session::revise (version_id id, revision_id head)
+browse_session::revise (version_id id, revision_id head, bool edited)
 {
   const auto row = std::ranges::find (ordered, id, &browse_row::id);
   if (row != ordered.end ())
     {
       row->head = head;
-      row->edited = true;
+      row->edited = edited;
     }
 }
 

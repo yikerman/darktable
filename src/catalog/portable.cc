@@ -38,11 +38,11 @@ _embed (catalog_write &tx, const pinned_source &original)
 
 // a render can stop at an earlier stage of B. copying B still requires all
 // its later dependencies, so order whole revisions rather than render stages.
-static revision_id
-_copy (catalog_write &tx, const revision_closure &document, bool embed,
-       catalog_change &change)
+std::map<revision_id, revision_id>
+catalog_detail::copy_references (catalog_write &tx,
+                                 revision_resources &available, bool embed,
+                                 catalog_change &change)
 {
-  const auto &available = document.resources;
   for (const auto &[source, bytes] : available.originals)
     {
       statement (tx,
@@ -85,8 +85,7 @@ _copy (catalog_write &tx, const revision_closure &document, bool embed,
   const auto insert = [&] (edit image)
     {
       for (auto &item : image.stack)
-        if (auto *layer = layer_of (item.params); layer && layer->revision)
-          layer->revision = ids.at (*layer->revision);
+        rebind_layer (item.params, ids);
       // a reference to another revision has no rule within the edit
       const auto copy = present (validate_order (std::move (image)));
       const auto id = insert_revision (tx, copy, local);
@@ -104,7 +103,30 @@ _copy (catalog_write &tx, const revision_closure &document, bool embed,
     }
   if (ids.size () != available.revisions.size ())
     throw std::invalid_argument ("cyclic portable revisions");
-  return insert (*document.root);
+  available.revisions = std::move (local.revisions);
+  return ids;
+}
+
+void
+catalog_detail::rebind_layer (operation_values &params,
+                              const std::map<revision_id, revision_id> &ids)
+{
+  if (auto *layer = layer_of (params); layer && layer->revision)
+    layer->revision = ids.at (*layer->revision);
+}
+
+static revision_id
+_copy (catalog_write &tx, const revision_closure &document, bool embed,
+       catalog_change &change)
+{
+  auto resources = document.resources;
+  const auto ids
+      = catalog_detail::copy_references (tx, resources, embed, change);
+  edit root = *document.root;
+  for (auto &item : root.stack)
+    catalog_detail::rebind_layer (item.params, ids);
+  return insert_revision (tx, checked (validate_order (std::move (root))),
+                          resources);
 }
 
 struct description

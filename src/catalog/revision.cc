@@ -10,6 +10,7 @@
 #include "ir/edit_codec.h"
 
 #include <algorithm>
+#include <ranges>
 #include <utility>
 
 namespace dt
@@ -79,6 +80,26 @@ insert_revision (catalog_write &tx, const valid_edit &root,
   return _insert (tx, resolve_authored (root, available));
 }
 
+// 568e41788a src/common/history.c:1910 compares enabled settings and masks,
+// independently of instance names and bypassed parameters
+static bool
+_same_development (const edit &a, const edit &b)
+{
+  const auto active = std::views::filter (&instance::enabled);
+  return a.source == b.source && a.input == b.input && a.color == b.color
+         && a.working == b.working && a.output == b.output
+         && a.output_profile == b.output_profile && a.masks == b.masks
+         && std::ranges::equal (
+             a.stack | active, b.stack | active,
+             [] (const instance &x, const instance &y)
+               {
+                 return x.params == y.params && x.coverage == y.coverage
+                        && x.opacity == y.opacity && x.mode == y.mode
+                        && x.blend_ev == y.blend_ev
+                        && x.blend_enabled == y.blend_enabled;
+               });
+}
+
 static std::optional<revision_id>
 _save (catalog_write &tx, const version_info &expected,
        const revision_closure &document)
@@ -101,6 +122,20 @@ _save (catalog_write &tx, const version_info &expected,
       return {};
   }
   const auto id = _insert (tx, document);
+  // an undo can restore the initial development under a new head. compare
+  // upgraded values here so a collection never has to decode the catalog
+  statement start (tx,
+                   "SELECT v.initial,r.edit FROM versions v JOIN revisions r "
+                   "ON r.id=v.initial WHERE v.id=?",
+                   expected.id.value);
+  if (start.step ()
+      && _same_development (*decode_edit (start.blob (1)), *document.root))
+    statement (tx,
+               "INSERT INTO recipe_origins(revision,initial,automatic) "
+               "VALUES(?1,?2,EXISTS(SELECT 1 FROM recipe_origins WHERE "
+               "revision=?2 AND initial=?2 AND automatic))",
+               id.value, start.integer (0))
+        .run ();
   statement (tx, "UPDATE versions SET head=? WHERE id=?", id.value,
              expected.id.value)
       .run ();

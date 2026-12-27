@@ -43,6 +43,10 @@ struct replace_settings
   std::optional<gesture> drag{};
   bool enable = false;
 };
+struct apply_revision
+{
+  valid_edit before, after;
+};
 struct select_revision
 {
   edit_session::snapshot root;
@@ -122,8 +126,9 @@ struct redo
 using edit_command
     = std::variant<set_exposure, end_drag, set_enabled, add_instance,
                    add_default, delete_instance, reorder, duplicate_group,
-                   undo, redo, replace_settings, select_revision, set_masks,
-                   set_blend, set_mask_lock, set_colors, orient_photo>;
+                   undo, redo, replace_settings, apply_revision,
+                   select_revision, set_masks, set_blend, set_mask_lock,
+                   set_colors, orient_photo>;
 
 enum class action_result
 {

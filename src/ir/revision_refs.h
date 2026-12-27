@@ -57,6 +57,8 @@ revision_closure resolve_authored (const valid_edit &root,
 // all that a fragment refers to
 revision_resources resolve_fragment (const valid_fragment &parts,
                                      const revision_resources &available);
+revision_resources resolve_preset (const partial_settings &preset,
+                                   const revision_resources &available);
 revision_closure resolve_render (const valid_edit &root,
                                  const revision_resources &available,
                                  render_selection selection = {});

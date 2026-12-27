@@ -6,9 +6,9 @@
 */
 
 #include "catalog/library.h"
-#include "catalog/activity.h"
 #include "catalog/catalog_schema/locations.h"
 #include "catalog/catalog_schema/sql.h"
+#include "catalog/edit_presets.h"
 
 #include <algorithm>
 
@@ -80,11 +80,8 @@ import_photos (catalog_store &store, edit_events &events,
       const auto version = find_version (store, id).value ();
       if (!version.head)
         {
-          revision_resources available;
-          available.originals.try_emplace (source);
-          if (!save_revision (tx, version, photo.defaults, available))
-            throw std::logic_error ("lost imported version");
-          mark_initial (tx, id);
+          catalog_detail::save_initial (store, tx, version, photo.defaults,
+                                        photo.metadata);
           facts_change described;
           catalog_detail::change_version (tx, id, photo.initial, described);
           _pair (tx, id, photo);

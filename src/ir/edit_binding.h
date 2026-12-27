@@ -16,6 +16,7 @@
 #include <array>
 #include <concepts>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -231,11 +232,46 @@ struct parameter_spec
   std::optional<typed_settings> parse (const operation_fields &saved) const;
 };
 
+struct revision_resources;
+struct preset_blend;
+struct preset_camera
+{
+  const char *maker, *model;
+  double iso_min = 0, iso_max = std::numeric_limits<float>::max ();
+};
+
+struct preset_options
+{
+  preset_blend (*blend) () = nullptr;
+  std::optional<preset_camera> camera{};
+  bool enabled = true;
+  bool (*available) (const operation_values &, const revision_resources &)
+      = nullptr;
+};
+
+enum class pixel_workflow
+{
+  sigmoid,
+  filmic,
+  agx,
+  spektrafilm,
+  display,
+  none
+};
+
+struct preset_context
+{
+  std::string_view maker, model, alternate_maker, alternate_model;
+  bool secondary = false, per_camera = false;
+  float exposure_bias = 0;
+};
+
 struct operation_preset
 {
   const char *label;
   operation_fields fields; // complete
   std::vector<std::string> keys{}; // which fields to apply
+  preset_options options{};
 };
 
 // takes the fields of one saved version to the next, preserving the result.
@@ -253,6 +289,10 @@ struct operation_spec : parameter_spec
   bool single_instance = false;
   void (*couple) (operation_values &, const operation_fields &) = nullptr;
   bool input_transfer = false; // a manual transfer before the camera profile
+  bool unsafe_copy = false;
+  bool scene_default = false;
+  std::optional<pixel_workflow> workflow{};
+  std::function<operation_fields (const preset_context &)> preferred{};
   color_model model = color_model::none;
   // an operation that gives another picture than it reads is never disabled
   // or blended. neither is one before rgb

@@ -56,6 +56,13 @@ edit_actions::apply (const edit_command &command)
   if (std::holds_alternative<redo> (command))
     return session.redo () ? edit_result::changed : edit_result::rejected;
 
+  if (const auto *change = std::get_if<apply_revision> (&command))
+    return session.current () == change->before
+                   && change->after->source == change->before->source
+                   && change->after->input == change->before->input
+               ? session.apply (change->after)
+               : edit_result::rejected;
+
   if (const auto *select = std::get_if<select_revision> (&command))
     return session.select (select->root);
 

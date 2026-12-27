@@ -371,9 +371,15 @@ std::vector<operation_definition<s>::preset>
 _presets ()
 {
   std::vector<operation_definition<s>::preset> presets;
-  for (const auto &list : { std::span (manufacturers), std::span (cameras) })
-    for (const auto &entry : list)
-      presets.push_back ({ entry.label, entry.settings });
+  for (const auto &entry : manufacturers)
+    presets.push_back ({ entry.label, entry.settings });
+  presets[1].options.camera = preset_camera{ "", "" };
+  for (const auto &entry : cameras)
+    presets.push_back (
+        { entry.label,
+          entry.settings,
+          {},
+          { .camera = preset_camera{ entry.maker, entry.model } } });
   return presets;
 }
 
@@ -500,6 +506,13 @@ extern const operation_spec basecurve_spec = operation_definition<s>{
   .needs = _needs,
   .memory = _memory,
   .order = 44,
-  .presets = _presets ()
+  .presets = _presets (),
+  .workflow = pixel_workflow::display,
+  .preferred =
+      [] (const preset_context &c)
+    {
+      return basecurve_defaults (c.maker, c.model, c.secondary, c.per_camera,
+                                 c.alternate_maker, c.alternate_model);
+    }
 };
 }

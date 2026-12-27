@@ -425,6 +425,30 @@ _version (auto &io)
 
 template <typename IO>
 void
+_masks (IO &io, auto &image)
+{
+  const auto masks = _count (io, image.masks.size ());
+  if constexpr (std::is_same_v<IO, reader>)
+    {
+      for (std::size_t i = 0; i < masks; ++i)
+        {
+          mask_id id{};
+          _number (io, id.value);
+          // an edit has one saved form
+          _require (image.masks.empty () || image.masks.rbegin ()->first < id);
+          _mask (io, image.masks[id]);
+        }
+    }
+  else
+    for (auto &[id, part] : image.masks)
+      {
+        _number (io, id.value);
+        _mask (io, part);
+      }
+}
+
+template <typename IO>
+void
 _parts (IO &io, auto &image)
 {
   const auto count = _count (io, image.stack.size ());
@@ -448,24 +472,7 @@ _parts (IO &io, auto &image)
         }
     }
 
-  const auto masks = _count (io, image.masks.size ());
-  if constexpr (std::is_same_v<IO, reader>)
-    {
-      for (std::size_t i = 0; i < masks; ++i)
-        {
-          mask_id id{};
-          _number (io, id.value);
-          // an edit has one saved form
-          _require (image.masks.empty () || image.masks.rbegin ()->first < id);
-          _mask (io, image.masks[id]);
-        }
-    }
-  else
-    for (auto &[id, part] : image.masks)
-      {
-        _number (io, id.value);
-        _mask (io, part);
-      }
+  _masks (io, image);
 }
 
 template <typename IO>
@@ -534,6 +541,15 @@ _edit (IO &io, auto &image)
 bool
 _valid (const partial_settings &preset)
 {
+  if (preset.blend)
+    {
+      const auto &b = *preset.blend;
+      instance item{ b.producer, preset.values, preset.enabled,
+                     b.coverage, b.opacity,     b.mode,
+                     {},         b.blend_ev,    b.enabled };
+      if (!validate_fragment ({ { item }, b.masks }))
+        return false;
+    }
   const std::set<std::string> keys (preset.keys.begin (), preset.keys.end ());
   return !keys.empty () && keys.size () == preset.keys.size ()
          && std::ranges::all_of (
@@ -546,7 +562,8 @@ template <typename IO>
 void
 _preset (IO &io, auto &preset)
 {
-  _require (io.tag ("darktable-settings"));
+  const bool extended = io.tag ("darktable-preset");
+  _require (extended || io.tag ("darktable-settings"));
   _version (io);
   _operation (io, preset.values);
   const auto n = _count (io, preset.keys.size ());
@@ -554,6 +571,21 @@ _preset (IO &io, auto &preset)
     preset.keys.resize (n);
   for (auto &key : preset.keys)
     _text (io, key, 128);
+  if (!extended)
+    return;
+  _flag (io, preset.enabled);
+  if (_present (io, preset.blend))
+    {
+      auto &b = *preset.blend;
+      _number (io, b.producer.value);
+      if (_present (io, b.coverage))
+        _number (io, b.coverage->value);
+      _number (io, b.opacity);
+      _enum (io, b.mode, UINT32_MAX);
+      _number (io, b.blend_ev);
+      _flag (io, b.enabled);
+      _masks (io, b);
+    }
 }
 
 template <typename T>
@@ -604,7 +636,8 @@ decode_fragment (std::span<const std::uint8_t> bytes)
 std::vector<std::uint8_t>
 encode_settings (const partial_settings &preset)
 {
-  pre (_valid (preset));
+  if (!_valid (preset))
+    throw std::invalid_argument ("invalid operation preset");
   writer out;
   _preset (out, preset);
   return std::move (out.data);

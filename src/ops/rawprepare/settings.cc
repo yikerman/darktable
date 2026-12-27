@@ -199,6 +199,7 @@ extern const operation_spec rawprepare_spec = operation_definition<s>{
   .presets
   = { { N_ ("passthrough"), { .levels = raw_levels{} }, { "levels" } } },
   .upgrades = { _add_levels },
-  .single_instance = true
+  .single_instance = true,
+  .unsafe_copy = true
 };
 }

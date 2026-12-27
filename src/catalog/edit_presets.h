@@ -1,0 +1,74 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    SPDX-License-Identifier: GPL-3.0-or-later
+*/
+
+#pragma once
+
+#include "catalog/edit_style.h"
+
+namespace dt
+{
+recipe_options recipe_settings (catalog_store &store,
+                                std::string_view operation,
+                                std::string_view name);
+std::vector<std::string> matching_presets (catalog_store &store,
+                                           std::string_view operation,
+                                           const metadata_fields &facts);
+partial_settings capture_preset (const valid_edit &root, instance_id target,
+                                 std::vector<std::string> keys, bool blend);
+partial_settings builtin_preset (const operation_spec &spec,
+                                 const operation_preset &entry);
+bool eligible (const operation_preset &entry, const metadata_fields &facts,
+               const operation_values &current,
+               const revision_resources &resources);
+
+struct owned_preset
+{
+  partial_settings settings;
+  revision_resources resources;
+};
+
+// highest priority first, then the newest personal entry, then workflow
+// defaults
+std::optional<owned_preset> automatic_preset (catalog_store &store,
+                                              std::string_view operation,
+                                              const metadata_fields &facts);
+pixel_workflow workflow (catalog_store &store);
+void set_workflow (catalog_store &store, pixel_workflow choice,
+                   bool per_camera = false);
+settings preferred_settings (catalog_store &store, const operation_spec &spec,
+                             const metadata_fields &facts, bool secondary);
+
+struct initial_recipe
+{
+  valid_edit root;
+  revision_resources resources;
+  bool automatic;
+};
+initial_recipe apply_defaults (catalog_store &store, const valid_edit &basic,
+                               const metadata_fields &facts);
+struct reset_target
+{
+  version_info version;
+  valid_edit defaults;
+};
+
+[[nodiscard]] std::optional<style_change>
+reset_edits (catalog_store &store, edit_events &events,
+             std::span<const reset_target> targets);
+
+namespace catalog_detail
+{
+revision_id save_initial (catalog_store &store, catalog_write &tx,
+                          const version_info &version, const valid_edit &basic,
+                          const metadata_fields &facts);
+void store_recipe (catalog_write &tx, std::string_view operation,
+                   std::string_view name, std::span<const std::uint8_t> bytes,
+                   const revision_resources &resources,
+                   const recipe_options &options,
+                   std::string_view replace = {});
+}
+}

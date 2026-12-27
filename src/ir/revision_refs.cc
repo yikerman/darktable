@@ -196,6 +196,33 @@ resolve_fragment (const valid_fragment &parts,
   return std::move (walk.resources);
 }
 
+revision_resources
+resolve_preset (const partial_settings &preset,
+                const revision_resources &available)
+{
+  resolver walk{ .available = available };
+  for (const auto &key : preset.keys)
+    {
+      const auto &value = preset.values.fields.at (key);
+      if (const auto *asset = std::get_if<std::optional<asset_id>> (&value);
+          asset && *asset)
+        walk.asset (**asset);
+      if (const auto *layer = std::get_if<layer_source> (&value))
+        {
+          if (!layer->revision)
+            throw std::invalid_argument (
+                "a preset cannot refer to an instance of the source photo");
+          walk.visit ({ layer->revision, layer->through });
+        }
+    }
+  if (preset.blend)
+    for (const auto &[id, part] : preset.blend->masks)
+      if (const auto *raster = std::get_if<asset_id> (&part.value))
+        walk.asset (*raster);
+  walk.complete ();
+  return std::move (walk.resources);
+}
+
 revision_closure
 resolve_render (const valid_edit &root, const revision_resources &available,
                 render_selection selection)

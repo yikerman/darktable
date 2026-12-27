@@ -6,6 +6,7 @@
 */
 
 #include "ui/gui/view_router.hpp"
+#include "catalog/activity.h"
 #include "catalog/library.h"
 #include "ui/gui/desktop/input.h"
 #include "ui/views/darkroom.hpp"
@@ -188,7 +189,9 @@ desk::desk (GtkApplication *app, options options)
             refresh_collection ();
           else if (const auto *saved = std::get_if<saved_edit> (&event))
             {
-              collection.revise (saved->version, saved->revision);
+              collection.revise (
+                  saved->version, saved->revision,
+                  read_activity (database, saved->version).edited);
               refresh_collection (true);
               // the tile of the photograph being edited waits until the editor
               // lets go

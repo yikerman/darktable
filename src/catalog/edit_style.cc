@@ -6,56 +6,14 @@
 */
 
 #include "catalog/edit_style.h"
+#include "catalog/catalog_schema/locations.h"
 #include "catalog/catalog_schema/sql.h"
+#include "catalog/edit_presets.h"
 
 #include <algorithm>
 
 namespace dt
 {
-static std::int64_t
-_store (catalog_write &tx, std::string_view name,
-        std::span<const std::uint8_t> bytes, std::string_view operation)
-{
-  if (name.empty () || name.find ('\0') != name.npos)
-    throw std::invalid_argument ("invalid style name");
-  statement add (
-      tx, "INSERT INTO styles(name,edit,operation) VALUES(?,?,?) RETURNING id",
-      name, bytes, operation);
-  add.step ();
-  return add.integer (0);
-}
-
-void
-save_preset (catalog_store &store, std::string_view name,
-             const partial_settings &preset)
-{
-  const auto bytes = encode_settings (preset);
-  catalog_write tx (store);
-  _store (tx, name, bytes, preset.values.name);
-  tx.commit ();
-}
-
-partial_settings
-load_preset (catalog_store &store, std::string_view operation,
-             std::string_view name)
-{
-  statement row (store, "SELECT edit FROM styles WHERE operation=? AND name=?",
-                 operation, name);
-  if (!row.step ())
-    throw std::invalid_argument ("missing preset");
-  return decode_settings (row.blob (0));
-}
-
-static void
-_keep_assets (catalog_write &tx, std::int64_t style,
-              const std::map<asset_id, pinned_asset> &assets)
-{
-  for (const auto &[id, asset] : assets)
-    statement (tx, "INSERT INTO style_assets(style,asset) VALUES(?,?)", style,
-               id.bytes)
-        .run ();
-}
-
 static void
 _check_panel (std::string_view panel, const color_change &colors)
 {
@@ -82,9 +40,8 @@ save_color_preset (catalog_store &store, std::string_view panel,
         used.assets.insert (*asset);
       }
   catalog_write tx (store);
-  const auto key = _store (tx, name, encode_colors (preset.colors), panel);
-  store_resources (tx, used);
-  _keep_assets (tx, key, used.assets);
+  catalog_detail::store_recipe (tx, panel, name, encode_colors (preset.colors),
+                                used, {});
   tx.commit ();
 }
 
@@ -102,37 +59,18 @@ load_color_preset (catalog_store &store, std::string_view panel,
   return { colors, load_style_resources (store, row.integer (0)).assets };
 }
 
-edit_change
-apply_preset (edit image, instance_id target, const partial_settings &preset)
-{
-  const auto item = std::ranges::find (image.stack, target, &instance::id);
-  if (item == image.stack.end () || item->params.name != preset.values.name)
-    return std::unexpected (edit_error{
-        edit_problem::missing_instance, target, {}, preset.values.name });
-  operation_fields changes;
-  for (const auto &key : preset.keys)
-    changes.emplace (key, preset.values.fields.at (key));
-  item->params.patch (changes);
-  return validate_order (std::move (image));
-}
-
 void
 save_style (catalog_store &store, std::string_view name,
             const valid_fragment &fragment,
-            const revision_resources &resources)
+            const revision_resources &resources, const recipe_options &options,
+            std::string_view replace)
 {
   if (fragment->stack.empty ())
     throw std::invalid_argument ("empty style");
   const auto bytes = encode_fragment (fragment);
   const auto owned = resolve_fragment (fragment, resources);
   catalog_write tx (store);
-  const auto key = _store (tx, name, bytes, {});
-  store_resources (tx, owned);
-  _keep_assets (tx, key, owned.assets);
-  for (const auto &[id, nested] : owned.revisions)
-    statement (tx, "INSERT INTO style_refs(style,target) VALUES(?,?)", key,
-               id.value)
-        .run ();
+  catalog_detail::store_recipe (tx, {}, name, bytes, owned, options, replace);
   tx.commit ();
 }
 
@@ -149,12 +87,13 @@ load_style (catalog_store &store, std::string_view name)
 }
 
 bool
-remove_style (catalog_store &store, std::string_view name)
+remove_style (catalog_store &store, std::string_view name,
+              std::string_view operation)
 {
   catalog_write tx (store);
   const bool found
-      = statement (tx, "DELETE FROM styles WHERE name=? AND operation=''",
-                   name)
+      = statement (tx, "DELETE FROM styles WHERE name=? AND operation=?", name,
+                   operation)
             .run ()
         != 0;
   tx.commit ();
@@ -193,30 +132,91 @@ freeze_style_targets (catalog_store &store, const browse_targets &targets)
   return result;
 }
 
-std::optional<style_change>
-apply_style (catalog_store &store, edit_events &events,
-             std::span<const version_info> targets, const edit_style &style)
+static edit_style
+_parts (edit_fragment parts, const revision_resources &resources,
+        const std::optional<std::set<instance_id>> &selection)
+{
+  std::set<instance_id> excluded;
+  std::erase_if (parts.stack,
+                 [&] (const auto &item)
+                   {
+                     if (selection ? !selection->contains (item.id)
+                                   : operation (item.params.name).unsafe_copy)
+                       return excluded.insert (item.id).second;
+                     return false;
+                   });
+  std::erase_if (parts.masks, [&] (const auto &part)
+                   { return excluded.contains (part.second.producer); });
+  if (parts.stack.empty ())
+    throw std::invalid_argument ("no edits to copy");
+  auto fragment = checked (validate_fragment (std::move (parts)));
+  return { fragment, resolve_fragment (fragment, resources) };
+}
+
+edit_style
+copy_parts (const valid_edit &root, const revision_resources &resources,
+            const std::optional<std::set<instance_id>> &selection)
+{
+  return _parts (*checked (detach (root)), resources, selection);
+}
+
+edit_style
+choose_parts (const edit_style &style, const std::set<instance_id> &selection)
+{
+  return _parts (*style.fragment, style.resources, selection);
+}
+
+edit_change
+preview_style (const valid_edit &root, const valid_fragment &style,
+               paste_mode mode)
+{
+  if (mode == paste_mode::append)
+    return append_fragment (*root, style);
+  edit fresh = *root;
+  std::erase_if (fresh.stack,
+                 [&] (const instance &item)
+                   {
+                     const auto &spec = operation (item.params.name);
+                     return spec.formats (root->input.kind).reads
+                                == picture::rgb
+                            && !spec.unsafe_copy;
+                   });
+  std::erase_if (fresh.masks, [&] (const auto &part)
+                   { return !find_instance (fresh, part.second.producer); });
+  return overwrite_operations (std::move (fresh), root, style);
+}
+
+static std::optional<style_change>
+_apply (catalog_store &store, catalog_write &tx,
+        std::span<const version_info> targets, const edit_style &style,
+        paste_mode mode)
 {
   if (style.fragment->stack.empty ())
     throw std::invalid_argument ("empty style");
-  catalog_write tx (store);
   style_change change;
-  catalog_change notice;
   for (const auto &target : targets)
     {
-      edit image{};
+      if (const auto current = find_version (store, target.id);
+          !current || current->source != target.source
+          || current->head != target.head)
+        return {};
       revision_resources available = style.resources;
-      if (target.head)
+      available.originals.try_emplace (target.source);
+      const auto root = [&]
         {
+          if (!target.head)
+            {
+              edit image{};
+              image.source = target.source;
+              return checked (validate_order (std::move (image)));
+            }
           auto loaded = load_owned_revision (store, *target.head);
-          image = *loaded.root;
           available.revisions.merge (loaded.resources.revisions);
           available.assets.merge (loaded.resources.assets);
           available.originals.merge (loaded.resources.originals);
-        }
-      image.source = target.source;
-      available.originals.try_emplace (target.source);
-      const auto styled = append_fragment (std::move (image), style.fragment);
+          return loaded.root;
+        }();
+      const auto styled = preview_style (root, style.fragment, mode);
       if (!styled)
         {
           change.refused.push_back ({ target, styled.error () });
@@ -226,11 +226,56 @@ apply_style (catalog_store &store, edit_events &events,
       if (!head)
         return {};
       change.updates.push_back ({ target, *head });
-      notice.versions.push_back (target.id);
     }
+  return change;
+}
+
+std::optional<style_change>
+apply_style (catalog_store &store, edit_events &events,
+             std::span<const version_info> targets, const edit_style &style,
+             paste_mode mode)
+{
+  catalog_write tx (store);
+  auto change = _apply (store, tx, targets, style, mode);
+  if (!change)
+    return {};
+  catalog_change notice;
+  for (const auto &update : change->updates)
+    notice.versions.push_back (update.before.id);
   tx.commit ();
   if (!notice.versions.empty ())
     events.publish (std::move (notice));
+  return change;
+}
+
+facts_change
+duplicate_with_style (catalog_store &store, edit_events &events,
+                      std::span<const version_info> targets,
+                      const edit_style &style, paste_mode mode)
+{
+  catalog_write tx (store);
+  catalog_detail::record_scope scope;
+  auto change = catalog_detail::observe (
+      tx, scope,
+      [&]
+        {
+          std::vector<version_info> copies;
+          for (const auto &target : targets)
+            {
+              const auto id = catalog_detail::duplicate (tx, target.id, true);
+              scope.versions.insert (id);
+              scope.places.insert (id);
+              copies.push_back ({ id, target.source, target.head });
+            }
+          const auto changes = _apply (store, tx, copies, style, mode);
+          if (!changes)
+            throw std::invalid_argument (
+                "a photograph changed before duplication");
+          if (!changes->refused.empty ())
+            throw std::invalid_argument (
+                explain (changes->refused.front ().reason));
+        });
+  catalog_detail::publish (tx, events, change);
   return change;
 }
 
@@ -240,7 +285,7 @@ _restore (catalog_store &store, edit_events &events,
 {
   catalog_write tx (store);
   catalog_change notice;
-  for (const auto &[before, after] : change.updates)
+  for (const auto &[before, after, initial] : change.updates)
     {
       // revision identities are positive. a version without a previous save
       // returns to a null head
@@ -252,6 +297,18 @@ _restore (catalog_store &store, edit_events &events,
                       before.source.bytes, forward ? earlier : after.value)
                .run ())
         return false;
+      if (initial)
+        {
+          const auto expected = forward ? initial->before : initial->after;
+          const auto next = forward ? initial->after : initial->before;
+          if (!statement (tx,
+                          "UPDATE versions SET initial=nullif(?,0) WHERE id=? "
+                          "AND initial IS nullif(?,0)",
+                          next.value_or (revision_id{}).value, before.id.value,
+                          expected.value_or (revision_id{}).value)
+                   .run ())
+            return false;
+        }
       notice.versions.push_back (before.id);
     }
   tx.commit ();

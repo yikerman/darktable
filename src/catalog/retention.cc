@@ -27,6 +27,8 @@ retained_work::keep (const style_change &undo)
       if (item.before.head)
         revisions.insert (*item.before.head);
       revisions.insert (item.after);
+      if (item.initial && item.initial->before)
+        revisions.insert (*item.initial->before);
     }
 }
 

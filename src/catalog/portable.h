@@ -25,6 +25,16 @@ struct portable_import
   std::vector<source_id> missing;
 };
 
+namespace catalog_detail
+{
+// revision identities are local to the receiving catalog
+std::map<revision_id, revision_id>
+copy_references (catalog_write &tx, revision_resources &resources, bool embed,
+                 catalog_change &change);
+void rebind_layer (operation_values &params,
+                   const std::map<revision_id, revision_id> &ids);
+}
+
 // source references identify content only. a document never directs the
 // importer to open a file on the receiving machine.
 void export_portable (const std::filesystem::path &path,

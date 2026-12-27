@@ -352,6 +352,7 @@ extern const operation_spec agx_spec = operation_definition<s>{
         .suffix = "°" } },
   .uses_target = true,
   .order = 45.5,
-  .presets = _presets ()
+  .presets = _presets (),
+  .workflow = pixel_workflow::agx
 };
 }

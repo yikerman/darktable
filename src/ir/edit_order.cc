@@ -595,6 +595,8 @@ _copy (edit image, const std::vector<instance> &copies,
         {
           auto &target
               = *std::ranges::find (image.stack, item.id, &instance::id);
+          if (!target.name.empty ())
+            item.name = target.name;
           if (target.mask_locked)
             {
               item.coverage = target.coverage;
@@ -621,6 +623,42 @@ _copy (edit image, const std::vector<instance> &copies,
   image.stack.insert (image.stack.begin () + position, added.begin (),
                       added.end ());
   return validate_order (std::move (image));
+}
+
+edit_change
+apply_preset (edit image, instance_id target, const partial_settings &preset)
+{
+  const auto item = std::ranges::find (image.stack, target, &instance::id);
+  if (item == image.stack.end () || item->params.name != preset.values.name)
+    return std::unexpected (edit_error{
+        edit_problem::missing_instance, target, {}, preset.values.name });
+  operation_fields changes;
+  for (const auto &key : preset.keys)
+    changes.emplace (key, preset.values.fields.at (key));
+  item->params.patch (changes);
+  item->enabled = preset.enabled;
+  if (!preset.blend)
+    return validate_order (std::move (image));
+
+  const auto &blend = *preset.blend;
+  item->opacity = blend.opacity;
+  item->mode = blend.mode;
+  item->blend_ev = blend.blend_ev;
+  if (item->mask_locked)
+    return validate_order (std::move (image));
+  item->blend_enabled = blend.enabled;
+  item->coverage = blend.coverage;
+  if (blend.masks.empty ())
+    return validate_order (std::move (image));
+
+  const auto last
+      = image.masks.empty () ? 0 : image.masks.rbegin ()->first.value;
+  if (last == std::numeric_limits<std::int64_t>::max ())
+    return std::unexpected (edit_error{ edit_problem::identities });
+  auto source = *item;
+  source.id = blend.producer;
+  return _copy (std::move (image), { source }, blend.masks, 0, {},
+                mask_id{ last + 1 }, { { source.id, target } });
 }
 
 // the instances that do for the whole picture what an edit should do once, by

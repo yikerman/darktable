@@ -239,10 +239,27 @@ BEGIN
 END;
 )SQL";
 
+// a save always gets a fresh identity, including a save after undo
+static constexpr char _recipe_origins[] = R"SQL(
+ALTER TABLE versions DROP COLUMN edited;
+CREATE TABLE recipe_origins(
+  revision INTEGER NOT NULL REFERENCES revisions ON DELETE CASCADE,
+  initial INTEGER NOT NULL REFERENCES revisions ON DELETE CASCADE,
+  automatic INTEGER NOT NULL CHECK(automatic IN (0,1)),
+  PRIMARY KEY(revision,initial)
+) STRICT;
+CREATE INDEX recipe_origins_by_initial ON recipe_origins(initial);
+CREATE VIEW version_history AS
+  SELECT v.*, (v.head IS NOT v.initial AND r.revision IS NULL) AS edited,
+         coalesce(r.automatic,0) AS automatic
+  FROM versions v LEFT JOIN recipe_origins r ON r.revision=v.head AND r.initial=v.initial;
+)SQL";
+
 std::span<const char *const>
 catalog_steps ()
 {
-  static constexpr const char *steps[]{ _library_facts, _photo_locations };
+  static constexpr const char *steps[]{ _library_facts, _photo_locations,
+                                        _recipe_origins };
   return steps;
 }
 }
