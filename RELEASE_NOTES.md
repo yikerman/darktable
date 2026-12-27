@@ -89,6 +89,10 @@ changes (where available).
 
 ## Other Changes
 
+- Complete tag names while typing and move branches by dragging.
+  Choose which fields appear in the metadata editor and image
+  information panel. Hidden or private fields stay out of exports.
+
 - Select several styles, preview them on a photograph and apply them
   in order. Make a separate copy for each style or undo the batch
   together. Choose how to handle duplicate names on import.
