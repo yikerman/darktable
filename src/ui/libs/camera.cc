@@ -97,6 +97,34 @@ _check_print (desk &d, const printing::service &device, view_spec::enter enter)
         });
   return true;
 }
+
+void
+_review (desk &d)
+{
+  d.jobs ().start (
+      _ ("check previous deliveries"),
+      [path = d.opened ().catalog] (std::stop_token stop, job_progress &)
+        {
+          auto db = catalog_store::read_only (path);
+          std::vector<std::string> uncertain;
+          for (const auto &receipt : unresolved_handoffs (db))
+            {
+              check_canceled (stop);
+              if (receipt.status == handoff_status::unknown)
+                uncertain.push_back (receipt.request.destination + " - "
+                                     + receipt.request.key);
+            }
+          return uncertain;
+        },
+      [] (std::optional<std::vector<std::string>> list, bool canceled)
+        {
+          if (canceled || !list || list->empty ())
+            return job_report{};
+          return job_report{ _ ("delivery outcome unknown - check the "
+                                "destination before trying again"),
+                             severity::warning, std::move (*list) };
+        });
+}
 }
 
 part
@@ -111,7 +139,12 @@ handoff_part (printing::service printers)
             { return _check_print (d, printers, std::move (enter)); },
           { { GDK_KEY_p } },
           false,
-          "print/overview/" } }
+          "print/overview/" } },
+    .start = [] (desk &d) -> std::shared_ptr<void>
+      {
+        _review (d);
+        return {};
+      }
   };
 }
 

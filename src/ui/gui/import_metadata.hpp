@@ -15,6 +15,15 @@ namespace dt
 {
 void show_import (GtkWindow *parent, const import_options &defaults, bool copy,
                   std::function<void (local_files, import_options)> submit);
-void show_export (GtkWindow *parent, const export_settings &defaults,
-                  std::function<void (export_settings)> submit);
+enum class export_destination
+{
+  disk,
+  web,
+  latex,
+  email,
+  piwigo
+};
+void
+show_export (GtkWindow *parent, const export_settings &defaults,
+             std::function<void (export_settings, export_destination)> submit);
 }

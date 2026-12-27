@@ -139,7 +139,12 @@ main ()
     const photo_import photos[]{ prepare_import (paths.home / "tagged.tif"),
                                  prepare_import (paths.home / "plain.tif") };
     tagged = import_photos (store, events, photos);
-    for (const auto *name : { "places|italy", "sea", "darktable|format|tif" })
+    define_tags (store, events,
+                 std::array{ tag_definition{ "hidden", true, true },
+                             tag_definition{ "private tag", false, true },
+                             tag_definition{ "section", true, false } });
+    for (const auto *name : { "places|italy", "sea", "darktable|format|tif",
+                              "hidden|secret", "private tag", "section|sea" })
       attach_tag (store, events, std::span (tagged).first (1), name);
   }
   std::atomic<int> drafts = 0, uploads = 0, albums = 0, secrets = 0;
@@ -276,6 +281,43 @@ main ()
   check (uploads == 2 && drafts == 1);
   _click (w, "close");
 
+  // canceling a window after acceptance cannot revoke the uploaded photo
+  std::atomic_bool waiting = false, detached = false;
+  const auto mock = external.post;
+  external.post
+      = [&] (const fields &args, const upload *file, std::stop_token stop)
+    {
+      if (!file)
+        return mock (args, file, stop);
+      ++uploads;
+      std::mutex lock;
+      std::unique_lock guard (lock);
+      std::condition_variable_any wake;
+      waiting = true;
+      wake.wait_for (guard, stop, std::chrono::seconds (4),
+                     [] { return false; });
+      detached = stop.stop_requested ();
+      throw std::runtime_error ("lost upload receipt");
+    };
+  w = open ("interrupted");
+  _choose (w, "destination", 3);
+  gtk_editable_set_text (GTK_EDITABLE (_field (w, "server")),
+                         "photos.invalid");
+  gtk_editable_set_text (GTK_EDITABLE (_field (w, "user")), "test");
+  gtk_editable_set_text (GTK_EDITABLE (_field (w, "password")), "temporary");
+  _click (w, "sign in and list albums");
+  _wait ([&] { return _has (w, "album list refreshed"); });
+  _click (w, "upload to Piwigo");
+  _wait ([&] { return waiting.load (); });
+  gtk_window_destroy (GTK_WINDOW (w));
+  _wait ([&] { return detached.load (); });
+  check (uploads == 3 && unresolved_handoffs (store).size () == 1);
+  w = open ("review");
+  check (_has (w, "upload photo - outcome unknown"));
+  _click (w, "it completed");
+  _click (w, "cancel");
+  check (uploads == 3 && unresolved_handoffs (store).empty ());
+
   std::atomic<bool> entered = false, canceled = false;
   external.post = [&] (const fields &, const upload *,
                        std::stop_token stop) -> std::string
@@ -303,5 +345,5 @@ main ()
   gtk_window_destroy (host);
   _wait ([&] { return canceled.load () && !_window (); });
   workers.drain ();
-  check (uploads == 2 && drafts == 1 && secrets == 3);
+  check (uploads == 3 && drafts == 1 && secrets == 3);
 }

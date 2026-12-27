@@ -5,6 +5,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "ui/gtk_ffi.hpp"
 #include "ui/gui/preferences_dialogs.hpp"
 
 #include <algorithm>
@@ -246,11 +247,15 @@ _format (GtkBox *body, const export_format_info &selected,
 
 void
 show_export (GtkWindow *parent, const export_settings &initial,
-             std::function<void (export_settings)> submit)
+             std::function<void (export_settings, export_destination)> submit)
 {
   using namespace files;
   form dialog (parent, _ ("export photographs"));
   auto *destination = section (dialog.body, _ ("destination"));
+  auto *where = choice (destination, _ ("target storage"),
+                        { _ ("file on disk"), _ ("website gallery"),
+                          _ ("LaTeX book"), _ ("email"), "Piwigo" },
+                        0);
   auto *folder = path (destination, _ ("folder"), file_choice::folder,
                        initial.output.path);
   auto *pattern = text (destination, _ ("filename"), initial.pattern);
@@ -262,6 +267,12 @@ show_export (GtkWindow *parent, const export_settings &initial,
                 initial.output.collision == collision_policy::replace);
   auto *clipboard = toggle (
       destination, _ ("copy delivered files to clipboard"), initial.clipboard);
+  changed (where,
+           [weak = gtk::weak (GTK_WIDGET (clipboard))] (unsigned index)
+             {
+               if (weak)
+                 gtk_widget_set_sensitive (weak.get (), index == 0);
+             });
   std::vector<const export_format_info *> choices;
   std::vector<const char *> labels;
   unsigned current = 0;
@@ -295,9 +306,9 @@ show_export (GtkWindow *parent, const export_settings &initial,
                                               ? collision_policy::replace
                                               : collision_policy::skip;
                      s.pattern = read (pattern);
-                     s.clipboard = read (clipboard);
+                     s.clipboard = read (where) == 0 && read (clipboard);
                      (*configure) (s);
-                     submit (std::move (s));
+                     submit (std::move (s), export_destination (read (where)));
                    });
 }
 }

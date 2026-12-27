@@ -95,6 +95,50 @@ _summary (const report &result)
   return lines;
 }
 
+// the ordinary tag option excludes private tags, including every descendant
+// of a private category (common/tags.c:1012-1043,1075-1098)
+std::string
+_public_tags (const std::set<std::string> &tags,
+              const std::map<std::string, tag_definition> &definitions)
+{
+  std::set<std::string> levels;
+  for (const auto &name : tags)
+    {
+      if (name.starts_with ("darktable|"))
+        continue;
+      std::vector<std::string> path;
+      for (std::size_t end = name.size ();;)
+        {
+          const auto prefix = name.substr (0, end);
+          const auto label = definitions.find (prefix);
+          const auto first = prefix.rfind ('|');
+          if (label != definitions.end () && label->second.is_private
+              && (end == name.size () || label->second.category))
+            {
+              path.clear ();
+              break;
+            }
+          if (label == definitions.end ())
+            path.push_back (
+                prefix.substr (first == prefix.npos ? 0 : first + 1));
+          else if (end == name.size ())
+            break;
+          if (first == prefix.npos)
+            break;
+          end = first;
+        }
+      levels.insert (path.begin (), path.end ());
+    }
+  std::string result;
+  for (const auto &word : levels)
+    {
+      if (word.contains (','))
+        throw std::invalid_argument (_ ("Piwigo tags cannot contain a comma"));
+      result += (result.empty () ? "" : ",") + word;
+    }
+  return result;
+}
+
 struct sheet : std::enable_shared_from_this<sheet>
 {
   work_queue &workers;
@@ -218,28 +262,14 @@ struct sheet : std::enable_shared_from_this<sheet>
     if (read (tags))
       {
         auto store = catalog_store::read_only (database);
+        std::map<std::string, tag_definition> definitions;
+        for (auto &entry : list_tags (store))
+          if (entry.tag.is_private || entry.tag.category)
+            definitions.emplace (entry.tag.name, std::move (entry.tag));
         for (const auto &photo : batch.items)
           {
-            // Piwigo tags are flat, each level of a hierarchy becomes one
-            std::set<std::string> levels;
-            for (const auto &name : read_facts (store, photo.version).tags)
-              {
-                if (name.starts_with ("darktable|"))
-                  continue;
-                if (name.find (',') != name.npos)
-                  throw std::invalid_argument (
-                      _ ("Piwigo tags cannot contain a comma"));
-                for (std::size_t begin = 0, end; begin <= name.size ();
-                     begin = end + 1)
-                  {
-                    end = std::min (name.find ('|', begin), name.size ());
-                    if (end > begin)
-                      levels.insert (name.substr (begin, end - begin));
-                  }
-              }
-            std::string names;
-            for (const auto &level : levels)
-              names += (names.empty () ? "" : ",") + level;
+            auto names = _public_tags (read_facts (store, photo.version).tags,
+                                       definitions);
             if (!names.empty ())
               options.tags.emplace (photo.version, std::move (names));
           }
@@ -412,7 +442,7 @@ struct sheet : std::enable_shared_from_this<sheet>
   }
 
   void
-  build ()
+  build (export_destination initial)
   {
     _label (dialog.body,
             std::to_string (batch.items.size ()) + " " + _ ("photographs")
@@ -422,7 +452,8 @@ struct sheet : std::enable_shared_from_this<sheet>
     gtk_box_append (dialog.body, GTK_WIDGET (controls));
     kind = choice (
         controls, _ ("destination"),
-        { _ ("website gallery"), _ ("LaTeX book"), _ ("email"), "Piwigo" }, 0);
+        { _ ("website gallery"), _ ("LaTeX book"), _ ("email"), "Piwigo" },
+        unsigned (initial) - 1);
     local = section (controls, _ ("publication"));
     title = text (local, _ ("title"), "");
     author = text (local, _ ("author"), "");
@@ -562,7 +593,8 @@ struct sheet : std::enable_shared_from_this<sheet>
 
 void
 show (GtkWindow *parent, work_queue &workers, std::filesystem::path database,
-      photo_batch batch, services external, keyring vault)
+      photo_batch batch, services external, keyring vault,
+      export_destination initial)
 {
   if (batch.items.empty ())
     throw std::invalid_argument (_ ("select a photograph"));
@@ -572,7 +604,7 @@ show (GtkWindow *parent, work_queue &workers, std::filesystem::path database,
   gtk::attach<std::shared_ptr<sheet>> (panel->dialog.window, panel);
   try
     {
-      panel->build ();
+      panel->build (initial);
     }
   catch (...)
     {

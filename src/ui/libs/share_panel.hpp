@@ -8,11 +8,13 @@
 #pragma once
 
 #include "session/storage/share.hpp"
+#include "ui/gui/import_metadata.hpp"
 #include <gtk/gtk.h>
 
 namespace dt::share
 {
 void show (GtkWindow *parent, work_queue &workers,
            std::filesystem::path database, photo_batch batch,
-           services external = {}, keyring vault = desktop_keyring ());
+           services external = {}, keyring vault = desktop_keyring (),
+           export_destination initial = export_destination::web);
 }

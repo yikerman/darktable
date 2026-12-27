@@ -9,6 +9,7 @@
 #include "ui/gui/desktop/transfer.h"
 #include "ui/gui/import_metadata.hpp"
 #include "ui/gui/preferences.hpp"
+#include "ui/libs/share_panel.hpp"
 #include "ui/views/darkroom.hpp"
 
 #include <format>
@@ -119,7 +120,8 @@ _deliver (photo_export item, const photo_batch &batch, bool beside_original,
 static void
 _export (desk &owner, const browse_targets &targets,
          const std::shared_ptr<bound_image> &live,
-         const export_settings &settings)
+         const export_settings &settings,
+         export_destination where = export_destination::disk)
 {
   const bool beside_original = settings.output.path.empty ();
   photo_batch batch{ {}, settings.delivery, owner.engine () };
@@ -158,6 +160,10 @@ _export (desk &owner, const browse_targets &targets,
                                    std::move (output) });
         }
     }
+  if (where != export_destination::disk)
+    return share::show (owner.window (), owner.workers (),
+                        owner.opened ().catalog, std::move (batch), {},
+                        share::desktop_keyring (), where);
   std::vector<batch_outcome> planned;
   for (const auto &item : batch.items)
     planned.push_back ({ item.version, item.output.path });
@@ -350,15 +356,17 @@ extern const part file_export{
                                       : nullptr;
                 show_export (c.host.window (), s->last,
                              [s, live, &d = c.host,
-                              targets = c.photos] (export_settings settings)
+                              targets = c.photos] (export_settings settings,
+                                                   export_destination where)
                                {
-                                 _export (d, targets, live, settings);
-                                 s->last = std::move (settings);
+                                 _export (d, targets, live, settings, where);
+                                 if (where == export_destination::disk)
+                                   s->last = std::move (settings);
                                });
               },
             { "lighttable", "darkroom" },
             {},
-            {},
+            action_place::menu,
             20,
             [] (const action_call &c)
               { return !c.photos.versions.empty (); } });
