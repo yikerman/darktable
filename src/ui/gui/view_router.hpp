@@ -185,7 +185,7 @@ public:
   }
 
   // the photographs an action would get
-  browse_targets targets () const;
+  browse_targets targets (bool include_group = true) const;
   bool
   run (std::string_view action); // false if it is unknown or not available now
   bool run (const action_spec &action, std::optional<instance_id> module = {});

@@ -581,7 +581,7 @@ desk::open (version_id photo)
 }
 
 browse_targets
-desk::targets () const
+desk::targets (bool include_group) const
 {
   const auto image = shown.editor ? shown.editor->current () : nullptr;
   const bool pointer = setup.settings.get (prefer_hover);
@@ -589,31 +589,33 @@ desk::targets () const
     {
       const auto generation = collection.generation ();
       if (pointer && collection.hovering ())
-        return collection.target ({ generation, *collection.hovering () });
+        return collection.target ({ generation, *collection.hovering () },
+                                  include_group);
       if (shown.table->view ().layout == board_layout::preview
           && !shown.table->rows ().empty ())
         return collection.target (
-            { generation, shown.table->rows ().front ().id });
+            { generation, shown.table->rows ().front ().id }, include_group);
       if (!pointer)
         {
           if (const auto id = shown.table->culling_selection ())
-            return collection.target ({ generation, *id });
+            return collection.target ({ generation, *id }, include_group);
           return { generation, {} };
         }
       browse_targets current{ generation, {} };
       for (const auto &row : shown.table->rows ())
         current.versions.append_range (
-            collection.target ({ generation, row.id }).versions);
+            collection.target ({ generation, row.id }, include_group)
+                .versions);
       return current;
     }
   if (pointer && collection.hovering ())
-    return collection.freeze ();
+    return collection.freeze (include_group);
   if (image)
     return { collection.generation (), { image->document.version ().id } };
   if (shown.editor
       || (current == "lighttable" && collection.selection ().empty ()))
     return { collection.generation (), {} };
-  return collection.freeze (true, pointer);
+  return collection.freeze (include_group, pointer);
 }
 
 bool

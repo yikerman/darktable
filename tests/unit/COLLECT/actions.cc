@@ -170,29 +170,42 @@ main (int argc, char **argv)
     }
   else
     {
-      if (scenario == "style")
+      const auto reveal = [&] (const char *name)
         {
-          edit fragment{};
-          fragment.stack = { { instance_id{ 1 }, exposure_settings{ 1 } } };
-          save_style (d.store (), "light", cases::fragment (fragment));
-        }
-      check (d.panels ().reveal ("metadata"));
-      auto *panel = d.panels ().widget ("metadata");
-      wait ([&] { return button (panel, "remove"); });
-      check (b.select (cell (a)));
-      const auto apply = [&] (const char *action, const char *value)
+          check (d.panels ().reveal (name));
+          auto *panel = d.panels ().widget (name);
+          wait ([&] { return gtk_widget_get_mapped (panel); });
+          return panel;
+        };
+      const auto version_name = [] (GtkWidget *panel)
         {
-          click (panel, action);
-          auto *entry = cases::find (
-              panel, [] (GtkWidget *w)
-                { return GTK_IS_ENTRY (w) && gtk_widget_get_mapped (w); });
-          check (entry);
+          auto *field
+              = cases::find (panel,
+                             [] (GtkWidget *w)
+                               {
+                                 return GTK_IS_TEXT_VIEW (w)
+                                        && !g_strcmp0 (gtk_widget_get_name (w),
+                                                       "version_name");
+                               });
+          check (field);
+          return field;
+        };
+      const auto tag = [&] (const char *value)
+        {
+          auto *panel = reveal ("tagging");
+          auto *entry = cases::find (panel, [] (GtkWidget *w)
+                                       { return GTK_IS_ENTRY (w); });
+          check (entry && gtk_widget_is_sensitive (entry));
           gtk_editable_set_text (GTK_EDITABLE (entry), value);
-          click (panel, "apply");
+          g_signal_emit_by_name (entry, "activate");
           settle ();
         };
+      check (b.select (cell (a)));
       if (scenario == "blank")
         {
+          auto *panel = reveal ("image");
+          auto *field = version_name (reveal ("metadata"));
+          check (gtk_widget_is_sensitive (field));
           settle ();
           graphene_rect_t box;
           auto *grid = d.table ()->widget ();
@@ -207,33 +220,30 @@ main (int argc, char **argv)
           run_for (.12);
           check (d.targets ().versions.empty ());
           check (!gtk_widget_is_sensitive (button (panel, "remove")));
-          check (!gtk_widget_is_sensitive (button (panel, "edit")));
+          check (!gtk_widget_is_sensitive (field));
           click (panel, "remove");
-          check (posted (d, "select one version")
+          check (!window ("remove image?") && !window ("remove images?")
                  && find_version (d.store (), a));
         }
       else if (scenario == "style")
         {
+          edit fragment{};
+          fragment.stack = { { instance_id{ 1 }, exposure_settings{ 1 } } };
+          save_style (d.store (), "light", cases::fragment (fragment));
+          auto *panel = reveal ("styles");
+          auto *list = GTK_LIST_BOX (cases::find (
+              panel, [] (GtkWidget *w) { return GTK_IS_LIST_BOX (w); }));
+          wait ([&] { return gtk_list_box_get_row_at_index (list, 0); });
+          gtk_list_box_select_row (list,
+                                   gtk_list_box_get_row_at_index (list, 0));
           group_versions (d.store (), d.events (), std::array{ second, a });
           d.filter ({ .group_sources = true });
           check (b.select (cell (second)));
           check (b.select (cell (c), selection_mode::toggle));
           run_for (.1);
           check (d.targets ().versions == std::vector{ a, second, c });
-          click (panel, "apply style");
-          auto *windows = gtk_window_get_toplevels ();
-          GtkWidget *dialog = nullptr;
-          for (guint i = 0; i < g_list_model_get_n_items (windows); ++i)
-            {
-              g_autoptr (GtkWindow) w
-                  = GTK_WINDOW (g_list_model_get_item (windows, i));
-              if (gtk_window_get_transient_for (w) == d.window ()
-                  && button (GTK_WIDGET (w), "apply"))
-                dialog = GTK_WIDGET (w);
-            }
-          check (dialog);
-          check (b.select (cell (last)));
-          click (dialog, "apply");
+          check (gtk_widget_is_sensitive (button (panel, "apply")));
+          click (panel, "apply");
           settle ();
           for (const auto &row : four.rows)
             check ((row.head != find_version (d.store (), row.id)->head)
@@ -247,19 +257,31 @@ main (int argc, char **argv)
           run_for (.1);
           check (!b.position (a) && b.position (second) == 0);
           check (d.targets ().versions == std::vector{ a, second });
-          check (gtk_widget_is_sensitive (button (panel, "rename")));
-          apply ("rename", "visible");
+          check (b.freeze (false, false).versions == std::vector{ second });
+          auto *panel = reveal ("metadata");
+          auto *field = version_name (panel);
+          check (gtk_widget_is_sensitive (field));
+          gtk_text_buffer_set_text (
+              gtk_text_view_get_buffer (GTK_TEXT_VIEW (field)), "grouped", -1);
+          click (panel, "apply");
+          settle ();
           for (const auto id : { a, second, c, last })
             check (
                 read_facts (d.store (), id).metadata.contains ("version_name")
-                == (id == second));
-          apply ("add tag", "grouped");
+                == (id == second || id == a));
+          tag ("grouped");
           for (const auto id : { a, second, c, last })
             check (read_facts (d.store (), id).tags.contains ("grouped")
                    == (id == second || id == a));
           check (b.select (cell (c), selection_mode::toggle));
-          run_for (.1);
-          check (!gtk_widget_is_sensitive (button (panel, "remove")));
+          check (!d.run ("image/metadata/copy"));
+          check (d.run ("image/remove"));
+          wait ([] { return window ("remove images?"); });
+          check (b.select (cell (last)));
+          click (GTK_WIDGET (window ("remove images?")), "yes");
+          settle ();
+          for (const auto id : { a, second, c, last })
+            check (find_version (d.store (), id).has_value () == (id == last));
         }
       else
         {
@@ -268,8 +290,7 @@ main (int argc, char **argv)
           settle ();
           _click (d, c, false, "click 1");
           check (d.targets ().versions == std::vector{ c });
-          check (gtk_widget_is_sensitive (button (panel, "add tag")));
-          apply ("add tag", "chosen");
+          tag ("chosen");
           for (const auto id : { a, second, c, last })
             check (read_facts (d.store (), id).tags.contains ("chosen")
                    == (id == c));

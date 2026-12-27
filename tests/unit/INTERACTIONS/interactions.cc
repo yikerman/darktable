@@ -585,17 +585,10 @@ _bindings (desk &d)
   wait ([&] { return calls == 1; });
   check (!d.editor ());
   check (d.browse ().select (d.browse ().page (0, 1).cell (0)));
-  check (d.panels ().reveal ("metadata"));
-  wait (
-      [&]
-        {
-          auto *tag = button (GTK_WIDGET (d.window ()), "add tag");
-          return tag && gtk_widget_is_sensitive (tag);
-        });
-  click (GTK_WIDGET (d.window ()), "add tag");
-  auto *entry
-      = find (d.panels ().widget ("metadata"), [] (GtkWidget *w)
-                { return GTK_IS_ENTRY (w) && gtk_widget_get_mapped (w); });
+  check (d.panels ().reveal ("tagging"));
+  auto *panel = d.panels ().widget ("tagging");
+  wait ([&] { return gtk_widget_get_mapped (panel); });
+  auto *entry = find (panel, [] (GtkWidget *w) { return GTK_IS_ENTRY (w); });
   check (entry && gtk_widget_grab_focus (entry));
   send ("key d l 1 ctrl+s");
   wait (

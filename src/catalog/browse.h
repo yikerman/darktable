@@ -159,8 +159,7 @@ public:
     notify = std::move (changed);
   }
 
-  // a direct mark addresses only its row and any collapsed members
-  browse_targets target (browse_cell cell) const;
+  browse_targets target (browse_cell cell, bool include_group = true) const;
 
   // hovering an unselected image targets only that row. without a selection
   // or hover the keyboard anchor supplies the current version.

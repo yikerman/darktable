@@ -91,7 +91,7 @@ struct style_panel
   show ()
   {
     const auto name = selected ();
-    const auto targets = d.targets ();
+    const auto targets = d.targets (false);
     gtk_widget_set_sensitive (apply,
                               !name.empty () && !targets.versions.empty ());
     gtk_widget_set_sensitive (create, !targets.versions.empty ());
@@ -150,7 +150,7 @@ struct style_panel
   void
   use ()
   {
-    const auto targets = freeze_style_targets (d.store (), d.targets ());
+    const auto targets = freeze_style_targets (d.store (), d.targets (false));
     apply_parts (d, targets, load_style (d.store (), selected ()),
                  paste_mode (d.settings ().get (mode)),
                  !d.editor () && gtk_check_button_get_active (copy));
@@ -231,7 +231,7 @@ struct style_panel
     create = button (_ ("create..."),
                      [this]
                        {
-                         auto targets = d.targets ();
+                         auto targets = d.targets (false);
                          std::ranges::reverse (targets.versions);
                          create_from (std::move (targets));
                        });

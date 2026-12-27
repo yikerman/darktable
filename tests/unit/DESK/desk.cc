@@ -100,9 +100,9 @@ _registrations (GtkApplication *app, const cases::profile &paths)
     send ("key Tab");
     wait ([&]
             { return gtk_widget_get_mapped (d.panels ().widget ("probe")); });
-    check (d.panels ().reveal ("metadata"));
-    wait ([&] { return button (GTK_WIDGET (d.window ()), "add tag"); });
-    auto *first = button (GTK_WIDGET (d.window ()), "add tag");
+    check (d.panels ().reveal ("tagging"));
+    wait ([&] { return button (d.panels ().widget ("tagging"), "new"); });
+    auto *first = button (d.panels ().widget ("tagging"), "new");
     check (first && gtk_widget_grab_focus (first));
     send ("key Tab");
     wait ([&] { return gtk_window_get_focus (d.window ()) != first; });
@@ -216,18 +216,18 @@ _layout (GtkApplication *app, const cases::profile &paths)
     auto &panels = d.panels ();
     _expect_fixture (d,
                      std::vector<std::string>{
-                         "darktable", ">import", "probe", "second", "metadata",
+                         "darktable", ">import", "probe", "second", "tagging",
                          ">export" }); // expanded by the first test
     panels.move ("probe", 1);
     panels.expand ("probe", false);
     library = _order (d);
     _expect_fixture (d, std::vector<std::string>{ "darktable", ">import",
                                                   "second", ">probe",
-                                                  "metadata", ">export" });
-    auto *side = gtk_widget_get_ancestor (panels.widget ("metadata"),
+                                                  "tagging", ">export" });
+    auto *side = gtk_widget_get_ancestor (panels.widget ("tagging"),
                                           GTK_TYPE_SCROLLED_WINDOW);
     wait ([&] { return gtk_widget_get_width (side) > 0; });
-    const int initial = _sidebar (d, "metadata");
+    const int initial = _sidebar (d, "tagging");
     check (initial >= 174);
     graphene_rect_t bounds;
     check (
@@ -240,8 +240,8 @@ _layout (GtkApplication *app, const cases::profile &paths)
                + " " + std::to_string (int (bounds.origin.y + 50) * scale);
       };
     send (move (0) + " mousedown 1 " + move (24) + " mouseup 1");
-    wait ([&] { return _sidebar (d, "metadata") == initial - 24; });
-    width = _sidebar (d, "metadata");
+    wait ([&] { return _sidebar (d, "tagging") == initial - 24; });
+    width = _sidebar (d, "tagging");
 
     // the resize can start a hover transition on the newly exposed button
     auto last = g_get_monotonic_time ();
@@ -272,7 +272,7 @@ _layout (GtkApplication *app, const cases::profile &paths)
     d.hide_all (true);
     check (!gtk_widget_get_mapped (d.panels ().widget ("modules")));
     check (d.show ("lighttable")
-           && gtk_widget_get_mapped (d.panels ().widget ("metadata")));
+           && gtk_widget_get_mapped (d.panels ().widget ("tagging")));
     gtk_window_close (d.window ());
     check (!d.window ());
   }
@@ -282,10 +282,10 @@ _layout (GtkApplication *app, const cases::profile &paths)
         [&]
           {
             return !d.busy ()
-                   && gtk_widget_get_mapped (d.panels ().widget ("metadata"));
+                   && gtk_widget_get_mapped (d.panels ().widget ("tagging"));
           });
     check (_order (d) == library);
-    wait ([&] { return _sidebar (d, "metadata") == width; });
+    wait ([&] { return _sidebar (d, "tagging") == width; });
     check (d.show ("darkroom") && _order (d) == editor
            && !d.side_visible (panel_side::left));
     d.show_side (panel_side::left, true);
@@ -306,7 +306,7 @@ _layout (GtkApplication *app, const cases::profile &paths)
           = [] (desk &) { return panel_instance{ gtk_label_new ("") }; } });
     _expect_fixture (d, std::vector<std::string>{
                             "darktable", ">import", "second", ">probe",
-                            "metadata", "between", ">export" });
+                            "tagging", "between", ">export" });
   }
 }
 

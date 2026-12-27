@@ -358,9 +358,9 @@ browse_session::select (selection_set which)
 }
 
 browse_targets
-browse_session::target (browse_cell cell) const
+browse_session::target (browse_cell cell, bool include_group) const
 {
-  return current (cell) ? targets (cell.id, true)
+  return current (cell) ? targets (cell.id, include_group)
                         : browse_targets{ serial, {} };
 }
 

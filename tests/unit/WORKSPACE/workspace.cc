@@ -57,7 +57,7 @@ _panels (desk &d)
   auto *root = GTK_WIDGET (d.window ());
   check (!panels.widget ("import") && !panels.widget ("export"));
   auto *from = button (root, "import");
-  auto *target = button (root, "metadata and tags");
+  auto *target = button (root, "metadata editor");
   check (from && target);
   gtk_test_widget_wait_for_draw (from);
   send (_move (d, from) + "mousedown 1 " + _move (d, target, 0, -7)
@@ -77,7 +77,7 @@ _panels (desk &d)
   check (policy == GTK_POLICY_ALWAYS
          && gtk_revealer_get_transition_duration (body) == 250);
   wait ([&] { return gtk_revealer_get_child_revealed (body); });
-  click (root, "metadata and tags");
+  click (root, "metadata editor");
   check (gtk_revealer_get_reveal_child (body));
   wait ([&] { return gtk_widget_get_mapped (panels.widget ("metadata")); });
   auto *other = GTK_REVEALER (
@@ -96,7 +96,7 @@ _panels (desk &d)
   gtk_scrolled_window_get_policy (scroll, nullptr, &policy);
   check (policy == GTK_POLICY_AUTOMATIC
          && gtk_revealer_get_transition_duration (body) == 0);
-  click (root, "metadata and tags");
+  click (root, "metadata editor");
   check (!gtk_revealer_get_reveal_child (body)
          && gtk_revealer_get_reveal_child (other));
   click (root, "import");
