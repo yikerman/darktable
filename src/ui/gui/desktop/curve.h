@@ -21,10 +21,17 @@ GtkWidget *curve_editor (const char *label, curve_points points,
                          curve_change changed);
 void set_curve (GtkWidget *curve, curve_points points);
 
+enum class curve_style
+{
+  rgb,
+  lab,
+  base
+};
+
 struct curve_view
 {
   interpolation method = interpolation::monotone_hermite;
-  bool lab = false;
+  curve_style style = curve_style::rgb;
   double minimum = 0, maximum = 255, log_x = 0, log_y = 0;
   painter background{};
 };

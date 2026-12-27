@@ -100,7 +100,7 @@ struct panel
   view (const settings &p) const
   {
     return { .method = p.methods[channel],
-             .lab = true,
+             .style = curve_style::lab,
              .minimum = channel ? -128. : 0.,
              .maximum = channel ? 128. : 100.,
              .log_x = channel ? 0 : base,

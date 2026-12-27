@@ -1,0 +1,2 @@
+dt_operation(basecurve PANEL KERNELS basecurve_channels basecurve_norm
+  basecurve_reduce basecurve_features basecurve_blend basecurve_reconstruct LIBRARIES dt_curve dt_point PANEL_LIBRARIES dt_curve)

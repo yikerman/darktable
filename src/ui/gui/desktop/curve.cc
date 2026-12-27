@@ -137,7 +137,7 @@ struct graph
     if (points.size () == max_curve_points)
       return;
     const auto slot = std::ranges::lower_bound (points, p.x, {}, &knot::x);
-    const auto gap = view->lab && on_curve ? .025 : 0.;
+    const auto gap = view->style != curve_style::rgb && on_curve ? .025 : 0.;
     if ((slot != points.begin () && float (p.x) - float ((slot - 1)->x) <= gap)
         || (slot != points.end () && float (slot->x) - float (p.x) <= gap))
       return;
@@ -236,7 +236,8 @@ struct graph
   event (GdkEvent *input)
   {
     const auto type = gdk_event_get_event_type (input);
-    if (view->lab || (type != GDK_KEY_PRESS && type != GDK_KEY_RELEASE)
+    if (view->style != curve_style::rgb
+        || (type != GDK_KEY_PRESS && type != GDK_KEY_RELEASE)
         || gdk_key_event_get_keyval (input) != GDK_KEY_a)
       return false;
     if (type == GDK_KEY_PRESS
@@ -328,13 +329,13 @@ struct graph
     if (view)
       {
         p.x = std::clamp (p.x, 0., 1.);
-        const auto gap = view->lab ? 0. : .0025;
+        const auto gap = view->style != curve_style::rgb ? 0. : .0025;
         if ((selected > 0
              && float (p.x) - float (points[selected - 1].x) <= gap)
             || (selected + 1 < points.size ()
                 && float (points[selected + 1].x) - float (p.x) <= gap))
           {
-            if (view->lab && points.size () > 2)
+            if (view->style != curve_style::rgb && points.size () > 2)
               {
                 erase ();
                 refresh ();
@@ -439,6 +440,8 @@ struct graph
     ctx.width -= 2;
     ctx.height -= 2;
     const double w = ctx.width, h = ctx.height;
+    const bool lab = view->style == curve_style::lab;
+    const bool base = view->style == curve_style::base;
     cairo_set_source_rgb (cr, .3, .3, .3);
     cairo_paint (cr);
     if (view->background)
@@ -457,7 +460,7 @@ struct graph
     const std::array dash{ 4., 4. };
     for (int i = 1; i < 8; ++i)
       {
-        if (view->lab && i % 2)
+        if (view->style != curve_style::rgb && i % 2)
           continue;
         const auto p = display ({ i / 8., i / 8. });
         cairo_set_dash (cr, dash.data (), i % 2 ? 2 : 0, 0);
@@ -468,10 +471,13 @@ struct graph
         cairo_stroke (cr);
       }
     cairo_set_dash (cr, nullptr, 0, 0);
-    cairo_move_to (cr, -w * offset.x * zoom, h * (1 + offset.y * zoom));
-    cairo_line_to (cr, w * (1 - offset.x) * zoom,
-                   h * (1 - (1 - offset.y) * zoom));
-    cairo_stroke (cr);
+    if (!base)
+      {
+        cairo_move_to (cr, -w * offset.x * zoom, h * (1 + offset.y * zoom));
+        cairo_line_to (cr, w * (1 - offset.x) * zoom,
+                       h * (1 - (1 - offset.y) * zoom));
+        cairo_stroke (cr);
+      }
     std::array<float, 256> samples;
     sample_curve (points, view->method, samples);
     const auto end = points.back ().x;
@@ -488,19 +494,18 @@ struct graph
         cairo_line_to (cr, w * p.x, h * (1 - p.y));
       }
     cairo_set_source_rgb (cr, .9, .9, .9);
-    cairo_set_line_width (cr, view->lab ? 3 : 2);
+    cairo_set_line_width (cr, lab ? 3 : 2);
     cairo_stroke (cr);
-    cairo_set_line_width (cr, view->lab ? 3 : 1);
+    cairo_set_line_width (cr, lab ? 3 : 1);
     for (std::size_t i = 0; i < points.size (); ++i)
       {
         const auto p = display (points[i]);
         const bool highlight = active && selected == i;
-        const auto gray = highlight || view->lab ? .9 : .6;
+        const auto gray = highlight || lab ? .9 : .6;
         cairo_set_source_rgb (cr, gray, gray, gray);
-        cairo_arc (cr, w * p.x, h * (1 - p.y),
-                   (view->lab ? 4 : 3) + int (highlight), 0,
-                   2 * std::numbers::pi);
-        if (view->lab)
+        cairo_arc (cr, w * p.x, h * (1 - p.y), (lab ? 4 : 3) + int (highlight),
+                   0, 2 * std::numbers::pi);
+        if (lab)
           {
             cairo_stroke_preserve (cr);
             cairo_set_source_rgb (cr, .3, .3, .3);
@@ -515,12 +520,12 @@ struct graph
         const double x = std::lerp (view->minimum, view->maximum, node.x);
         const double y = std::lerp (view->minimum, view->maximum, node.y);
         const auto text
-            = zooming
-                  ? std::format ("zoom: {:.0f} x: {:.0f} y: {:.0f}",
-                                 100 * (zoom - 1), 100 * offset.x,
-                                 100 * offset.y)
-                  : std::format ("{:.1f} / {:.1f} ( {:+.1f})", x, y, y - x);
-        const auto ink = view->lab ? .9 : .1;
+            = zooming ? std::format ("zoom: {:.0f} x: {:.0f} y: {:.0f}",
+                                     100 * (zoom - 1), 100 * offset.x,
+                                     100 * offset.y)
+              : base ? std::format ("{:.2f} / {:.2f} ( {:+.2f})", x, y, y - x)
+                     : std::format ("{:.1f} / {:.1f} ( {:+.1f})", x, y, y - x);
+        const auto ink = lab ? .9 : .1;
         cairo_set_source_rgb (cr, ink, ink, ink);
         cairo_select_font_face (cr, "sans", CAIRO_FONT_SLANT_NORMAL,
                                 CAIRO_FONT_WEIGHT_BOLD);
@@ -528,7 +533,7 @@ struct graph
         cairo_text_extents_t extents;
         cairo_text_extents (cr, text.c_str (), &extents);
         cairo_move_to (cr, .98 * w - extents.width - extents.x_bearing,
-                       view->lab ? .02 * h - extents.y_bearing : .98 * h);
+                       lab ? .02 * h - extents.y_bearing : .98 * h);
         cairo_show_text (cr, text.c_str ());
       }
   }
