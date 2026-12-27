@@ -108,8 +108,8 @@ sigmoid (device_chain &chain, const image_buffer &input,
           return invoke_image (chain, input.bounds (), input.format (),
                                input.grid (), kernels::sigmoid_channels, input,
                                curve.white, curve.relation, curve.fog,
-                               curve.film_power, curve.paper_power, p.hue,
-                               coefficient...);
+                               curve.film_power, curve.paper_power,
+                               curve.black, p.hue, coefficient...);
         },
       std::tuple_cat (to_base, rendering, to_working));
 }

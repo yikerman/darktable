@@ -86,6 +86,10 @@ _monotone (backend device)
                                       sigmoid_method::rgb_ratio };
             const auto out = _mapped (input, p, target, device);
             _close (out (0, 0, 0), black, 1e-6);
+            auto channels = p;
+            channels.method = sigmoid_method::per_channel;
+            _close (_mapped (input, channels, target, device) (0, 0, 0), black,
+                    1e-6);
             for (int x = 1; x < count; ++x)
               _check (out (x, 0, 0) >= out (x - 1, 0, 0) - 1e-5f * white);
           }

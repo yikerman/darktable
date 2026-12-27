@@ -33,7 +33,7 @@ _desaturate_negative (const RGB &v)
 
 struct Curve
 {
-  Expr white, relation, fog, film_power, paper_power;
+  Expr white, relation, fog, film_power, paper_power, black;
 
   Expr
   operator() (Expr value) const
@@ -48,7 +48,9 @@ struct Curve
                        * exp ((log (max (relation, 1.f)) - 80.f) / film_power);
     const Expr inverse
         = pow ((fog + .1845f) / max (density, least), film_power);
-    return select (density == 0.f, 0.f,
+    // at low contrast the fog that defines black can be subnormal and
+    // flush to zero on the device
+    return select (density == fog, black,
                    white
                        * pow (1.f / (1.f + relation * inverse), paper_power));
   }
@@ -67,7 +69,7 @@ public:
   generate ()
   {
     Var x, y, c;
-    const Curve curve{ white, relation, fog, film_power, paper_power };
+    const Curve curve{ white, relation, fog, film_power, paper_power, black };
     const RGB rgb = _desaturate_negative (
         { input (x, y, 0), input (x, y, 1), input (x, y, 2) });
     const Expr luma = _average (rgb);
@@ -139,7 +141,7 @@ public:
   Input<Buffer<float, 3>> input{ "input" };
   Input<float> white{ "white" }, relation{ "relation" }, fog{ "fog" };
   Input<float> film_power{ "film_power" }, paper_power{ "paper_power" },
-      hue{ "hue" };
+      black{ "black" }, hue{ "hue" };
   Input<float[9]> to_base{ "to_base" }, to_rendering{ "to_rendering" },
       to_pipe{ "to_pipe" };
   Output<Buffer<float, 3>> output{ "output" };
@@ -148,7 +150,7 @@ public:
   generate ()
   {
     Var x, y, c;
-    const Curve curve{ white, relation, fog, film_power, paper_power };
+    const Curve curve{ white, relation, fog, film_power, paper_power, black };
     const RGB base = dt::transform (
         to_base, { input (x, y, 0), input (x, y, 1), input (x, y, 2) });
     const RGB rendering
