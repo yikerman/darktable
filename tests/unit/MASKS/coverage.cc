@@ -184,6 +184,24 @@ main (int argc, char **argv)
       { creator,
         parametric{ guide::input, mask_channel::lab_hue, { .9f, 1, 1, 1 } } });
   _close (neutral (15, 11), 1);
+  // a raised black point can differ from gray by less than the rounding
+  // of the Lab conversion. a resolved tint still has a hue
+  for (int x : { 15, 16 })
+    {
+      input (x, 11, 0) = x == 15 ? .000201365f : .00021f;
+      input (x, 11, 1) = .000201358f;
+      input (x, 11, 2) = .000201357f;
+    }
+  const auto shadows = plane (
+      { creator,
+        parametric{ guide::input, mask_channel::lab_hue, { .9f, 1, 1, 1 } } });
+  _close (shadows (15, 11), 1);
+  _close (shadows (16, 11), 0);
+  for (int x : { 15, 16 })
+    {
+      input (x, 11, 0) = (x - 7) / 40.f;
+      input (x, 11, 1) = input (x, 11, 2) = .2f;
+    }
 
   mask softened{ creator, threshold{ guide::candidate, channel::red, .5f } };
   softened.refine.feather = 2;

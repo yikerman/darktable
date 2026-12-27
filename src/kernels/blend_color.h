@@ -39,10 +39,13 @@ blend_lch (const RGB &lab)
   using namespace Halide;
   constexpr float tau = 6.283185307179586f;
   const Expr a = lab[1], b = lab[2];
+  const Expr chroma = sqrt (a * a + b * b);
   const Expr h = atan2 (b, a) / tau;
-  // dt_Lab_2_LCH puts zero hue at the upper end of the range
-  return { lab[0], sqrt (a * a + b * b),
-           select (a == 0.f && b == 0.f, 1.f, h > 0.f, h, h + 1.f) };
+  // a* and b* subtract two rounded terms near f(Y). their rounding
+  // uncertainty gives no hue, just like an exact neutral
+  const Expr error = abs (lab[0] + 16.f) * (0x1p-22f / 116.f);
+  const Expr neutral = abs (a) <= 500.f * error && abs (b) <= 200.f * error;
+  return { lab[0], chroma, select (neutral, 1.f, h > 0.f, h, h + 1.f) };
 }
 }
 // clang-format off
