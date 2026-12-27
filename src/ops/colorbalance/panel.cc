@@ -568,8 +568,10 @@ struct balance_panel : std::enable_shared_from_this<balance_panel>
         float v;
         gtk_rgb_to_hsv (color[0] / 2.f, color[1] / 2.f, color[2] / 2.f, &g.h,
                         &g.s, &v);
-        const float delta = v * g.s, l = v - .5f * delta;
-        g.s = delta > 0.f ? 50.f * delta / std::min (l, 1.f - l) : 0.f;
+        // 2 min(L, 1-L) without rounding near-white lightness up to one
+        const float delta = v * g.s;
+        const float span = delta + 2 * std::min (v - delta, 1.f - v);
+        g.s = delta > 0.f ? 100.f * (delta / span) : 0.f;
         g.h *= 360.f;
         bauhaus::set_value (g.hue, g.h);
         bauhaus::set_value (g.saturation, g.s);

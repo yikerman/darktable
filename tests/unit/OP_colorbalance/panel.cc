@@ -68,6 +68,8 @@ _check_pickers (catalog_store &store, edit_events &events, version_id version,
   auto &editor = image->document.editor;
   const auto id = editor.current ()->stack.back ().id;
   const auto params = [&] { return editor.current ()->stack.back ().params; };
+  colorbalance_settings edge{ .lift = { 1, 2, .07f, 2 } };
+  image->actions.send (editor.id (), replace_settings{ id, edge });
   auto *window = GTK_WINDOW (gtk_window_new ());
   auto *host = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 0));
   gtk_window_set_child (window, GTK_WIDGET (host));
@@ -90,6 +92,22 @@ _check_pickers (catalog_store &store, edit_events &events, version_id version,
     _wait ([&] { return gtk_widget_get_mapped (GTK_WIDGET (window)); });
     if (!panels.focus (id))
       g_error ("failed to focus color balance");
+    auto *hue = gtk_widget_get_next_sibling (panels.field (id, "lift_factor"));
+    auto *sat = bauhaus::entry (gtk_widget_get_next_sibling (hue));
+    const auto check_lift = [&] (double saturation)
+      {
+        if (params () != operation_values (edge)
+            || std::abs (gtk_spin_button_get_value (sat) - saturation) > 1e-5)
+          g_error ("lift saturation did not round trip");
+      };
+    check_lift (100);
+    const float adjacent = std::nextafter (2.f, 0.f);
+    edge.lift[2] = adjacent;
+    image->actions.send (editor.id (), replace_settings{ id, edge });
+    check_lift (100);
+    edge.lift = { 1, adjacent, std::nextafter (adjacent, 0.f), adjacent };
+    image->actions.send (editor.id (), replace_settings{ id, edge });
+    check_lift (100. / 3);
     const auto picker = [&] (const char *field, bool hue = false)
       {
         auto *slider = panels.field (id, field);
