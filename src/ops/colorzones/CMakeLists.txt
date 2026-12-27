@@ -1,0 +1,2 @@
+dt_operation(colorzones PANEL KERNELS colorzones colorzones_display
+  LIBRARIES dt_curve PANEL_LIBRARIES dt_curve dt_hl_colorzones_graph_cpu)

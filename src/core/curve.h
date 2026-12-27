@@ -33,9 +33,9 @@ inline constexpr std::size_t max_curve_points = 20;
 
 // distinct abscissas must survive the saved float representation
 inline bool
-valid_curve (const curve_points &points)
+valid_curve_points (const curve_points &points, std::size_t minimum)
 {
-  if (points.size () < 2 || points.size () > max_curve_points)
+  if (points.size () < minimum || points.size () > max_curve_points)
     return false;
   float previous = -1;
   for (auto p : points)
@@ -48,9 +48,24 @@ valid_curve (const curve_points &points)
   return true;
 }
 
-double spline (const curve_points &, interpolation, double x);
-void sample_curve (const curve_points &, interpolation,
-                   std::span<float> table);
+inline bool
+valid_curve (const curve_points &points)
+{
+  return valid_curve_points (points, 2);
+}
+
+// V2 uses flat tangents at extrema and supports periodic coordinates
+enum class curve_sampling
+{
+  classic,
+  bounded,
+  periodic
+};
+
+double spline (const curve_points &, interpolation, double x,
+               curve_sampling = curve_sampling::classic);
+void sample_curve (const curve_points &, interpolation, std::span<float> table,
+                   curve_sampling = curve_sampling::classic, double gain = 1);
 std::array<float, 3> curve_fit (std::span<const float> table, double endpoint,
                                 bool mirror = false);
 }

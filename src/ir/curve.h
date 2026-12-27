@@ -14,7 +14,7 @@ namespace dt
 {
 template <class T, class Access>
 member_of<T>
-curve_member (Access access)
+curve_member (Access access, std::size_t minimum = 2)
 {
   return { access,
            [] (const curve_points &points)
@@ -28,14 +28,14 @@ curve_member (Access access)
                  }
                return saved;
              },
-           [] (const std::vector<float> &saved, curve_points &points)
+           [minimum] (const std::vector<float> &saved, curve_points &points)
              {
                if (saved.size () % 2 || saved.size () > 2 * max_curve_points)
                  return false;
                points.clear ();
                for (std::size_t i = 0; i < saved.size (); i += 2)
                  points.push_back ({ saved[i], saved[i + 1] });
-               return valid_curve (points);
+               return valid_curve_points (points, minimum);
              } };
 }
 
