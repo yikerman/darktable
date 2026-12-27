@@ -122,6 +122,17 @@ changes (where available).
 
 ## Bug Fixes
 
+- Fixed inconsistent colors across CPU and GPU rendering in *color look
+  up table* for colors far outside its calibration patches.
+
+- Fixed the saturation slider in *color correction* and the spot
+  lightness readout in *exposure* showing old values after a reset.
+
+- Fixed changes to the grain pattern across tile boundaries and
+  after renaming a photo.
+
+- Fixed *hot pixels* marking the wrong positions in monochrome previews.
+
 - Fixed Shift-click selecting an extra photo after Ctrl-click removed
   the starting photo from the selection.
 
