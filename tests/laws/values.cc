@@ -270,28 +270,38 @@ _fragments (const trial &t, const valid_edit &image)
   const auto once = [] (const instance &item)
     {
       const auto &spec = operation (item.params.name);
-      return spec.reads == picture::rgb
-             && (spec.single_instance
-                 || (item.enabled && !item.coverage
-                     && present (bind_operation (item.params)).unique ()));
+      return spec.single_instance
+             || (item.enabled && !item.coverage
+                 && present (bind_operation (item.params)).unique ());
     };
   if (!twice)
     {
-      // what takes an earlier place cannot bring a mask that combines those
-      // of instances that go to the end
-      t.check (twice.error ().what == edit_problem::forward_mask
-               && std::ranges::any_of (
-                   (*parts)->masks,
-                   [&] (const auto &entry)
-                     {
-                       return std::holds_alternative<mask_group> (
-                                  entry.second.value)
-                              && once (*find_instance (*image,
-                                                       entry.second.producer));
-                     }));
+      // a replacement may read a mask from an appended copy directly or
+      // through one of its groups
+      const auto &error = twice.error ();
+      t.check (error.what == edit_problem::forward_mask && error.instance);
+      const auto *reader = find_instance (*image, *error.instance);
+      t.check (reader && once (*reader));
+      const auto appended = [&] (mask_id id)
+        {
+          return !once (
+              *find_instance (*image, image->masks.at (id).producer));
+        };
+      if (reader->coverage && appended (*reader->coverage))
+        return;
+      t.check (std::ranges::any_of (
+          (*parts)->masks,
+          [&] (const auto &entry)
+            {
+              const auto &part = entry.second;
+              const auto *group = std::get_if<mask_group> (&part.value);
+              return part.producer == reader->id && group
+                     && std::ranges::any_of (group->members, appended,
+                                             &mask_member::child);
+            }));
       return;
     }
-  const auto count = std::ranges::count_if (image->stack, once);
+  const auto count = std::ranges::count_if ((*parts)->stack, once);
   t.check ((*twice)->stack.size ()
            == image->stack.size () + (*parts)->stack.size ()
                   - std::size_t (count));
