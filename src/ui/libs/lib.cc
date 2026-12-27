@@ -343,8 +343,13 @@ struct panel_stack::state : std::enable_shared_from_this<state>
     const auto *r = find (id);
     if (!r || !r->definition || !r->definition->defaults || !context.find (id))
       return false;
-    return send (
+    const auto result = context.actions.send (
+        context.editor.id (),
         replace_settings{ id, r->definition->defaults (context, id) });
+    if (result == action_result::changed || result == action_result::unchanged)
+      if (const auto *current = find (id); current && current->content.reset)
+        current->content.reset ();
+    return result == action_result::changed;
   }
 
   bool

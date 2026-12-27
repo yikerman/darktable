@@ -1,0 +1,1 @@
+dt_operation(bilat PANEL KERNELS bilateral_grid bilat_start bilat_reduce bilat_expand bilat_finish copy_window)

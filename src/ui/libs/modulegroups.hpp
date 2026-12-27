@@ -74,6 +74,7 @@ struct panel_content
   std::function<void ()> unbind{};
   std::function<void (const instance &)> refresh{};
   GtkWidget *primary = nullptr;
+  std::function<void ()> reset{};
 };
 
 struct panel_definition
