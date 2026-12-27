@@ -16,9 +16,11 @@ struct recipe_name
   std::string operation, name;
 };
 
+recipe_name inspect_recipe (const std::filesystem::path &file);
 void export_recipe (const std::filesystem::path &file, catalog_store &store,
                     const recipe_name &recipe);
 recipe_name
 import_recipe (const std::filesystem::path &file, catalog_store &store,
-               std::optional<std::string_view> expected_operation = {});
+               std::optional<std::string_view> expected_operation = {},
+               std::optional<std::string_view> replace = {});
 }

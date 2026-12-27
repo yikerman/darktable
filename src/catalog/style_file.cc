@@ -13,7 +13,8 @@
 namespace dt
 {
 static void
-_transfer (catalog_store &from, catalog_store &to, const recipe_name &recipe)
+_transfer (catalog_store &from, catalog_store &to, const recipe_name &recipe,
+           std::string_view replace = {})
 {
   const auto &[operation, name] = recipe;
   const auto options = recipe_settings (from, operation, name);
@@ -54,8 +55,8 @@ _transfer (catalog_store &from, catalog_store &to, const recipe_name &recipe)
         catalog_detail::rebind_layer (preset.values, ids);
       bytes = encode_settings (preset);
     }
-  catalog_detail::store_recipe (tx, operation, name, bytes, resources,
-                                options);
+  catalog_detail::store_recipe (tx, operation, name, bytes, resources, options,
+                                replace);
   tx.commit ();
 }
 
@@ -79,21 +80,37 @@ export_recipe (const std::filesystem::path &file, catalog_store &store,
   package.backup (file);
 }
 
-recipe_name
-import_recipe (const std::filesystem::path &file, catalog_store &store,
-               std::optional<std::string_view> expected_operation)
+static recipe_name
+_manifest (catalog_store &package)
 {
-  auto package = catalog_store::snapshot (file);
   statement row (package,
                  "SELECT operation,name FROM styles WHERE (SELECT COUNT(*) "
                  "FROM styles)=1 AND (SELECT version FROM portable_recipe)=1 "
                  "AND NOT EXISTS (SELECT 1 FROM locations)");
   if (!row.step () || statement (package, "PRAGMA foreign_key_check").step ())
     throw std::invalid_argument ("invalid recipe file");
-  recipe_name recipe{ row.text (0), row.text (1) };
+  return { row.text (0), row.text (1) };
+}
+
+recipe_name
+inspect_recipe (const std::filesystem::path &file)
+{
+  auto package = catalog_store::snapshot (file);
+  return _manifest (package);
+}
+
+recipe_name
+import_recipe (const std::filesystem::path &file, catalog_store &store,
+               std::optional<std::string_view> expected_operation,
+               std::optional<std::string_view> replace)
+{
+  auto package = catalog_store::snapshot (file);
+  const auto recipe = _manifest (package);
   if (expected_operation && *expected_operation != recipe.operation)
     throw std::invalid_argument ("recipe belongs to a different module");
-  _transfer (package, store, recipe);
+  if (replace && (!expected_operation || *replace != recipe.name))
+    throw std::invalid_argument ("recipe changed before replacement");
+  _transfer (package, store, recipe, replace.value_or (""));
   return recipe;
 }
 }

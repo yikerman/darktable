@@ -43,6 +43,9 @@ void export_portable (const std::filesystem::path &path,
 // a photograph with its description and the facts of its original
 void export_portable (const std::filesystem::path &path, catalog_store &store,
                       version_id version, portable_originals originals);
+void export_portable (const std::filesystem::path &path, catalog_store &store,
+                      const version_info &version,
+                      portable_originals originals);
 
 // always adds a version. definitions and camera facts that the catalog already
 // has are kept

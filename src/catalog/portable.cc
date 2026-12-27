@@ -212,10 +212,22 @@ export_portable (const std::filesystem::path &path, catalog_store &store,
                  version_id id, portable_originals originals)
 {
   const auto version = find_version (store, id);
-  if (!version || !version->head)
+  if (!version)
     throw std::invalid_argument ("photograph without an edit");
-  _export (path, load_revision (store, *version->head), originals,
-           _describe (store, id, version->source));
+  export_portable (path, store, *version, originals);
+}
+
+void
+export_portable (const std::filesystem::path &path, catalog_store &store,
+                 const version_info &version, portable_originals originals)
+{
+  if (!version.head)
+    throw std::invalid_argument ("photograph without an edit");
+  const auto document = load_revision (store, *version.head);
+  if (document.root->source != version.source)
+    throw std::invalid_argument ("edit belongs to another original");
+  _export (path, document, originals,
+           _describe (store, version.id, version.source));
 }
 
 struct portable_package

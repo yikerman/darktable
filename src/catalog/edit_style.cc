@@ -100,6 +100,16 @@ remove_style (catalog_store &store, std::string_view name,
   return found;
 }
 
+void
+remove_styles (catalog_store &store, std::span<const std::string> names)
+{
+  catalog_write tx (store);
+  for (const auto &name : names)
+    statement (tx, "DELETE FROM styles WHERE operation='' AND name=?", name)
+        .run ();
+  tx.commit ();
+}
+
 std::vector<std::string>
 preset_names (catalog_store &store, std::string_view operation)
 {
@@ -113,9 +123,18 @@ preset_names (catalog_store &store, std::string_view operation)
 }
 
 std::vector<std::string>
-style_names (catalog_store &store)
+style_names (catalog_store &store, std::string_view filter)
 {
-  return preset_names (store, "");
+  if (filter.empty ())
+    return preset_names (store, "");
+  statement rows (store,
+                  "SELECT name FROM styles WHERE operation='' AND (name LIKE "
+                  "?1 OR description LIKE ?1) ORDER BY name",
+                  "%" + std::string (filter) + "%");
+  std::vector<std::string> names;
+  while (rows.step ())
+    names.push_back (rows.text (0));
+  return names;
 }
 
 std::vector<version_info>
@@ -186,13 +205,35 @@ preview_style (const valid_edit &root, const valid_fragment &style,
   return overwrite_operations (std::move (fresh), root, style);
 }
 
+edit_change
+preview_styles (const valid_edit &root, std::span<const edit_style> styles,
+                paste_mode mode, revision_resources &available)
+{
+  auto result = root;
+  for (const auto &style : styles)
+    {
+      if (style.fragment->stack.empty ())
+        throw std::invalid_argument ("empty style");
+      auto next = preview_style (result, style.fragment, mode);
+      if (!next)
+        return next;
+      result = *next;
+      mode = paste_mode::append;
+    }
+  for (const auto &style : styles)
+    {
+      available.revisions.insert_range (style.resources.revisions);
+      available.assets.insert_range (style.resources.assets);
+      available.originals.insert_range (style.resources.originals);
+    }
+  return result;
+}
+
 static std::optional<style_change>
 _apply (catalog_store &store, catalog_write &tx,
-        std::span<const version_info> targets, const edit_style &style,
-        paste_mode mode)
+        std::span<const version_info> targets,
+        std::span<const edit_style> styles, paste_mode mode)
 {
-  if (style.fragment->stack.empty ())
-    throw std::invalid_argument ("empty style");
   style_change change;
   for (const auto &target : targets)
     {
@@ -200,23 +241,23 @@ _apply (catalog_store &store, catalog_write &tx,
           !current || current->source != target.source
           || current->head != target.head)
         return {};
-      revision_resources available = style.resources;
-      available.originals.try_emplace (target.source);
+      if (styles.empty () && !target.head)
+        continue;
+      revision_resources available;
       const auto root = [&]
         {
           if (!target.head)
             {
+              available.originals.try_emplace (target.source);
               edit image{};
               image.source = target.source;
               return checked (validate_order (std::move (image)));
             }
           auto loaded = load_owned_revision (store, *target.head);
-          available.revisions.merge (loaded.resources.revisions);
-          available.assets.merge (loaded.resources.assets);
-          available.originals.merge (loaded.resources.originals);
+          available = std::move (loaded.resources);
           return loaded.root;
         }();
-      const auto styled = preview_style (root, style.fragment, mode);
+      const auto styled = preview_styles (root, styles, mode, available);
       if (!styled)
         {
           change.refused.push_back ({ target, styled.error () });
@@ -235,8 +276,25 @@ apply_style (catalog_store &store, edit_events &events,
              std::span<const version_info> targets, const edit_style &style,
              paste_mode mode)
 {
+  return apply_styles (store, events, targets, { &style, 1 }, mode);
+}
+
+std::optional<style_change>
+compress_history (catalog_store &store, edit_events &events,
+                  std::span<const version_info> targets)
+{
+  // an immutable edit already contains only the last state of each instance.
+  // checkpoint it without dropping revisions still needed for undo or layers
+  return apply_styles (store, events, targets, {}, paste_mode::append);
+}
+
+std::optional<style_change>
+apply_styles (catalog_store &store, edit_events &events,
+              std::span<const version_info> targets,
+              std::span<const edit_style> styles, paste_mode mode)
+{
   catalog_write tx (store);
-  auto change = _apply (store, tx, targets, style, mode);
+  auto change = _apply (store, tx, targets, styles, mode);
   if (!change)
     return {};
   catalog_change notice;
@@ -253,27 +311,37 @@ duplicate_with_style (catalog_store &store, edit_events &events,
                       std::span<const version_info> targets,
                       const edit_style &style, paste_mode mode)
 {
+  return duplicate_with_styles (store, events, targets, { &style, 1 }, mode);
+}
+
+facts_change
+duplicate_with_styles (catalog_store &store, edit_events &events,
+                       std::span<const version_info> targets,
+                       std::span<const edit_style> styles, paste_mode mode)
+{
   catalog_write tx (store);
   catalog_detail::record_scope scope;
   auto change = catalog_detail::observe (
       tx, scope,
       [&]
         {
-          std::vector<version_info> copies;
           for (const auto &target : targets)
-            {
-              const auto id = catalog_detail::duplicate (tx, target.id, true);
-              scope.versions.insert (id);
-              scope.places.insert (id);
-              copies.push_back ({ id, target.source, target.head });
-            }
-          const auto changes = _apply (store, tx, copies, style, mode);
-          if (!changes)
-            throw std::invalid_argument (
-                "a photograph changed before duplication");
-          if (!changes->refused.empty ())
-            throw std::invalid_argument (
-                explain (changes->refused.front ().reason));
+            for (const auto &style : styles)
+              {
+                const auto id
+                    = catalog_detail::duplicate (tx, target.id, true);
+                scope.versions.insert (id);
+                scope.places.insert (id);
+                const version_info copy{ id, target.source, target.head };
+                const auto changes
+                    = _apply (store, tx, { &copy, 1 }, { &style, 1 }, mode);
+                if (!changes)
+                  throw std::invalid_argument (
+                      "a photograph changed before duplication");
+                if (!changes->refused.empty ())
+                  throw std::invalid_argument (
+                      explain (changes->refused.front ().reason));
+              }
         });
   catalog_detail::publish (tx, events, change);
   return change;

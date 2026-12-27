@@ -66,7 +66,9 @@ void save_style (catalog_store &store, std::string_view name,
 edit_style load_style (catalog_store &store, std::string_view name);
 bool remove_style (catalog_store &store, std::string_view name,
                    std::string_view operation = {});
-std::vector<std::string> style_names (catalog_store &store);
+void remove_styles (catalog_store &store, std::span<const std::string> names);
+std::vector<std::string> style_names (catalog_store &store,
+                                      std::string_view filter = {});
 std::vector<version_info> freeze_style_targets (catalog_store &store,
                                                 const browse_targets &targets);
 
@@ -84,6 +86,11 @@ edit_style choose_parts (const edit_style &style,
 [[nodiscard]] edit_change preview_style (const valid_edit &root,
                                          const valid_fragment &style,
                                          paste_mode mode);
+
+[[nodiscard]] edit_change preview_styles (const valid_edit &root,
+                                          std::span<const edit_style> styles,
+                                          paste_mode mode,
+                                          revision_resources &available);
 
 struct style_change
 {
@@ -104,10 +111,23 @@ struct style_change
 };
 
 // a conflict leaves all heads unchanged and publishes nothing
+// overwrite clears the destination once, then appends the remaining styles
+[[nodiscard]] std::optional<style_change>
+apply_styles (catalog_store &store, edit_events &events,
+              std::span<const version_info> targets,
+              std::span<const edit_style> styles, paste_mode mode);
+[[nodiscard]] std::optional<style_change>
+compress_history (catalog_store &store, edit_events &events,
+                  std::span<const version_info> targets);
 [[nodiscard]] std::optional<style_change>
 apply_style (catalog_store &store, edit_events &events,
              std::span<const version_info> targets, const edit_style &style,
              paste_mode mode = paste_mode::append);
+// one new version per target and style
+[[nodiscard]] facts_change
+duplicate_with_styles (catalog_store &store, edit_events &events,
+                       std::span<const version_info> targets,
+                       std::span<const edit_style> styles, paste_mode mode);
 [[nodiscard]] facts_change
 duplicate_with_style (catalog_store &store, edit_events &events,
                       std::span<const version_info> targets,

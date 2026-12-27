@@ -9,6 +9,7 @@
 #include "catalog/catalog_schema/schema.h"
 #include "catalog/edit_presets.h"
 #include "catalog/library.h"
+#include "catalog/portable.h"
 #include "catalog/style_file.h"
 #include "ops/demosaic/settings.h"
 #include "ops/exposure/settings.h"
@@ -160,6 +161,15 @@ _history (const cases::profile &paths, edit_events &events)
       query.rules.push_back ({ collection_test{ collection_property::history,
                                                 comparison::equal, kind } });
       check (collect (reader, query, decode_edit).size () == 1);
+      const auto old = *find_version (store, id);
+      const auto change = compress_history (store, events, std::array{ old });
+      check (change && change->updates.size () == 1
+             && find_version (reader, id)->head != old.head);
+      check (*load_owned_revision (reader, change->updates.front ().after).root
+             == *load_owned_revision (reader, *old.head).root);
+      check (collect (reader, query, decode_edit).size () == 1);
+      check (undo_style (store, events, *change)
+             && find_version (reader, id)->head == old.head);
     };
   check_state ("basic");
   const auto before = *find_version (store, id);
@@ -263,6 +273,15 @@ _instances (catalog_store &store, edit_events &events,
   check (save_revision (store, events, *find_version (store, source),
                         cases::valid (changed), resources)
              .has_value ());
+  const auto snapshot_file = paths.output / "snapshot_file.dtsnapshot";
+  export_portable (snapshot_file, store,
+                   version_info{ source, initial.source, *saved },
+                   portable_originals::reference);
+  {
+    catalog_store receiver (paths.output / "snapshots");
+    const auto transfer = import_portable (receiver, events, snapshot_file);
+    check (*load_owned_revision (receiver, transfer.head).root == original);
+  }
   check (remove_version (store, events, source));
   const auto target = *find_version (store, destination);
   auto result = apply_style (store, events, std::array{ target }, snapshot);
@@ -300,8 +319,31 @@ _instances (catalog_store &store, edit_events &events,
   check (undo_facts (store, events, inverse (duplicated))
          && read_document (store, duplicate).root->stack.size () == 4);
 
+  const auto current = *find_version (store, destination);
+  const auto pair = std::array{ snapshot, snapshot };
+  const auto layered = apply_styles (store, events, std::array{ current },
+                                     pair, paste_mode::overwrite);
+  check (layered && layered->updates.size () == 1);
+  const auto combined = read_document (store, destination);
+  check (combined.root->stack.size () == 4 && combined.root->masks.size () == 4
+         && combined.resources.assets.contains (raster.id ()));
+  check (!apply_styles (store, events, std::array{ current }, pair,
+                        paste_mode::append));
+  check (undo_style (store, events, *layered)
+         && find_version (store, destination)->head == current.head);
+  const auto copies = duplicate_with_styles (
+      store, events, std::array{ current }, pair, paste_mode::overwrite);
+  check (copies.places.size () == 2);
+  for (const auto &[id, place] : copies.places)
+    check (read_document (store, id).root->stack.size () == 2);
+  check (undo_facts (store, events, copies));
+  for (const auto &[id, place] : copies.places)
+    check (!find_version (store, id));
+
   save_style (store, "portrait", snapshot.fragment, snapshot.resources,
               { .description = "shared masks" });
+  check (style_names (store, "MASKS")
+         == std::vector<std::string>{ "portrait" });
   const auto package = paths.output / "portrait.dtstyle2";
   export_recipe (package, store, { {}, "portrait" });
   catalog_store empty (paths.output / "receiver");
@@ -311,6 +353,16 @@ _instances (catalog_store &store, edit_events &events,
          && imported.resources.assets == snapshot.resources.assets);
   check (recipe_settings (empty, {}, "portrait").description
          == "shared masks");
+  check (inspect_recipe (package).name == "portrait");
+  save_style (empty, "portrait", scale.fragment, {}, {}, "portrait");
+  check (cases::rejected (
+      [&] { import_recipe (package, empty, "", "another"); }));
+  check (*load_style (empty, "portrait").fragment == *scale.fragment);
+  import_recipe (package, empty, "", "portrait");
+  {
+    auto reader = catalog_store::read_only (empty.file ());
+    check (*load_style (reader, "portrait").fragment == *snapshot.fragment);
+  }
   cases::run_raw (package,
                   "UPDATE styles SET edit=CAST(replace(CAST(edit AS "
                   "TEXT),'exposure','obsolete') AS BLOB),name='broken'");
