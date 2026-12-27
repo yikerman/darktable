@@ -181,8 +181,10 @@ struct criterion
   }
 };
 
-std::vector<criterion>
-_criteria (GtkBox *box, const recipe_options &options)
+}
+
+std::function<std::vector<fact_condition> ()>
+recipe_criteria (GtkBox *box, const std::vector<fact_condition> &conditions)
 {
   std::vector<criterion> fields;
   for (const auto &field : camera_fields ())
@@ -213,7 +215,7 @@ _criteria (GtkBox *box, const recipe_options &options)
                   nullptr });
         };
       const auto n = fields.size ();
-      for (const auto &c : options.conditions)
+      for (const auto &c : conditions)
         if (c.key == field.key)
           add (c);
       if (n == fields.size ()
@@ -224,8 +226,17 @@ _criteria (GtkBox *box, const recipe_options &options)
               || field.key == "monochrome"))
         add ({});
     }
-  return fields;
-}
+  return [fields = std::move (fields)]
+    {
+      std::vector<fact_condition> result;
+      for (const auto &field : fields)
+        if (auto c = field.read ())
+          {
+            check_preset_condition (*c);
+            result.push_back (std::move (*c));
+          }
+      return result;
+    };
 }
 
 void
@@ -278,7 +289,7 @@ _edit (GtkWidget *receiver, catalog_store &store, recipe_name recipe, bool ask,
       = recipe_entry (box, _ ("priority"), std::to_string (options.rank));
   auto *conditions = gtk_expander_new (_ ("matching images"));
   auto *rows = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 4));
-  auto criteria = _criteria (rows, options);
+  auto criteria = recipe_criteria (rows, options.conditions);
   gtk_expander_set_child (GTK_EXPANDER (conditions), GTK_WIDGET (rows));
   gtk_expander_set_expanded (GTK_EXPANDER (conditions),
                              options.automatic || options.matching_only);
@@ -346,9 +357,7 @@ _edit (GtkWidget *receiver, catalog_store &store, recipe_name recipe, bool ask,
               || std::trunc (*rank) != *rank)
             throw std::invalid_argument (_ ("enter an integer priority"));
           next.rank = std::int64_t (*rank);
-          for (const auto &field : criteria)
-            if (auto c = field.read ())
-              next.conditions.push_back (std::move (*c));
+          next.conditions = criteria ();
           std::vector<std::string> keys;
           for (const auto &[key, button] : fields)
             if (gtk_check_button_get_active (button))

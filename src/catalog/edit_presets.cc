@@ -22,8 +22,10 @@ _value (const auto &value)
   return value ? statement::value{ *value } : statement::value{ nullptr };
 }
 
+}
+
 void
-_check (const fact_condition &c)
+check_preset_condition (const fact_condition &c)
 {
   const auto field
       = std::ranges::find (camera_fields (), c.key, &camera_field::key);
@@ -38,8 +40,8 @@ _check (const fact_condition &c)
 }
 
 bool
-_matches (std::span<const fact_condition> conditions,
-          const metadata_fields &facts)
+matches_preset (std::span<const fact_condition> conditions,
+                const metadata_fields &facts)
 {
   if (matches (conditions, facts))
     return true;
@@ -55,6 +57,8 @@ _matches (std::span<const fact_condition> conditions,
   return matches (conditions, original);
 }
 
+namespace
+{
 std::vector<fact_condition>
 _conditions (catalog_store &store, std::int64_t key)
 {
@@ -72,7 +76,7 @@ _conditions (catalog_store &store, std::int64_t key)
         c.low = rows.real (2);
       if (!rows.is_null (3))
         c.high = rows.real (3);
-      _check (c);
+      check_preset_condition (c);
     }
   return conditions;
 }
@@ -108,7 +112,7 @@ catalog_detail::store_recipe (catalog_write &tx, std::string_view operation,
   }
   for (const auto &c : options.conditions)
     {
-      _check (c);
+      check_preset_condition (c);
       statement (tx,
                  "INSERT INTO style_conditions(style,key,pattern,low,high) "
                  "VALUES(?,?,?,?,?)",
@@ -184,7 +188,7 @@ matching_presets (catalog_store &store, std::string_view operation,
   std::vector<std::string> result;
   while (rows.step ())
     if (!rows.integer (2)
-        || _matches (_conditions (store, rows.integer (0)), facts))
+        || matches_preset (_conditions (store, rows.integer (0)), facts))
       result.push_back (rows.text (1));
   return result;
 }
@@ -246,7 +250,7 @@ eligible (const operation_preset &entry, const metadata_fields &facts,
   if (camera.iso_min > 0 || camera.iso_max < std::numeric_limits<float>::max ()
       || facts.contains ("iso"))
     conditions.push_back ({ "iso", {}, camera.iso_min, camera.iso_max });
-  return _matches (conditions, facts);
+  return matches_preset (conditions, facts);
 }
 
 std::optional<owned_preset>
@@ -263,7 +267,7 @@ automatic_preset (catalog_store &store, std::string_view operation,
                   "ORDER BY rank DESC,id DESC",
                   operation);
   while (rows.step ())
-    if (_matches (_conditions (store, rows.integer (0)), facts))
+    if (matches_preset (_conditions (store, rows.integer (0)), facts))
       {
         owned_preset selected{};
         selected.settings = load_preset (store, operation, rows.text (1),

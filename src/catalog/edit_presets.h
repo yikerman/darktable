@@ -11,6 +11,9 @@
 
 namespace dt
 {
+void check_preset_condition (const fact_condition &condition);
+bool matches_preset (std::span<const fact_condition> conditions,
+                     const metadata_fields &facts);
 recipe_options recipe_settings (catalog_store &store,
                                 std::string_view operation,
                                 std::string_view name);

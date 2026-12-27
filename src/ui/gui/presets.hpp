@@ -44,6 +44,8 @@ GtkWidget *recipe_dialog (GtkWidget *receiver, const char *title,
                           menu_action alternative = {});
 GtkEditable *recipe_entry (GtkBox *box, const char *label,
                            const std::string &text = {});
+std::function<std::vector<fact_condition> ()>
+recipe_criteria (GtkBox *box, const std::vector<fact_condition> &conditions);
 GtkCheckButton *recipe_check (GtkBox *box, const char *label, bool active);
 class desk;
 edit_style source_parts (desk &d, const browse_targets &targets);
