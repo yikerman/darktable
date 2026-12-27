@@ -1,0 +1,6 @@
+dt_test(OP_toneequal values.cc dt_operations dt_codec)
+dt_device_tests(OP_toneequal)
+if(BUILD_DESKTOP)
+  dt_gtk_test(OP_toneequal_PANEL panel.cc TIFF::TIFF)
+  dt_desktop(test_OP_toneequal_PANEL)
+endif()

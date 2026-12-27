@@ -9,6 +9,7 @@
 #include "gaussian.h"
 #include "model_grid.h"
 #include "pointwise.h"
+#include "reduction.h"
 #include "rgb_norms.h"
 
 namespace
@@ -152,12 +153,57 @@ public:
   }
 };
 
+class Histogram : public Generator<Histogram>
+{
+public:
+  Input<Buffer<float, 3>> mask{ "mask" };
+  Output<Buffer<int32_t, 1>> bins{ "bins" };
+
+  void
+  generate ()
+  {
+    Var i;
+    RDom r (mask.dim (0).min (), mask.dim (0).extent (), mask.dim (1).min (),
+            mask.dim (1).extent ());
+    const Expr ev = log (mask (r.x, r.y, 0)) / std::log (2.f);
+    bins (i) = 0;
+    bins (clamp (cast<int> ((ev + 10.f) * 32.f), 0, 511)) += 1;
+    bins.dim (0).set_bounds (0, 512);
+    dt::schedule_histogram_1d (get_target (), bins, i, r);
+  }
+};
+
+class Spot : public Generator<Spot>
+{
+public:
+  Input<Buffer<float, 3>> mask{ "mask" };
+  Input<int> x{ "x" }, y{ "y" };
+  Output<Buffer<float, 0>> level{ "level" };
+
+  void
+  generate ()
+  {
+    const Func sample = BoundaryConditions::repeat_edge (mask);
+    Expr value = 0.f;
+    for (int i = -1; i <= 1; ++i)
+      for (int j = -1; j <= 1; ++j)
+        {
+          const float weight = i && j   ? .076555024f
+                               : i || j ? .124401914f
+                                        : .196172249f;
+          value += sample (x + i, y + j, 0) * weight;
+        }
+    level () = value;
+    if (get_target ().has_gpu_feature ())
+      level.gpu_single_thread ();
+  }
+};
+
 class ToneEqual : public Generator<ToneEqual>
 {
 public:
   Input<Buffer<float, 3>> input{ "input" }, mask{ "mask" };
-  Input<float[8]> factors{ "factors" };
-  Input<float> denominator{ "denominator" };
+  Input<Buffer<float, 1>> curve{ "curve" };
   Input<int> display{ "display" };
   Output<Buffer<float, 3>> output{ "output" };
 
@@ -167,16 +213,15 @@ public:
     Var x, y, c;
     const Expr level = mask (x, y, 0);
     const Expr exposure = clamp (log (level) / std::log (2.f), -8.f, 0.f);
-    Expr gain = 0.f;
-    for (int i = 0; i < 8; ++i)
-      {
-        const Expr distance = exposure - (i - 7) * 8.f / 7.f;
-        gain += exp (-distance * distance / denominator) * factors[i];
-      }
+    const Expr last = curve.dim (0).extent () - 1;
+    const Expr coordinate = (exposure + 8.f) * (last / 8.f);
+    const Expr i = clamp (cast<int> (coordinate), 0, last);
+    const Expr gain
+        = lerp (curve (i), curve (min (i + 1, last)), coordinate - i);
     const Expr intensity
         = sqrt (clamp ((level - 1.f / 256.f) * (256.f / 255.f), 0.f, 1.f));
     const Expr pixel = input (x, y, c);
-    output (x, y, c) = select (display != 0, select (c == 3, pixel, intensity),
+    output (x, y, c) = select (c == 3, pixel, display != 0, intensity,
                                pixel * clamp (gain, .25f, 4.f));
     dt::schedule_rgba (get_target (), input, output, x, y, c);
   }
@@ -187,6 +232,8 @@ HALIDE_REGISTER_GENERATOR (Luminance, dt_toneequal_mask)
 HALIDE_REGISTER_GENERATOR (Guided, dt_toneequal_guided)
 HALIDE_REGISTER_GENERATOR (Eigf<false>, dt_toneequal_eigf)
 HALIDE_REGISTER_GENERATOR (Eigf<true>, dt_toneequal_eigf_quantized)
+HALIDE_REGISTER_GENERATOR (Histogram, dt_toneequal_histogram)
+HALIDE_REGISTER_GENERATOR (Spot, dt_toneequal_spot)
 HALIDE_REGISTER_GENERATOR (ToneEqual, dt_toneequal)
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
