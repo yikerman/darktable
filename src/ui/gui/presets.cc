@@ -15,6 +15,23 @@
 
 namespace dt
 {
+const setting<int> workflow_choice{
+  "plugins/darkroom",
+  "workflow",
+  N_ ("auto-apply pixel workflow defaults"),
+  int (pixel_workflow::sigmoid),
+  0,
+  int (pixel_workflow::none),
+  { { int (pixel_workflow::sigmoid), N_ ("scene-referred (sigmoid)") },
+    { int (pixel_workflow::filmic), N_ ("scene-referred (filmic)") },
+    { int (pixel_workflow::agx), N_ ("scene-referred (AgX)") },
+    { int (pixel_workflow::spektrafilm), N_ ("scene-referred (spektrafilm)") },
+    { int (pixel_workflow::display), N_ ("display-referred (legacy)") },
+    { int (pixel_workflow::none), N_ ("none") } },
+  {},
+  true
+};
+
 void
 sort_presets (std::span<menu_action> entries)
 {

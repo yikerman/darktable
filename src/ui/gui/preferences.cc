@@ -9,6 +9,7 @@
 #include "catalog/edit_presets.h"
 #include "ui/gui/desktop/theme.h"
 #include "ui/gui/preferences_dialogs.hpp"
+#include "ui/gui/presets.hpp"
 #include "ui/gui/shortcuts.hpp"
 #include "ui/gui/view_router.hpp"
 
@@ -53,22 +54,6 @@ const setting<std::string> metadata[]{
   { "import", "description", N_ ("description") }
 };
 
-const setting<int> workflow_choice{
-  "plugins/darkroom",
-  "workflow",
-  N_ ("auto-apply pixel workflow defaults"),
-  int (pixel_workflow::sigmoid),
-  0,
-  int (pixel_workflow::none),
-  { { int (pixel_workflow::sigmoid), N_ ("scene-referred (sigmoid)") },
-    { int (pixel_workflow::filmic), N_ ("scene-referred (filmic)") },
-    { int (pixel_workflow::agx), N_ ("scene-referred (AgX)") },
-    { int (pixel_workflow::spektrafilm), N_ ("scene-referred (spektrafilm)") },
-    { int (pixel_workflow::display), N_ ("display-referred (legacy)") },
-    { int (pixel_workflow::none), N_ ("none") } },
-  {},
-  true
-};
 const setting<bool> per_camera{ "plugins/darkroom/basecurve",
                                 "auto_apply_percamera_presets",
                                 N_ ("auto-apply per camera basecurve presets"),

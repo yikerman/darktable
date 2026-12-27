@@ -9,10 +9,12 @@
 
 #include "catalog/edit_presets.h"
 #include "catalog/style_file.h"
-#include "ui/gui/desktop/dialogs.h"
+#include "ui/gui/settings.hpp"
 
 namespace dt
 {
+extern const setting<int> workflow_choice;
+
 void sort_presets (std::span<menu_action> entries);
 void edit_preset (GtkWidget *receiver, catalog_store &store,
                   const valid_edit &root, instance_id target,

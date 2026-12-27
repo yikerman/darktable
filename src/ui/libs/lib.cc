@@ -963,7 +963,10 @@ panel_stack::panel_stack (GtkBox *parent, catalog_store &store,
                                         std::move (compare)))
 {
   binding->context.workers = workers;
-  binding->context.workflow = workflow (store);
+  // rebinding an open photograph must also work while the catalog is locked
+  if (hooks.preferences)
+    binding->context.workflow
+        = pixel_workflow (hooks.preferences->get (workflow_choice));
   binding->context.preferred
       = [&store, &editor = binding->context.editor] (instance_id target)
     {
