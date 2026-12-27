@@ -89,6 +89,9 @@ changes (where available).
 
 ## Other Changes
 
+- Correct camera times and match photographs to a GPX track in
+  the lighttable or map view.
+
 - Complete tag names while typing and move branches by dragging.
   Choose which fields appear in the metadata editor and image
   information panel. Hidden or private fields stay out of exports.
