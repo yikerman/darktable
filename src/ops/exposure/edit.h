@@ -48,9 +48,8 @@ struct exposure_transform
   float black, scale;
 };
 
-// the settings alone put the white at 2^-ev, which is above their black. what
-// the camera did is a gain on top, and so is automatic exposure, which takes
-// the correction that was measured in the original
+float exposure_compensation (const exposure_settings &settings,
+                             exposure_facts facts);
 exposure_transform resolve_exposure (const exposure_settings &settings,
                                      exposure_facts facts,
                                      std::optional<float> measured_ev = {});

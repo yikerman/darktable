@@ -321,9 +321,10 @@ prepare_photo (request_ptr request, const decoded_image &original,
   for (auto &stage : photo.plan.stages)
     {
       const auto &decoded = photo.source (stage);
-      if (std::ranges::any_of (
-              stage.steps, [] (const prepared_step &step)
-                { return step.candidate && step.op.histogram (); }))
+      const auto meter = [] (const prepared_step &step)
+        { return step.candidate && step.op.histogram (); };
+      if (auto first = std::ranges::find_if (stage.steps, meter);
+          first != stage.steps.end ())
         {
           auto &histogram = histograms[decoded.source];
           if (!histogram)
@@ -338,6 +339,22 @@ prepare_photo (request_ptr request, const decoded_image &original,
                   analyze_raw (decoded));
             }
           stage.histogram = histogram;
+          // the measured gain also changes where later steps clip
+          auto levels = first->saturation;
+          for (auto &step : std::ranges::subrange (first, stage.steps.end ()))
+            {
+              step.saturation = levels;
+              if (meter (step))
+                {
+                  const auto resolve = resolver_for (step.op.spec->name);
+                  step.op.settings
+                      = resolve ({}, step.op.settings,
+                                 context_of (photo.plan, stage, step,
+                                             step.change.bounds));
+                }
+              if (step.apply)
+                levels = step.op.saturation (step.frame, levels);
+            }
         }
       if (decoded.facts.mosaic ()
           && stage.image->color.profile != DT_COLORSPACE_NONE)

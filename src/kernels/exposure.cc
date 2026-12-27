@@ -5,6 +5,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "color.h"
 #include "pointwise.h"
 
 namespace
@@ -27,8 +28,35 @@ public:
     dt::schedule_rgba (get_target (), input, output, x, y, c);
   }
 };
+
+class ExposureSpot : public Generator<ExposureSpot>
+{
+public:
+  Input<float[3]> rgb{ "rgb" }, luminance{ "luminance" };
+  Input<float> adjustment{ "adjustment" }, target{ "lightness" };
+  Output<Buffer<float, 1>> sample{ "sample" };
+
+  void
+  generate ()
+  {
+    Var c;
+    const Expr y = rgb[0] * luminance[0] + rgb[1] * luminance[1]
+                   + rgb[2] * luminance[2];
+    const Expr goal = dt::lab_to_xyz ({ target, 0.f, 0.f })[1];
+    const Expr correction = select (y > 1e-5f && goal > 1e-5f,
+                                    log (goal / y) / std::log (2.f), 0.f);
+    const Expr exposed = y * pow (2.f, adjustment);
+    sample (c) = mux (
+        c, { dt::xyz_to_lab ({ 0.f, y, 0.f })[0],
+             clamp (dt::xyz_to_lab ({ 0.f, exposed, 0.f })[0], 0.f, 100.f),
+             dt::encode_srgb (clamp (y, 0.f, 1.f)), dt::encode_srgb (goal),
+             correction, select (y > 1e-5f && goal > 1e-5f, 1.f, 0.f) });
+    sample.dim (0).set_bounds (0, 6);
+  }
+};
 }
 
+HALIDE_REGISTER_GENERATOR (ExposureSpot, dt_exposure_spot)
 HALIDE_REGISTER_GENERATOR (Exposure, dt_exposure)
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py

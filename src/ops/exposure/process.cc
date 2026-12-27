@@ -13,13 +13,23 @@
 
 namespace dt::ops
 {
+exposure_settings
+exposure_resolve (const exposure_settings &p, const operation_context &context)
+{
+  auto resolved = p;
+  if (p.deflicker)
+    resolved.measured
+        = deflicker_ev (*context.histogram, p.percentile, p.target);
+  return resolved;
+}
+
 image_buffer
 exposure (device_chain &chain, const image_buffer &input,
           const exposure_settings &p, const operation_context &context)
 {
-  std::optional<float> measured;
-  if (p.deflicker)
-    measured = deflicker_ev (*context.histogram, p.percentile, p.target);
+  const auto measured = p.deflicker && !p.measured
+                            ? exposure_resolve (p, context).measured
+                            : p.measured;
   const auto [black, scale]
       = resolve_exposure (p, camera_exposure (*context.frame.facts), measured);
   return invoke_image (chain, input.bounds (), input.format (), input.grid (),

@@ -43,49 +43,6 @@ _clear (GtkBox *box)
     gtk_box_remove (box, widget);
 }
 
-settings
-_exposure_defaults (const panel_context &c, instance_id id)
-{
-  const auto image = c.editor.current ();
-  const auto first
-      = std::ranges::find_if (image->stack, [] (const instance &i)
-                                { return i.params.is<exposure_settings> (); });
-  return default_exposure (first != image->stack.end () && first->id == id,
-                           image->input.kind != input_kind::rgb,
-                           image->input.kind == input_kind::monochrome,
-                           c.baseline);
-}
-
-panel_content
-_quick_exposure (const panel_context &c, instance_id id)
-{
-  const auto defaults = _exposure_defaults (c, id).as<exposure_settings> ();
-  auto *ev = exposure_control ({ id, exposure_field::ev }, c.editor, c.actions,
-                               c.events, defaults);
-  return { ev, [ev] { unbind_exposure (ev); }, {}, ev };
-}
-
-panel_content
-_exposure (const panel_context &c, instance_id id)
-{
-  auto *body = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
-  const auto defaults = _exposure_defaults (c, id).as<exposure_settings> ();
-  auto *ev = exposure_control ({ id, exposure_field::ev }, c.editor, c.actions,
-                               c.events, defaults);
-  auto *black = exposure_control ({ id, exposure_field::black }, c.editor,
-                                  c.actions, c.events, defaults);
-  gtk_box_append (GTK_BOX (body), ev);
-  gtk_box_append (GTK_BOX (body), black);
-  return { body,
-           [ev, black]
-             {
-               unbind_exposure (ev);
-               unbind_exposure (black);
-             },
-           {},
-           ev };
-}
-
 struct row
 {
   instance_id id;
@@ -157,15 +114,21 @@ struct frame
 };
 }
 
+namespace ops
+{
+settings exposure_defaults (const panel_context &, instance_id);
+}
+
 std::span<const panel_definition>
 editor_panels ()
 {
   static const auto definitions = []
     {
-      std::vector<panel_definition> list{ { "exposure", N_ ("exposure"),
-                                            _exposure, _exposure_defaults,
-                                            _quick_exposure } };
+      std::vector<panel_definition> list;
       append_operation_panels (list);
+      std::ranges::find (list, std::string_view (exposure_settings::name),
+                         &panel_definition::name)
+          ->defaults = ops::exposure_defaults;
       return list;
     }();
   return definitions;
@@ -416,8 +379,15 @@ struct panel_stack::state : std::enable_shared_from_this<state>
           { _ ("reset"), run ([id] (state &s) { s.reset (id); }) });
     const auto names = preset_names (store, item->params.name);
     const auto &spec = operation (item->params.name);
+    const bool exposure = item->params.is<exposure_settings> ();
+    if (exposure && context.facts.sensor)
+      choices.push_back ({ _ ("scene-referred default"),
+                           run ([id] (state &s) { s.reset (id); }) });
     for (const auto &choice : spec.presets)
       {
+        if (exposure
+            && !(context.original && context.original->integer_mosaic ()))
+          continue;
         std::string label = _ (choice.label);
         if (std::ranges::contains (names, label))
           label += _ (" (built-in)");

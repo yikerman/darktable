@@ -52,8 +52,8 @@ default_exposure (bool first, bool scene_raw, bool monochrome, float baseline)
   return defaults;
 }
 
-static float
-_compensation (const exposure_settings &e, exposure_facts facts)
+float
+exposure_compensation (const exposure_settings &e, exposure_facts facts)
 {
   return (e.compensate_highlights ? facts.highlight_bias : 0.f)
          - (e.compensate_bias ? facts.camera_bias : 0.f);
@@ -92,11 +92,15 @@ change_exposure (exposure_settings e, exposure_field field, float value,
       break;
     }
 
-  // keep the requested field and move the other one
-  if (const float white = std::exp2 (-e.ev); !(e.black < white))
+  // the inactive white point must not constrain a deflicker edit
+  if (e.deflicker)
+    return e;
+  const float bias
+      = e.gain_after_black ? 0.f : exposure_compensation (e, facts);
+  if (const float white = std::exp2 (-(e.ev + bias)); e.black >= white)
     {
       if (field == exposure_field::black)
-        e.ev = -std::log2 (e.black + .01f);
+        e.ev = -std::log2 (e.black + .01f) - bias;
       else
         e.black = white - .01f;
     }
@@ -116,9 +120,16 @@ resolve_exposure (const exposure_settings &e, exposure_facts facts,
                   std::optional<float> measured_ev)
 {
   pre (e.deflicker == measured_ev.has_value ());
-  if (measured_ev)
-    return { e.black, std::exp2 (*measured_ev) };
-  return { e.black, std::exp2 (_compensation (e, facts))
-                        / (std::exp2 (-e.ev) - e.black) };
+  const auto bias = exposure_compensation (e, facts);
+  if (e.gain_after_black)
+    {
+      if (measured_ev)
+        return { e.black, std::exp2 (*measured_ev) };
+      return { e.black, std::exp2 (bias) / (std::exp2 (-e.ev) - e.black) };
+    }
+  // a preset may have come from a camera with a different compensation
+  const float white = std::exp2 (-measured_ev.value_or (e.ev + bias));
+  const float black = e.black >= white ? white - .01f : e.black;
+  return { black, 1.f / (white - black) };
 }
 }

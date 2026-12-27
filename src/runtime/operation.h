@@ -66,8 +66,11 @@ struct erased_kernel<Function>
 //                             const NAME_settings &,
 //                             const operation_context &);
 // NAME of the resolved settings on a window equals this window of the whole
+// a HISTOGRAM operation instead uses context.histogram and needs no pixels
+using resolver_input
+    = std::optional<std::reference_wrapper<const image_buffer>>;
 using operation_resolver
-    = typed_settings (const image_buffer &, const typed_settings &,
+    = typed_settings (resolver_input, const typed_settings &,
                       const operation_context &);
 
 template <auto Function> struct erased_resolver;
@@ -76,10 +79,22 @@ template <class T, T (*Function) (const image_buffer &, const T &,
 struct erased_resolver<Function>
 {
   static typed_settings
-  run (const image_buffer &complete, const typed_settings &settings,
+  run (resolver_input complete, const typed_settings &settings,
        const operation_context &context)
   {
-    return typed_settings (Function (complete, settings.as<T> (), context));
+    return typed_settings (
+        Function (present (complete).get (), settings.as<T> (), context));
+  }
+};
+
+template <class T, T (*Function) (const T &, const operation_context &)>
+struct erased_resolver<Function>
+{
+  static typed_settings
+  run (resolver_input, const typed_settings &settings,
+       const operation_context &context)
+  {
+    return typed_settings (Function (settings.as<T> (), context));
   }
 };
 

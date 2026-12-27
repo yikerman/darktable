@@ -1,4 +1,4 @@
-# dt_operation(NAME [PANEL [QUICK]] [RESOLVE] [KERNELS kernels] [SOURCES files] [LIBRARIES libraries]
+# dt_operation(NAME [PANEL [QUICK]] [RESOLVE|HISTOGRAM] [KERNELS kernels] [SOURCES files] [LIBRARIES libraries]
 #              [PANEL_LIBRARIES libraries])
 # registers src/ops/NAME from its CMakeLists.txt. settings.cc defines
 # extern const operation_spec dt::ops::NAME_spec, process.cc the function
@@ -7,7 +7,7 @@
 # are headless helpers. panel.cc defines
 # dt::ops::NAME_panel, and with QUICK also NAME_quick. The desktop compiles it.
 function(dt_operation name)
-  cmake_parse_arguments(OP "PANEL;QUICK;RESOLVE" "" "KERNELS;SOURCES;LIBRARIES;PANEL_LIBRARIES" ${ARGN})
+  cmake_parse_arguments(OP "PANEL;QUICK;RESOLVE;HISTOGRAM" "" "KERNELS;SOURCES;LIBRARIES;PANEL_LIBRARIES" ${ARGN})
   if(OP_UNPARSED_ARGUMENTS OR NOT name MATCHES "^[a-z][a-z0-9_]*$")
     message(FATAL_ERROR "Invalid operation declaration: ${name}")
   endif()
@@ -16,7 +16,9 @@ function(dt_operation name)
     message(FATAL_ERROR "Duplicate operation: ${name}")
   endif()
   set_property(GLOBAL APPEND PROPERTY DT_OPERATIONS "${name}")
-  if(OP_RESOLVE)
+  if(OP_HISTOGRAM)
+    set_property(GLOBAL APPEND PROPERTY DT_METERED "${name}")
+  elseif(OP_RESOLVE)
     set_property(GLOBAL APPEND PROPERTY DT_RESOLVED "${name}")
   endif()
   set(dir "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -45,6 +47,7 @@ endfunction()
 function(dt_write_operations specs_file kernels_file)
   get_property(names GLOBAL PROPERTY DT_OPERATIONS)
   get_property(resolved GLOBAL PROPERTY DT_RESOLVED)
+  get_property(metered GLOBAL PROPERTY DT_METERED)
   set(declarations "")
   set(specs "")
   set(kernels "")
@@ -58,10 +61,14 @@ function(dt_write_operations specs_file kernels_file)
       "image_buffer ${name}(device_chain &, const image_buffer &, const ${name}_settings &, const operation_context &);\n")
     string(APPEND lookups "  if(name == \"${name}\") return erased_kernel<ops::${name}>::run;\n")
   endforeach()
-  foreach(name IN LISTS resolved)
+  foreach(name IN LISTS resolved metered)
+    set(input "const image_buffer &, ")
+    if(name IN_LIST metered)
+      set(input "")
+    endif()
     string(APPEND includes "#include \"ops/${name}/settings.h\"\n")
     string(APPEND kernels
-      "${name}_settings ${name}_resolve(const image_buffer &, const ${name}_settings &, const operation_context &);\n")
+      "${name}_settings ${name}_resolve(${input}const ${name}_settings &, const operation_context &);\n")
     string(APPEND resolvers "  if(name == \"${name}\") return erased_resolver<ops::${name}_resolve>::run;\n")
   endforeach()
   file(CONFIGURE OUTPUT "${specs_file}" CONTENT

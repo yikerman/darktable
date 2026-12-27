@@ -188,7 +188,10 @@ _catalog (const cases::profile &paths)
   if (*style.fragment != fragment)
     return 15;
   const auto boost = load_preset (store, "exposure", "boost");
-  if (boost.values != exposure_settings{ 2, -.5f }
+  if (boost.values
+          != exposure_settings{ .ev = 2,
+                                .black = -.5f,
+                                .gain_after_black = true }
       || boost.keys != std::vector<std::string>{ "ev" })
     return 16;
   save_style (store, "again", style.fragment, style.resources);

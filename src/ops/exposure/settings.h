@@ -7,6 +7,8 @@
 
 #pragma once
 
+#include <optional>
+
 namespace dt::ops
 {
 struct exposure_settings
@@ -16,6 +18,8 @@ struct exposure_settings
   bool deflicker = false;
   float percentile = 50, target = -4;
   bool compensate_bias = false, compensate_highlights = true;
+  bool gain_after_black = false; // version 1 multiplied the normalized result
+  std::optional<float> measured{}; // only in the prepared render
   bool operator== (const exposure_settings &) const = default;
 };
 }
