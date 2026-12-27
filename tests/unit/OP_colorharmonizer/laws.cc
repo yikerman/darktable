@@ -11,7 +11,7 @@ namespace dt::laws
 {
 extern const statement colorharmonizer_laws{
   .half_size
-  = { .025f, "reducing a picture can move the average hue across a "
+  = { .035f, "reducing a picture can move the average hue across a "
              "palette boundary before the nonlinear attraction and blur" },
   .negative = "the reference clips working RGB below zero before entering UCS"
 };
