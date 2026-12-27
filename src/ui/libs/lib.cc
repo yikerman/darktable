@@ -719,6 +719,7 @@ panel_stack::panel_stack (GtkBox *parent, catalog_store &store,
   binding->context.preferences = hooks.preferences;
   binding->context.pick = std::move (pick);
   binding->context.pick_area = std::move (pick_area);
+  binding->context.sample = std::move (hooks.sample);
   if (workers)
     binding->document.emplace (binding->image, original, *workers);
   binding->context.original = std::move (original);

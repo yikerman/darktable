@@ -30,7 +30,7 @@ struct limits
   double quantize (double value) const;
 };
 
-GtkWidget *picker_button (const char *label);
+GtkWidget *picker_button (const char *label, std::optional<float> shade = {});
 GtkWidget *add_picker (GtkWidget *slider, const char *label);
 
 enum class marker

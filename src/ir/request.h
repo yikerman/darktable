@@ -72,7 +72,8 @@ enum class measurement_kind
 {
   picker,
   histogram,
-  waveform
+  waveform,
+  range
 };
 enum class measurement_space
 {
@@ -85,6 +86,20 @@ enum class measurement_space
             // pending
 };
 
+enum class rgb_range_source
+{
+  all,
+  luminance,
+  maximum,
+  average,
+  sum,
+  norm,
+  power,
+  red,
+  green,
+  blue
+};
+
 struct measurement_request
 {
   measurement_kind kind;
@@ -92,6 +107,8 @@ struct measurement_request
   pixel_rect region;
   std::optional<instance_id> through{};
   bool before = false;
+  // an empty region measures the whole input of a range request
+  rgb_range_source range = rgb_range_source::all;
   bool operator== (const measurement_request &) const = default;
 };
 

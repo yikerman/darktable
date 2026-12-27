@@ -308,10 +308,19 @@ _evaluate_tiled (const request_ptr &request, const decoded_image &original,
           = scope_counts::bins * 4 * sizeof (std::uint32_t);
       const auto table = [] (const measurement_request &m) -> std::size_t
         {
-          return m.kind == measurement_kind::picker ? 0
-                 : m.kind == measurement_kind::histogram
-                     ? column
-                     : m.region.width * column;
+          if (m.kind == measurement_kind::waveform)
+            return m.region.width * column;
+          return m.kind == measurement_kind::histogram ? column : 0;
+        };
+      const auto range_bytes = [&] (const measurement_request &m)
+        {
+          const auto step = std::ranges::find_if (
+              stage.steps, [&] (const auto &s)
+                { return stage.image->stack[s.index].id == m.through; });
+          const int width = m.region == pixel_rect{} ? step->frame.bounds.width
+                                                     : m.region.width;
+          // one pair per source column and the final pair
+          return (std::size_t (width) + 1) * 2 * sizeof (float);
         };
       std::size_t host = 0, device = 0;
       for (const auto &s : photo.plan.stages)
@@ -327,7 +336,8 @@ _evaluate_tiled (const request_ptr &request, const decoded_image &original,
         }
       if (options.device != backend::cpu)
         for (const auto &m : settings.measurements)
-          device += table (m);
+          device += m.kind == measurement_kind::range ? range_bytes (m)
+                                                      : table (m);
       try
         {
           if (options.device != backend::cpu)
@@ -348,6 +358,8 @@ _evaluate_tiled (const request_ptr &request, const decoded_image &original,
           const auto height = std::size_t (m.region.height);
           if (m.kind == measurement_kind::picker)
             admit (height * 3 * 4 * sizeof (float));
+          else if (m.kind == measurement_kind::range)
+            admit (range_bytes (m));
           else
             {
               if (m.kind == measurement_kind::histogram)

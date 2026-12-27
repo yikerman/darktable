@@ -34,9 +34,10 @@ target_link_libraries(dt_camera_profile PUBLIC dt_grid dt_point dt_order PkgConf
 dt_device_kernels(dt_camera_profile dng_look table_input table_output)
 
 add_library(dt_analysis STATIC analysis.cc)
-target_link_libraries(dt_analysis PUBLIC dt_request dt_spatial PRIVATE dt_hl_histogram_raw_cpu
+target_link_libraries(dt_analysis PUBLIC dt_request dt_spatial PRIVATE dt_point dt_hl_histogram_raw_cpu
   dt_hl_histogram_raw_float_cpu dt_hl_raw_quantile_cpu)
-dt_device_kernels(dt_analysis picker_summary histogram_rgb histogram_lab waveform_rgb waveform_lab)
+dt_device_kernels(dt_analysis picker_summary histogram_rgb histogram_lab waveform_rgb waveform_lab
+                  rgblevels_measure rgblevels_measure_norm)
 
 add_library(dt_frame STATIC frame_output.cc delivery.cc)
 target_link_libraries(dt_frame PUBLIC dt_prepare dt_point PRIVATE dt_input_image dt_output_tags PkgConfig::LCMS2

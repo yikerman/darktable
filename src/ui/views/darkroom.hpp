@@ -216,13 +216,13 @@ private:
   std::optional<exposure_suggestion> suggestion;
   struct sample_target
   {
-    instance_id instance;
-    measurement_space space;
-    sample_receiver receive;
-    bool area;
+    measurement_request measurement;
+    sample_extent extent;
+    observation_receiver receive;
+    std::optional<guint> return_mode;
     std::optional<request_id> pending{};
   };
-  std::optional<sample_target> picker;
+  std::shared_ptr<sample_target> picker;
   std::shared_ptr<canvas_claim> sampling;
   struct sample_box
   {
@@ -261,6 +261,11 @@ private:
   void select_scope ();
   void start_sample (instance_id id, measurement_space space,
                      sample_receiver receive, bool area);
+  std::function<void ()> start_sample (measurement_request measurement,
+                                       sample_extent extent,
+                                       observation_receiver receive,
+                                       bool restore_mode = true);
+  void restore_sample_mode (const sample_target &target);
   void clear_sample ();
   void take_canvas ();
   void pick (drag_phase phase, pointer_sample p, const canvas_frame &frame);

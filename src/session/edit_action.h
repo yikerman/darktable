@@ -41,6 +41,7 @@ struct replace_settings
   instance_id target;
   settings params;
   std::optional<gesture> drag{};
+  bool enable = false;
 };
 struct select_revision
 {

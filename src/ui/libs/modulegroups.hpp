@@ -19,9 +19,24 @@ struct color_panel;
 class work_queue;
 class settings_store;
 struct picker_values;
+struct observation;
+struct scope_counts;
 struct decoded_image;
 enum class measurement_space;
 using sample_receiver = std::function<void (const picker_values &)>;
+
+enum class sample_extent
+{
+  point,
+  area,
+  whole
+};
+
+using observation_receiver = std::function<void (const observation *)>;
+// one reading before an instance, or null on cancellation
+// the returned function cancels only this request
+using module_sample = std::function<std::function<void ()> (
+    measurement_request, sample_extent, observation_receiver)>;
 
 struct panel_context
 {
@@ -35,6 +50,7 @@ struct panel_context
       pick{};
   std::function<void (instance_id, measurement_space, sample_receiver)>
       pick_area{};
+  module_sample sample{};
   std::shared_ptr<const decoded_image> original{};
   // work on the photograph. unbinding the panel ends the tool
   std::function<std::shared_ptr<canvas_claim> (canvas_tool)> take_canvas{};
@@ -76,6 +92,7 @@ struct panel_content
   std::function<void (const instance &)> refresh{};
   GtkWidget *primary = nullptr;
   std::function<void ()> reset{};
+  std::function<void (const scope_counts *)> input_histogram{};
 };
 
 struct panel_definition
@@ -105,6 +122,7 @@ struct module_hooks
   std::function<void (GtkBox *header, instance_id)> header{};
   std::function<void (GtkBox *header, GtkBox *body, instance_id)> blend{};
   settings_store *preferences = nullptr;
+  module_sample sample{};
 };
 
 class panel_stack

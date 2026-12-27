@@ -130,6 +130,7 @@ edit_actions::apply (const edit_command &command)
           || change->params.name != item->params.name)
         return edit_result::rejected;
       item->params = change->params;
+      item->enabled = item->enabled || change->enable;
       return store (std::move (next), change->drag);
     }
   if (const auto *set = std::get_if<set_exposure> (&command))

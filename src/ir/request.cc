@@ -139,7 +139,17 @@ capture_request (const valid_edit &root, const revision_resources &available,
     }
   for (const auto &m : options.measurements)
     {
-      m.region.validate ();
+      if (m.kind == measurement_kind::range)
+        {
+          if (!m.before || m.space != measurement_space::working
+              || m.range < rgb_range_source::all
+              || m.range > rgb_range_source::blue)
+            throw std::invalid_argument ("invalid working range measurement");
+          if (m.region != pixel_rect{})
+            m.region.validate ();
+        }
+      else
+        m.region.validate ();
       if (m.before && !m.through)
         throw std::invalid_argument ("missing measurement stage");
       if (m.through

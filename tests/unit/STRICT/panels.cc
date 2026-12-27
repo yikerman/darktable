@@ -144,8 +144,11 @@ _controls (photograph &photo)
                         other };
           raw.stack[1].id = id;
           editor.apply (cases::valid (raw));
-          const panel_context context{ editor, actions, photo.events, {},
-                                       0,      {},      {},           source };
+          const panel_context context{ .editor = editor,
+                                       .actions = actions,
+                                       .events = photo.events,
+                                       .facts = {},
+                                       .original = source };
           const auto *def = _panel (name);
           auto panel = def->build (context, id);
           g_object_ref_sink (panel.widget);
@@ -163,17 +166,17 @@ _controls (photograph &photo)
           == action_result::changed);
       std::function<void (std::array<float, 3>)> color;
       sample_receiver area;
-      const panel_context context{
-        editor,
-        actions,
-        photo.events,
-        {},
-        0,
-        [&] (instance_id, auto receive) { color = std::move (receive); },
-        [&] (instance_id, measurement_space, sample_receiver receive)
-          { area = std::move (receive); },
-        source
-      };
+      const panel_context context{ .editor = editor,
+                                   .actions = actions,
+                                   .events = photo.events,
+                                   .facts = {},
+                                   .pick = [&] (instance_id, auto receive)
+                                     { color = std::move (receive); },
+                                   .pick_area
+                                   = [&] (instance_id, measurement_space,
+                                          sample_receiver receive)
+                                     { area = std::move (receive); },
+                                   .original = source };
       const auto *def = _panel (name);
       auto panel = def->build (context, id);
       g_object_ref_sink (panel.widget);

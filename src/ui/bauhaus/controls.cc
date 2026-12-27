@@ -882,13 +882,15 @@ limits::stepped (double value, double steps, double lo, double hi,
 }
 
 GtkWidget *
-picker_button (const char *label)
+picker_button (const char *label, std::optional<float> shade)
 {
   auto *button
       = icon_button (label,
-                     [] (const paint_context &ctx)
+                     [shade] (const paint_context &ctx)
                        {
                          auto *cr = ctx.cr;
+                         if (shade)
+                           cairo_set_source_rgb (cr, *shade, *shade, *shade);
                          cairo_scale (cr, ctx.width, ctx.height);
                          cairo_arc (cr, .12, .88, .09, 0, 2 * G_PI);
                          cairo_fill (cr);

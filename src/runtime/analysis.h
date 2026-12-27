@@ -33,6 +33,11 @@ struct picker_values
   std::array<float, 3> mean, minimum, maximum;
 };
 
+struct measured_range
+{
+  std::optional<std::pair<float, float>> limits;
+};
+
 struct scope_counts
 {
   static constexpr int bins = 256;
@@ -54,13 +59,15 @@ struct observation
   measurement_request request;
   sample_format format;
   sample_grid grid;
-  std::variant<picker_values, scope_counts> values;
+  std::variant<picker_values, scope_counts, measured_range> values;
 };
 
 // supply the exact stage in the requested space, before any viewport clipping.
 // the values are on the host
 observation measure (device_chain &chain, const image_buffer &pixels,
-                     const measurement_request &request);
+                     const measurement_request &request,
+                     dt_colorspaces_color_profile_type_t working
+                     = DT_COLORSPACE_NONE);
 inline void
 complete (device_chain &, const observation &)
 {

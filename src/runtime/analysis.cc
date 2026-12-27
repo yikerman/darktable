@@ -7,6 +7,7 @@
 
 #include "runtime/analysis.h"
 
+#include "runtime/point.h"
 #include "runtime/spatial.h"
 
 #include "dt_hl_histogram_raw_cpu.h"
@@ -15,6 +16,8 @@
 #include "kernels/histogram_lab.h"
 #include "kernels/histogram_rgb.h"
 #include "kernels/picker_summary.h"
+#include "kernels/rgblevels_measure.h"
+#include "kernels/rgblevels_measure_norm.h"
 #include "kernels/waveform_lab.h"
 #include "kernels/waveform_rgb.h"
 
@@ -129,10 +132,52 @@ _scope (device_chain &chain, const image_buffer &region, bool waveform)
   return { columns, { table, table->data () } };
 }
 
+static measured_range
+_range (device_chain &chain, const image_buffer &region,
+        rgb_range_source source, dt_colorspaces_color_profile_type_t working)
+{
+  const auto table = chain.array<float> ({ 2 });
+  using enum rgb_range_source;
+  if (source == all || source >= red)
+    {
+      const int first = source == all ? 0 : int (source) - int (red);
+      chain.submit (kernels::rgblevels_measure, region, first,
+                    source == all ? 3 : 1, table);
+    }
+  else
+    {
+      const auto &m = working_profile (working).to_xyz;
+      chain.submit (kernels::rgblevels_measure_norm, region, int (source),
+                    m[1], m[4], m[7], table);
+    }
+  chain.read_host (table);
+  const float low = (*table) (0), high = (*table) (1);
+  if (low <= high && std::isfinite (low) && std::isfinite (high))
+    return { std::pair{ low, high } };
+  return {};
+}
+
 observation
 measure (device_chain &chain, const image_buffer &pixels,
-         const measurement_request &request)
+         const measurement_request &request,
+         dt_colorspaces_color_profile_type_t working)
 {
+  if (request.kind == measurement_kind::range)
+    {
+      if (pixels.format ().model != color_model::rgb)
+        throw std::invalid_argument ("range measurement requires working RGB");
+      auto measured = request;
+      const auto region
+          = request.region == pixel_rect{}
+                ? std::optional{ pixels.bounds () }
+                : intersection (pixels.bounds (), request.region);
+      measured.region = region.value_or (pixel_rect{});
+      const auto values
+          = region ? _range (chain, window_of (chain, pixels, *region),
+                             request.range, working)
+                   : measured_range{};
+      return { measured, pixels.format (), pixels.grid (), values };
+    }
   if (pixels.format ().model != color_model::rgb
       && pixels.format ().model != color_model::lab)
     throw std::invalid_argument ("measurement requires RGB or Lab samples");

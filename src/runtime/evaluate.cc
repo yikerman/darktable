@@ -61,6 +61,10 @@ _observe (device_chain &chain, const render_request &request,
     case measurement_space::input_rgb:
       return measure (chain, image, measurement);
     case measurement_space::working:
+      if (measurement.kind == measurement_kind::range)
+        return measure (chain,
+                        output ? _working (chain, request, image) : image,
+                        measurement, working);
       return measure (chain, part (), measurement);
     case measurement_space::lab:
       return measure (chain, rgb_to_lab (chain, part (), working),

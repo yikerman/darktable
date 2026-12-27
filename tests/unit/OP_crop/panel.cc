@@ -348,8 +348,11 @@ main ()
         = std::make_shared<const decoded_image> (cases::rgb_original (
             {}, image_buffer::allocate (
                     input, { color_model::rgb, channel_role::alpha })));
-    const panel_context context{ editor, actions, events, {},
-                                 0,      {},      {},     original };
+    const panel_context context{ .editor = editor,
+                                 .actions = actions,
+                                 .events = events,
+                                 .facts = {},
+                                 .original = original };
     const auto definition = std::ranges::find (
         editor_panels (), std::string_view ("crop"), &panel_definition::name);
     const auto direct = definition->build (context, frame),
