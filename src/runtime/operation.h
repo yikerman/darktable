@@ -35,6 +35,7 @@ struct operation_context
   // the picture of a layer_source, complete and in the working space
   const image_buffer *layer = nullptr;
   const typed_settings *view = nullptr; // see operation_spec::view
+  source_id source{};
 };
 
 // an operation computes its picture with a function of its own settings:

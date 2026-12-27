@@ -76,26 +76,49 @@ class Grain : public Generator<Grain>
 {
 public:
   Input<Buffer<float, 3>> input{ "input" };
-  Input<Buffer<float, 1>> response{ "response" };
-  Input<float[3]> frequency{ "frequency" }, phase{ "phase" };
-  Input<float> strength{ "strength" }, iscale{ "iscale" };
-  Input<int> samples{ "samples" };
+  Input<float[3]> frequency{ "frequency" }, phase_x{ "phase_x" },
+      phase_y{ "phase_y" };
+  Input<float> strength{ "strength" }, delta{ "delta" };
+  Input<int> samples{ "samples" }, response_size{ "response_size" };
   Output<Buffer<float, 3>> output{ "output" };
 
   Expr
   paper (Expr noise, Expr lightness)
   {
-    constexpr int grid = 128;
-    response.dim (0).set_bounds (0, grid * grid);
-    const Expr u = clamp (noise + .5f, 0.f, 1.f) * (grid - 1);
-    const Expr v = clamp (lightness / 100.f, 0.f, 1.f) * (grid - 1);
-    const Expr i = min (cast<int> (u), grid - 2);
-    const Expr j = min (cast<int> (v), grid - 2);
-    const Expr index = grid * j + i;
-    const Expr low = lerp (response (index), response (index + grid), v - j);
+    Var i, j;
+    Func response;
+    const Expr extent = response_size - 1;
+    const Expr density = cast<float> (j) / extent;
+    const Expr offset = cast<float> (i) / extent - .5f;
+    const Expr span = 1.f + 2.f * delta;
+    // compose the inverse and forward paper curves without the intermediate
+    // log
+    const Expr exposed = density + delta;
+    const Expr rest = (1.f - density) + delta;
+    response (i, j)
+        = 100.f
+          * (span * exposed / (exposed + rest * exp (-4.f * offset / span))
+             - exposed);
+    response.compute_root ()
+        .bound (i, 0, response_size)
+        .bound (j, 0, response_size);
+    if (get_target ().has_gpu_feature ())
+      {
+        Var ii, ji;
+        response.gpu_tile (i, j, ii, ji, 16, 16, TailStrategy::GuardWithIf);
+      }
+    else
+      response.vectorize (i, get_target ().natural_vector_size<float> (),
+                          TailStrategy::GuardWithIf);
+
+    const Expr u = clamp (noise + .5f, 0.f, 1.f) * extent;
+    const Expr v = clamp (lightness / 100.f, 0.f, 1.f) * extent;
+    const Expr x = clamp (cast<int> (u), 0, extent - 1);
+    const Expr y = clamp (cast<int> (v), 0, extent - 1);
+    const Expr low = lerp (response (x, y), response (x, y + 1), v - y);
     const Expr high
-        = lerp (response (index + 1), response (index + grid + 1), v - j);
-    return lerp (low, high, u - i);
+        = lerp (response (x + 1, y), response (x + 1, y + 1), v - y);
+    return lerp (low, high, u - x);
   }
 
   void
@@ -111,10 +134,11 @@ public:
     RDom r (0, 3, 0, samples);
     const Expr u = r.y / 21.f, v = r.y * (34.f / 21.f);
     const Expr scale = mux (r.x, { frequency[0], frequency[1], frequency[2] });
-    const Expr shift = mux (r.x, { phase[0], phase[1], phase[2] });
+    const Expr shift_x = mux (r.x, { phase_x[0], phase_x[1], phase_x[2] });
+    const Expr shift_y = mux (r.x, { phase_y[0], phase_y[1], phase_y[2] });
     const Expr amplitude = mux (r.x, { .234f, .785f, 1.215f });
-    const Expr sx = (x + u * iscale) * scale + shift;
-    const Expr sy = (y + (v - floor (v)) * iscale) * scale;
+    const Expr sx = (x + u) * scale + shift_x;
+    const Expr sy = (y + (v - floor (v))) * scale + shift_y;
     const Expr noise
         = sum (r, amplitude * _simplex (perm, sx, sy, cast<float> (r.x)))
           / samples;
