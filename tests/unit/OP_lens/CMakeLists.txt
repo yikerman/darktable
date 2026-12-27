@@ -1,0 +1,6 @@
+dt_test(OP_lens values.cc dt_tiles dt_operations dt_input_image dt_codec PkgConfig::EXIV2)
+dt_device_tests(OP_lens)
+if((DT_RAWSPEED OR DT_LIBRAW) AND EXISTS "${DT_RAW_FIXTURES}/hlrecovery.arw" AND EXISTS "${DT_RAW_FIXTURES}/mire1-xtrans.raf")
+  add_test(NAME OP_lens_camera COMMAND test_OP_lens camera "${DT_RAW_FIXTURES}")
+endif()
+dt_gtk_test(OP_lens_PANEL panel.cc dt_darkroom TIFF::TIFF)

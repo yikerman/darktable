@@ -13,24 +13,6 @@ namespace
 {
 using namespace Halide;
 
-template <typename Grid>
-Expr
-_grid (const Grid &grid, Expr step, Expr x, Expr y, Expr c)
-{
-  const Expr i
-      = clamp (x / step, grid.dim (0).min (), grid.dim (0).max () - 1);
-  const Expr j
-      = clamp (y / step, grid.dim (1).min (), grid.dim (1).max () - 1);
-  const Expr tx = cast<float> (x - i * step) / step;
-  const Expr ty = cast<float> (y - j * step) / step;
-  const Expr a = grid (i, j, c), b = grid (i + 1, j, c);
-  const Expr left = fma (grid (i, j + 1, c) - a, ty, a);
-  const Expr right = fma (grid (i + 1, j + 1, c) - b, ty, b);
-  // a full resolution grid can contain unmappable points. Never mix them into
-  // neighbors
-  return select (step == 1, a, fma (right - left, tx, left));
-}
-
 template <typename Knots, typename Values>
 Expr
 _spline (const Knots &knots, const Values &values, Expr offset, Expr x)
@@ -79,8 +61,8 @@ public:
     const Expr gain
         = max (0.f, strength * dt::interpolate_lut (spline, radius));
     const Expr value = input (x, y, c);
-    output (x, y, c) = select (c == 3, select (display != 0, gain, value),
-                               (1.f + gain) * value);
+    output (x, y, c)
+        = select (c == 3, value, display != 0, gain, (1.f + gain) * value);
     dt::schedule_rgba (get_target (), input, output, x, y, c);
   }
 };
@@ -89,7 +71,6 @@ class LensfunVignette : public Generator<LensfunVignette>
 {
 public:
   Input<Buffer<float, 3>> input{ "input" }, grid{ "grid" };
-  Input<int> step{ "step" };
   Output<Buffer<float, 3>> output{ "output" };
 
   void
@@ -97,7 +78,7 @@ public:
   {
     Var x, y, c;
     dt::interleaved_rgba (grid);
-    const Expr gain = _grid (grid, step, x, y, c);
+    const Expr gain = grid (x, y, c);
     output (x, y, c) = input (x, y, c) * select (c == 3, 1.f, gain);
     dt::schedule_rgba (get_target (), input, output, x, y, c);
   }
@@ -107,8 +88,7 @@ class LensfunWarp : public Generator<LensfunWarp>
 {
 public:
   Input<Buffer<float, 3>> input{ "input" }, grid{ "grid" };
-  Input<int> step{ "step" }, width{ "width" }, lanczos{ "lanczos" },
-      check_finite{ "check_finite" };
+  Input<int> width{ "width" }, lanczos{ "lanczos" };
   Output<Buffer<float, 3>> output{ "output" };
 
   void
@@ -119,9 +99,9 @@ public:
     grid.dim (2).set_bounds (0, 6).set_stride (1);
     const Expr mask = input.dim (2).extent () == 1;
     const Expr plane = select (mask || c == 3, 1, clamp (c, 0, 2));
-    const Expr sx = _grid (grid, step, x, y, 2 * plane);
-    const Expr sy = _grid (grid, step, x, y, 2 * plane + 1);
-    const Expr valid = check_finite == 0 || (is_finite (sx) && is_finite (sy));
+    const Expr sx = grid (x, y, 2 * plane);
+    const Expr sy = grid (x, y, 2 * plane + 1);
+    const Expr valid = is_finite (sx) && is_finite (sy);
     const Expr value = _sample (input, sx, sy, c, width, lanczos != 0, !mask);
     output (x, y, c) = select (valid, value, 0.f);
     dt::schedule_warp (get_target (), input, output, x, y, c, width,
@@ -144,7 +124,8 @@ public:
     const Expr dx = x - cx, dy = y - cy;
     const Expr radius = hypot (dx, dy) * radius_scale;
     const Expr divisor = _spline (knots, factors, 0, radius);
-    output (x, y, c) = input (x, y, c) / max (1e-4f, divisor);
+    const Expr pixel = input (x, y, c);
+    output (x, y, c) = select (c == 3, pixel, pixel / max (1e-4f, divisor));
     dt::schedule_rgba (get_target (), input, output, x, y, c);
   }
 };
@@ -170,7 +151,7 @@ public:
                              plane * (factors.dim (0).extent () / 3), radius);
     const Expr sx = fma (dr, dx, cx), sy = fma (dr, dy, cy);
     output (x, y, c)
-        = _sample (input, sx, sy, c, width, lanczos != 0, cast<bool> (true));
+        = _sample (input, sx, sy, c, width, lanczos != 0, pass == 0);
     dt::schedule_warp (get_target (), input, output, x, y, c, width,
                        lanczos != 0);
   }
