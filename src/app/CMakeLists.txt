@@ -12,6 +12,7 @@ if(BUILD_DESKTOP)
   target_link_libraries(darktable-chart PRIVATE dt_chart_view)
 
   add_executable(darktable desktop_main.cc)
+  set_source_files_properties(desktop_main.cc PROPERTIES COMPILE_DEFINITIONS DT_VERSION=\"${DT_VERSION}\")
   target_link_libraries(darktable PRIVATE dt_theme)
   dt_desktop(darktable)
 endif()

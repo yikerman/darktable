@@ -7,6 +7,8 @@
 
 #include "ui/dtgtk/thumbnail_overlay.hpp"
 
+#include "catalog/variables.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <format>
@@ -48,11 +50,9 @@ paint_star (cairo_t *cr, bool filled)
 void
 paint_label (cairo_t *cr, int label)
 {
-  static constexpr std::array colors{ 0xc12b2b, 0xf1ae12, 0x2ab62a, 0x4082bd,
-                                      0xae2dae };
   if (label < 5)
     {
-      const auto rgb = colors[label];
+      const auto rgb = label_colors[label];
       cairo_set_source_rgb (cr, (rgb >> 16) / 255., ((rgb >> 8) & 255) / 255.,
                             (rgb & 255) / 255.);
     }

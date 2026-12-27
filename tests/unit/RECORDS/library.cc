@@ -98,6 +98,7 @@ _camera_facts (const fs::path &path)
                                   { "exposure_bias", "-0.6666667" },
                                   { "lens", "Nikkor Z 35mm" },
                                   { "flash", "No flash" },
+                                  { "flash_fired", "0" },
                                   { "white_balance", "Manual" },
                                   { "exposure_program", "Aperture priority" },
                                   { "metering_mode", "Multi-segment" },
@@ -112,6 +113,8 @@ _camera_facts (const fs::path &path)
       check (_camera (path) == expected);
     }
   setlocale (LC_ALL, "C");
+  _exif (path, { { "Exif.Photo.Flash", "25" } });
+  check (_camera (path).at ("flash_fired") == "1");
 
   // APEX values, the diagonal of a 24 x 16 mm sensor, and codes without a name
   _jpeg (path, 10);

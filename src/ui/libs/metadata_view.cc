@@ -148,6 +148,7 @@ _details (desk &d)
   field ("exposure_program", _ ("exposure program"));
   field ("white_balance", _ ("white balance"));
   field ("flash", _ ("flash"));
+  camera.erase ("flash_fired");
   field ("metering_mode", _ ("metering mode"));
   field ("focal_length", _ ("focal length"));
   field ("crop_factor", _ ("crop factor"));

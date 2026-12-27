@@ -88,9 +88,6 @@ target_link_libraries(dt_chart_view PUBLIC dt_chart dt_shell dt_theme dt_dialogs
 add_library(dt_desk STATIC gui/view_router.cc gui/actions.cc gui/messages.cc
   libs/utility.cc libs/backgroundjobs.cc)
 target_link_libraries(dt_desk PUBLIC dt_catalog_history dt_library dt_thumbtable dt_darkroom dt_files)
-execute_process(COMMAND git describe --tags --always --dirty WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
-  OUTPUT_VARIABLE version OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
-target_compile_definitions(dt_desk PUBLIC DT_VERSION="${version}")
 add_library(dt_parts STATIC)
 target_link_libraries(dt_parts PUBLIC dt_desk)
 
@@ -108,6 +105,7 @@ dt_part(history)
 dt_part(masks)
 dt_part(preferences SOURCES gui/preferences.cc)
 dt_part(window SOURCES gui/window_actions.cc)
+set_source_files_properties(gui/window_actions.cc PROPERTIES COMPILE_DEFINITIONS DT_VERSION=\"${DT_VERSION}\")
 dt_part(help)
 dt_part(catalogs SOURCES gui/welcome.cc LIBRARIES dt_retention)
 dt_part(welcome)

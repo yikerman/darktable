@@ -166,6 +166,8 @@ _criteria (GtkBox *box, const recipe_options &options)
   std::vector<criterion> fields;
   for (const auto &field : camera_fields ())
     {
+      if (field.key == "flash_fired")
+        continue;
       const auto add = [&] (const fact_condition &c)
         {
           auto *row = GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 5));

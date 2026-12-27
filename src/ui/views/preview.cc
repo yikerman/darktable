@@ -8,11 +8,12 @@
 #include "ui/views/preview.hpp"
 
 #include "catalog/photo_groups.h"
+#include "catalog/variables.hpp"
+#include "ui/gui/metadata_tags.hpp"
 
 #include <algorithm>
 #include <charconv>
 #include <format>
-#include <fstream>
 #include <ranges>
 
 namespace dt
@@ -68,13 +69,20 @@ const setting<int> base{ "plugins/lighttable",
 const setting<bool> peaking{ "lighttable", "focus_peaking",
                              N_ ("toggle focus peaking"), false };
 
+struct thumbnail_patterns
+{
+  std::string text, tip, workspace;
+  bool pretty, milliseconds, opencl;
+  bool operator== (const thumbnail_patterns &) const = default;
+};
+
 struct board_state
 {
   bool held = false, restore = false, follow = false, followed = false;
   std::optional<board_view> previous{};
   std::optional<version_id> anchor{};
   std::set<version_id> selection{};
-  std::optional<std::string> pattern{}, tooltip{};
+  std::optional<thumbnail_patterns> patterns{};
   gtk::owned<GSubprocess> audio{};
   std::filesystem::path playing{};
   ~board_state ()
@@ -149,96 +157,9 @@ _options (desk &d, const thumb_table &table, bool strip)
 }
 
 std::string
-_expand (const std::string &format, const browse_row &row,
-         const metadata_fields &fields)
+_markup (const std::string &format, const output_variables &v)
 {
-  const auto fact = [&] (const char *key)
-    {
-      auto it = fields.find (key);
-      return it == fields.end () ? std::string{} : it->second;
-    };
-  const auto number = [&] (const char *key)
-    { return fact_number (fact (key)).value_or (0); };
-  const auto date = fact ("capture_time");
-  const auto value = [&] (std::string_view token) -> std::string
-    {
-      if (token == "FILE_NAME")
-        return row.path.stem ();
-      if (token == "FILE_EXTENSION")
-        return row.path.has_extension ()
-                   ? row.path.extension ().string ().substr (1)
-                   : "";
-      if (token == "FILE_FOLDER")
-        return row.path.parent_path ();
-      if (token == "NL")
-        return "\n";
-      if (token == "EXIF.EXPOSURE")
-        {
-          const double t = number ("exposure");
-          return !t       ? "1/inf"
-                 : t >= 1 ? std::format ("{:.1f}", t)
-                          : std::format ("1/{:.0f}", 1. / t);
-        }
-      if (token == "EXIF.APERTURE")
-        return std::format ("{:.1f}", number ("aperture"));
-      if (token == "EXIF.FOCAL.LENGTH")
-        return std::format ("{:.1f}", number ("focal_length"));
-      if (token == "EXIF.ISO")
-        return std::format ("{:.0f}", number ("iso"));
-      if (token == "EXIF.DATE.REGIONAL")
-        return date.substr (0, 10);
-      if (token == "EXIF.TIME.REGIONAL")
-        return date.size () >= 19 ? date.substr (11, 8) : "";
-      if (token == "GPS.LOCATION.ICON")
-        return fact ("gps").empty () ? "" : "⌖";
-      if (token == "EXIF.FLASH.ICON")
-        return fact ("flash").empty () ? "" : "⚡";
-      if (token == "SIDECAR_TXT")
-        {
-          auto file = row.path;
-          std::error_code error;
-          if (std::filesystem::is_regular_file (
-                  file.replace_extension (".txt"), error))
-            {
-              std::ifstream text (file);
-              std::string line;
-              std::getline (text, line);
-              return line;
-            }
-        }
-      if (token == "RATING")
-        return std::to_string (row.rating);
-      if (token == "IMAGE.ID")
-        return std::to_string (row.id.value);
-      if (token == "EXIF.MODEL")
-        return fact ("model");
-      if (token == "EXIF.MAKER")
-        return fact ("make");
-      if (token == "EXIF.LENS")
-        return fact ("lens");
-      return {};
-    };
-  std::string result;
-  std::size_t start = 0;
-  while (start < format.size ())
-    {
-      const auto pos = format.find ("$(", start);
-      result += format.substr (start, pos - start);
-      if (pos == format.npos)
-        break;
-      const auto end = format.find (')', pos + 2);
-      if (end == format.npos)
-        {
-          result += format.substr (pos);
-          break;
-        }
-      auto raw
-          = value (std::string_view (format).substr (pos + 2, end - pos - 2));
-      g_autofree char *valid = g_utf8_make_valid (raw.c_str (), -1);
-      g_autofree char *escaped = g_markup_escape_text (valid, -1);
-      result += escaped;
-      start = end + 1;
-    }
+  auto result = expand_variables (format, v, variable_context::markup);
   if (!pango_parse_markup (result.c_str (), -1, 0, nullptr, nullptr, nullptr,
                            nullptr))
     {
@@ -758,26 +679,39 @@ void
 update_board (desk &d, thumb_table &table, bool strip)
 {
   auto &state = _state (table);
-  const auto text = d.settings ().get (pattern),
-             tip = d.settings ().get (tooltip);
-  if (text != state.pattern || tip != state.tooltip)
+  const auto &settings = d.settings ();
+  const auto millis = settings.text ("lighttable/ui", "milliseconds");
+  const thumbnail_patterns patterns{ settings.get (pattern),
+                                     settings.get (tooltip),
+                                     settings.text ("workspace", "label"),
+                                     settings.get (labels::pretty_location),
+                                     millis == "1" || millis == "true",
+                                     settings.text ("processing", "device")
+                                         == std::to_string (
+                                             int (backend::opencl)) };
+  if (patterns != state.patterns)
     {
-      state.pattern = text;
-      state.tooltip = tip;
+      state.patterns = patterns;
       table.bind (
           { [&d, &table] (GtkWidget *box, const browse_row &row,
                           std::string mark, GdkModifierType mods)
               { _mark (d, table, box, row, std::move (mark), mods); },
-            [path = d.opened ().catalog, text, tip] (const browse_row &row)
+            [path = d.opened ().catalog, patterns] (const browse_row &row)
               {
                 auto db = catalog_store::read_only (path);
-                const auto facts = effective_metadata (db, row.id);
-                const auto mono = facts.find ("monochrome");
+                auto v = capture_variables (db, row.id,
+                                            { .local_categories = true });
+                v.pretty_location = patterns.pretty;
+                v.milliseconds = patterns.milliseconds;
+                v.opencl = patterns.opencl;
+                v.workspace = patterns.workspace;
+                const auto mono = v.metadata.find ("monochrome");
                 return thumbnail_details{
-                  .text = _expand (text, row, facts),
-                  .tooltip = _expand (tip, row, facts),
+                  .text = _markup (patterns.text, v),
+                  .tooltip = _markup (patterns.tip, v),
                   .voice = voice_note (row.path),
-                  .monochrome = mono != facts.end () && mono->second == "1",
+                  .monochrome
+                  = mono != v.metadata.end () && mono->second == "1",
                   .local_copy
                   = std::ranges::any_of (source_locations (db, row.source),
                                          &source_location::offline)

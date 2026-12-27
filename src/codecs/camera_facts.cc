@@ -36,6 +36,7 @@ camera_fields ()
                                           { "crop_factor", true },
                                           { "focus_distance", true },
                                           { "flash", false },
+                                          { "flash_fired", true },
                                           { "white_balance", false },
                                           { "exposure_program", false },
                                           { "metering_mode", false },
@@ -543,7 +544,12 @@ read_camera (std::span<const std::uint8_t> original, input_facts *facts)
           read_lens_correction (r.tags, facts->correction);
         }
       r.put_mode ("white_balance", r.find (Exiv2::whiteBalance));
-      r.put ("flash", r.text (r.find ({ "Exif.Photo.Flash" })));
+      if (auto flash = r.find ({ "Exif.Photo.Flash" });
+          flash && flash->count ())
+        {
+          r.put ("flash", r.text (flash));
+          r.put ("flash_fired", flash->toInt64 () & 1 ? "1" : "0");
+        }
       if (auto t = r.find ({ "Exif.Photo.ExposureProgram" });
           t && t->toInt64 ())
         r.put_mode ("exposure_program", t);
