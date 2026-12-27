@@ -248,7 +248,7 @@ template <operation_settings T> struct operation_definition
   bool scene_default = false;
   std::optional<pixel_workflow> workflow{};
   T (*preferred) (const preset_context &) = nullptr;
-  bool (*preview_variant) (const T &) = nullptr;
+  bool (*purpose_variant) (const T &, render_purpose) = nullptr;
   bool input_transfer = false;
   void (*couple) (operation_values &, const operation_fields &) = nullptr;
 
@@ -293,9 +293,10 @@ template <operation_settings T> struct operation_definition
     spec.output_effect = output_effect;
     spec.upgrades = upgrades;
     spec.view = view;
-    if (preview_variant)
-      spec.preview_variant = [f = preview_variant] (const typed_settings &x)
-        { return f (x.as<T> ()); };
+    if (purpose_variant)
+      spec.purpose_variant = [f = purpose_variant] (const typed_settings &x,
+                                                    render_purpose purpose)
+        { return f (x.as<T> (), purpose); };
     if (needs)
       spec.needs
           = [f = needs] (const typed_settings &x, const operation_frame &frame,

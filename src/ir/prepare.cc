@@ -61,6 +61,8 @@ _steps (prepared_stage &stage, const stage_inputs &needed,
       const auto levels
           = apply ? op.saturation (stage.frame, saturation) : saturation;
       const auto formats = op.spec->formats (stage.image->input.kind);
+      if (formats.reads == picture::mosaic && formats.gives == picture::rgb)
+        stage.sensor_gains = saturation;
       stage.steps.push_back (
           { .index = i,
             .apply = apply,

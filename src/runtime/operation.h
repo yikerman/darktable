@@ -30,6 +30,7 @@ struct operation_context
   // of a picture that an operation makes from a mosaic
   sample_format rgb{ color_model::rgb, channel_role::alpha };
   sensor_levels saturation{ 1, 1, 1, 1 }; // of the input
+  sensor_levels sensor_gains{ 1, 1, 1, 1 }; // of the original mosaic
   const bound_target *delivery = nullptr;
   const std::map<asset_id, pinned_asset> *assets = nullptr;
   const raw_histogram *histogram = nullptr; // see operation_spec::histogram

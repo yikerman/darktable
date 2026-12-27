@@ -73,7 +73,11 @@ _edits (const decoded_image &image)
       {
         const cacorrect_settings p{ passes (i), avoid };
         const auto op = present (bind_operation (p));
-        check (spec.preview_variant (op.settings) == avoid);
+        check (spec.purpose_variant (op.settings, render_purpose::preview)
+               == avoid);
+        check (!spec.purpose_variant (op.settings, render_purpose::thumbnail));
+        check (
+            !spec.purpose_variant (op.settings, render_purpose::export_file));
         if (p == cacorrect_settings{})
           continue;
         check (actions.send (session.id (), replace_settings{ id, p })

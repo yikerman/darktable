@@ -66,7 +66,6 @@ struct cache_key::inputs
   bool show_mask = false, false_color = false;
   float mask_mix = 0;
   bool detail;
-  bool preview_variant = false;
   std::vector<branch> upstream;
   std::optional<target_key> delivery, proof, monitor;
   bool paper = false;
@@ -180,10 +179,10 @@ make_cache_key (const render_request &request, const decoded_image &original,
                 }
               if (binding.spec->uses_target)
                 key->delivery = _target (request.delivery);
-              if (o.purpose == render_purpose::preview
-                  && binding.spec->preview_variant
-                  && binding.spec->preview_variant (binding.settings))
-                key->preview_variant = true;
+              if (binding.spec->purpose_variant
+                  && binding.spec->purpose_variant (binding.settings,
+                                                    o.purpose))
+                key->purpose = o.purpose;
             }
           else if (observed)
             {

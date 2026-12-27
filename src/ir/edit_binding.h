@@ -29,6 +29,7 @@
 namespace dt
 {
 struct input_facts;
+enum class render_purpose;
 struct render_options;
 
 // another picture as a setting. no revision denotes this edit, whose stage is
@@ -359,8 +360,9 @@ struct operation_spec : parameter_spec
   // result. they never belong to an edit. the picture is computed for the
   // whole frame, which it can measure
   std::optional<parameter_spec> view{};
-  // whether the preview draws diagnostics absent from other renders
-  std::function<bool (const typed_settings &)> preview_variant{};
+  // whether this purpose needs its own rendered pixels
+  std::function<bool (const typed_settings &, render_purpose)>
+      purpose_variant{};
 
   std::uint32_t
   version () const

@@ -8,6 +8,7 @@
 #include "ops/cacorrect/settings.h"
 #include "core/decoded_image.h"
 #include "ir/operation_definition.hpp"
+#include "ir/request.h"
 #include "ops/cacorrect/fit.h"
 
 namespace dt::ops
@@ -51,6 +52,7 @@ extern const operation_spec cacorrect_spec = operation_definition<s>{
   .gives = picture::mosaic,
   .order = 5,
   .single_instance = true,
-  .preview_variant = [] (const s &p) { return p.avoidshift; }
+  .purpose_variant = [] (const s &p, render_purpose purpose)
+    { return purpose == render_purpose::preview && p.avoidshift; }
 };
 }

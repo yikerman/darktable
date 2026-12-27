@@ -8,6 +8,7 @@
 #include "ops/hotpixels/settings.h"
 #include "core/decoded_image.h"
 #include "ir/operation_definition.hpp"
+#include "ir/request.h"
 
 namespace dt::ops
 {
@@ -65,6 +66,7 @@ extern const operation_spec hotpixels_spec = operation_definition<s>{
   .gives = picture::mosaic,
   .order = 6,
   .single_instance = true,
-  .preview_variant = [] (const s &p) { return p.preview_variant (); }
+  .purpose_variant = [] (const s &p, render_purpose purpose)
+    { return purpose == render_purpose::preview && p.preview_variant (); }
 };
 }
