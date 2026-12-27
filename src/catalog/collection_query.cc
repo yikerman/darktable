@@ -9,6 +9,7 @@
 #include "catalog/catalog_schema/locations.h"
 #include "catalog/catalog_schema/sql.h"
 #include "catalog/map_regions.h"
+#include "catalog/photo_groups.h"
 
 #include <algorithm>
 #include <charconv>
@@ -56,8 +57,7 @@ _aspect ()
 
 // a version has one visible location even if its bytes occur in several rolls
 constexpr auto _location
-    = " FROM versions v LEFT JOIN locations l ON l.path=(SELECT path "
-      "FROM locations WHERE source=v.source ORDER BY offline,path LIMIT 1) ";
+    = " FROM versions v LEFT JOIN locations l ON l.path=v.location ";
 const std::string _labels
     = "(SELECT sum(1 << label) FROM version_labels WHERE version=v.id)";
 const std::string _leader
@@ -148,9 +148,11 @@ _field (property p, std::string_view key)
       return "round(" + _fact ("'exposure_bias'", true) + ",2)";
     case duplicates:
       return "(CASE WHEN EXISTS (SELECT 1 FROM versions d WHERE d.removed=0 "
-             "AND d.source=v.source AND d.id<v.id) THEN 'duplicates only' "
+             "AND d.source=v.source AND d.location IS v.location AND "
+             "d.id<v.id) THEN 'duplicates only' "
              "WHEN EXISTS (SELECT 1 FROM versions d WHERE d.removed=0 AND "
-             "d.source=v.source AND d.id>v.id) THEN 'images with duplicates' "
+             "d.source=v.source AND d.location IS v.location AND d.id>v.id) "
+             "THEN 'images with duplicates' "
              "END)";
     case month:
       return "cast(substr(" + _capture + ",6,2) AS INTEGER)";
@@ -483,7 +485,8 @@ struct projection
   query_plan plan;
   std::vector<std::string> columns{ "v.id",     "v.source",      "v.head",
                                     "v.rating", "v.rejected",    "l.path",
-                                    _labels,    "v.photo_group", _leader };
+                                    _labels,    "v.photo_group", _leader,
+                                    "v.edited" };
   int gps = -1, edit = -1;
   std::map<const collection_test *, int> tests;
   std::vector<geo::saved_region> areas;
@@ -725,6 +728,7 @@ collect (catalog_store &store, const browse_query &query, edit_reader read)
                                  row.labels.insert (i);
                              row.group = result.integer (7);
                              row.leader = { result.integer (8) };
+                             row.edited = result.integer (9);
                              rows.push_back (std::move (row));
                            });
   return rows;
@@ -985,16 +989,17 @@ read_roll (catalog_store &store, const std::filesystem::path &folder,
 }
 
 bool
-remove_roll (catalog_store &store, edit_events &events, const film_roll &roll)
+remove_roll (catalog_store &store, edit_events &events, const film_roll &roll,
+             facts_change *removed)
 {
   catalog_write tx (store);
   if (roll.versions.empty ()
       || read_roll (store, roll.folder, roll.recursive) != roll)
     return false;
-  for (const auto id : roll.versions)
-    catalog_detail::remove (tx, id);
-  tx.commit ();
-  events.publish (catalog_change{ roll.versions });
+  auto change = catalog_detail::remove_versions (tx, roll.versions);
+  catalog_detail::publish (tx, events, change);
+  if (removed)
+    *removed = std::move (change);
   return true;
 }
 
@@ -1009,6 +1014,7 @@ relink_roll (catalog_store &store, edit_events &events, const film_roll &roll,
     {
       if (!file.has_filename () || file.is_absolute ()
           || file != file.lexically_normal () || *file.begin () == ".."
+          || catalog_detail::location (folder / file) != folder / file
           || !std::filesystem::is_regular_file (folder / file)
           || std::holds_alternative<source_error> (
               resolve_source (id, folder / file)))

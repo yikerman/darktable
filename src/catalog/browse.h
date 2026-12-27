@@ -18,6 +18,14 @@ enum class browse_mode
   collection,
   editing
 };
+enum class selection_set
+{
+  all,
+  none,
+  invert,
+  film_roll,
+  untouched
+};
 enum class selection_mode
 {
   replace,
@@ -141,6 +149,7 @@ public:
   {
     return selected;
   }
+  void select (selection_set which);
   void clear_selection ();
   void revise (version_id id, revision_id head);
   // one observer of the collection, selection and anchor, but not of hovering

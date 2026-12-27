@@ -160,7 +160,10 @@ browse_session::revise (version_id id, revision_id head)
 {
   const auto row = std::ranges::find (ordered, id, &browse_row::id);
   if (row != ordered.end ())
-    row->head = head;
+    {
+      row->head = head;
+      row->edited = true;
+    }
 }
 
 browse_page
@@ -325,7 +328,30 @@ browse_session::select (browse_cell cell, selection_mode mode,
 void
 browse_session::clear_selection ()
 {
-  selected.clear ();
+  select (selection_set::none);
+}
+
+void
+browse_session::select (selection_set which)
+{
+  std::set<version_id> result;
+  std::set<std::filesystem::path> folders;
+  if (which == selection_set::film_roll)
+    for (auto id : selected)
+      folders.insert (ordered[visible[positions.at (id)]].path.parent_path ());
+  for (auto index : visible)
+    {
+      const auto &row = ordered[index];
+      const bool keep
+          = which == selection_set::all
+            || (which == selection_set::invert && !selected.contains (row.id))
+            || (which == selection_set::film_roll
+                && folders.contains (row.path.parent_path ()))
+            || (which == selection_set::untouched && !row.edited);
+      if (keep)
+        result.insert (row.id);
+    }
+  selected = std::move (result);
   pivot.reset ();
   if (notify)
     notify ();

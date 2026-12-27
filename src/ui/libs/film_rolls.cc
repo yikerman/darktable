@@ -81,7 +81,11 @@ film_menu (desk &d, GtkWidget *anchor, const std::string &folder,
                        _ ("remove these images from the library?"),
                        [&d, roll]
                          {
-                           if (!remove_roll (d.store (), d.events (), roll))
+                           facts_change removed;
+                           if (remove_roll (d.store (), d.events (), roll,
+                                            &removed))
+                             d.history ().record (std::move (removed));
+                           else
                              d.report (_ ("film roll changed, try again"),
                                        severity::warning);
                          });

@@ -30,6 +30,13 @@ struct source_location
   bool offline; // a cached copy rather than the primary original
 };
 
+// the primary file associated with this version, independent of other copies
+std::optional<std::filesystem::path> version_location (catalog_store &store,
+                                                       version_id version);
+std::vector<version_id> location_versions (catalog_store &store,
+                                           const std::filesystem::path &path,
+                                           bool include_removed = false);
+
 // primary locations first
 std::vector<source_location> source_locations (catalog_store &store,
                                                source_id source);
@@ -46,8 +53,7 @@ struct missing_original
 // photographs of the library without any file. contents are not verified
 std::vector<missing_original> missing_originals (catalog_store &store);
 
-// import adds a verified location and returns the oldest active version of the
-// content
+// import returns the oldest active version at this verified location
 version_id import_source (catalog_store &store, edit_events &events,
                           const std::filesystem::path &path);
 // joins the group of the original, directly after it in the custom order.

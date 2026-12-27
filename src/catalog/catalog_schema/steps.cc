@@ -188,10 +188,61 @@ CREATE TABLE derivations(
 ) STRICT;
 )SQL";
 
+// 7: versions of the same bytes can belong to different film rolls
+static constexpr char _photo_locations[] = R"SQL(
+ALTER TABLE versions ADD COLUMN location TEXT REFERENCES locations(path)
+  ON UPDATE CASCADE ON DELETE SET NULL;
+CREATE INDEX versions_by_location ON versions(location);
+UPDATE versions SET location=(SELECT min(path) FROM locations
+                              WHERE source=versions.source AND offline=0);
+
+ALTER TABLE file_intents ADD COLUMN purpose TEXT NOT NULL DEFAULT 'file'
+  CHECK(purpose IN ('file','local','trash'));
+ALTER TABLE file_intents ADD COLUMN device INTEGER;
+ALTER TABLE file_intents ADD COLUMN inode INTEGER;
+ALTER TABLE file_intents ADD COLUMN keep_source INTEGER CHECK(keep_source IN (0,1));
+CREATE TABLE managed_copies(
+  path TEXT PRIMARY KEY REFERENCES locations(path) ON UPDATE CASCADE ON DELETE CASCADE,
+  device INTEGER NOT NULL,
+  inode INTEGER NOT NULL
+) STRICT;
+CREATE TABLE intent_versions(
+  intent INTEGER NOT NULL REFERENCES file_intents ON DELETE CASCADE,
+  version INTEGER NOT NULL UNIQUE REFERENCES versions,
+  PRIMARY KEY(intent,version)
+) STRICT;
+
+CREATE TRIGGER bound_version AFTER INSERT ON versions
+BEGIN
+  UPDATE versions SET location=coalesce(NEW.location,
+    (SELECT min(path) FROM locations WHERE source=NEW.source AND offline=0))
+    WHERE id=NEW.id;
+END;
+CREATE TRIGGER check_binding BEFORE UPDATE OF location,source,removed ON versions
+WHEN NEW.location IS NOT NULL
+BEGIN
+  SELECT raise(ABORT,'not a primary location') WHERE NOT EXISTS
+    (SELECT 1 FROM locations WHERE path=NEW.location AND source=NEW.source AND offline=0);
+  SELECT raise(ABORT,'pending deletion') WHERE NEW.removed=0 AND EXISTS
+    (SELECT 1 FROM file_intents f JOIN intent_versions i ON i.intent=f.id
+     WHERE f.old_path=NEW.location AND f.kind='delete');
+END;
+CREATE TRIGGER bound_location BEFORE UPDATE OF source,offline ON locations
+WHEN EXISTS(SELECT 1 FROM versions WHERE location=OLD.path)
+BEGIN
+  SELECT raise(ABORT,'location in use');
+END;
+CREATE TRIGGER pending_version BEFORE UPDATE OF removed ON versions
+WHEN NEW.removed<>OLD.removed AND EXISTS(SELECT 1 FROM intent_versions WHERE version=OLD.id)
+BEGIN
+  SELECT raise(ABORT,'pending file operation');
+END;
+)SQL";
+
 std::span<const char *const>
 catalog_steps ()
 {
-  static constexpr const char *steps[]{ _library_facts };
+  static constexpr const char *steps[]{ _library_facts, _photo_locations };
   return steps;
 }
 }

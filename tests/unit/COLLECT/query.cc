@@ -274,16 +274,6 @@ main ()
       decode_collection (saved_settings (db, "collections").at ("quoted _%"))
       == original);
   const auto copy = duplicate_version (db, events, a);
-  test ({ p::duplicates, op::equal, "images with duplicates" }, { a, copy });
-  test ({ p::duplicates, op::equal, "duplicates only" }, { copy });
-  check (add (other / "z_%.jpg") == a);
-  check (count_values (db, {}, p::film_roll).at (other.string ()) == 1);
-  const auto other_roll = read_roll (db, other);
-  check (other_roll.versions == ids{ b });
-  check (read_roll (db, paths.output).versions.empty ());
-  const auto parent = read_roll (db, paths.output, true);
-  check (parent.versions == ids{ a, b, c, copy });
-  check (parent.files.size () == 3);
   test (parse_rule (p::rating_range, "[-1;1]"), { c });
   test (parse_rule (p::rating_range, "[-1;3]"), { b, c });
   change_facts (db, events, std::array{ c },
@@ -294,6 +284,19 @@ main ()
     check (
         run ({ .rules = { { parse_rule (p::aspect_ratio, ratio) } } }).size ()
         == count);
+  const auto separate = add (other / "z_%.jpg");
+  check (separate != a && separate != copy
+         && find_version (db, separate)->source == av.source
+         && version_location (db, separate) == other / "z_%.jpg");
+  test ({ p::duplicates, op::equal, "images with duplicates" }, { a, copy });
+  test ({ p::duplicates, op::equal, "duplicates only" }, { copy });
+  check (count_values (db, {}, p::film_roll).at (other.string ()) == 2);
+  const auto other_roll = read_roll (db, other);
+  check (other_roll.versions == ids{ b, separate });
+  check (read_roll (db, paths.output).versions.empty ());
+  const auto parent = read_roll (db, paths.output, true);
+  check (parent.versions == ids{ a, b, c, copy, separate });
+  check (parent.files.size () == 4);
   const auto moved = paths.output / "New";
   fs::rename (folder, moved);
   const auto roll = read_roll (db, folder);
@@ -309,7 +312,9 @@ main ()
   check (remove_roll (db, events, other_roll));
   check (run ({}) == ids{ a, c, copy } && find_version (db, a)->head == head
          && find_version (db, copy)->head == head
-         && fs::exists (other / "b.jpg"));
+         && !find_version (db, separate)
+         && version_location (db, a) == moved / "z_%.jpg"
+         && fs::exists (other / "b.jpg") && fs::exists (other / "z_%.jpg"));
   const auto trip = paths.output / "Trip_%", next = paths.output / "Next",
              sibling = paths.output / "Trip_%2";
   fs::create_directories (trip / "Day1");

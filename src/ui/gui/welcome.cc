@@ -57,6 +57,12 @@ _collect (const fs::path &catalog)
     return {};
   try
     {
+      {
+        auto store = catalog_store::maintenance (catalog);
+        edit_events events;
+        if (!recover_file_ops (store, events).empty ())
+          return _ ("file operations need attention");
+      }
       collect_unreachable (catalog, {});
     }
   catch (const catalog_error &error)

@@ -176,8 +176,6 @@ desk::desk (GtkApplication *app, options options)
             refresh_display ();
         });
 
-  if (!recover_file_ops (database, notices).empty ())
-    report (_ ("file operations need attention"), severity::warning);
   collection.refresh (database);
   collection.observe ([this] { changed (); });
   commands.changed = [this] { toolbar (); };

@@ -718,10 +718,8 @@ export_images (context &c, const record &a)
               = c.options.live ? c.options.live (p->version.id) : std::nullopt;
           if (!live || !live->document.dirty ())
             item.revision = p->version.head;
-          for (const auto &place :
-               source_locations (c.store, p->version.source))
-            if (file.empty () && !place.offline)
-              file = place.path;
+          file = version_location (c.store, p->version.id)
+                     .value_or (fs::path{});
           if (file.empty ())
             reject ("the original of image "
                     + std::to_string (p->version.id.value)

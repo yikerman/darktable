@@ -136,13 +136,13 @@ _export (desk &owner, const browse_targets &targets,
           = file_destination (settings, item, owner.browse ().filename (id));
       if (beside_original)
         {
-          const auto locations = source_locations (store, item.version.source);
-          if (locations.empty () || locations.front ().offline)
+          const auto location = version_location (store, id);
+          if (!location)
             throw std::invalid_argument (
                 _ ("choose an export folder for an original without a primary "
                    "location"));
-          output.path = locations.front ().path.parent_path ()
-                        / "darktable_exported" / output.path;
+          output.path
+              = location->parent_path () / "darktable_exported" / output.path;
         }
       else if (!paths.emplace (output.path).second)
         throw std::invalid_argument (

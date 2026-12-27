@@ -113,9 +113,8 @@ _title (catalog_store &store, const version_info &photo)
   const auto shared = read_metadata (store, photo.source);
   if (const auto title = shared.find ("title"); title != shared.end ())
     return title->second;
-  const auto places = source_locations (store, photo.source);
-  return places.empty () ? "darktable"
-                         : places.front ().path.filename ().string ();
+  const auto place = version_location (store, photo.id);
+  return place ? place->filename ().string () : "darktable";
 }
 }
 

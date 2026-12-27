@@ -149,6 +149,7 @@ struct browse_row
   std::set<int> labels{};
   std::int64_t group{};
   version_id leader{};
+  bool edited = false;
 };
 
 using edit_reader = decltype (&decode_edit);
@@ -177,7 +178,7 @@ struct film_roll
 film_roll read_roll (catalog_store &store, const std::filesystem::path &folder,
                      bool recursive = false);
 bool remove_roll (catalog_store &store, edit_events &events,
-                  const film_roll &roll);
+                  const film_roll &roll, facts_change *removed = nullptr);
 bool relink_roll (catalog_store &store, edit_events &events,
                   const film_roll &roll,
                   const std::filesystem::path &destination);

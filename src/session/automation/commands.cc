@@ -233,8 +233,8 @@ describe_photo (context &c, version_id id)
   for (const auto &place : source_locations (c.store, item.version.source))
     if (!place.offline)
       paths.push_back (place.path.string ());
-  if (!paths.empty ())
-    fields.emplace ("path", paths.front ());
+  if (const auto location = version_location (c.store, item.version.id))
+    fields.emplace ("path", location->string ());
   fields.emplace ("paths", std::move (paths));
   return fields;
 }
@@ -484,10 +484,9 @@ file_command (context &c, const record &a, file_operation operation)
 {
   const auto version = image (c, a);
   const auto *from = find<std::string> (a, "from");
-  fs::path source = from ? *from : "";
-  for (const auto &place : source_locations (c.store, version.source))
-    if (source.empty () && !place.offline)
-      source = place.path;
+  const fs::path source
+      = from ? fs::path (*from)
+             : version_location (c.store, version.id).value_or (fs::path{});
   if (source.empty ())
     reject ("the original has no location");
   fs::path to = *find<std::string> (a, "to");

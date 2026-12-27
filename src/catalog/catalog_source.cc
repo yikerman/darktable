@@ -49,6 +49,33 @@ source_versions (catalog_store &store, source_id source)
   return _versions (store, source);
 }
 
+std::optional<fs::path>
+version_location (catalog_store &store, version_id version)
+{
+  statement row (store,
+                 "SELECT location FROM versions WHERE id=? AND removed=0",
+                 version.value);
+  if (!row.step ())
+    throw std::invalid_argument ("missing version");
+  if (row.is_null (0))
+    return {};
+  return row.text (0);
+}
+
+std::vector<version_id>
+location_versions (catalog_store &store, const fs::path &path,
+                   bool include_removed)
+{
+  statement rows (store,
+                  "SELECT id FROM versions WHERE location=? AND (removed=0 OR "
+                  "?) ORDER BY id",
+                  path.native (), int (include_removed));
+  std::vector<version_id> ids;
+  while (rows.step ())
+    ids.push_back ({ rows.integer (0) });
+  return ids;
+}
+
 static bool
 _regular (const fs::path &path)
 {
@@ -154,15 +181,16 @@ catalog_detail::affected (catalog_write &tx, source_id source)
   return { _versions (tx, source) };
 }
 
-// a path is free again once every version of its earlier content was removed
+// another primary with the same content has independent versions
 static void
-_vacate (catalog_write &tx, const fs::path &path)
+_vacate (catalog_write &tx, const fs::path &path, source_id source)
 {
   statement (
       tx,
-      "DELETE FROM locations WHERE path=? AND NOT EXISTS"
-      " (SELECT 1 FROM versions WHERE source=locations.source AND removed=0)",
-      path.native ())
+      "DELETE FROM locations WHERE path=? AND source<>? AND offline=0 AND NOT "
+      "EXISTS"
+      " (SELECT 1 FROM versions WHERE location=locations.path AND removed=0)",
+      path.native (), source.bytes)
       .run ();
 }
 
@@ -190,7 +218,7 @@ catalog_detail::bind_source (catalog_write &tx, source_id source,
 {
   if (catalog_detail::reserved (tx, location))
     throw std::invalid_argument ("pending file operation");
-  _vacate (tx, location);
+  _vacate (tx, location, source);
   statement (tx, "INSERT INTO sources(id) VALUES(?) ON CONFLICT DO NOTHING",
              source.bytes)
       .run ();
@@ -201,25 +229,41 @@ catalog_detail::bind_source (catalog_write &tx, source_id source,
                    location.native (), source.bytes)
             .run ();
   if (!added
-      && !statement (tx, "SELECT 1 FROM locations WHERE path=? AND source=?",
+      && !statement (tx,
+                     "SELECT 1 FROM locations WHERE path=? AND source=? AND "
+                     "offline=0",
                      location.native (), source.bytes)
               .step ())
     throw std::invalid_argument ("original path belongs to different content");
 
-  auto change = catalog_detail::affected (tx, source);
-  const bool create = change.versions.empty ();
-  if (create)
+  const auto rebound
+      = statement (tx,
+                   "UPDATE versions SET location=? WHERE source=? AND "
+                   "location IS NULL AND removed=0",
+                   location.native (), source.bytes)
+            .run ();
+  version_id version{};
+  {
+    statement bound (tx,
+                     "SELECT id FROM versions WHERE removed=0 AND location=? "
+                     "ORDER BY id LIMIT 1",
+                     location.native ());
+    if (bound.step ())
+      version = { bound.integer (0) };
+  }
+  if (!version.value)
     {
-      statement insert (tx,
-                        "INSERT INTO versions(source) VALUES(?) RETURNING id",
-                        source.bytes);
+      statement insert (
+          tx, "INSERT INTO versions(source,location) VALUES(?,?) RETURNING id",
+          source.bytes, location.native ());
       insert.step ();
-      change.versions.push_back (version_id{ insert.integer (0) });
+      version = { insert.integer (0) };
+      notice.versions.push_back (version);
     }
-  if (create || added)
-    notice.versions.insert (notice.versions.end (), change.versions.begin (),
-                            change.versions.end ());
-  return change.versions.front ();
+  else if (added || rebound)
+    notice.versions.append_range (
+        catalog_detail::affected (tx, source).versions);
+  return version;
 }
 
 std::string
@@ -262,10 +306,10 @@ catalog_detail::duplicate (catalog_write &tx, version_id id, bool copy_edit)
         tx,
         "INSERT INTO "
         "versions(source,head,initial,rating,rejected,photo_group,position,"
-        " imported,changed)"
+        " imported,changed,location)"
         " SELECT source,CASE WHEN ?1 THEN head ELSE initial "
         "END,initial,rating,rejected,"
-        " photo_group,?2,imported,CASE WHEN ?1 THEN changed END"
+        " photo_group,?2,imported,CASE WHEN ?1 THEN changed END,location"
         " FROM versions WHERE id=?3 RETURNING id",
         int (copy_edit), key, id.value);
     insert.step ();
@@ -334,7 +378,7 @@ relink_source (catalog_store &store, edit_events &events, source_id source,
     return false;
 
   catalog_write tx (store);
-  _vacate (tx, destination);
+  _vacate (tx, destination, source);
   if (catalog_detail::reserved (tx, destination)
       || statement (tx, "SELECT 1 FROM locations WHERE path=?",
                     destination.native ())
@@ -363,6 +407,12 @@ relink_source (catalog_store &store, edit_events &events, source_id source,
                   .run ())
         return false;
     }
+  if (old_path.empty ())
+    statement (
+        tx,
+        "UPDATE versions SET location=? WHERE source=? AND location IS NULL",
+        destination.native (), source.bytes)
+        .run ();
   auto change = catalog_detail::affected (tx, source);
   tx.commit ();
   events.publish (std::move (change));

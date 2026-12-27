@@ -25,7 +25,7 @@ _pair (catalog_write &tx, version_id id, const photo_import &photo)
     // dot
     statement rows (tx,
                     "SELECT filename,photo_group FROM locations l JOIN "
-                    "versions v ON v.source=l.source"
+                    "versions v ON v.location=l.path"
                     " WHERE folder=? AND filename>=? AND filename<? AND "
                     "offline=0 AND removed=0 AND l.source<>?"
                     " ORDER BY v.id",
