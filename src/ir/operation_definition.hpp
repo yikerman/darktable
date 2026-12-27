@@ -234,6 +234,7 @@ template <operation_settings T> struct operation_definition
   {
     const char *label;
     T settings;
+    std::vector<std::string> keys{}; // empty applies all fields
   };
   std::vector<preset> presets{};
   std::vector<operation_upgrade> upgrades{};
@@ -306,9 +307,16 @@ template <operation_settings T> struct operation_definition
         { return f (x.as<T> ()); };
     for (const auto &p : presets)
       {
+        auto saved = detail::write (fields, p.settings);
+        pre (spec.parse (saved).has_value ());
+        auto keys = p.keys;
+        if (keys.empty ())
+          for (const auto &field : fields)
+            keys.emplace_back (field.key);
+        for (const auto &key : keys)
+          pre (saved.contains (key));
         spec.presets.push_back (
-            { p.label, detail::write (fields, p.settings) });
-        pre (spec.parse (spec.presets.back ().fields).has_value ());
+            { p.label, std::move (saved), std::move (keys) });
       }
     return spec;
   }

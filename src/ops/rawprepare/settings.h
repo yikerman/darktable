@@ -16,10 +16,17 @@ struct input_facts;
 
 namespace ops
 {
-// the black and white levels are facts of the original. the colors of the
-// sensor get the gains that make them equal under D65, so that they depend on
-// the camera and never on the photograph. the light of the scene is up to
-// channelmixerrgb
+struct raw_levels
+{
+  static constexpr float max_code = 65535;
+  // absolute sensor parity, independent of the CFA colors and active origin
+  std::array<float, 4> black{};
+  float white = max_code;
+
+  float effective_white () const;
+  bool operator== (const raw_levels &) const = default;
+};
+
 struct rawprepare_settings
 {
   static constexpr auto name = "rawprepare";
@@ -27,6 +34,9 @@ struct rawprepare_settings
   // that sees other light. without a matrix, balanced samples count as
   // working rgb
   std::optional<std::array<float, 4>> reference_gains{};
+  std::optional<raw_levels> levels{};
+
+  raw_levels sensor_levels (const input_facts &facts) const;
   bool operator== (const rawprepare_settings &) const = default;
 };
 

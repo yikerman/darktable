@@ -385,17 +385,19 @@ struct panel_stack::state : std::enable_shared_from_this<state>
   }
 
   bool
-  preset (instance_id id, const std::string &name)
+  preset (instance_id id, const partial_settings &choice)
   {
-    const auto *item = context.find (id);
-    if (!item)
-      return false;
-    const auto next
-        = apply_preset (*context.editor.current (), id,
-                        load_preset (store, item->params.name, name));
+    const auto next = apply_preset (*context.editor.current (), id, choice);
     return next
            && send (replace_settings{
                id, present (find_instance (**next, id)).params });
+  }
+
+  bool
+  preset (instance_id id, const std::string &name)
+  {
+    const auto *item = context.find (id);
+    return item && preset (id, load_preset (store, item->params.name, name));
   }
 
   GtkPopover *
@@ -424,10 +426,8 @@ struct panel_stack::state : std::enable_shared_from_this<state>
               run (
                   [id, &spec, &choice] (state &s)
                     {
-                      if (const auto *now = s.context.find (id);
-                          now && now->params.name == spec.name)
-                        s.send (replace_settings{
-                            id, dt::preset (spec.name, choice) });
+                      s.preset (
+                          id, { dt::preset (spec.name, choice), choice.keys });
                     }) });
       }
     for (const auto &name : names)

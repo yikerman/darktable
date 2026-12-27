@@ -72,10 +72,11 @@ static std::vector<definition::preset>
 _presets ()
 {
   std::vector<definition::preset> result;
-  for (const auto &[label, fields] : checker_presets ())
+  for (const auto &choice : checker_presets ())
     result.push_back (
-        { label, colorchecker_settings (checker_patches (
-                     field_of<std::vector<float>> (fields, "patches"))) });
+        { choice.label,
+          colorchecker_settings (checker_patches (
+              field_of<std::vector<float>> (choice.fields, "patches"))) });
   return result;
 }
 

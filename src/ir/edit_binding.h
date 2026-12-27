@@ -229,6 +229,7 @@ struct operation_preset
 {
   const char *label;
   operation_fields fields; // complete
+  std::vector<std::string> keys{}; // which fields to apply
 };
 
 // takes the fields of one saved version to the next, preserving the result.

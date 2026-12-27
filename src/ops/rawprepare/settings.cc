@@ -14,6 +14,18 @@
 
 namespace dt::ops
 {
+float
+raw_levels::effective_white () const
+{
+  return white > std::ranges::max (black) ? white : max_code;
+}
+
+raw_levels
+rawprepare_settings::sensor_levels (const input_facts &facts) const
+{
+  return levels.value_or (raw_levels{ facts.black, facts.white });
+}
+
 static frame_change
 _geometry (const rawprepare_settings &, const operation_frame &frame)
 {
@@ -88,9 +100,19 @@ _lacks (const rawprepare_settings &p, const input_traits &original)
 static bool
 _valid (const rawprepare_settings &p)
 {
-  return !p.reference_gains
-         || std::ranges::all_of (*p.reference_gains, [] (float gain)
-                                   { return gain >= 1e-6f && gain <= 1e6f; });
+  if (p.reference_gains
+      && !std::ranges::all_of (*p.reference_gains, [] (float gain)
+                                 { return gain >= 1e-6f && gain <= 1e6f; }))
+    return false;
+  if (const auto &levels = p.levels)
+    {
+      const auto [lowest, highest] = std::ranges::minmax (levels->black);
+      // leave headroom for both out-of-range samples and sensor gains
+      return lowest >= 0 && highest < raw_levels::max_code
+             && levels->white >= 0 && levels->white <= raw_levels::max_code
+             && levels->effective_white () - highest >= 1e-20f;
+    }
+  return true;
 }
 
 static sensor_levels
@@ -101,6 +123,12 @@ _saturation (const rawprepare_settings &p, const operation_frame &frame,
 }
 
 using s = rawprepare_settings;
+static void
+_add_levels (operation_fields &fields)
+{
+  fields.emplace ("levels", std::vector<float>{});
+}
+
 static const field<s> _gains{
   .key = "reference_gains",
   .value = { &s::reference_gains,
@@ -120,20 +148,55 @@ static const field<s> _gains{
                  std::ranges::copy (saved, gains.emplace ().begin ());
                  return true;
                } },
-  .label = "sensor gains"
+  .label = "sensor gains",
+  .hidden = true
 };
 
-extern const operation_spec rawprepare_spec
-    = operation_definition<s>{ .label = "raw black/white point",
-                               .model = color_model::none,
-                               .fields = { _gains },
-                               .needs = _needs,
-                               .geometry = _geometry,
-                               .valid = _valid,
-                               .reads = picture::codes,
-                               .gives = picture::mosaic,
-                               .order = 1,
-                               .initial = _initial,
-                               .lacks = _lacks,
-                               .saturation = _saturation };
+static const field<s> _levels{
+  .key = "levels",
+  .value
+  = { &s::levels,
+      [] (const std::optional<raw_levels> &levels)
+        {
+          if (!levels)
+            return std::vector<float>{};
+          const auto &b = levels->black;
+          return std::vector{ b[0], b[1], b[2], b[3], levels->white };
+        },
+      [] (const std::vector<float> &saved, std::optional<raw_levels> &levels)
+        {
+          if (saved.empty ())
+            return true;
+          if (saved.size () != 5)
+            return false;
+          levels.emplace (std::array{ saved[0], saved[1], saved[2], saved[3] },
+                          saved[4]);
+          return true;
+        } },
+  .label = "sensor levels",
+  .hidden = true
+};
+
+extern const operation_spec rawprepare_spec = operation_definition<s>{
+  .label = "raw black/white point",
+  .model = color_model::none,
+  .fields = { _gains, _levels },
+  .needs = _needs,
+  .memory = [] (const s &p, const operation_frame &frame) -> operation_memory
+    {
+      const bool gained
+          = sensor_gains (p, *frame.facts) != std::array{ 1.f, 1.f, 1.f, 1.f };
+      return { .managed_bytes_per_pixel = gained ? sizeof (float) : 0 };
+    },
+  .geometry = _geometry,
+  .valid = _valid,
+  .reads = picture::codes,
+  .gives = picture::mosaic,
+  .order = 1,
+  .initial = _initial,
+  .lacks = _lacks,
+  .saturation = _saturation,
+  .presets = { { "passthrough", { .levels = raw_levels{} }, { "levels" } } },
+  .upgrades = { _add_levels }
+};
 }

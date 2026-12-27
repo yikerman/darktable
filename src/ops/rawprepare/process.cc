@@ -19,9 +19,11 @@ rawprepare (device_chain &chain, const image_buffer &input,
             const rawprepare_settings &p, const operation_context &context)
 {
   const auto &facts = *context.frame.facts;
-  const auto &b = facts.black;
-  const float w = facts.white;
-  auto output = chain.allocate (context.window, input.format ());
+  const auto levels = p.sensor_levels (facts);
+  const auto &b = levels.black;
+  const float w = levels.effective_white ();
+  auto output
+      = chain.allocate (context.window, input.format (), input.grid ());
   chain.submit (kernels::rawprepare_mosaic, input, 0, 0, 0, 0, b[0], b[1],
                 b[2], b[3], w - b[0], w - b[1], w - b[2], w - b[3], output);
   const auto gains = sensor_gains (p, facts);
