@@ -25,7 +25,7 @@ class Censorize : public Generator<Censorize<Filter>>
 public:
   GeneratorInput<Buffer<float, 3>> input{ "input" };
   GeneratorInput<int> origin_x{ "origin_x" }, origin_y{ "origin_y" },
-      radius{ "radius" };
+      last_x{ "last_x" }, last_y{ "last_y" }, radius{ "radius" };
   GeneratorInput<float> noise{ "noise" };
   Filter filter;
   GeneratorOutput<Buffer<float, 3>> output{ "output" };
@@ -45,18 +45,23 @@ public:
 
     // the final row or column belongs to the preceding block even when
     // the image edge lands exactly on a block boundary
-    const Expr step = max (2 * radius, 1);
-    const auto start = [&] (Expr p, Expr origin, int axis)
+    const auto axis = [&] (Expr p, Expr origin, Expr end, int dim)
       {
-        const Expr end = input.dim (axis).max ();
-        const Expr first = origin + (min (p, end - 1) - origin) / step * step;
-        return clamp (first, input.dim (axis).min (), end);
+        const Expr span = end - origin;
+        const Expr step
+            = max (radius + min (radius, max (span - radius, 0)), 1);
+        const Expr start
+            = (clamp (p - origin, 0, max (span - 1, 0)) / step) * step;
+        const auto sample = [&] (Expr offset)
+          {
+            return clamp (origin + start + min (offset, span - start),
+                          input.dim (dim).min (), input.dim (dim).max ());
+          };
+        return std::array<Expr, 3>{ sample (0), sample (radius),
+                                    sample (step) };
       };
-    const Expr x0 = start (x, origin_x, 0), y0 = start (y, origin_y, 1);
-    const Expr xc = min (x0 + radius, input.dim (0).max ()),
-               yc = min (y0 + radius, input.dim (1).max ());
-    const Expr x1 = min (x0 + step, input.dim (0).max ()),
-               y1 = min (y0 + step, input.dim (1).max ());
+    const auto [x0, xc, x1] = axis (x, origin_x, last_x, 0);
+    const auto [y0, yc, y1] = axis (y, origin_y, last_y, 1);
     // scale before adding to avoid overflow. Reassociation can turn a
     // near-zero green mean into zero, which blacks out the entire block
     const Expr mean
@@ -74,8 +79,8 @@ public:
     const Expr gain = select (pixel (x, y, 1) == 0.f, 0.f,
                               dt::gaussian_noise (1.f, noise, flip, state));
     const Expr value = pixel (x, y, c);
-    output (x, y, c)
-        = select (c == 3 || noise == 0.f, value, max (value * gain, 0.f));
+    output (x, y, c) = select (c == 3, input (x, y, c), noise == 0.f, value,
+                               max (value * gain, 0.f));
 
     dt::schedule_rgba (this->get_target (), input, output, x, y, c);
     output.specialize (radius == 0).specialize (noise == 0.f);
