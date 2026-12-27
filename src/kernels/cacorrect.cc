@@ -11,7 +11,7 @@
 
 #include "cfa.h"
 #include "gaussian.h"
-#include "pointwise.h"
+#include <array>
 
 namespace
 {
@@ -49,8 +49,8 @@ _mosaic (const Image &input, Expr scale, Var x, Var y)
   // reflection about a sensor site preserves Bayer parity, including on odd
   // extents
   const Func src = BoundaryConditions::mirror_interior (
-      input,
-      { { 0, input.dim (0).extent () }, { 0, input.dim (1).extent () } });
+      input, { { input.dim (0).min (), input.dim (0).extent () },
+               { input.dim (1).min (), input.dim (1).extent () } });
   Func raw;
   raw (x, y) = src (x, y, 0) * scale;
   return raw;
@@ -68,6 +68,7 @@ public:
   generate ()
   {
     Var x, y, c;
+    const Expr left_edge = input.dim (0).min (), top = input.dim (1).min ();
     const Expr width = input.dim (0).extent (),
                height = input.dim (1).extent ();
     Func raw = _mosaic (input, scale, x, y);
@@ -90,10 +91,11 @@ public:
     // vertical and horizontal quadratics together before reducing across the
     // block
     RDom rows (0, block_size / 2), columns (0, block_size / 2);
-    const Expr row
-        = y * block_size + 2 * rows + (dt::bayer_color (x, 0, filters) & 1);
+    const Expr row = y * block_size + 2 * rows
+                     + (dt::bayer_color (left_edge + x, top, filters) & 1);
     const Expr valid = x < width && row < height;
-    const Expr u = clamp (x, 0, width - 1), v = clamp (row, 0, height - 1);
+    const Expr u = left_edge + clamp (x, 0, width - 1),
+               v = top + clamp (row, 0, height - 1);
     const Expr delta = -residual (u, v, 0);
     Func column, block;
     column (x, y) = Tuple (0.f, 0.f, 0.f, 0.f, 0.f, 0.f);
@@ -133,21 +135,21 @@ public:
       }
     column (x, y) = partial;
 
-    const Expr red_x = select (dt::bayer_color (0, 0, filters) == 0
-                                   || dt::bayer_color (0, 1, filters) == 0,
-                               0, 1);
+    const Expr red_x
+        = select (dt::bayer_color (left_edge, top, filters) == 0
+                      || dt::bayer_color (left_edge, top + 1, filters) == 0,
+                  0, 1);
     block (x, y) = Tuple (std::vector<Expr> (12, 0.f));
     Tuple sums = block (x, y);
     for (int k = 0; k < 12; ++k)
       sums[k] += column (x * block_size + 2 * columns + (red_x ^ (k / 6)),
                          y)[k % 6];
     block (x, y) = sums;
-    statistics (x, y, c) = mux (c, Tuple (block (x, y)));
+    statistics (c, x, y) = mux (c, Tuple (block (x, y)));
 
     _plane (input);
     _plane (residual);
-    statistics.dim (0).set_stride (12);
-    statistics.dim (2).set_bounds (0, 12).set_stride (1);
+    statistics.dim (0).set_bounds (0, 12);
     _schedule (get_target (), raw.compute_root (), x, y);
     _schedule (get_target (), residual.bound (c, 0, 1), x, y);
     _schedule (get_target (), column.compute_root (), x, y);
@@ -176,8 +178,10 @@ public:
 
     // express the fitted shift in two-pixel Bayer cells. The fit is bounded
     // by 3.99 pixels
-    const Expr dx = .5f * shifts (x / block_size, y / block_size, channel + 1);
-    const Expr dy = .5f * shifts (x / block_size, y / block_size, channel);
+    const Expr bx = (x - input.dim (0).min ()) / block_size,
+               by = (y - input.dim (1).min ()) / block_size;
+    const Expr dx = .5f * shifts (channel + 1, bx, by);
+    const Expr dy = .5f * shifts (channel, bx, by);
     const Expr ix = clamp (cast<int> (floor (dx)), -2, 1),
                iy = clamp (cast<int> (floor (dy)), -2, 1);
     const Expr fx = dx - ix, fy = dy - iy;
@@ -191,7 +195,8 @@ public:
 
     // all four optical samples use the central block's shift, including
     // those across an internal block boundary
-    Expr differences[4], weighted = 0.f, weights = 0.f;
+    std::array<Expr, 4> differences;
+    Expr weighted = 0.f, weights = 0.f;
     for (int k = 0; k < 4; ++k)
       {
         const Expr u = x - 2 * (k & 1), v = y - 2 * (k >> 1);
@@ -223,7 +228,7 @@ public:
     _plane (input);
     _plane (residual);
     _plane (output);
-    dt::interleaved_rgba (shifts);
+    shifts.dim (0).set_bounds (0, 4);
     _schedule (get_target (), raw.compute_root (), x, y);
     _schedule (get_target (), output.bound (c, 0, 1), x, y);
   }
@@ -241,15 +246,17 @@ public:
   generate ()
   {
     Var x, y, c;
+    const Expr left_edge = input.dim (0).min (), top = input.dim (1).min ();
     const Expr width = input.dim (0).extent (),
                height = input.dim (1).extent ();
     // each Bayer row has just one non-green color. Extend a partial
     // pair at the edge with the preceding complete pair
-    const Expr first = dt::bayer_color (0, c, filters) & 1;
+    const Expr first = dt::bayer_color (left_edge, top + c, filters) & 1;
     const Expr u
         = clamp (2 * min (x, (width - 1 - first) / 2) + first, 0, width - 1);
     const Expr v = clamp (2 * min (y, height / 2 - 1) + c, 0, height - 1);
-    const Expr original = input (u, v, 0), value = corrected (u, v, 0);
+    const Expr original = input (left_edge + u, top + v, 0),
+               value = corrected (left_edge + u, top + v, 0);
     Func ratio;
     ratio (x, y, c) = select (value == 0.f && original == 0.f, .5f,
                               clamp (original / value, .5f, 2.f));
@@ -258,10 +265,12 @@ public:
                                             (height + 1) / 2, 2, limit);
     const Func blurred = gaussian.columns (get_target (), vertical, 0,
                                            (width + 1) / 2, 2, limit);
-    const Expr apply = dt::bayer_color (x, y, filters) != 1 && y >= 2
-                       && y < height - 2 && x < width - 2;
-    output (x, y, c) = corrected (x, y, 0)
-                       * select (apply, blurred (x / 2, y / 2, y & 1), 1.f);
+    const Expr col = x - left_edge, row = y - top;
+    const Expr apply = dt::bayer_color (x, y, filters) != 1 && row >= 2
+                       && row < height - 2 && col < width - 2;
+    output (x, y, c)
+        = corrected (x, y, 0)
+          * select (apply, blurred (col / 2, row / 2, row & 1), 1.f);
     _plane (input);
     _plane (corrected);
     _plane (output);

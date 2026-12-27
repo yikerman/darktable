@@ -1,0 +1,6 @@
+dt_test(OP_cacorrect values.cc dt_cache dt_operations dt_codec dt_action)
+dt_device_tests(OP_cacorrect)
+if(BUILD_DESKTOP)
+  dt_gtk_test(OP_cacorrect_PANEL panel.cc dt_darkroom dt_import TIFF::TIFF)
+  dt_gtk_run(OP_cacorrect_PANEL_2X env GDK_SCALE=2 $<TARGET_FILE:test_OP_cacorrect_PANEL>)
+endif()
