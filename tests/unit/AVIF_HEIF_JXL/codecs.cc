@@ -7,6 +7,7 @@
 
 #include "codecs/input.h"
 #include "session/edited_export.h"
+#include "tests/unit/EMBED_METADATA/selection.h"
 #include "tests/unit/INPUT/fixtures.h"
 #include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
@@ -99,6 +100,11 @@ _avif (const pinned_export &job, int depth, int transfer, bool lossless)
                            frame->xmp.size)
              .find ("snow &amp; sun")
          != std::string_view::npos);
+  if (job.output.selected_metadata)
+    cases::check_metadata (
+        { frame->exif.data, frame->exif.size },
+        { reinterpret_cast<const char *> (frame->xmp.data), frame->xmp.size },
+        5, 3);
   CHECK (frame->alphaPlane && !frame->alphaPremultiplied);
   if (transfer == 16)
     CHECK (std::abs (int (frame->clli.maxCLL) - 812) < 6
@@ -162,7 +168,24 @@ _heif (const pinned_export &job)
          && profile->transfer_characteristics == 16
          && profile->full_range_flag);
   heif_nclx_color_profile_free (profile);
-  CHECK (heif_image_handle_get_number_of_metadata_blocks (raw, "mime") == 1);
+  const auto block = [raw] (const char *type)
+    {
+      heif_item_id id;
+      CHECK (
+          heif_image_handle_get_list_of_metadata_block_IDs (raw, type, &id, 1)
+          == 1);
+      std::vector<std::uint8_t> data (
+          heif_image_handle_get_metadata_size (raw, id));
+      CHECK (heif_image_handle_get_metadata (raw, id, data.data ()).code
+             == heif_error_Ok);
+      return data;
+    };
+  const auto exif = block ("Exif");
+  const auto xml = block ("mime");
+  CHECK (exif.size () > 4 && !exif[0] && !exif[1] && !exif[2] && !exif[3]);
+  cases::check_metadata (
+      std::span (exif).subspan (4),
+      { reinterpret_cast<const char *> (xml.data ()), xml.size () }, 5, 3);
   heif_image *decoded;
   CHECK (heif_decode_image (raw, &decoded, heif_colorspace_RGB,
                             heif_chroma_interleaved_RRGGBBAA_LE, nullptr)
@@ -194,7 +217,7 @@ _jxl (const pinned_export &job, int bits, int exponent, int transfer)
          == JXL_DEC_SUCCESS);
   JxlDecoderCloseInput (d);
   std::array<float, 5 * 3 * 4> samples;
-  std::array<std::uint8_t, 2048> xmp{};
+  std::vector<std::uint8_t> exif, xmp;
   bool header = false, color = false, decoded = false;
   for (;;)
     {
@@ -240,17 +263,31 @@ _jxl (const pinned_export &job, int bits, int exponent, int transfer)
         {
           JxlBoxType name;
           CHECK (JxlDecoderGetBoxType (d, name, JXL_TRUE) == JXL_DEC_SUCCESS);
-          if (std::string_view (name, 4) == "xml ")
-            CHECK (JxlDecoderSetBoxBuffer (d, xmp.data (), xmp.size ())
-                   == JXL_DEC_SUCCESS);
+          JxlDecoderReleaseBoxBuffer (d);
+          const std::string_view type (name, 4);
+          if (type == "xml " || type == "Exif")
+            {
+              std::uint64_t size;
+              CHECK (JxlDecoderGetBoxSizeContents (d, &size)
+                     == JXL_DEC_SUCCESS);
+              auto &box = type == "xml " ? xmp : exif;
+              box.resize (size);
+              CHECK (JxlDecoderSetBoxBuffer (d, box.data (), size)
+                     == JXL_DEC_SUCCESS);
+            }
         }
       else
         CHECK (false);
     }
   CHECK (header && color && decoded);
-  CHECK (std::string_view (reinterpret_cast<char *> (xmp.data ()), xmp.size ())
-             .find ("snow &amp; sun")
-         != std::string_view::npos);
+  const std::string_view xml (reinterpret_cast<char *> (xmp.data ()),
+                              xmp.size ());
+  CHECK (xml.contains ("snow &amp; sun"));
+  if (job.output.selected_metadata)
+    {
+      CHECK (exif.size () > 4 && !exif[0] && !exif[1] && !exif[2] && !exif[3]);
+      cases::check_metadata (std::span (exif).subspan (4), xml, 5, 3);
+    }
   const auto tolerance = exponent ? .00001 : 1. / (1 << bits);
   CHECK (std::abs (samples[3] - .75) <= tolerance);
   if (transfer == 16)
@@ -288,6 +325,8 @@ main ()
       export_output output{ profile.output / name, format };
       output.quality = 100;
       output.metadata["title"] = "snow & sun";
+      if (profile_type == DT_COLORSPACE_PQ_REC2020)
+        cases::select_metadata (output);
       return pin_export (
           root, available, options, output,
           bind_target (

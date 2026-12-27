@@ -8,6 +8,7 @@
 #include "codecs/input.h"
 #include "ops/exposure/settings.h"
 #include "session/edited_export.h"
+#include "tests/unit/EMBED_METADATA/selection.h"
 #include "tests/unit/INPUT/fixtures.h"
 #include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
@@ -16,6 +17,7 @@
 #include <OpenEXR/ImfChannelList.h>
 #include <OpenEXR/ImfFrameBuffer.h>
 #include <OpenEXR/ImfInputFile.h>
+#include <OpenEXR/ImfOpaqueAttribute.h>
 #include <OpenEXR/ImfStandardAttributes.h>
 #include <OpenEXR/ImfStringAttribute.h>
 #endif
@@ -106,9 +108,21 @@ _exr (const pinned_export &job)
   CHECK (Imf::hasChromaticities (header)
          && Imf::whiteLuminance (header) == 203.f);
   CHECK (Imf::chromaticities (header).red == Imath::V2f (.64f, .33f));
-  CHECK (header.typedAttribute<Imf::StringAttribute> ("xmp").value ().find (
-             "snow &amp; sky")
-         != std::string::npos);
+  const auto &xmp
+      = header.typedAttribute<Imf::StringAttribute> ("xmp").value ();
+  CHECK (xmp.contains ("snow &amp; sky"));
+  if (job.output.selected_metadata)
+    {
+      const auto &blob = header.typedAttribute<Imf::OpaqueAttribute> ("exif");
+      CHECK (std::string_view (blob.typeName ()) == "blob"
+             && blob.dataSize () > 4);
+      const auto *data
+          = reinterpret_cast<const std::uint8_t *> (&blob.data ()[0]);
+      CHECK (Exiv2::getULong (data, Exiv2::littleEndian)
+             == unsigned (blob.dataSize () - 4));
+      cases::check_metadata ({ data + 4, std::size_t (blob.dataSize () - 4) },
+                             xmp, 4, 3);
+    }
   const auto type
       = job.request->options.depth == precision::f16 ? Imf::HALF : Imf::FLOAT;
   Imf::FrameBuffer frame;
@@ -235,10 +249,20 @@ _layer (const pinned_export &job, unsigned precision_code, int bytes,
   const auto icc = parasites.take (parasites.number ());
   CHECK (pinned_asset (icc).id ()
          == builtin_icc (job.request->delivery.settings.type).id ());
+  std::span<const std::uint8_t> exif;
+  if (job.output.selected_metadata)
+    {
+      CHECK (parasites.name () == "exif-data" && (parasites.number () & 1));
+      xcf_reader blob{ parasites.take (parasites.number ()) };
+      CHECK (blob.text (6) == std::string_view ("Exif\0\0", 6));
+      exif = blob.file.subspan (6);
+    }
   CHECK (parasites.name () == "gimp-metadata" && (parasites.number () & 1));
   const auto xmp = parasites.text (parasites.number ());
   CHECK (xmp.starts_with ("GIMP_XMP_1")
          && xmp.find ("snow &amp; sky") != xmp.npos);
+  if (job.output.selected_metadata)
+    cases::check_metadata (exif, xmp.substr (10), 4, 3);
   const auto layer = reader.number (8);
   CHECK (reader.number (8) == 0);
   const auto mask = reader.number (8);
@@ -305,11 +329,12 @@ main ()
           bind_target ({ target, "", DT_INTENT_PERCEPTUAL, 0, peak }));
     };
 
-  const auto exr = job (export_format::exr, precision::f32, "full.exr");
+  auto exr = job (export_format::exr, precision::f32, "full.exr");
   const auto xcf = job (export_format::xcf, precision::f32, "full.xcf",
                         DT_COLORSPACE_LIN_REC709, 406);
 #ifdef DT_TEST_EXR
   CHECK (format_available (export_format::exr));
+  cases::select_metadata (exr.output);
   _exr (exr);
   _exr (job (export_format::exr, precision::f16, "half.exr"));
   for (auto type : { DT_COLORSPACE_LIN_REC2020, DT_COLORSPACE_PROPHOTO_RGB })
@@ -375,10 +400,12 @@ main ()
     {
       const auto signal = [&] (precision depth)
         {
-          return job (export_format::xcf, depth,
-                      "signal-" + std::to_string (type) + "-"
-                          + std::to_string (int (depth)) + ".xcf",
-                      type, 1000);
+          auto hdr = job (export_format::xcf, depth,
+                          "signal-" + std::to_string (type) + "-"
+                              + std::to_string (int (depth)) + ".xcf",
+                          type, 1000);
+          cases::select_metadata (hdr.output);
+          return hdr;
         };
       CHECK (_rejected (signal (precision::u8)));
       const auto integer = _layer (signal (precision::u16), 250, 2, 32768);

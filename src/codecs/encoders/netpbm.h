@@ -21,8 +21,7 @@ validate_netpbm (const encoding_job &job, precision depth,
 {
   const auto &o = job.output;
   if (job.depth != depth || job.delivery.settings.type != type || o.quality
-      || o.compression || !o.metadata.empty () || o.mask_name
-      || !o.discard_alpha)
+      || o.compression || o.mask_name || !o.discard_alpha)
     throw std::invalid_argument ("unsupported Netpbm output");
 }
 

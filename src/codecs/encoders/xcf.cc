@@ -110,22 +110,23 @@ struct xcf_stream
 
 void
 _write (int fd, const encoded_image &image, const image_buffer *mask,
-        const export_output &output, std::stop_token stop)
+        const encoding_job &job, std::stop_token stop)
 {
+  const auto &output = job.output;
   const auto r
       = std::visit ([] (const auto &p) { return p.bounds (); }, image.pixels);
   const auto icc = embedded_icc (image);
   const auto profile = icc.bytes ();
-  const auto xmp = output.metadata.empty ()
-                       ? std::string{}
-                       : "GIMP_XMP_1" + xmp_packet (output);
+  const auto exif = job.packets.exif_app1 ();
+  const auto xmp = job.packets.xmp.empty () ? std::string{}
+                                            : "GIMP_XMP_1" + job.packets.xmp;
   const auto tiles = ((r.width + 63u) / 64) * ((r.height + 63u) / 64);
   const std::size_t data = std::size_t (r.width) * r.height * (4 + bool (mask))
                            * (sample_bits (image.depth) / 8);
   // XCF v12 stores 64-bit tile pointers but libxcf keeps list offsets in 32
   // bits
   const auto size
-      = data + 4096 + profile.size () + xmp.size ()
+      = data + 4096 + profile.size () + xmp.size () + exif.size ()
         + (mask ? output.mask_name->size () : 0)
         + tiles * (1 + bool (mask)) * (compressBound (65536) - 65536 + 8);
   if (size > UINT32_MAX)
@@ -156,10 +157,15 @@ _write (int fd, const encoded_image &image, const image_buffer *mask,
        output.compression.value_or (XCF_PROP_COMPRESSION_ZLIB));
   set (XCF_PROP, XCF_PROP_PARASITES, "icc-profile", XCF_PARASITE_PERSISTENT,
        std::uint32_t (profile.size ()), profile.data ());
-  if (!xmp.empty ())
-    set (XCF_PROP, XCF_PROP_PARASITES, "gimp-metadata",
-         XCF_PARASITE_PERSISTENT, std::uint32_t (xmp.size ()),
-         reinterpret_cast<const std::uint8_t *> (xmp.data ()));
+  const auto parasite = [&] (const char *key, const std::string &value)
+    {
+      if (!value.empty ())
+        set (XCF_PROP, XCF_PROP_PARASITES, key, XCF_PARASITE_PERSISTENT,
+             std::uint32_t (value.size ()),
+             reinterpret_cast<const std::uint8_t *> (value.data ()));
+    };
+  parasite ("exif-data", exif);
+  parasite ("gimp-metadata", xmp);
 
   _check (xcf_add_layer (xcf));
   set (XCF_WIDTH, std::uint32_t (r.width));
@@ -209,5 +215,7 @@ _write (int fd, const encoded_image &image, const image_buffer *mask,
 }
 }
 
-extern const encoder xcf_encoder{ _validate, _write };
+extern const encoder xcf_encoder{ _validate,
+                                  _write,
+                                  { .xmp = true, .exif = true } };
 }

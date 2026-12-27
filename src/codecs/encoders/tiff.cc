@@ -9,6 +9,8 @@
 #include "codecs/output_tags.h"
 #include "dt_hl_layer_f16_cpu.h"
 
+#include <exiv2/exiv2.hpp>
+#include <glib/gi18n.h>
 #include <system_error>
 #include <tiffio.h>
 #include <unistd.h>
@@ -23,7 +25,9 @@ _validate (const encoding_job &job)
   const auto depth = job.depth;
   if ((depth != precision::u8 && depth != precision::u16
        && !floating_point (depth))
-      || o.quality || o.discard_alpha || level < 0 || level > 9
+      || job.packets.xmp.size () > UINT32_MAX
+      || job.packets.iptc.size () > UINT32_MAX || o.quality || o.discard_alpha
+      || level < 0 || level > 9
       || (level && !TIFFIsCODECConfigured (COMPRESSION_ADOBE_DEFLATE)))
     throw std::invalid_argument ("unsupported TIFF output");
 }
@@ -31,9 +35,9 @@ _validate (const encoding_job &job)
 template <typename T>
 static void
 _page (TIFF *t, const sample_buffer<T> &pixels, precision depth,
-       const pinned_asset *icc, const export_output &output,
-       std::stop_token stop)
+       const pinned_asset *icc, const encoding_job &job, std::stop_token stop)
 {
+  const auto &output = job.output;
   const auto tag = [&] (ttag_t id, auto... args)
     {
       if (!TIFFSetField (t, id, args...))
@@ -74,6 +78,13 @@ _page (TIFF *t, const sample_buffer<T> &pixels, precision depth,
       tag (TIFFTAG_ICCPROFILE, std::uint32_t (icc->bytes ().size ()),
            icc->bytes ().data ());
       tag (TIFFTAG_SOFTWARE, "darktable");
+      const auto &packets = job.packets;
+      if (output.selected_metadata && !packets.xmp.empty ())
+        tag (TIFFTAG_XMLPACKET, std::uint32_t (packets.xmp.size ()),
+             packets.xmp.data ());
+      if (!packets.iptc.empty ())
+        tag (TIFFTAG_RICHTIFFIPTC, std::uint32_t (packets.iptc.size ()),
+             packets.iptc.data ());
       static const std::map<std::string, ttag_t> fields{
         { "artist", TIFFTAG_ARTIST },
         { "title", TIFFTAG_DOCUMENTNAME },
@@ -102,9 +113,46 @@ _page (TIFF *t, const sample_buffer<T> &pixels, precision depth,
     throw std::runtime_error ("cannot write TIFF directory");
 }
 
+// EXIF shares the main image directory in TIFF. let Exiv2 relocate its
+// subdirectories without ever giving it ownership of the destination path
+static void
+_merge (int fd, const encoding_job &job, std::stop_token stop)
+{
+  const auto &exif = job.packets.exif;
+  Exiv2::ExifData fields;
+  Exiv2::ExifParser::decode (fields, exif.data (), exif.size ());
+  // Exiv2 can write to its input while merging TIFF directories
+  g_autoptr (GMappedFile) file = g_mapped_file_new_from_fd (fd, true, nullptr);
+  if (!file)
+    throw std::runtime_error (_ ("cannot read TIFF for metadata"));
+  const auto image
+      = Exiv2::ImageFactory::open (reinterpret_cast<const Exiv2::byte *> (
+                                       g_mapped_file_get_contents (file)),
+                                   g_mapped_file_get_length (file));
+  image->readMetadata ();
+  image->writeXmpFromPacket (true);
+  for (const auto &field : fields)
+    {
+      // uncompressed TIFF uses ImageWidth and ImageLength
+      // (common/exif.cc:3502)
+      if (!job.output.compression.value_or (0)
+          && (field.key () == "Exif.Photo.PixelXDimension"
+              || field.key () == "Exif.Photo.PixelYDimension"))
+        continue;
+      image->exifData ()[field.key ()] = field.value ();
+    }
+  image->writeMetadata ();
+  auto &io = image->io ();
+  if (lseek (fd, 0, SEEK_SET) < 0)
+    throw std::system_error (errno, std::generic_category ());
+  write_bytes (fd, { io.mmap (), io.size () }, stop);
+  if (ftruncate (fd, io.size ()))
+    throw std::system_error (errno, std::generic_category ());
+}
+
 static void
 _write (int fd, const encoded_image &image, const image_buffer *mask,
-        const export_output &output, std::stop_token stop)
+        const encoding_job &job, std::stop_token stop)
 {
   const int copy = dup (fd);
   if (copy < 0)
@@ -118,7 +166,7 @@ _write (int fd, const encoded_image &image, const image_buffer *mask,
     }
   const auto icc = embedded_icc (image);
   const auto page = [&] (const auto &pixels)
-    { _page (file.get (), pixels, image.depth, &icc, output, stop); };
+    { _page (file.get (), pixels, image.depth, &icc, job, stop); };
   if (image.depth == precision::f16)
     {
       const auto &pixels = std::get<image_buffer> (image.pixels);
@@ -131,10 +179,15 @@ _write (int fd, const encoded_image &image, const image_buffer *mask,
   else
     std::visit (page, image.pixels);
   if (mask)
-    _page (file.get (), *mask, precision::f32, nullptr, output, stop);
+    _page (file.get (), *mask, precision::f32, nullptr, job, stop);
   if (!TIFFFlush (file.get ()))
     throw std::runtime_error ("cannot finish TIFF");
+  file.reset ();
+  if (!job.packets.exif.empty ())
+    _merge (fd, job, stop);
 }
 
-extern const encoder tiff_encoder{ _validate, _write };
+extern const encoder tiff_encoder{
+  _validate, _write, { .xmp = true, .exif = true, .iptc = true }
+};
 }

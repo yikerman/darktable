@@ -46,8 +46,9 @@ _check (avifResult result)
 
 static void
 _write (int fd, const encoded_image &image, const image_buffer *,
-        const export_output &output, std::stop_token stop)
+        const encoding_job &job, std::stop_token stop)
 {
+  const auto &output = job.output;
   const auto quality = output.quality.value_or (95);
   const auto sampling = yuv_sampling (output);
   const auto format
@@ -81,11 +82,13 @@ _write (int fd, const encoded_image &image, const image_buffer *,
       frame->clli.maxCLL = std::lround (levels.peak);
       frame->clli.maxPALL = std::lround (levels.average);
     }
-  const auto xmp = xmp_packet (output);
+  const auto &exif = job.packets.exif;
+  if (!exif.empty ())
+    _check (
+        avifImageSetMetadataExif (frame.get (), exif.data (), exif.size ()));
+  const auto xmp = job.packets.xmp_bytes ();
   if (!xmp.empty ())
-    _check (avifImageSetMetadataXMP (
-        frame.get (), reinterpret_cast<const uint8_t *> (xmp.data ()),
-        xmp.size ()));
+    _check (avifImageSetMetadataXMP (frame.get (), xmp.data (), xmp.size ()));
 
   avifRGBImage rgb;
   avifRGBImageSetDefaults (&rgb, frame.get ());
@@ -110,5 +113,7 @@ _write (int fd, const encoded_image &image, const image_buffer *,
   write_bytes (fd, { bytes.data, bytes.size }, stop);
 }
 
-extern const encoder avif_encoder{ _validate, _write, _available };
+extern const encoder avif_encoder{
+  _validate, _write, { .xmp = true, .exif = true }, _available
+};
 }

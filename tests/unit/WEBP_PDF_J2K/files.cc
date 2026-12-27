@@ -186,6 +186,11 @@ _pdf (const pinned_export &job)
          && doc.find ("a &amp; b") != doc.npos);
   CHECK (doc.find ("q 0 5.000000 -3.000000 0 181.500000 267.500000 cm")
          != doc.npos);
+  if (job.output.selected_metadata)
+    CHECK (doc.contains ("/Type /Metadata /Subtype /XML")
+           && doc.contains ("海鸥") && doc.contains ("12,30.000000S")
+           && doc.contains ("exif:PixelXDimension=\"5\"")
+           && doc.contains ("exif:PixelYDimension=\"3\""));
   const auto icc = linear_icc (DT_COLORSPACE_LIN_REC709);
   CHECK (_stream (doc, "/N 3 /Alternate", icc.bytes ().size ())
          == _text (icc.bytes ()));
@@ -256,6 +261,11 @@ main ([[maybe_unused]] int argc, [[maybe_unused]] char **argv)
   pdf.output.pdf = pdf_page{ 360, 540, 18, 72, true };
 #ifdef DT_TEST_PDF
   CHECK (format_available (export_format::pdf));
+  pdf.output.selected_metadata
+      = export_metadata{ .text = pdf.output.metadata,
+                         .flat_tags = { "海鸥" },
+                         .location = geo::point{ -12.5, 179.25 } };
+  pdf.output.metadata.clear ();
   _pdf (pdf);
   auto small = job (export_format::pdf, precision::u8, "flat.pdf");
   small.output.pdf = pdf.output.pdf;

@@ -11,6 +11,7 @@
 #include "dt_hl_pq_light_u8_cpu.h"
 
 #include <HalideBuffer.h>
+#include <glib/gi18n.h>
 
 namespace dt
 {
@@ -55,12 +56,36 @@ validate_yuv (const encoding_job &job)
         "unsupported image depth, quality or chroma sampling");
 }
 
-std::string
-xmp_packet (const export_output &output)
+metadata_support
+supported_metadata (export_format format)
 {
-  if (output.metadata.empty ())
-    return {};
-  return sidecar_packet ({ .text = output.metadata });
+  const auto *codec = find_encoder (format);
+  return codec ? codec->metadata : metadata_support{};
+}
+
+encoding_job
+encoder::prepare (const export_output &output, const bound_target &delivery,
+                  pixel_rect region, precision depth) const
+{
+  encoding_job job{ output, delivery, region, depth, *this };
+  if (output.selected_metadata || !output.metadata.empty ())
+    {
+      if (output.selected_metadata && !output.metadata.empty ())
+        throw std::invalid_argument (_ ("conflicting metadata selections"));
+      if (!metadata.xmp)
+        throw std::invalid_argument (
+            _ ("format does not support selected metadata"));
+      const export_metadata legacy{ .text = output.metadata };
+      const auto &selected
+          = output.selected_metadata ? *output.selected_metadata : legacy;
+      job.packets = encode_metadata (selected, region);
+      if (!metadata.exif && !job.packets.exif.empty ())
+        throw std::invalid_argument (_ ("format does not support EXIF"));
+      if (!metadata.iptc && (selected.iptc || !job.packets.iptc.empty ()))
+        throw std::invalid_argument (_ ("format does not support IPTC"));
+    }
+  validate (job);
+  return job;
 }
 
 light_levels

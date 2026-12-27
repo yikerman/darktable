@@ -58,7 +58,7 @@ _text (const std::string &value)
         { return c < 0x20 && c != '\n' && c != '\r' && c != '\t'; });
 }
 
-const encoder *
+std::optional<encoding_job>
 _check (const pinned_export &job)
 {
   const auto &out = job.output;
@@ -83,17 +83,12 @@ _check (const pinned_export &job)
       || (out.cinema != cinema_preset::none
           && out.format != export_format::j2k))
     throw std::invalid_argument ("settings do not match the selected format");
-  if (out.selected_metadata && out.format != export_format::jpeg)
-    throw std::invalid_argument (
-        _ ("format does not support selected metadata"));
-  if (out.selected_metadata && !out.metadata.empty ())
-    throw std::invalid_argument (_ ("conflicting metadata selections"));
   if (out.format == export_format::copy)
     {
-      if (!out.metadata.empty () || out.quality || out.compression
-          || out.mask_name || out.discard_alpha)
+      if (out.selected_metadata || !out.metadata.empty () || out.quality
+          || out.compression || out.mask_name || out.discard_alpha)
         throw std::invalid_argument ("a copy preserves the original bytes");
-      return nullptr;
+      return {};
     }
 
   const auto *codec = find_encoder (out.format);
@@ -117,13 +112,6 @@ _check (const pinned_export &job)
           || !_text (*out.mask_name)))
     throw std::invalid_argument (
         "a named mask requires a selected coverage plane");
-  for (const auto &[key, value] : out.metadata)
-    if ((key != "artist" && key != "title" && key != "description"
-         && key != "copyright")
-        || !_text (value))
-      throw std::invalid_argument ("invalid export metadata");
-  codec->validate ({ out, request.delivery, options.region, options.depth });
-
   const auto &target = request.delivery.settings;
   if (dt_colorspaces_hdr_transfer (target.type))
     {
@@ -134,11 +122,11 @@ _check (const pinned_export &job)
            && !floating_point (options.depth))
     throw std::invalid_argument (
         _ ("target peak above 203 nits needs a floating point format"));
-  return codec;
+  return codec->prepare (out, request.delivery, options.region, options.depth);
 }
 
 void
-_encode (int fd, const encoder &codec, const pinned_export &job,
+_encode (int fd, const encoding_job &encoding, const pinned_export &job,
          const decoded_image *input, std::stop_token stop)
 {
   const auto &request = *job.request;
@@ -162,8 +150,9 @@ _encode (int fd, const encoder &codec, const pinned_export &job,
                        : xyz_encoding::icc_d50;
   const auto result = deliver_pixels (request, evaluated, xyz);
   check_canceled (stop);
-  codec.write (fd, result, job.output.mask_name ? &*evaluated.plane : nullptr,
-               job.output, stop);
+  encoding.codec.write (fd, result,
+                        job.output.mask_name ? &*evaluated.plane : nullptr,
+                        encoding, stop);
 }
 }
 
@@ -251,7 +240,7 @@ _deliver (const pinned_export &job, const decoded_image *input,
   check_canceled (stop);
   try
     {
-      const auto *codec = _check (job);
+      const auto encoding = _check (job);
       const auto *replace = job.output.collision == collision_policy::replace
                                 ? &job.request->closure.resources
                                 : nullptr;
@@ -259,8 +248,8 @@ _deliver (const pinned_export &job, const decoded_image *input,
           path, stop,
           [&] (int fd)
             {
-              if (codec)
-                _encode (fd, *codec, job, input, stop);
+              if (encoding)
+                _encode (fd, *encoding, job, input, stop);
               else
                 write_bytes (fd, job.request->original ().bytes (), stop);
             },

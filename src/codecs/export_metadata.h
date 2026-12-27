@@ -12,6 +12,7 @@
 #include "core/metadata.h"
 
 #include <set>
+#include <span>
 #include <vector>
 
 namespace dt
@@ -35,6 +36,8 @@ struct metadata_packets
 {
   std::vector<std::uint8_t> exif{}, iptc{};
   std::string xmp{};
+  std::span<const std::uint8_t> xmp_bytes () const;
+  std::string exif_app1 () const;
   bool operator== (const metadata_packets &) const = default;
 };
 

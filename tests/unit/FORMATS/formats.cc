@@ -226,6 +226,9 @@ main (int argc, char **argv)
   export_output layered{ paths.output / "layers.tif" };
   layered.mask_name = "sky";
   layered.compression = 7;
+  layered.selected_metadata = export_metadata{
+    .text = { { "title", "sky over snow" } }, .exif = true, .iptc = true
+  };
   auto tiff = pin_export (edit_value, available, layer, layered);
   work_queue queue (2);
   auto first = submit_export (queue, png, deliver_file);

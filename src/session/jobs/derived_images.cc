@@ -316,10 +316,10 @@ derive_images (catalog_store &store, std::span<const original_input> sources,
               export_output output{ .path = dest,
                                     .compression = s->compression };
               auto *tiff = find_encoder (export_format::tiff);
-              tiff->validate (
-                  { output, request.delivery, pixels.bounds (), s->depth });
+              const auto job = tiff->prepare (output, request.delivery,
+                                              pixels.bounds (), s->depth);
               auto encoded = deliver_pixels (request, { pixels, {} });
-              tiff->write (file.fd, encoded, nullptr, output, stop);
+              tiff->write (file.fd, encoded, nullptr, job, stop);
               recipe += " edit="
                         + ai::digest (
                             pinned_asset (encode_edit (doc.root)).id ());

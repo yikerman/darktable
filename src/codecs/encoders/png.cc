@@ -9,6 +9,7 @@
 #include "codecs/encoders/stream.h"
 
 #include <bit>
+#include <format>
 #include <png.h>
 
 namespace dt
@@ -22,8 +23,29 @@ _validate (const encoding_job &job)
   if ((job.delivery.model != color_model::rgb
        && job.delivery.model != color_model::xyz)
       || (depth != precision::u8 && depth != precision::u16) || o.mask_name
-      || o.discard_alpha || o.quality || level < 0 || level > 9)
+      || job.packets.exif.size () > PNG_UINT_31_MAX
+      || job.packets.xmp.size () > PNG_UINT_31_MAX
+      || job.packets.iptc.size () > PNG_UINT_31_MAX / 3 || o.discard_alpha
+      || o.quality || level < 0 || level > 9)
     throw std::invalid_argument ("unsupported PNG output");
+}
+
+// ImageMagick raw profile convention, 36 bytes per line
+static std::string
+_iptc (std::span<const std::uint8_t> bytes)
+{
+  if (bytes.empty ())
+    return {};
+  auto profile = std::format ("\niptc\n{:8}", bytes.size ());
+  constexpr std::string_view hex = "0123456789abcdef";
+  for (std::size_t i = 0; i < bytes.size (); ++i)
+    {
+      if (i % 36 == 0)
+        profile += '\n';
+      profile += hex[bytes[i] >> 4];
+      profile += hex[bytes[i] & 15];
+    }
+  return profile + '\n';
 }
 
 struct png_writer
@@ -38,9 +60,12 @@ struct png_writer
 template <typename T>
 static void
 _rows (int fd, const sample_buffer<T> &pixels, const encoded_image &image,
-       const std::optional<light_levels> &levels, const export_output &output,
+       const std::optional<light_levels> &levels, const encoding_job &job,
        std::stop_token stop)
 {
+  const auto &output = job.output;
+  const auto &packets = job.packets;
+  const auto iptc = _iptc (packets.iptc);
   const auto r = pixels.bounds ();
   const auto stream = encoder_stream (fd);
   static const std::map<std::string, const char *> keys{
@@ -73,14 +98,23 @@ _rows (int fd, const sample_buffer<T> &pixels, const encoded_image &image,
       png_set_iCCP (p, info, "ICC", PNG_COMPRESSION_TYPE_BASE, bytes.data (),
                     bytes.size ());
     }
-  for (const auto &[key, value] : output.metadata)
+  const auto text = [&] (const char *key, const std::string &value, int type)
     {
-      png_text text{};
-      text.compression = PNG_ITXT_COMPRESSION_NONE;
-      text.key = const_cast<char *> (keys.at (key));
-      text.text = const_cast<char *> (value.c_str ());
-      png_set_text (p, info, &text, 1);
-    }
+      png_text field{};
+      field.compression = type;
+      field.key = const_cast<char *> (key);
+      field.text = const_cast<char *> (value.c_str ());
+      png_set_text (p, info, &field, 1);
+    };
+  for (const auto &[key, value] : output.metadata)
+    text (keys.at (key), value, PNG_ITXT_COMPRESSION_NONE);
+  if (output.selected_metadata && !packets.xmp.empty ())
+    text ("XML:com.adobe.xmp", packets.xmp, PNG_ITXT_COMPRESSION_NONE);
+  if (!iptc.empty ())
+    text ("Raw profile type iptc", iptc, PNG_TEXT_COMPRESSION_zTXt);
+  if (!packets.exif.empty ())
+    png_set_eXIf_1 (p, info, packets.exif.size (),
+                    const_cast<png_bytep> (packets.exif.data ()));
   png_write_info (p, info);
   if constexpr (sizeof (T) == 2 && std::endian::native == std::endian::little)
     png_set_swap (p);
@@ -98,17 +132,19 @@ _rows (int fd, const sample_buffer<T> &pixels, const encoded_image &image,
 
 static void
 _write (int fd, const encoded_image &image, const image_buffer *,
-        const export_output &output, std::stop_token stop)
+        const encoding_job &job, std::stop_token stop)
 {
   std::optional<light_levels> levels;
   if (image.cicp && image.cicp->transfer == 16)
     levels = pq_light (image);
   if (auto *p = std::get_if<sample_buffer<std::uint8_t>> (&image.pixels))
-    _rows (fd, *p, image, levels, output, stop);
+    _rows (fd, *p, image, levels, job, stop);
   else
     _rows (fd, std::get<sample_buffer<std::uint16_t>> (image.pixels), image,
-           levels, output, stop);
+           levels, job, stop);
 }
 
-extern const encoder png_encoder{ _validate, _write };
+extern const encoder png_encoder{
+  _validate, _write, { .xmp = true, .exif = true, .iptc = true }
+};
 }

@@ -12,6 +12,7 @@
 #include <OpenEXR/ImfChannelList.h>
 #include <OpenEXR/ImfFrameBuffer.h>
 #include <OpenEXR/ImfIO.h>
+#include <OpenEXR/ImfOpaqueAttribute.h>
 #include <OpenEXR/ImfOutputFile.h>
 #include <OpenEXR/ImfStandardAttributes.h>
 #include <OpenEXR/ImfStringAttribute.h>
@@ -19,6 +20,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <climits>
 #include <system_error>
 
 namespace dt
@@ -31,8 +33,9 @@ _validate (const encoding_job &job)
   const auto &o = job.output;
   const int compression = o.compression.value_or (Imf::PIZ_COMPRESSION);
   if (!job.delivery.linear_rgb || !floating_point (job.depth)
-      || o.discard_alpha || o.quality || compression < 0
-      || compression >= Imf::NUM_COMPRESSION_METHODS
+      || job.packets.exif.size () > INT_MAX - 4
+      || job.packets.xmp.size () > INT_MAX || o.discard_alpha || o.quality
+      || compression < 0 || compression >= Imf::NUM_COMPRESSION_METHODS
       || (o.mask_name && o.mask_name->size () + 2 > Imf::Name::MAX_LENGTH))
     throw std::invalid_argument ("unsupported EXR output");
 }
@@ -121,8 +124,9 @@ _primaries (const encoded_image &image)
 template <typename T>
 void
 _encode (int fd, const encoded_image &image, const image_buffer *mask,
-         const export_output &output, std::stop_token stop, auto kernel)
+         const encoding_job &job, std::stop_token stop, auto kernel)
 {
+  const auto &output = job.output;
   const auto &source = std::get<image_buffer> (image.pixels);
   const auto r = source.bounds ();
   auto pixels
@@ -135,8 +139,20 @@ _encode (int fd, const encoded_image &image, const image_buffer *mask,
       = Imf::Compression (output.compression.value_or (Imf::PIZ_COMPRESSION));
   Imf::addChromaticities (header, _primaries (image));
   Imf::addWhiteLuminance (header, DT_HDR_REFERENCE_WHITE_NITS);
-  if (!output.metadata.empty ())
-    header.insert ("xmp", Imf::StringAttribute (xmp_packet (output)));
+  const auto &exif = job.packets.exif;
+  if (!exif.empty ())
+    {
+      // darktable's blob stores a little-endian byte count before the TIFF
+      // data
+      std::vector<std::uint8_t> blob;
+      for (int shift : { 0, 8, 16, 24 })
+        blob.push_back (std::uint8_t (exif.size () >> shift));
+      blob.append_range (exif);
+      header.insert (
+          "exif", Imf::OpaqueAttribute ("blob", blob.size (), blob.data ()));
+    }
+  if (!job.packets.xmp.empty ())
+    header.insert ("xmp", Imf::StringAttribute (job.packets.xmp));
 
   Imf::FrameBuffer frame;
   constexpr auto type = std::is_same_v<T, float> ? Imf::FLOAT : Imf::HALF;
@@ -177,15 +193,16 @@ _encode (int fd, const encoded_image &image, const image_buffer *mask,
 
 void
 _write (int fd, const encoded_image &image, const image_buffer *mask,
-        const export_output &output, std::stop_token stop)
+        const encoding_job &job, std::stop_token stop)
 {
   if (image.depth == precision::f16)
-    _encode<std::uint16_t> (fd, image, mask, output, stop,
-                            dt_hl_layer_f16_cpu);
+    _encode<std::uint16_t> (fd, image, mask, job, stop, dt_hl_layer_f16_cpu);
   else
-    _encode<float> (fd, image, mask, output, stop, dt_hl_layer_f32_cpu);
+    _encode<float> (fd, image, mask, job, stop, dt_hl_layer_f32_cpu);
 }
 }
 
-extern const encoder exr_encoder{ _validate, _write };
+extern const encoder exr_encoder{ _validate,
+                                  _write,
+                                  { .xmp = true, .exif = true } };
 }

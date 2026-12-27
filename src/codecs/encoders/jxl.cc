@@ -33,8 +33,9 @@ _check (JxlEncoderStatus status)
 
 static void
 _write (int fd, const encoded_image &image, const image_buffer *,
-        const export_output &output, std::stop_token stop)
+        const encoding_job &job, std::stop_token stop)
 {
+  const auto &output = job.output;
   const auto encoder = JxlEncoderMake (nullptr);
   auto *enc = encoder.get ();
   if (!enc)
@@ -77,14 +78,20 @@ _write (int fd, const encoded_image &image, const image_buffer *,
       const auto profile = image.icc->bytes ();
       _check (JxlEncoderSetICCProfile (enc, profile.data (), profile.size ()));
     }
-  if (!output.metadata.empty ())
+  const auto &packets = job.packets;
+  if (!packets.exif.empty () || !packets.xmp.empty ())
+    _check (JxlEncoderUseBoxes (enc));
+  if (!packets.exif.empty ())
     {
-      const auto xmp = xmp_packet (output);
-      _check (JxlEncoderUseBoxes (enc));
-      _check (JxlEncoderAddBox (
-          enc, "xml ", reinterpret_cast<const uint8_t *> (xmp.data ()),
-          xmp.size (), JXL_FALSE));
+      // four-byte offset from the end of the offset field to the TIFF header
+      std::vector<std::uint8_t> exif (4);
+      exif.append_range (packets.exif);
+      _check (JxlEncoderAddBox (enc, "Exif", exif.data (), exif.size (),
+                                JXL_FALSE));
     }
+  if (!packets.xmp.empty ())
+    _check (JxlEncoderAddBox (enc, "xml ", packets.xmp_bytes ().data (),
+                              packets.xmp.size (), JXL_FALSE));
 
   auto *settings = JxlEncoderFrameSettingsCreate (enc, nullptr);
   if (!settings)
@@ -133,5 +140,7 @@ _write (int fd, const encoded_image &image, const image_buffer *,
     }
 }
 
-extern const encoder jxl_encoder{ _validate, _write };
+extern const encoder jxl_encoder{ _validate,
+                                  _write,
+                                  { .xmp = true, .exif = true } };
 }

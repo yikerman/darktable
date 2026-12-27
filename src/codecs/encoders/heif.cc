@@ -44,15 +44,17 @@ static void
 _validate (const encoding_job &job)
 {
   validate_yuv (job);
-  if (job.output.compression || xmp_packet (job.output).size () > INT_MAX)
+  if (job.output.compression || job.packets.xmp.size () > INT_MAX
+      || job.packets.exif.size () > INT_MAX - 4)
     throw std::invalid_argument (
         "unsupported HEIF metadata size or compression");
 }
 
 static void
 _write (int fd, const encoded_image &image, const image_buffer *,
-        const export_output &output, std::stop_token stop)
+        const encoding_job &job, std::stop_token stop)
 {
+  const auto &output = job.output;
   const int quality = output.quality.value_or (95);
   const auto sampling = yuv_sampling (output);
   const bool lossless = quality == 100;
@@ -145,7 +147,11 @@ _write (int fd, const encoded_image &image, const image_buffer *,
   const std::unique_ptr<heif_image_handle,
                         decltype (&heif_image_handle_release)>
       owner (handle, heif_image_handle_release);
-  const auto xmp = xmp_packet (output);
+  const auto &exif = job.packets.exif;
+  if (!exif.empty ())
+    _check (heif_context_add_exif_metadata (context.get (), handle,
+                                            exif.data (), exif.size ()));
+  const auto &xmp = job.packets.xmp;
   if (!xmp.empty ())
     _check (heif_context_add_XMP_metadata (context.get (), handle, xmp.data (),
                                            xmp.size ()));
@@ -183,5 +189,7 @@ _write (int fd, const encoded_image &image, const image_buffer *,
   _check (result);
 }
 
-extern const encoder heif_encoder{ _validate, _write, _available };
+extern const encoder heif_encoder{
+  _validate, _write, { .xmp = true, .exif = true }, _available
+};
 }

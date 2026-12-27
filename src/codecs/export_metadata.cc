@@ -252,6 +252,22 @@ _encode (const export_metadata &m, std::optional<pixel_rect> processed)
 }
 }
 
+std::span<const std::uint8_t>
+metadata_packets::xmp_bytes () const
+{
+  return { reinterpret_cast<const std::uint8_t *> (xmp.data ()), xmp.size () };
+}
+
+std::string
+metadata_packets::exif_app1 () const
+{
+  if (exif.empty ())
+    return {};
+  std::string bytes ("Exif\0\0", 6);
+  bytes.append_range (exif);
+  return bytes;
+}
+
 metadata_packets
 encode_metadata (const export_metadata &selected, pixel_rect processed)
 {

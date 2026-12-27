@@ -14,43 +14,33 @@
 
 namespace dt
 {
+using namespace std::string_view_literals;
+static constexpr auto _xmp_header = "http://ns.adobe.com/xap/1.0/\0"sv;
+static constexpr auto _iptc_header = "Photoshop 3.0\0"
+                                     "8BIM\x04\x04\0\0"sv;
+
 struct jpeg_markers
 {
   std::string exif, xmp, iptc;
 };
 
 static jpeg_markers
-_metadata (const export_output &output, pixel_rect region)
+_metadata (const metadata_packets &packets)
 {
-  using namespace std::string_literals;
-  if (!output.selected_metadata && output.metadata.empty ())
-    return {};
-  const auto packets
-      = output.selected_metadata
-            ? encode_metadata (*output.selected_metadata, region)
-            : encode_metadata ({ .text = output.metadata }, region);
   jpeg_markers result;
   if (!packets.xmp.empty ())
-    result.xmp = "http://ns.adobe.com/xap/1.0/\0"s + packets.xmp;
-  if (!packets.exif.empty ())
-    {
-      result.exif = "Exif\0\0"s;
-      result.exif.append_range (packets.exif);
-    }
+    result.xmp = std::string (_xmp_header) + packets.xmp;
+  result.exif = packets.exif_app1 ();
   if (!packets.iptc.empty ())
     {
       // Photoshop resource 0x0404 excludes even padding from its IIM size
-      result.iptc = "Photoshop 3.0\0"
-                    "8BIM\x04\x04\0\0"s;
+      result.iptc = _iptc_header;
       for (int shift : { 24, 16, 8, 0 })
         result.iptc += char (packets.iptc.size () >> shift);
       result.iptc.append_range (packets.iptc);
       if (packets.iptc.size () % 2)
         result.iptc += '\0';
     }
-  if (result.exif.size () > 65533 || result.xmp.size () > 65533
-      || result.iptc.size () > 65533)
-    throw std::invalid_argument (_ ("metadata too large for a JPEG marker"));
   return result;
 }
 
@@ -67,7 +57,12 @@ _validate (const encoding_job &job)
       || o.mask_name || o.compression || quality < 1 || quality > 100
       || r.width > JPEG_MAX_DIMENSION || r.height > JPEG_MAX_DIMENSION)
     throw std::invalid_argument ("unsupported JPEG output");
-  _metadata (o, r);
+  const auto &packets = job.packets;
+  if (packets.exif.size () > 65533 - 6
+      || packets.xmp.size () > 65533 - _xmp_header.size ()
+      || packets.iptc.size () + packets.iptc.size () % 2
+             > 65533 - _iptc_header.size () - 4)
+    throw std::invalid_argument (_ ("metadata too large for a JPEG marker"));
   // each ICC APP2 marker needs the 12-byte identifier and two sequence bytes
   if (target.profile && target.profile->bytes ().size () > 255 * (65533 - 14))
     throw std::invalid_argument ("ICC profile too large for JPEG");
@@ -81,11 +76,12 @@ struct jpeg_error
 
 static void
 _write (int fd, const encoded_image &image, const image_buffer *,
-        const export_output &output, std::stop_token stop)
+        const encoding_job &job, std::stop_token stop)
 {
+  const auto &output = job.output;
   const auto &pixels = std::get<sample_buffer<std::uint8_t>> (image.pixels);
   const auto bounds = pixels.bounds ();
-  const auto metadata = _metadata (output, bounds);
+  const auto metadata = _metadata (job.packets);
   const auto stream = encoder_stream (fd);
   jpeg_error error{};
   const auto destroy = [] (jpeg_compress_struct *p)
@@ -152,5 +148,7 @@ _write (int fd, const encoded_image &image, const image_buffer *,
     throw std::system_error (errno, std::generic_category ());
 }
 
-extern const encoder jpeg_encoder{ _validate, _write };
+extern const encoder jpeg_encoder{
+  _validate, _write, { .xmp = true, .exif = true, .iptc = true }
+};
 }

@@ -146,15 +146,15 @@ _placement (pdf_page page, pixel_rect pixels)
 }
 
 std::string
-_info (const export_output &output)
+_info (const metadata_fields &fields)
 {
   std::string info = "/Producer (darktable)";
   for (const auto &[key, name] : { std::pair{ "title", "Title" },
                                    { "artist", "Author" },
                                    { "description", "Subject" } })
     {
-      auto field = output.metadata.find (key);
-      if (field == output.metadata.end ())
+      auto field = fields.find (key);
+      if (field == fields.end ())
         continue;
       const std::unique_ptr<gunichar2, decltype (&g_free)> wide (
           g_utf8_to_utf16 (field->second.c_str (), -1, nullptr, nullptr,
@@ -224,15 +224,15 @@ _photo (document &doc, const encoded_image &image, bool alpha,
 }
 
 void
-_page (document &doc, double width, double height, const export_output &output,
+_page (document &doc, double width, double height,
+       const metadata_fields &fields, const std::string &xmp,
        const auto &compose)
 {
   doc.text ("%PDF-1.7\n%\xe2\xe3\xcf\xd3\n");
-  const auto xmp = xmp_packet (output);
   const int metadata
       = xmp.empty () ? 0 : doc.stream ("/Type /Metadata /Subtype /XML", xmp);
   const int info = doc.begin ();
-  doc.text ("<< " + _info (output) + " >>\nendobj\n");
+  doc.text ("<< " + _info (fields) + " >>\nendobj\n");
 
   std::string objects, commands;
   compose (objects, commands);
@@ -256,11 +256,15 @@ _page (document &doc, double width, double height, const export_output &output,
 
 void
 _write (int fd, const encoded_image &image, const image_buffer *,
-        const export_output &output, std::stop_token stop)
+        const encoding_job &job, std::stop_token stop)
 {
+  const auto &output = job.output;
   document doc{ fd, stop };
   const auto page = output.pdf.value_or (pdf_page{});
-  _page (doc, page.width_points, page.height_points, output,
+  _page (doc, page.width_points, page.height_points,
+         output.selected_metadata ? output.selected_metadata->text
+                                  : output.metadata,
+         job.packets.xmp,
          [&] (auto &objects, auto &commands)
            {
              if (page.mode == pdf_mode::image)
@@ -287,7 +291,7 @@ write_pdf_sheet (int fd, double width, double height, std::size_t count,
       || !(width > 0 && width <= 14400 && height > 0 && height <= 14400))
     throw std::invalid_argument ("invalid PDF sheet");
   document doc{ fd, stop };
-  _page (doc, width, height, {},
+  _page (doc, width, height, {}, {},
          [&] (auto &objects, auto &commands)
            {
              for (std::size_t i = 0; i < count; ++i)
@@ -306,5 +310,5 @@ write_pdf_sheet (int fd, double width, double height, std::size_t count,
            });
 }
 
-extern const encoder pdf_encoder{ _validate, _write };
+extern const encoder pdf_encoder{ _validate, _write, { .xmp = true } };
 }

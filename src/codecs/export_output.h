@@ -76,6 +76,14 @@ struct pdf_page
   pdf_mode mode = pdf_mode::image;
 };
 
+struct metadata_support
+{
+  bool xmp = false, exif = false, iptc = false;
+  bool operator== (const metadata_support &) const = default;
+};
+
+metadata_support supported_metadata (export_format format);
+
 struct export_output
 {
   std::filesystem::path path;

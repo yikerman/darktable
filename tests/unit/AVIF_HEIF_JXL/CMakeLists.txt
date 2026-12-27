@@ -1,4 +1,4 @@
-dt_test(AVIF_HEIF_JXL codecs.cc dt_file TIFF::TIFF)
+dt_test(AVIF_HEIF_JXL codecs.cc dt_file TIFF::TIFF PkgConfig::EXIV2)
 get_property(encoders TARGET dt_encoders PROPERTY DT_ENCODERS)
 foreach(codec IN ITEMS avif heif jxl)
   if(codec IN_LIST encoders)

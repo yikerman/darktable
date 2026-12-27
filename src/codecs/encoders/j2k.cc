@@ -35,7 +35,9 @@ _validate (const encoding_job &job)
       || !o.discard_alpha || o.mask_name || o.compression || quality < 1
       || quality > 100 || o.cinema < cinema_preset::none
       || o.cinema > cinema_preset::cinema4k_24
-      || xmp_packet (o).size () > UINT32_MAX - 24)
+      || job.packets.xmp.size () > UINT32_MAX - 24
+      || job.packets.exif.size () > UINT32_MAX - 24
+      || job.packets.iptc.size () > UINT32_MAX - 24)
     throw std::invalid_argument ("unsupported JPEG 2000 output");
   if (o.cinema != cinema_preset::none)
     {
@@ -51,48 +53,38 @@ _validate (const encoding_job &job)
 }
 
 static void
-_metadata (int fd, const export_output &output, std::stop_token stop)
+_metadata (int fd, const metadata_packets &packets, std::stop_token stop)
 {
-  const auto xmp = xmp_packet (output);
-  if (xmp.empty ())
-    return;
-  // JPEG 2000 UUID box for Adobe XMP
-  const auto length = std::uint32_t (xmp.size () + 24);
-  const std::uint8_t header[]{ std::uint8_t (length >> 24),
-                               std::uint8_t (length >> 16),
-                               std::uint8_t (length >> 8),
-                               std::uint8_t (length),
-                               'u',
-                               'u',
-                               'i',
-                               'd',
-                               0xbe,
-                               0x7a,
-                               0xcf,
-                               0xcb,
-                               0x97,
-                               0xa9,
-                               0x42,
-                               0xe8,
-                               0x9c,
-                               0x71,
-                               0x99,
-                               0x94,
-                               0x91,
-                               0xe3,
-                               0xaf,
-                               0xac };
-  write_bytes (fd, header, stop);
-  write_bytes (
-      fd,
-      { reinterpret_cast<const std::uint8_t *> (xmp.data ()), xmp.size () },
-      stop);
+  const auto box = [&] (std::span<const char, 17> uuid,
+                        std::span<const std::uint8_t> payload)
+    {
+      if (payload.empty ())
+        return;
+      const auto length = std::uint32_t (24 + payload.size ());
+      std::array<std::uint8_t, 24> header{ std::uint8_t (length >> 24),
+                                           std::uint8_t (length >> 16),
+                                           std::uint8_t (length >> 8),
+                                           std::uint8_t (length),
+                                           'u',
+                                           'u',
+                                           'i',
+                                           'd' };
+      std::copy_n (uuid.begin (), 16, header.begin () + 8);
+      write_bytes (fd, header, stop);
+      write_bytes (fd, payload, stop);
+    };
+  box ("JpgTiffExif->JP2", packets.exif);
+  box ("\x33\xc7\xa4\xd2\xb8\x1d\x47\x23\xa0\xba\xf1\xa3\xe0\x97\xad\x38",
+       packets.iptc);
+  box ("\xbe\x7a\xcf\xcb\x97\xa9\x42\xe8\x9c\x71\x99\x94\x91\xe3\xaf\xac",
+       packets.xmp_bytes ());
 }
 
 static void
 _write (int fd, const encoded_image &image, const image_buffer *,
-        const export_output &output, std::stop_token stop)
+        const encoding_job &job, std::stop_token stop)
 {
+  const auto &output = job.output;
   auto *pixels
       = std::visit ([] (const auto &p) { return p.raw (); }, image.pixels);
   const int width = pixels->dim[0].extent, height = pixels->dim[1].extent;
@@ -181,8 +173,10 @@ _write (int fd, const encoded_image &image, const image_buffer *,
       || !opj_end_compress (codec.get (), stream.get ())
       || fflush (file.get ()) || fseeko (file.get (), 0, SEEK_END))
     throw std::runtime_error ("JPEG 2000 encoding failed");
-  _metadata (fd, output, stop);
+  _metadata (fd, job.packets, stop);
 }
 
-extern const encoder j2k_encoder{ _validate, _write };
+extern const encoder j2k_encoder{
+  _validate, _write, { .xmp = true, .exif = true, .iptc = true }
+};
 }

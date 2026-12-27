@@ -1,4 +1,4 @@
-dt_test(EXR_XCF layers.cc dt_file TIFF::TIFF)
+dt_test(EXR_XCF layers.cc dt_file TIFF::TIFF PkgConfig::EXIV2)
 get_property(encoders TARGET dt_encoders PROPERTY DT_ENCODERS)
 if("exr" IN_LIST encoders)
   target_compile_definitions(test_EXR_XCF PRIVATE DT_TEST_EXR)

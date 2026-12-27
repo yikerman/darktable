@@ -30,8 +30,9 @@ _validate (const encoding_job &job)
 
 static void
 _write (int fd, const encoded_image &image, const image_buffer *,
-        const export_output &output, std::stop_token stop)
+        const encoding_job &job, std::stop_token stop)
 {
+  const auto &output = job.output;
   const auto &pixels = std::get<sample_buffer<std::uint8_t>> (image.pixels);
   const auto r = pixels.bounds ();
   WebPConfig config;
@@ -86,14 +87,17 @@ _write (int fd, const encoded_image &image, const image_buffer *,
   if (WebPMuxSetImage (mux.get (), &encoded, 0) != WEBP_MUX_OK)
     throw std::runtime_error ("cannot attach WebP image");
   const auto profile = image.icc->bytes ();
-  const WebPData icc{ profile.data (), profile.size () };
-  const auto packet = xmp_packet (output);
-  const WebPData xmp{ reinterpret_cast<const std::uint8_t *> (packet.data ()),
-                      packet.size () };
-  if (WebPMuxSetChunk (mux.get (), "ICCP", &icc, 0) != WEBP_MUX_OK
-      || (!packet.empty ()
-          && WebPMuxSetChunk (mux.get (), "XMP ", &xmp, 0) != WEBP_MUX_OK))
-    throw std::runtime_error ("cannot attach WebP metadata");
+  const auto chunk
+      = [&] (const char *name, std::span<const std::uint8_t> bytes)
+    {
+      const WebPData data{ bytes.data (), bytes.size () };
+      if (!bytes.empty ()
+          && WebPMuxSetChunk (mux.get (), name, &data, 0) != WEBP_MUX_OK)
+        throw std::runtime_error ("cannot attach WebP metadata");
+    };
+  chunk ("ICCP", profile);
+  chunk ("EXIF", job.packets.exif);
+  chunk ("XMP ", job.packets.xmp_bytes ());
 
   WebPData file{};
   const std::unique_ptr<WebPData, decltype (&WebPDataClear)> clear (
@@ -103,5 +107,7 @@ _write (int fd, const encoded_image &image, const image_buffer *,
   write_bytes (fd, { file.bytes, file.size }, stop);
 }
 
-extern const encoder webp_encoder{ _validate, _write };
+extern const encoder webp_encoder{ _validate,
+                                   _write,
+                                   { .xmp = true, .exif = true } };
 }
