@@ -1,0 +1,6 @@
+dt_test(OP_liquify values.cc dt_tiles dt_cache dt_operations dt_codec dt_action)
+dt_device_tests(OP_liquify)
+if(BUILD_DESKTOP)
+  dt_gtk_test(OP_liquify_PANEL panel.cc dt_darkroom dt_import TIFF::TIFF)
+  dt_gtk_run(OP_liquify_PANEL_2X env GDK_SCALE=2 $<TARGET_FILE:test_OP_liquify_PANEL>)
+endif()

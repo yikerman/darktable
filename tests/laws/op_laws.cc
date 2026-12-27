@@ -366,6 +366,13 @@ _geometry (const trial &t, record &seen)
       const auto back = change.forward (change.reverse (q));
       const auto off = std::hypot (back.x - q.x, back.y - q.y);
       seen.note ("round trip", float (off));
+      if (seen.said.folds && off >= 1e-3)
+        {
+          const auto source = change.reverse (q),
+                     other = change.reverse (back);
+          if (std::hypot (source.x - other.x, source.y - other.y) < 1e-3)
+            continue;
+        }
       if (!(off < 1e-3))
         return std::format ("{},{} comes back as {},{}", q.x, q.y, back.x,
                             back.y);

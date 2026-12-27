@@ -58,6 +58,8 @@ struct statement
   const char *bright = nullptr, *negative = nullptr;
   // why each window needs the complete picture
   const char *everything = nullptr;
+  // multiple output points may sample one source at a fold
+  const char *folds = nullptr;
 };
 
 // what tests/unit/OP_NAME/laws.cc says, or null

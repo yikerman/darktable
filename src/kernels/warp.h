@@ -58,10 +58,10 @@ warp (const Image &input, Halide::Expr x, Halide::Expr y, Halide::Expr c,
   using namespace Halide;
   const Expr x0 = input.dim (0).min (), y0 = input.dim (1).min ();
   const Expr w = input.dim (0).extent (), h = input.dim (1).extent ();
-  x -= x0;
-  y -= y0;
+  // subtract the tile origin only from integer indices. subtracting it
+  // before computing tap weights rounds the fraction differently per tile
   if (!inside.defined ())
-    inside = x >= -1.f && x < w && y >= -1.f && y < h;
+    inside = x >= x0 - 1.f && x < x0 + w && y >= y0 - 1.f && y < y0 + h;
   const Expr ix = cast<int> (floor (select (inside, x, 0.f))) - width + 1;
   const Expr iy = cast<int> (floor (select (inside, y, 0.f))) - width + 1;
 
@@ -70,13 +70,13 @@ warp (const Image &input, Halide::Expr x, Halide::Expr y, Halide::Expr c,
   Expr norm_x = 0.f, norm_y = 0.f, value = 0.f;
   for (int i = 0; i < 6; ++i)
     {
-      sx[i] = x0 + warp_index (ix + i, w);
+      sx[i] = x0 + warp_index (ix - x0 + i, w);
       wx[i] = warp_weight (x - ix - i, width, lanczos);
       norm_x += select (i < 2 * width, wx[i], 0.f);
     }
   for (int j = 0; j < 6; ++j)
     {
-      const Expr sy = y0 + warp_index (iy + j, h);
+      const Expr sy = y0 + warp_index (iy - y0 + j, h);
       const Expr wy = warp_weight (y - iy - j, width, lanczos);
       Expr row = 0.f;
       for (int i = 0; i < 6; ++i)
