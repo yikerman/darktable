@@ -1,0 +1,1217 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2020-2026 darktable developers.
+
+    SPDX-License-Identifier: GPL-3.0-or-later
+*/
+
+#include "ops/channelmixerrgb/panel.hpp"
+#include "core/work_queue.h"
+#include "ops/channelmixerrgb/presets.h"
+#include "ops/rawprepare/settings.h"
+#include "runtime/analysis.h"
+#include "runtime/camera.h"
+#include "runtime/camera_profile.h"
+#include "ui/dtgtk/paint.hpp"
+#include "ui/gtk_ffi.hpp"
+#include "ui/gui/settings.hpp"
+#include "ui/panels/operation_gui.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <format>
+#include <glib/gi18n.h>
+#include <utility>
+
+namespace dt::ops
+{
+namespace
+{
+using namespace calibration;
+using s = channelmixerrgb_settings;
+using lamp = scene_illuminant;
+using space = calibration_space;
+
+constexpr auto group = "darkroom/modules/channelmixerrgb";
+const setting<int> _page{
+  "plugins/darkroom/channelmixerrgb", "gui_page", N_ ("page"), 0, 0, 6
+};
+const setting<bool> _expanded{ "plugins/darkroom/channelmixerrgb",
+                               "expand_picker_mapping",
+                               N_ ("area color mapping"), false };
+const setting<bool> _mix{ group, "use_mixing",
+                          N_ ("take channel mixing into account"), true };
+const setting<double> _l{ group, "lightness", N_ ("lightness"), 50, 0, 100 },
+    _h{ group, "hue", N_ ("hue"), 0, 0, 360 },
+    _c{ group, "chroma", N_ ("chroma"), 0, 0, 128 };
+const setting<int> _chart{ group, "colorchecker", N_ ("chart"), 0, 0, 4 },
+    _strategy{ group, "optimization", N_ ("optimize for"), 0, 0, 7 };
+const setting<double> _scale{ group, "safety", N_ ("patch scale"), .5, 0, 1 };
+
+GtkWidget *
+_append (GtkWidget *box, GtkWidget *w)
+{
+  gtk_box_append (GTK_BOX (box), w);
+  return w;
+}
+GtkWidget *
+_column ()
+{
+  return gtk_box_new (GTK_ORIENTATION_VERTICAL, 2);
+}
+
+cmsVEC3
+_xyz (const cmsCIELCh &lch)
+{
+  cmsCIELab lab;
+  cmsCIEXYZ xyz;
+  cmsLCh2Lab (&lab, &lch);
+  cmsLab2XYZ (nullptr, &xyz, &lab);
+  return { { xyz.X, xyz.Y, xyz.Z } };
+}
+
+cmsCIELCh
+_lch (const cmsVEC3 &v)
+{
+  const cmsCIEXYZ xyz{ v.n[0], v.n[1], v.n[2] };
+  cmsCIELab lab;
+  cmsCIELCh result;
+  cmsXYZ2Lab (nullptr, &lab, &xyz);
+  cmsLab2LCh (&result, &lab);
+  return result;
+}
+
+GdkRGBA
+_swatch (const cmsVEC3 &v)
+{
+  const auto rgb = applied (
+      matrix_of (working_profile (DT_COLORSPACE_LIN_REC709).from_xyz), v);
+  const auto code = [] (double x)
+    {
+      return float (x <= .0031308
+                        ? 12.92 * std::max (0., x)
+                        : 1.055 * std::pow (std::min (1., x), 1 / 2.4) - .055);
+    };
+  return { code (rgb.n[0]), code (rgb.n[1]), code (rgb.n[2]), 1 };
+}
+
+GdkRGBA
+_color (xy w)
+{
+  if (w.y <= 0)
+    return {};
+  const auto rgb = applied (
+      matrix_of (working_profile (DT_COLORSPACE_LIN_REC709).from_xyz),
+      { { w.x / w.y, 1, (1 - w.x - w.y) / w.y } });
+  const auto peak = std::max ({ rgb.n[0], rgb.n[1], rgb.n[2] });
+  const auto level
+      = [&] (int j) { return float (std::max (0., rgb.n[j]) / peak); };
+  return { level (0), level (1), level (2), 1 };
+}
+
+struct controls : std::enable_shared_from_this<controls>
+{
+  panel_context c;
+  GtkWidget *presets = nullptr, *tuning = nullptr, *area_mode = nullptr;
+  std::vector<camera_preset> lamps{};
+  std::optional<job<std::vector<camera_preset>>> loading{};
+  gtk::wakeup ready{ [this]
+                       {
+                         if (auto done = take_finished (loading);
+                             done && bound && c.find (id))
+                           {
+                             lamps = done->get ();
+                             show_presets ();
+                           }
+                       } };
+  instance_id id;
+  GtkWidget *root = _column (), *tabs = gtk_notebook_new (), *source = nullptr,
+            *reading = nullptr, *status = nullptr, *hue = nullptr,
+            *chroma = nullptr, *row = nullptr, *spot = nullptr,
+            *origin = nullptr, *chart_box = nullptr, *report = nullptr,
+            *accept = nullptr;
+  std::map<std::string, GtkWidget *, std::less<>> fields;
+  std::array<GtkWidget *, 3> patches{}, target_controls{};
+  std::array<GdkRGBA, 3> colors{};
+  gtk::connections links{};
+  std::optional<gesture> active{};
+  bool bound = true, updating = false, measure = false, mixing = true;
+  float sun = 5003, black_body = 5003;
+  cmsCIELCh target{};
+  std::optional<cmsVEC3> sample{};
+  std::shared_ptr<const edit_session::snapshot> pending{};
+  std::size_t serial = 0;
+  std::shared_ptr<canvas_claim> claim{};
+  checker_request request{};
+  std::optional<checker_result> result{};
+  int corner = -1;
+  std::array<float, 8> start{};
+  controls (const panel_context &c, instance_id id) : c (c), id (id) {}
+
+  auto
+  get (const auto &key) const
+  {
+    return c.preferences ? c.preferences->get (key) : key.initial;
+  }
+  void
+  save (const auto &key, auto v)
+  {
+    if (c.preferences)
+      c.preferences->set (key, v);
+  }
+
+  void
+  finish (bool cancel)
+  {
+    if (auto token = std::exchange (active, {}))
+      c.actions.send (c.editor.id (), end_drag{ *token, cancel });
+  }
+  void
+  unbind ()
+  {
+    bound = false;
+    loading.reset ();
+    ++serial;
+    pending.reset ();
+    claim.reset ();
+    links.clear ();
+    finish (true);
+  }
+
+  void
+  commit (const s &p)
+  {
+    if (!bound || !c.find (id))
+      return;
+    if (!valid_operation (p)
+        || c.actions.send (c.editor.id (), replace_settings{ id, p, active })
+               == action_result::rejected)
+      {
+        if (auto now = c.find<s> (id))
+          refresh (*now);
+      }
+  }
+
+  void
+  drag (drag_phase phase, const std::function<void (s &)> &update)
+  {
+    if (!bound || updating || !c.find (id))
+      return;
+    if (phase == drag_phase::begin)
+      active = c.actions.begin (c.editor.id (), id);
+    else if (phase == drag_phase::update && active)
+      {
+        auto p = present (c.find<s> (id));
+        update (p);
+        commit (p);
+      }
+    else
+      finish (phase == drag_phase::cancel);
+  }
+
+  std::optional<xy>
+  camera (const triple *override_neutral = nullptr) const
+  {
+    if (!c.original)
+      return {};
+    auto facts = c.original->facts;
+    if (override_neutral)
+      facts.as_shot_neutral = *override_neutral;
+    if (!facts.traits ().color_sensor ()
+        || facts.traits ().color != sensor_color::as_shot)
+      return {};
+    const auto &e = *c.editor.current ();
+    const auto raw = std::ranges::find_if (
+        e.stack, [] (const instance &i)
+          { return i.params.is<rawprepare_settings> (); });
+    if (raw == e.stack.end () || e.color.icc)
+      return {};
+    const auto gains
+        = sensor_gains (raw->params.as<rawprepare_settings> (), facts);
+    const auto xyz
+        = e.color.profile == DT_COLORSPACE_NONE
+              ? camera_illuminant ({ .frame = { {}, 1, &facts },
+                                     .window = {},
+                                     .working = e.working,
+                                     .saturation = gains })
+              : camera_profile (facts, e.color, {}, e.working, gains)
+                    .illuminant;
+    if (!xyz)
+      return {};
+    const auto [x, y, z] = *xyz;
+    return xy{ x / (x + y + z), y / (x + y + z) };
+  }
+
+  void
+  use_preset (s &p, const camera_preset &preset, int tune)
+  {
+    const auto neutral = preset.at (tune);
+    if (const auto white = camera (&neutral))
+      {
+        p.adaptation = space::cat16;
+        p.illuminant = lamp::custom;
+        p.x = white->x;
+        p.y = white->y;
+      }
+    else
+      {
+        gtk_label_set_text (GTK_LABEL (status),
+                            _ ("cannot apply this camera preset"));
+        gtk_widget_set_visible (status, true);
+      }
+  }
+
+  void
+  choose_preset (int index)
+  {
+    if (!bound || !c.find (id))
+      return;
+    if (tuning)
+      {
+        gtk_box_remove (
+            GTK_BOX (gtk_expander_get_child (GTK_EXPANDER (presets))), tuning);
+        tuning = nullptr;
+      }
+    if (index < 0)
+      return;
+    const auto &preset = lamps[index];
+    const int low = preset.neutral.begin ()->first,
+              high = preset.neutral.rbegin ()->first;
+    const int initial = std::clamp (0, low, high);
+    if (low < high)
+      {
+        tuning = bauhaus::slider (
+            _ ("finetune"),
+            { double (low), double (high), 1, double (initial), 0 }, initial,
+            [weak = weak_from_this (), index] (drag_phase phase, double v)
+              {
+                if (auto self = weak.lock ())
+                  self->drag (phase,
+                              [&] (s &p)
+                                {
+                                  self->use_preset (p, self->lamps[index],
+                                                    int (std::round (v)));
+                                });
+              });
+        _append (gtk_expander_get_child (GTK_EXPANDER (presets)), tuning);
+      }
+    auto p = present (c.find<s> (id));
+    use_preset (p, preset, initial);
+    commit (p);
+  }
+
+  void
+  show_presets ()
+  {
+    auto *box = _column ();
+    gtk_expander_set_child (GTK_EXPANDER (presets), box);
+    if (lamps.empty ())
+      {
+        _append (box, gtk_label_new (_ ("no presets for this camera")));
+        return;
+      }
+    std::vector<bauhaus::option> options{ { -1, _ ("user modified") } };
+    for (size_t i = 0; i < lamps.size (); ++i)
+      options.push_back ({ int (i), _ (lamps[i].name.c_str ()) });
+    auto *chooser
+        = _append (box, bauhaus::chooser (_ ("settings"), options, -1,
+                                          [weak = weak_from_this ()] (int i)
+                                            {
+                                              if (auto self = weak.lock ())
+                                                self->choose_preset (i);
+                                            }));
+    gtk::attach<field_address> (chooser, id, "camera_preset");
+  }
+
+  void
+  sync (s &p)
+  {
+    if (p.illuminant == lamp::manual || p.illuminant == lamp::custom)
+      return;
+    auto white = light (p);
+    if (p.illuminant == lamp::as_shot)
+      {
+        p.adaptation = space::cat16;
+        white = camera ().value_or (xy{ DT_D65_X, DT_D65_Y });
+      }
+    if (usable_light (white.x, white.y))
+      {
+        p.x = white.x;
+        p.y = white.y;
+      }
+  }
+
+  void
+  set (const std::string &key, field_value value)
+  {
+    if (!bound || updating)
+      return;
+    const auto *now = c.find<operation_values> (id);
+    if (!now)
+      return;
+    auto changed = *now;
+    changed.fields.at (key) = value;
+    if (!valid_operation (changed))
+      {
+        refresh (now->as<s> ());
+        return;
+      }
+    auto p = changed.as<s> ();
+    if (key == "illuminant")
+      {
+        auto old = now->as<s> ();
+        if (old.illuminant == lamp::as_shot)
+          {
+            sync (old);
+            p.x = old.x;
+            p.y = old.y;
+          }
+        if (p.illuminant == lamp::daylight)
+          p.temperature = sun;
+        if (p.illuminant == lamp::black_body)
+          p.temperature = black_body;
+      }
+    if (key == "temperature")
+      {
+        if (p.illuminant == lamp::daylight)
+          sun = p.temperature;
+        else
+          black_body = p.temperature;
+      }
+    if (key == "illuminant" || key == "temperature" || key == "tint"
+        || key == "fluorescent" || key == "led")
+      sync (p);
+    commit (p);
+  }
+
+  int
+  choice (std::string_view key, int value) const
+  {
+    if (key == "illuminant" && !c.editor.current ()->input.color_sensor ())
+      {
+        if (value == int (lamp::custom))
+          return int (lamp::manual);
+        if (value == int (lamp::as_shot))
+          return int (lamp::pipeline);
+      }
+    return value;
+  }
+
+  GtkWidget *
+  field (GtkWidget *box, const std::string &key)
+  {
+    const auto &spec = slider_spec (s::name, key);
+    const auto &values = present (c.find<operation_values> (id));
+    GtkWidget *w;
+    if (!spec.choices.empty ())
+      {
+        std::vector<bauhaus::option> options;
+        for (int i = 0; i < int (spec.choices.size ()); ++i)
+          {
+            if (key == "illuminant"
+                && ((i == int (lamp::as_shot)
+                     && (!c.editor.current ()->input.color_sensor ()
+                         || c.editor.current ()->input.color
+                                != sensor_color::as_shot))
+                    || (i == int (lamp::custom)
+                        && !c.editor.current ()->input.color_sensor ())))
+              continue;
+            options.push_back ({ i, _ (spec.choices[i]) });
+          }
+        w = bauhaus::chooser (
+            _ (spec.label), options, choice (key, values.get<int> (key)),
+            [weak = weak_from_this (), key] (int v)
+              {
+                if (auto self = weak.lock ())
+                  self->set (key, v);
+              },
+            std::get<int> (spec.initial));
+      }
+    else if (std::holds_alternative<bool> (spec.initial))
+      {
+        w = gtk_check_button_new ();
+        auto *label = gtk_label_new (_ (spec.label));
+        gtk_label_set_ellipsize (GTK_LABEL (label), PANGO_ELLIPSIZE_END);
+        gtk_check_button_set_child (GTK_CHECK_BUTTON (w), label);
+        gtk_widget_set_tooltip_text (w, _ (spec.label));
+        links.push_back (gtk::connect (
+            w, "toggled", [this, key] (GtkCheckButton *b)
+              { set (key, bool (gtk_check_button_get_active (b))); }));
+        bind_input (
+            w, { .double_click =
+                     [weak = weak_from_this (), key, &spec] (pointer_sample)
+                   {
+                     if (auto self = weak.lock ())
+                       self->set (key, spec.initial);
+                   },
+                 .capture = true });
+      }
+    else
+      {
+        w = bauhaus::slider (
+            _ (spec.label), field_limits (spec), values.get (key),
+            [weak = weak_from_this (), key] (drag_phase phase, double v)
+              {
+                if (auto self = weak.lock ();
+                    self && self->bound && self->c.find (self->id))
+                  {
+                    if (phase == drag_phase::begin)
+                      self->active = self->c.actions.begin (
+                          self->c.editor.id (), self->id);
+                    else if (phase == drag_phase::update && self->active)
+                      self->set (key, float (v));
+                    else
+                      self->finish (phase == drag_phase::cancel);
+                  }
+              });
+      }
+    gtk::attach<field_address> (w, id, key);
+    fields.emplace (key, w);
+    return _append (box, w);
+  }
+
+  GtkWidget *
+  paint (int index, const char *label)
+  {
+    return patches[index] = drawing_area (
+               label, 42, 18,
+               [weak = weak_from_this (), index] (const paint_context &ctx)
+                 {
+                   if (auto self = weak.lock ())
+                     {
+                       const auto &v = self->colors[index];
+                       cairo_set_source_rgb (ctx.cr, v.red, v.green, v.blue);
+                       cairo_rectangle (ctx.cr, 1, 1, ctx.width - 2,
+                                        ctx.height - 2);
+                       cairo_fill (ctx.cr);
+                     }
+                 });
+  }
+
+  void
+  spot_display ()
+  {
+    target.L = std::clamp (target.L, 0., 100.);
+    target.C = std::clamp (target.C, 0., 128.);
+    target.h = std::clamp (target.h, 0., 360.);
+    bauhaus::set_value (target_controls[0], target.L);
+    bauhaus::set_value (target_controls[1], target.h);
+    bauhaus::set_value (target_controls[2], target.C);
+    colors[2] = _swatch (_xyz (target));
+    gtk_widget_queue_draw (patches[2]);
+    save (_l, target.L);
+    save (_h, target.h);
+    save (_c, target.C);
+  }
+
+  void
+  apply ()
+  {
+    auto p = bound ? c.find<s> (id) : std::nullopt;
+    if (!p || !sample)
+      return;
+    const auto &working = working_profile (c.editor.current ()->working);
+    if (p->illuminant == lamp::as_shot)
+      sync (*p);
+    const auto t = prepare (*p, working);
+    if (measure)
+      {
+        target = _lch (balanced (t, *sample, mixing));
+        spot_display ();
+        return;
+      }
+    try
+      {
+        const auto white = match_light (t, *sample, _xyz (target), mixing);
+        p->illuminant = lamp::manual;
+        p->x = white.x;
+        p->y = white.y;
+        commit (*p);
+      }
+    catch (const std::invalid_argument &)
+      {
+        gtk_label_set_text (
+            GTK_LABEL (status),
+            _ ("cannot determine the illuminant from this sample"));
+      }
+  }
+
+  void
+  pick ()
+  {
+    if (!bound || !c.find (id) || !c.pick_area)
+      return;
+    pending
+        = std::make_shared<const edit_session::snapshot> (c.editor.current ());
+    c.pick_area (
+        id, measurement_space::working,
+        [weak = std::weak_ptr (pending), this] (const picker_values &v)
+          {
+            auto ticket = weak.lock ();
+            if (!ticket || *ticket != c.editor.current () || !c.find (id))
+              return;
+            pending.reset ();
+            sample = applied (
+                matrix_of (
+                    working_profile (c.editor.current ()->working).to_xyz),
+                { { v.mean[0], v.mean[1], v.mean[2] } });
+            const auto lch = _lch (*sample);
+            gtk_label_set_text (
+                GTK_LABEL (origin),
+                std::format ("L: {:.1f}%\nh: {:.1f}°\nc: {:.1f}", lch.L, lch.h,
+                             lch.C)
+                    .c_str ());
+            colors[1] = _swatch (*sample);
+            gtk_widget_queue_draw (patches[1]);
+            apply ();
+          });
+  }
+
+  void
+  mapping (GtkWidget *box)
+  {
+    spot = _append (box, gtk_expander_new (_ ("area color mapping")));
+    auto *contents = _column ();
+    gtk_expander_set_child (GTK_EXPANDER (spot), contents);
+    gtk_expander_set_expanded (GTK_EXPANDER (spot), get (_expanded));
+    links.push_back (gtk::connect (
+        spot, "notify::expanded",
+        [this]
+          {
+            save (_expanded,
+                  bool (gtk_expander_get_expanded (GTK_EXPANDER (spot))));
+          }));
+    area_mode = _append (
+        contents, bauhaus::chooser (
+                      _ ("area mode"),
+                      { { 0, _ ("correction") }, { 1, _ ("measure") } }, 0,
+                      [weak = weak_from_this ()] (int i)
+                        {
+                          if (auto self = weak.lock (); self && self->bound)
+                            self->measure = i;
+                        }));
+    mixing = get (_mix);
+    auto *toggle
+        = _append (contents, gtk_check_button_new_with_label (_ (_mix.label)));
+    gtk_check_button_set_active (GTK_CHECK_BUTTON (toggle), mixing);
+    links.push_back (gtk::connect (toggle, "toggled",
+                                   [this] (GtkCheckButton *b)
+                                     {
+                                       mixing
+                                           = gtk_check_button_get_active (b);
+                                       save (_mix, mixing);
+                                       apply ();
+                                     }));
+    auto *line
+        = _append (contents, gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 5));
+    auto *in = _append (line, _column ()), *out = _append (line, _column ());
+    _append (in, gtk_label_new (_ ("input")));
+    _append (in, paint (1, _ ("input color")));
+    origin = _append (in, gtk_label_new (_ ("L: N/A\nh: N/A\nc: N/A")));
+    _append (out, gtk_label_new (_ ("target")));
+    _append (out, paint (2, _ ("target color")));
+    gtk_widget_set_hexpand (out, true);
+    target = { get (_l), get (_c), get (_h) };
+    int k = 0;
+    for (auto *key : { &_l, &_h, &_c })
+      {
+        auto *slider = bauhaus::slider (
+            _ (key->label), { 0, key->maximum, 0, key->initial, 1 },
+            get (*key),
+            [weak = weak_from_this (), k] (drag_phase phase, double v)
+              {
+                auto self = weak.lock ();
+                if (!self || !self->bound)
+                  return;
+                if (phase == drag_phase::begin && self->sample
+                    && !self->measure)
+                  self->active
+                      = self->c.actions.begin (self->c.editor.id (), self->id);
+                if (phase == drag_phase::update || phase == drag_phase::cancel)
+                  {
+                    (k == 0   ? self->target.L
+                     : k == 1 ? self->target.h
+                              : self->target.C) = v;
+                    self->spot_display ();
+                    if (!self->measure && phase == drag_phase::update)
+                      self->apply ();
+                  }
+                if (phase == drag_phase::end || phase == drag_phase::cancel)
+                  self->finish (phase == drag_phase::cancel);
+              });
+        target_controls[k++] = _append (out, slider);
+      }
+    bauhaus::set_hue_gradient (target_controls[1]);
+    spot_display ();
+  }
+
+  void
+  invalidate ()
+  {
+    ++serial;
+    result.reset ();
+    gtk_widget_set_sensitive (accept, false);
+    gtk_label_set_text (GTK_LABEL (report), "");
+    if (claim)
+      claim->redraw ();
+  }
+
+  void
+  solve (bool validate)
+  {
+    if (!bound || !c.find (id))
+      return;
+    invalidate ();
+    auto &host = *gtk::attached<checker_host> (root);
+    if (!host.request)
+      {
+        gtk_label_set_text (GTK_LABEL (report),
+                            _ ("the chart needs a preview reading"));
+        return;
+      }
+    request.validate = validate;
+    host.request (
+        request,
+        [weak = weak_from_this (), number = serial,
+         edit = c.editor.current ()] (checker_reading reading)
+          {
+            const auto self = weak.lock ();
+            if (!self || !self->bound || self->serial != number
+                || self->c.editor.current () != edit
+                || self->request != reading.request)
+              return;
+            const auto params = self->c.find<s> (self->id);
+            if (!params)
+              return;
+            try
+              {
+                self->result = solve_checker (reading, *params);
+                gtk_label_set_text (
+                    GTK_LABEL (self->report),
+                    std::format ("{} {:.2f}, {} {:.2f}", _ ("average ΔE"),
+                                 self->result->mean, _ ("maximum"),
+                                 self->result->maximum)
+                        .c_str ());
+                gtk_widget_set_sensitive (self->accept,
+                                          bool (self->result->profile));
+                if (self->claim)
+                  self->claim->redraw ();
+              }
+            catch (const std::invalid_argument &)
+              {
+                gtk_label_set_text (GTK_LABEL (self->report),
+                                    _ ("cannot calibrate this chart"));
+              }
+          });
+  }
+
+  void
+  overlay (GtkSnapshot *snapshot, const canvas_frame &frame)
+  {
+    const auto view = frame.project (id);
+    if (!view || !bound || !c.find (id))
+      return;
+    const auto &bounds = view->bounds;
+    const auto screen = [&] (xy p)
+      {
+        return frame.map.forward (view->forward (point_in<dt::space::input>{
+            bounds.x - .5 + p.x * bounds.width,
+            bounds.y - .5 + p.y * bounds.height }));
+      };
+    const auto &b = frame.map.bounds;
+    const auto pos = frame.map.forward ({ b.x - .5, b.y - .5 });
+    const auto rect = GRAPHENE_RECT_INIT (float (pos.x), float (pos.y),
+                                          float (b.width * frame.map.scale),
+                                          float (b.height * frame.map.scale));
+    auto *cr = gtk_snapshot_append_cairo (snapshot, &rect);
+    const auto &q = request.corners;
+    const auto model = projection (q);
+    const auto &target = chart (request.chart);
+    const float rx
+        = target.radius * std::hypot (1.f, target.aspect) * request.scale,
+        ry = rx / target.aspect;
+    auto stroke = [&]
+      {
+        cairo_close_path (cr);
+        cairo_set_line_width (cr, 3);
+        cairo_set_source_rgba (cr, 0, 0, 0, .7);
+        cairo_stroke_preserve (cr);
+        cairo_set_line_width (cr, 1);
+        cairo_set_source_rgb (cr, 1, 1, 1);
+        cairo_stroke (cr);
+      };
+    for (int i = 0; i < 8; i += 2)
+      {
+        const auto p = screen ({ q[i], q[i + 1] });
+        cairo_line_to (cr, p.x, p.y);
+      }
+    stroke ();
+    for (int i = 0; i < 8; i += 2)
+      {
+        const auto p = screen ({ q[i], q[i + 1] });
+        cairo_arc (cr, p.x, p.y, 7, 0, 2 * G_PI);
+        stroke ();
+      }
+    for (size_t k = 0; k < target.patches.size (); ++k)
+      {
+        const auto [u, v] = target.patches[k].center;
+        for (auto point : { xy{ u - rx, v - ry }, xy{ u + rx, v - ry },
+                            xy{ u + rx, v + ry }, xy{ u - rx, v + ry } })
+          {
+            auto p = screen (project (model, point));
+            cairo_line_to (cr, p.x, p.y);
+          }
+        if (result)
+          {
+            const float error = result->errors[k];
+            cairo_set_source_rgba (cr, error / 5, 1 - error / 5, 0, .6);
+            cairo_fill_preserve (cr);
+          }
+        stroke ();
+      }
+    cairo_destroy (cr);
+  }
+
+  bool
+  move (drag_phase phase, pointer_sample at, const canvas_frame &frame)
+  {
+    const auto view = frame.project (id);
+    if (!bound || !view || !c.find (id))
+      return false;
+    auto &q = request.corners;
+    const auto &bounds = view->bounds;
+    if (phase == drag_phase::begin)
+      {
+        double best = 22;
+        corner = -1;
+        for (int i = 0; i < 8; i += 2)
+          {
+            const auto pt
+                = frame.map.forward (view->forward (point_in<dt::space::input>{
+                    bounds.x - .5 + q[i] * bounds.width,
+                    bounds.y - .5 + q[i + 1] * bounds.height }));
+            const double distance = std::hypot (at.x - pt.x, at.y - pt.y);
+            if (distance < best)
+              {
+                corner = i;
+                best = distance;
+              }
+          }
+        start = q;
+        return corner >= 0;
+      }
+    if (corner < 0)
+      return false;
+    if (phase == drag_phase::cancel)
+      q = start;
+    if (phase == drag_phase::update)
+      {
+        const auto p = view->reverse (frame.map.reverse ({ at.x, at.y }));
+        auto next = q;
+        next[corner]
+            = std::clamp ((p.x - bounds.x + .5) / bounds.width, 0., 1.);
+        next[corner + 1]
+            = std::clamp ((p.y - bounds.y + .5) / bounds.height, 0., 1.);
+        if (convex (next))
+          q = next;
+      }
+    invalidate ();
+    return true;
+  }
+
+  void
+  begin_chart ()
+  {
+    invalidate ();
+    claim.reset ();
+    if (!gtk_expander_get_expanded (GTK_EXPANDER (chart_box)))
+      return;
+    auto p = c.find<s> (id);
+    if (!p)
+      return;
+    request.corners
+        = convex (p->checker_box) ? p->checker_box : checker_request{}.corners;
+    if (!c.take_canvas)
+      return;
+    auto weak = weak_from_this ();
+    claim = c.take_canvas (
+        { .drag =
+              [weak] (drag_phase phase, pointer_sample at,
+                      const canvas_frame &frame)
+            {
+              auto self = weak.lock ();
+              return self && self->move (phase, at, frame);
+            },
+          .overlay =
+              [weak] (GtkSnapshot *snapshot, const canvas_frame &frame)
+            {
+              if (auto self = weak.lock ())
+                self->overlay (snapshot, frame);
+            },
+          .ended =
+              [weak]
+            {
+              if (auto self = weak.lock (); self && self->bound)
+                gtk_expander_set_expanded (GTK_EXPANDER (self->chart_box),
+                                           false);
+            } });
+  }
+
+  void
+  checker ()
+  {
+    gtk::attach<checker_host> (root);
+    chart_box = _append (
+        root, gtk_expander_new (_ ("calibrate with a color checker")));
+    auto *box = _column ();
+    gtk_expander_set_child (GTK_EXPANDER (chart_box), box);
+    request.chart = get (_chart);
+    request.strategy = get (_strategy);
+    request.scale = get (_scale);
+    _append (box, bauhaus::chooser (
+                      _ (_chart.label),
+                      { { 0, _ ("Xrite ColorChecker 24 pre-2014") },
+                        { 1, _ ("Xrite/Calibrite ColorChecker 24 post-2014") },
+                        { 2, _ ("Datacolor SpyderCheckr 24") },
+                        { 3, _ ("Datacolor SpyderCheckr 48") },
+                        { 4, _ ("Datacolor SpyderCheckr Photo") } },
+                      request.chart,
+                      [weak = weak_from_this ()] (int v)
+                        {
+                          if (auto self = weak.lock (); self && self->bound)
+                            {
+                              self->request.chart = v;
+                              self->save (_chart, v);
+                              self->invalidate ();
+                            }
+                        }));
+    _append (box, bauhaus::chooser (_ (_strategy.label),
+                                    { { 0, _ ("none") },
+                                      { 1, _ ("neutral colors") },
+                                      { 2, _ ("saturated colors") },
+                                      { 3, _ ("skin and soil colors") },
+                                      { 4, _ ("foliage colors") },
+                                      { 5, _ ("sky and water colors") },
+                                      { 6, _ ("average delta E") },
+                                      { 7, _ ("maximum delta E") } },
+                                    request.strategy,
+                                    [weak = weak_from_this ()] (int v)
+                                      {
+                                        if (auto self = weak.lock ();
+                                            self && self->bound)
+                                          {
+                                            self->request.strategy = v;
+                                            self->save (_strategy, v);
+                                            self->invalidate ();
+                                          }
+                                      }));
+    _append (box, bauhaus::slider (
+                      _ (_scale.label), { 0, 1, 0, .5, 3 }, request.scale,
+                      [weak = weak_from_this ()] (drag_phase phase, double v)
+                        {
+                          if (auto self = weak.lock ();
+                              self && self->bound
+                              && (phase == drag_phase::update
+                                  || phase == drag_phase::cancel))
+                            {
+                              self->request.scale = v;
+                              self->save (_scale, v);
+                              self->invalidate ();
+                            }
+                        }));
+    report = _append (box, gtk_label_new (""));
+    gtk_label_set_wrap (GTK_LABEL (report), true);
+    auto *buttons = _append (box, gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 4));
+    auto button = [&] (const char *label, auto action)
+      {
+        auto *b = _append (buttons, gtk_button_new_with_label (label));
+        links.push_back (gtk::connect (b, "clicked", action));
+        return b;
+      };
+    button (_ ("validate"), [this] { solve (true); });
+    button (_ ("recompute"), [this] { solve (false); });
+    accept = button (_ ("accept"),
+                     [this]
+                       {
+                         if (result && result->profile)
+                           {
+                             auto p = *result->profile;
+                             commit (p);
+                           }
+                       });
+    links.push_back (gtk::connect (chart_box, "notify::expanded",
+                                   [this] { begin_chart (); }));
+  }
+
+  void
+  reset ()
+  {
+    gtk_expander_set_expanded (GTK_EXPANDER (chart_box), false);
+    measure = false;
+    bauhaus::set_choice (area_mode, 0);
+    sample.reset ();
+    gtk_label_set_text (GTK_LABEL (origin), _ ("L: N/A\nh: N/A\nc: N/A"));
+    sun = black_body = 5003;
+  }
+
+  void
+  gradients (const s &p)
+  {
+    const auto t = prepare (p, working_profile (c.editor.current ()->working));
+    const auto display = product (
+        matrix_of (working_profile (DT_COLORSPACE_LIN_REC709).from_xyz),
+        t.to_xyz);
+    int output = 0;
+    for (const std::string name : { "red", "green", "blue" })
+      {
+        const auto &a = t.mix.v[output].n;
+        int input = 0;
+        for (const auto *suffix : { "_r", "_g", "_b" })
+          {
+            const double other = a[(input + 1) % 3] + a[(input + 2) % 3];
+            std::vector<bauhaus::stop> stops;
+            for (int i = 0; i <= 16; ++i)
+              {
+                const double pos = i / 16.;
+                cmsVEC3 cone{ { .5, .5, .5 } };
+                cone.n[output] = .5 * (4 * pos - 2 + other);
+                const auto rgb = applied (display, cone);
+                const auto peak
+                    = std::max ({ 1e-6, rgb.n[0], rgb.n[1], rgb.n[2] });
+                const auto level = [&] (int j)
+                  { return float (std::max (0., rgb.n[j]) / peak); };
+                stops.push_back (
+                    { pos, { level (0), level (1), level (2), 1 } });
+              }
+            bauhaus::set_gradient (fields.at (name + suffix), stops);
+            ++input;
+          }
+        ++output;
+      }
+  }
+
+  void
+  refresh (const s &p)
+  {
+    if (!bound)
+      return;
+    updating = true;
+    pending.reset ();
+    invalidate ();
+    const operation_values values = p;
+    for (auto &[key, w] : fields)
+      {
+        const auto &v = values.fields.at (key);
+        if (auto *flag = std::get_if<bool> (&v))
+          gtk_check_button_set_active (GTK_CHECK_BUTTON (w), *flag);
+        else if (auto *i = std::get_if<int> (&v))
+          bauhaus::set_choice (w, choice (key, *i));
+        else
+          bauhaus::set_value (w, std::get<float> (v));
+      }
+    gradients (p);
+    const auto mode = p.illuminant;
+    const bool cat = p.adaptation != space::rgb,
+               manual = cat && (mode == lamp::custom || mode == lamp::manual);
+    const bool thermal
+        = cat && (mode == lamp::daylight || mode == lamp::black_body);
+    gtk_widget_set_visible (source, cat);
+    if (presets)
+      gtk_widget_set_visible (presets, cat);
+    gtk_widget_set_visible (row, cat);
+    gtk_widget_set_sensitive (fields.at ("adaptation"), mode != lamp::as_shot);
+    gtk_widget_set_visible (fields.at ("temperature"), thermal);
+    gtk_widget_set_visible (fields.at ("tint"), thermal);
+    gtk_widget_set_visible (fields.at ("fluorescent"),
+                            cat && mode == lamp::fluorescent);
+    gtk_widget_set_visible (fields.at ("led"), cat && mode == lamp::led);
+    gtk_widget_set_visible (fields.at ("version"), p.version != 2);
+    gtk_widget_set_visible (hue, manual);
+    gtk_widget_set_visible (chroma, manual);
+    const auto white
+        = mode == lamp::as_shot ? camera () : std::optional{ light (p) };
+    const auto w = white.value_or (xy{ DT_D65_X, DT_D65_Y });
+    auto [h, r] = coordinates (w);
+    if (r > .001)
+      bauhaus::set_value (hue, std::round (h * 10) / 10);
+    else
+      h = gtk_spin_button_get_value (bauhaus::entry (hue));
+    bauhaus::set_value (chroma, std::round (r * 10) / 10);
+    const auto [t, model] = correlated_temperature (w);
+    const char *label = model == lamp::daylight     ? _ ("daylight")
+                        : model == lamp::black_body ? _ ("black body")
+                                                    : _ ("invalid");
+    const auto text = t && white ? std::format ("CCT: {:.0f} K ({})", t, label)
+                                 : _ ("CCT: undefined");
+    gtk_label_set_text (GTK_LABEL (reading), text.c_str ());
+    colors[0] = _color (w);
+    gtk_widget_queue_draw (patches[0]);
+    bauhaus::set_gradient (
+        chroma,
+        { { 0, { 1, 1, 1, 1 } }, { 1, _color (chromaticity ({ h, 100 })) } });
+    const auto &stack = c.editor.current ()->stack;
+    const bool duplicate
+        = std::ranges::count_if (stack,
+                                 [] (const instance &i)
+                                   {
+                                     return i.enabled && !i.coverage
+                                            && i.params.is<s> ()
+                                            && adapts (i.params.as<s> ());
+                                   })
+          > 1;
+    const char *warning
+        = !white ? _ ("the recorded illuminant is unavailable")
+          : duplicate && adapts (p)
+              ? _ ("more than one instance is adapting the scene illuminant")
+          : p.normalize_gray && p.gray != triple{}
+                  && p.gray[0] + p.gray[1] + p.gray[2] == 0
+              ? _ ("gray channels sum to zero, normalization disabled")
+              : "";
+    gtk_label_set_text (GTK_LABEL (status), warning);
+    gtk_widget_set_visible (status, *warning != '\0');
+    updating = false;
+  }
+
+  GtkWidget *
+  polar_slider (GtkWidget *box, bool angle)
+  {
+    const auto d = coordinates ({ .333f, .333f });
+    auto *control = bauhaus::slider (
+        angle ? _ ("hue") : _ ("chroma"),
+        { 0, angle ? 360. : 300., 0, angle ? d.hue : d.chroma, 1, 0,
+          angle ? 360. : 100., angle ? "°" : "%" },
+        0,
+        [weak = weak_from_this (), angle] (drag_phase phase, double value)
+          {
+            if (auto self = weak.lock ())
+              self->drag (phase,
+                          [&] (s &p)
+                            {
+                              const float h
+                                  = angle ? value
+                                          : gtk_spin_button_get_value (
+                                                bauhaus::entry (self->hue)),
+                                  r = angle
+                                          ? gtk_spin_button_get_value (
+                                                bauhaus::entry (self->chroma))
+                                          : value;
+                              const auto w = chromaticity ({ h, r });
+                              p.x = w.x;
+                              p.y = w.y;
+                            });
+          });
+    gtk::attach<field_address> (control, id, angle ? "hue" : "chroma");
+    return _append (box, control);
+  }
+
+  void
+  build ()
+  {
+    status = _append (root, gtk_label_new (""));
+    gtk_label_set_wrap (GTK_LABEL (status), true);
+    _append (root, tabs);
+    gtk_widget_add_css_class (tabs, "selection-actions");
+    auto page = [&] (const char *label, const char *tip)
+      {
+        auto *box = _column ();
+        auto *title = gtk_label_new (label);
+        if (g_utf8_strlen (label, -1) > 3)
+          {
+            gtk_label_set_ellipsize (GTK_LABEL (title), PANGO_ELLIPSIZE_END);
+            gtk_label_set_max_width_chars (GTK_LABEL (title), 7);
+          }
+        gtk_widget_set_tooltip_text (title, tip);
+        gtk_notebook_append_page (GTK_NOTEBOOK (tabs), box, title);
+        return box;
+      };
+    auto *cat = page (_ ("CAT"), _ ("chromatic adaptation transform"));
+    field (cat, "adaptation");
+    row = _append (cat, gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 4));
+    reading = _append (row, gtk_label_new (""));
+    gtk_widget_set_hexpand (_append (row, paint (0, _ ("scene illuminant"))),
+                            true);
+    auto *button
+        = _append (row, bauhaus::picker_button (
+                            _ ("set white balance to detected from area")));
+    gtk_widget_set_sensitive (button, bool (c.pick_area));
+    gtk::attach<field_address> (button, id, "picker");
+    links.push_back (gtk::connect (button, "clicked", [this] { pick (); }));
+    source = field (cat, "illuminant");
+    if (c.workers && c.original && c.original->facts.xyz_to_camera
+        && !c.original->facts.fourth)
+      {
+        presets = _append (cat, gtk_expander_new (_ ("camera presets")));
+        gtk::attach<field_address> (presets, id, "camera_presets");
+        links.push_back (gtk::connect (
+            presets, "notify::expanded",
+            [this]
+              {
+                if (!gtk_expander_get_expanded (GTK_EXPANDER (presets))
+                    || loading
+                    || gtk_expander_get_child (GTK_EXPANDER (presets)))
+                  return;
+                loading = c.workers->submit (
+                    [make = c.original->facts.make,
+                     model = c.original->facts.model] (std::stop_token)
+                      { return camera_presets (make, model); },
+                    ready.remote ());
+              }));
+      }
+    field (cat, "fluorescent");
+    field (cat, "led");
+    auto *temperature = field (cat, "temperature");
+    field (cat, "tint");
+    hue = polar_slider (cat, true);
+    chroma = polar_slider (cat, false);
+    std::vector<bauhaus::stop> hues, temps;
+    for (int i = 0; i <= 32; ++i)
+      {
+        const float f = i / 32.f;
+        hues.push_back ({ f, _color (chromaticity ({ 360 * f, 50 })) });
+        temps.push_back (
+            { f, _color (light (s{ .temperature = 3000 + 4000 * f })) });
+      }
+    bauhaus::set_gradient (hue, hues);
+    bauhaus::set_gradient (temperature, temps);
+    field (cat, "gamut");
+    field (cat, "clip");
+    mapping (cat);
+    const std::array titles
+        = { _ ("R"),          _ ("G"),   _ ("B"), _ ("colorfulness"),
+            _ ("brightness"), _ ("gray") };
+    const std::array tips
+        = { _ ("output R"),          _ ("output G"),
+            _ ("output B"),          _ ("output colorfulness"),
+            _ ("output brightness"), _ ("output gray") };
+    int i = 0;
+    for (const std::string name :
+         { "red", "green", "blue", "saturation", "lightness", "gray" })
+      {
+        auto *box = page (titles[i], tips[i]);
+        ++i;
+        for (auto suffix : { "_r", "_g", "_b" })
+          field (box, name + suffix);
+        field (box, "normalize_" + name);
+        if (name == "saturation")
+          field (box, "version");
+      }
+    gtk_notebook_set_current_page (GTK_NOTEBOOK (tabs), get (_page));
+    links.push_back (gtk::connect (tabs, "switch-page",
+                                   [this] (GtkNotebook *, GtkWidget *, guint n)
+                                     { save (_page, int (n)); }));
+    checker ();
+    refresh (present (c.find<s> (id)));
+  }
+};
+}
+
+panel_content
+channelmixerrgb_panel (const panel_context &c, instance_id id)
+{
+  auto self = std::make_shared<controls> (c, id);
+  self->build ();
+  return { self->root, [self] { self->unbind (); }, [self] (const instance &i)
+             { self->refresh (i.params.as<channelmixerrgb_settings> ()); },
+           self->fields.at ("adaptation"), [self] { self->reset (); } };
+}
+}

@@ -285,7 +285,9 @@ _unknown (const std::filesystem::path &path)
           }
 
         // adding the operation by hand works on any of them
-        const instance added{ instance_id{ 9 }, channelmixerrgb_settings{} };
+        const instance added{ instance_id{ 9 },
+                              channelmixerrgb_settings{
+                                  scene_illuminant::custom } };
         auto by_hand = photo;
         by_hand.image = *present (insert_default (photo.image, added));
         const auto same = by_hand.render ();

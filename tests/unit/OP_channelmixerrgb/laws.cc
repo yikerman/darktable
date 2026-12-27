@@ -10,6 +10,10 @@
 namespace dt::laws
 {
 extern const statement channelmixerrgb_laws{
-  .window = { 3e-6f, "large factors cancel for a light of one color" }
+  .half_size
+  = { 1.f,
+      "a signed channel mix can cross Y=0 between adjacent samples, clipping "
+      "one monochrome result to zero while the average stays above white" },
+  .negative = "the default clips negative RGB before adaptation"
 };
 }

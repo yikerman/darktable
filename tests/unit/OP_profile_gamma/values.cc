@@ -213,7 +213,8 @@ _raw (const cases::profile &paths, backend device)
           { mosaic, demosaic_settings{} },
           { exposure, exposure_settings{} },
           { crop, crop_settings{ .left = .1f, .right = .9f } },
-          { calibration, ops::channelmixerrgb_settings{} } };
+          { calibration,
+            ops::channelmixerrgb_settings{ scene_illuminant::custom } } };
   auto image = *checked (
       insert_default (base, { transfer, profile_gamma_settings{} }));
   check (image.stack[4].id == transfer && _style (base).working_start () == 5);

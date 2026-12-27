@@ -571,9 +571,13 @@ _fragments ()
                 })
           == 2);
   _check (after ([] (edit &e) { e.stack[3].enabled = false; }) == 2);
-  _check (
-      after ([] (edit &e) { e.stack[3].params = channelmixerrgb_settings{}; })
-      == 2);
+  _check (after (
+              [] (edit &e)
+                {
+                  e.stack[3].params
+                      = channelmixerrgb_settings{ scene_illuminant::custom };
+                })
+          == 2);
   // two that were added by hand are valid, and so is a style of them
   auto both_lights = warm;
   both_lights.stack.push_back ({ instance_id{ 9 }, lit.stack[3].params });

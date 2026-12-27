@@ -1,0 +1,5 @@
+dt_test(OP_channelmixerrgb calibration.cc dt_codec dt_operations PkgConfig::LCMS2)
+target_compile_definitions(test_OP_channelmixerrgb PRIVATE DT_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}")
+dt_device_tests(OP_channelmixerrgb)
+dt_gtk_test(OP_channelmixerrgb_PANEL panel.cc dt_panels dt_analysis dt_import TIFF::TIFF PkgConfig::LCMS2)
+dt_gtk_run(OP_channelmixerrgb_PANEL_2X env GDK_SCALE=2 $<TARGET_FILE:test_OP_channelmixerrgb_PANEL>)

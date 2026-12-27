@@ -47,14 +47,16 @@ _gamut_mapping (const RGB &xyz, Expr compression, Expr clip)
   const Expr x = select (sum > 0.f, xyz[0] / sum, 0.34567f);
   const Expr y = select (sum > 0.f, Y / sum, 0.35850f);
   const Expr den = -2.f * x + 12.f * y + 3.f;
-  Expr u = 4.f * x / den, v = 9.f * y / den;
+  Expr u = select (den == 0.f, 0.f, 4.f * x / den),
+       v = select (den == 0.f, 0.f, 9.f * y / den);
 
   // move the chromaticity towards D50 without crossing it
   constexpr float white_u = 0.20915914598542354f, white_v = 0.488075320769787f;
   const Expr du = white_u - u, dv = white_v - v;
   const Expr delta = Y * (du * du + dv * dv);
-  const Expr correction = select (compression == 0.f, 0.f, compression == 1.f,
-                                  delta, pow (delta, compression));
+  const Expr correction
+      = select (compression == 0.f, 0.f, compression == 1.f, delta,
+                pow (clamp (delta, 0.f, 1.f), compression));
   const Expr new_u = fma (correction, du, u), new_v = fma (correction, dv, v);
   u = select (u > white_u, max (new_u, white_u), min (new_u, white_u));
   v = select (v > white_v, max (new_v, white_v), min (new_v, white_v));
@@ -209,12 +211,20 @@ public:
     RGB rgb;
     for (int i = 0; i < 3; i++)
       rgb[i] = max (input (x, y, i), low);
-    const RGB mixed
-        = _clip (dt::transform (mix_to_xyz, adapt (rgb)), clipping);
-    const RGB xyz = _gamut_mapping (mixed, gamut, clipping);
-    const RGB adjusted
-        = _clip (luma_chroma (_clip (dt::transform (from_xyz, xyz), clipping)),
-                 clipping);
+    Func mix, mapped, toned;
+    const auto stage = [&] (Func &f, const RGB &v)
+      {
+        f (x, y) = Tuple (strict_float (v[0]), strict_float (v[1]),
+                          strict_float (v[2]));
+        return RGB{ f (x, y)[0], f (x, y)[1], f (x, y)[2] };
+      };
+    const RGB mixed = stage (
+        mix, _clip (dt::transform (mix_to_xyz, adapt (rgb)), clipping));
+    const RGB xyz = stage (mapped, _gamut_mapping (mixed, gamut, clipping));
+    const RGB adjusted = stage (
+        toned,
+        _clip (luma_chroma (_clip (dt::transform (from_xyz, xyz), clipping)),
+               clipping));
     const Expr level = max (_dot (adjusted, gray), 0.f);
     RGB result = _clip (
         dt::transform (to_rgb,
@@ -222,9 +232,24 @@ public:
         clipping);
     for (auto &r : result)
       r = select (monochrome != 0, level, r);
-    output (x, y, c)
-        = mux (c, { result[0], result[1], result[2], input (x, y, 3) });
-    dt::schedule_rgba (get_target (), input, output, x, y, c);
+    output (x, y, c) = strict_float (
+        mux (c, { result[0], result[1], result[2], input (x, y, 3) }));
+    dt::interleaved_rgba (input);
+    dt::interleaved_rgba (output);
+    output.bound (c, 0, 4).reorder (c, x, y).unroll (c);
+    Var xi, yi;
+    if (get_target ().has_gpu_feature ())
+      {
+        output.gpu_tile (x, y, xi, yi, 16, 16, TailStrategy::GuardWithIf);
+        for (auto f : { mix, mapped, toned })
+          f.compute_at (output, xi);
+      }
+    else
+      {
+        output.parallel (y);
+        for (auto f : { mix, mapped, toned })
+          f.compute_at (output, x);
+      }
   }
 };
 }
