@@ -1,0 +1,3 @@
+dt_operation(colormapping PANEL QUICK KERNELS copy_window colormapping colormapping_smooth
+  LIBRARIES dt_hl_mapping_distribution_cpu dt_hl_mapping_iteration_cpu
+  PANEL_LIBRARIES dt_hl_mapping_swatches_cpu dt_point dt_codec)
