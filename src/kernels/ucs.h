@@ -74,11 +74,19 @@ xyz_to_ucs (const RGB &xyz, Halide::Expr white)
   return ucs_luv_to_jch (xyz_to_ucs_luv (xyz), white);
 }
 
+constexpr float ucs_max_lightness = 2.09885f;
+
+inline Halide::Expr
+ucs_luminance (Halide::Expr L)
+{
+  return Halide::pow (ucs_half * L / (ucs_range - L), 1.5831518565279648f);
+}
+
 inline RGB
 ucs_to_xyz (const RGB &jch, Halide::Expr white)
 {
   using namespace Halide;
-  const Expr L = clamp (jch[0] * white, 0.f, 2.09885f);
+  const Expr L = clamp (jch[0] * white, 0.f, ucs_max_lightness);
   const Expr m
       = select (L > 0.f,
                 pow (jch[1] * white
@@ -97,9 +105,7 @@ ucs_to_xyz (const RGB &jch, Halide::Expr white)
   const Expr y
       = (-.150959086409163f * u - .155185060382272f * v - .00843312433578007f)
         / d;
-  const Expr Y
-      = select (y == 0.f, 0.f,
-                pow (ucs_half * L / (ucs_range - L), 1.5831518565279648f));
+  const Expr Y = select (y == 0.f, 0.f, ucs_luminance (L));
   const Expr scale = select (y == 0.f, 0.f, Y / y);
   return { x * scale, Y, (1.f - x - y) * scale };
 }

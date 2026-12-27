@@ -257,7 +257,7 @@ public:
   GeneratorOutput<Buffer<float, 3>> output{ "output" };
 
   RGB
-  rotate (const RGB &yrg, const RGB &mask)
+  grading_rgb (const RGB &yrg, const RGB &mask)
   {
     const Expr r = yrg[1] - red, g = yrg[2] - green;
     const Expr c = sqrt (r * r + g * g);
@@ -267,12 +267,18 @@ public:
     // rotate and scale the vector from the white point, then bound its length
     // by the three sides of the Filmlight chromaticity triangle
     const Expr dr = cosine * r - sine * g, dg = sine * r + cosine * g;
-    Expr scale = max (1.f + boost, 0.f);
-    scale = select (scale * dr < -red, -red / dr, scale);
-    scale = select (scale * dg < -green, -green / dg, scale);
-    scale = select (scale * (dr + dg) > 1.f - red - green,
-                    (1.f - red - green) / (dr + dg), scale);
-    return { yrg[0], red + scale * dr, green + scale * dg };
+    constexpr float blue = 1.f - red - green;
+    const Expr scale = max (1.f + boost, 0.f);
+    const Expr R = 1.f + scale * dr / red;
+    const Expr G = 1.f + scale * dg / green;
+    const Expr B = 1.f - scale * (dr + dg) / blue;
+    // subtracting the minimum in white-relative coordinates puts the
+    // clipped channel exactly at zero before a possibly negative power
+    const Expr edge = min (0.f, R, G, B);
+    const RGB rgb{ red * (R - edge), green * (G - edge), blue * (B - edge) };
+    const Expr Y = dt::lms_luminance (dt::transform (dt::to_lms, rgb));
+    const Expr gain = yrg[0] / Y;
+    return { rgb[0] * gain, rgb[1] * gain, rgb[2] * gain };
   }
 
   // at the power and contrast limits the slope can become infinite.
@@ -287,8 +293,7 @@ public:
   RGB
   grade (const RGB &yrg, const RGB &mask)
   {
-    RGB rgb
-        = dt::transform (dt::to_grading, dt::yrg_to_lms (rotate (yrg, mask)));
+    RGB rgb = grading_rgb (yrg, mask);
     for (int i = 0; i < 3; i++)
       {
         const Expr slope
@@ -350,11 +355,18 @@ public:
         J * lightness, dt::lookup_gamut (gamut, jch[2]), lightness);
     const Expr max_sat
         = dt::ucs_saturation (boundary, dt::ucs_brightness (J, boundary));
-    const Expr chroma_out
-        = B
-          * dt::soft_clip (dt::ucs_saturation (C, B), .8f * max_sat, max_sat);
-    return dt::ucs_to_xyz (
+    const Expr sat = dt::ucs_saturation (C, B);
+    const Expr chroma_out = B * dt::soft_clip (sat, .8f * max_sat, max_sat);
+    RGB result = dt::ucs_to_xyz (
         { dt::ucs_lightness (B, chroma_out), chroma_out, jch[2] }, lightness);
+    // near the lightness asymptote a round trip loses several percent of Y
+    const Expr unchanged = a == 1.f && brilliance_boost == 0.f
+                           && sat <= .8f * max_sat && xyz[1] > 0.f;
+    const Expr upper = dt::ucs_luminance (dt::ucs_max_lightness);
+    const Expr scale = min (1.f, upper / xyz[1]);
+    for (int i = 0; i < 3; ++i)
+      result[i] = select (unchanged, max (xyz[i], 0.f) * scale, result[i]);
+    return result;
   }
 
   void

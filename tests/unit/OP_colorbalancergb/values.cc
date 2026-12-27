@@ -212,6 +212,33 @@ main (int argc, char **argv)
           if (!std::isfinite (result (i - 5, 3, c)))
             return 7;
     }
+  constexpr float gray = 3.1095262f;
+  constexpr std::array bright{ rgb{ 1, 1, 1 }, rgb{ gray, gray, gray },
+                               rgb{ .7523752f, .0050776624f, .33909872f } };
+  for (int i = 0; i < 3; ++i)
+    for (int c = 0; c < 3; ++c)
+      input (i - 5, 3, c) = bright[i][c];
+  const auto context
+      = cases::context_of (input, {}, DT_COLORSPACE_LIN_REC2020);
+  const colorbalancergb_settings power{ .midtones_Y = -.92855537f };
+  const auto grays = run_operation (input, present (bind_operation (power)),
+                                    context, device, budget)
+                         .pixels;
+  const float ratio = std::pow (gray, 1.f / (1.f + power.midtones_Y));
+  for (int c = 0; c < 3; ++c)
+    if (!(std::abs (grays (-4, 3, c) / grays (-5, 3, c) / ratio - 1.f)
+          < .0004f))
+      return 9;
+
+  // clipping green to zero and raising it to a negative power reaches
+  // the UCS luminance ceiling, independent of the original intensity
+  const colorbalancergb_settings edge{ .chroma_global = .5f,
+                                       .midtones_C = .759149f };
+  const auto clipped = run_operation (input, present (bind_operation (edge)),
+                                      context, device, budget)
+                           .pixels;
+  if (!(clipped (-3, 3, 1) > 1e7f))
+    return 10;
   if (valid_operation (colorbalancergb_settings{ .global_H = 361 })
       || valid_operation (colorbalancergb_settings{ .midtones_C = -.1f }))
     return 8;
