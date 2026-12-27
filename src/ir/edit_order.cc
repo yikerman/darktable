@@ -320,30 +320,14 @@ assignable (dt_colorspaces_color_profile_type_t type,
   if (original.kind == input_kind::monochrome
       || original.kind == input_kind::four_color)
     return false;
-  if (type == DT_COLORSPACE_FILE || linear_working (type))
+  if (type == DT_COLORSPACE_FILE || builtin_input (type))
     return true;
-  // a sensor is linear, and a DNG can have a profile of its own
-  if (original.color_sensor ())
-    return type == DT_COLORSPACE_DNG_LOOK
-           || type == DT_COLORSPACE_STANDARD_MATRIX
-           || type == DT_COLORSPACE_ENHANCED_MATRIX
-           || type == DT_COLORSPACE_VENDOR_MATRIX
-           || type == DT_COLORSPACE_ALTERNATE_MATRIX;
-  switch (type)
-    {
-    case DT_COLORSPACE_SRGB:
-    case DT_COLORSPACE_ADOBERGB:
-    case DT_COLORSPACE_REC709:
-    case DT_COLORSPACE_DISPLAY_P3:
-    case DT_COLORSPACE_SRGB_TRC_REC2020:
-    case DT_COLORSPACE_PQ_REC2020:
-    case DT_COLORSPACE_HLG_REC2020:
-    case DT_COLORSPACE_PQ_P3:
-    case DT_COLORSPACE_HLG_P3:
-      return true;
-    default:
-      return false;
-    }
+  return original.color_sensor ()
+         && (type == DT_COLORSPACE_DNG_LOOK
+             || type == DT_COLORSPACE_STANDARD_MATRIX
+             || type == DT_COLORSPACE_ENHANCED_MATRIX
+             || type == DT_COLORSPACE_VENDOR_MATRIX
+             || type == DT_COLORSPACE_ALTERNATE_MATRIX);
 }
 
 bool

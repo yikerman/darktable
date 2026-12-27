@@ -19,7 +19,8 @@ _validate (const encoding_job &job)
   const auto &o = job.output;
   const int level = o.compression.value_or (6);
   const auto depth = job.depth;
-  if (job.delivery.model != color_model::rgb
+  if ((job.delivery.model != color_model::rgb
+       && job.delivery.model != color_model::xyz)
       || (depth != precision::u8 && depth != precision::u16) || o.mask_name
       || o.discard_alpha || o.quality || level < 0 || level > 9)
     throw std::invalid_argument ("unsupported PNG output");

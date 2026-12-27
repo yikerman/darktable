@@ -40,13 +40,14 @@ files::bind_profile (dt_color_target_t settings, const std::string &path)
 
 files::profile_fields::profile_fields (GtkBox *body,
                                        const dt_color_target_t &initial,
-                                       bool allow_image,
+                                       bool allow_image, bool allow_xyz,
                                        const char *profile_label,
                                        const char *intent_label)
 {
   std::vector<const char *> names;
   for (const auto &[profile, name] : profiles)
-    if (allow_image || profile != DT_COLORSPACE_NONE)
+    if (output_choice (profile, allow_xyz)
+        || (allow_image && profile == DT_COLORSPACE_NONE))
       {
         names.push_back (_ (name));
         types.push_back (profile);

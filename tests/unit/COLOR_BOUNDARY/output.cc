@@ -68,10 +68,10 @@ _paths ()
        { DT_COLORSPACE_LIN_REC709, DT_COLORSPACE_LIN_REC2020,
          DT_COLORSPACE_PROPHOTO_RGB })
     for (const auto type :
-         { DT_COLORSPACE_SRGB, DT_COLORSPACE_DISPLAY_P3, DT_COLORSPACE_REC709,
-           DT_COLORSPACE_ADOBERGB, DT_COLORSPACE_SRGB_TRC_REC2020,
-           DT_COLORSPACE_LIN_REC709, DT_COLORSPACE_LIN_REC2020,
-           DT_COLORSPACE_PROPHOTO_RGB })
+         { DT_COLORSPACE_SRGB, DT_COLORSPACE_BRG, DT_COLORSPACE_DISPLAY_P3,
+           DT_COLORSPACE_REC709, DT_COLORSPACE_ADOBERGB,
+           DT_COLORSPACE_SRGB_TRC_REC2020, DT_COLORSPACE_LIN_REC709,
+           DT_COLORSPACE_LIN_REC2020, DT_COLORSPACE_PROPHOTO_RGB })
       {
         const auto profile = builtin_icc (type);
         edit document{};
@@ -177,6 +177,11 @@ _proofs ()
                      std::clamp (pixels (x, 8, c), 0.f, limit), .0004);
           check (shown.pixels (0, 8, 3) == .5f);
         }
+  const auto xyz = _target (DT_COLORSPACE_XYZ);
+  const auto shown = frame (xyz, monitor);
+  check (shown.delivery == xyz && shown.encoding == DT_COLORSPACE_LIN_REC709);
+  for (int c = 0; c < 3; ++c)
+    close (shown.pixels (40, 4, c), .18, 1e-6);
   const auto printer = file (cases::press (true), 406);
   check (printer.device == device_kind::printer
          && printer.settings.peak == 203);
@@ -242,8 +247,14 @@ _export (const revision_closure &photo, const std::filesystem::path &path,
   options.depth = depth;
   if (ink)
     options.format = { color_model::cmyk, channel_role::ink };
-  const auto job = pin_export (photo.root, photo.resources, options,
-                               { path, format, collision_policy::replace });
+  if (photo.root->output.type == DT_COLORSPACE_XYZ)
+    options.format = { color_model::xyz, channel_role::alpha };
+  const auto job
+      = pin_export (photo.root, photo.resources, options,
+                    { .path = path,
+                      .format = format,
+                      .collision = collision_policy::replace,
+                      .discard_alpha = format == export_format::jpeg });
   const auto result = deliver_file (job);
   if (result.status != file_status::delivered)
     std::fprintf (stderr, "%s\n", result.message.c_str ());
@@ -277,6 +288,76 @@ _deliveries (const cases::profile &paths)
   for (int i = 0; i < 15; ++i)
     for (int c = 0; c < 4; ++c)
       close (decoded.rgb () (i % 5, i / 5, c), cases::chart[i][c], 1e-4);
+
+  for (auto type : { DT_COLORSPACE_XYZ, DT_COLORSPACE_BRG })
+    {
+      const auto chosen = photo.with_output (
+          { { type, "", DT_INTENT_PERCEPTUAL, 0, 203 } }, {});
+      const auto icc = builtin_icc (type);
+      check (profile_name (icc)
+             == (type == DT_COLORSPACE_XYZ ? "darktable linear XYZ" : "BRG"));
+      const auto signature = type == DT_COLORSPACE_XYZ ? "XYZ " : "RGB ";
+      check (!std::memcmp (icc.bytes ().data () + 16, signature, 4));
+      if (type == DT_COLORSPACE_XYZ)
+        {
+          render_options options{ { 0, 0, 5, 3 } };
+          options.format = { color_model::xyz, channel_role::alpha };
+          options.measurements.push_back ({ measurement_kind::picker,
+                                            measurement_space::delivery,
+                                            { 0, 1, 1, 1 } });
+          const auto request
+              = capture_request (chosen.root, chosen.resources, options);
+          const auto rendered = evaluate_photo (
+              request, decode_original (*chosen.root, chosen.resources));
+          const auto e
+              = deliver_pixels (*request, rendered, xyz_encoding::cicp_e);
+          check (!e.icc && e.cicp == cicp_tags{ 10, 8, 0, 1 });
+          const auto &equal = std::get<image_buffer> (e.pixels);
+          for (int c = 0; c < 3; ++c)
+            close (equal (3, 0, c), .5, 1e-6);
+          const auto &reading = rendered.observations.at (0);
+          check (reading.format == options.format);
+          const auto &red = std::get<picker_values> (reading.values).mean;
+          close (red[0], .43604, 1e-5);
+          close (red[1], .22248, 1e-5);
+          close (red[2], .01392, 1e-5);
+          const auto invalid
+              = pin_export (chosen.root, chosen.resources, options,
+                            { path, export_format::pfm });
+          check (cases::refuses ([&] { validate_export (invalid); }));
+        }
+      for (auto format :
+           { export_format::tiff, export_format::png, export_format::jpeg })
+        {
+          const auto depth = format == export_format::tiff   ? precision::f32
+                             : format == export_format::jpeg ? precision::u8
+                                                             : precision::u16;
+          const auto delivered = _export (chosen, path, format, depth);
+          decoded = decode_source (delivered, decode_quality::full,
+                                   DT_COLORSPACE_LIN_REC709);
+          if (format == export_format::png && type == DT_COLORSPACE_XYZ)
+            check (!decoded.facts.embedded_profile
+                   && decoded.facts.cicp == DT_COLORSPACE_XYZ);
+          else
+            check (decoded.facts.embedded_profile == icc
+                   && !decoded.facts.cicp);
+          if (format == export_format::jpeg)
+            continue;
+          for (int i = 0; i < 15; ++i)
+            if (_common (cases::chart[i])
+                || (type == DT_COLORSPACE_XYZ && depth == precision::f32))
+              for (int c = 0; c < 4; ++c)
+                close (decoded.rgb () (i % 5, i / 5, c), cases::chart[i][c],
+                       2e-4);
+        }
+    }
+  for (auto type : { DT_COLORSPACE_LAB, DT_COLORSPACE_INFRARED })
+    check (cases::refuses ([&] { _target (type); }));
+  check (cases::refuses (
+      []
+        {
+          bind_proof ({ DT_COLORSPACE_XYZ, "", DT_INTENT_PERCEPTUAL, 0, 203 });
+        }));
 
   // PQ and HLG hold light above white. the peak is that of the document
   for (const auto type :

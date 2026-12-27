@@ -29,7 +29,8 @@ _validate (const encoding_job &job)
   const auto &r = job.region;
   const auto &target = job.delivery;
   const auto quality = o.quality.value_or (95);
-  if (target.model != color_model::rgb || job.depth != precision::u8
+  if ((target.model != color_model::rgb && target.model != color_model::xyz)
+      || job.depth != precision::u8
       || dt_colorspaces_hdr_transfer (target.settings.type) || !o.discard_alpha
       || o.mask_name || o.compression || quality < 1 || quality > 100
       || r.width > JPEG_MAX_DIMENSION || r.height > JPEG_MAX_DIMENSION

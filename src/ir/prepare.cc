@@ -271,12 +271,12 @@ prepare_render (request_ptr request,
               if (!options.plane)
                 throw std::invalid_argument ("coverage requires a mask");
             }
-          else if (output.model == color_model::cmyk)
+          else if (output.model == color_model::cmyk
+                   || output.model == color_model::xyz)
             {
-              if (last != rgb
-                  || plan.request->delivery.model != color_model::cmyk)
+              if (last != rgb || plan.request->delivery.model != output.model)
                 throw std::invalid_argument (
-                    "ink requires CMYK delivery from RGB");
+                    "delivery requires matching channels from RGB");
             }
           else if (output != last)
             throw std::invalid_argument ("incompatible stage output");

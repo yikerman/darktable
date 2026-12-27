@@ -39,7 +39,7 @@ matches (const edit &image, const decoded_image &original)
   const auto &facts = original.facts;
   const auto profile = image.color.profile;
   if (facts.raw () && profile != DT_COLORSPACE_NONE
-      && profile != DT_COLORSPACE_FILE && !linear_working (profile))
+      && profile != DT_COLORSPACE_FILE && !builtin_input (profile))
     {
       if (profile == DT_COLORSPACE_DNG_LOOK)
         {

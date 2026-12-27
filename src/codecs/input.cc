@@ -14,7 +14,10 @@
 
 #include "dt_hl_bound_samples_cpu.h"
 #include "dt_hl_hdr_to_hdr_cpu.h"
+#include "dt_hl_lab_to_rgb_cpu.h"
+#include "dt_hl_primaries_cpu.h"
 #include "dt_hl_restore_alpha_cpu.h"
+#include "dt_hl_sdr_to_rgb_cpu.h"
 
 #include "dt_hl_reorient_cpu.h"
 #include "dt_hl_unpack_f16_cpu.h"
@@ -38,17 +41,21 @@ namespace dt
 using icc_handle = std::unique_ptr<void, decltype (&cmsCloseProfile)>;
 
 static pinned_asset
-_profile (const cmsCIExyY &white, const cmsCIExyYTRIPLE &primaries,
-          cmsToneCurve *curve)
+_serialize (const icc_handle &icc, const char *name = nullptr)
 {
-  if (!curve)
-    throw std::bad_alloc ();
-  cmsToneCurve *curves[]{ curve, curve, curve };
-  const icc_handle icc (cmsCreateRGBProfile (&white, &primaries, curves),
-                        cmsCloseProfile);
-  cmsFreeToneCurve (curve);
+  if (!icc)
+    throw std::runtime_error ("cannot create color profile");
+  if (name)
+    {
+      const std::unique_ptr<cmsMLU, decltype (&cmsMLUfree)> text (
+          cmsMLUalloc (nullptr, 1), cmsMLUfree);
+      if (!text || !cmsMLUsetASCII (text.get (), "en", "US", name)
+          || !cmsWriteTag (icc.get (), cmsSigProfileDescriptionTag,
+                           text.get ()))
+        throw std::runtime_error ("cannot name color profile");
+    }
   cmsUInt32Number length = 0;
-  if (!icc || !cmsSaveProfileToMem (icc.get (), nullptr, &length))
+  if (!cmsSaveProfileToMem (icc.get (), nullptr, &length))
     throw std::runtime_error ("cannot create working profile");
   std::vector<std::uint8_t> bytes (length);
   if (!cmsSaveProfileToMem (icc.get (), bytes.data (), &length))
@@ -61,6 +68,19 @@ _profile (const cmsCIExyY &white, const cmsCIExyYTRIPLE &primaries,
   std::memcpy (bytes.data () + offsetof (cmsICCHeader, date), epoch,
                sizeof (epoch));
   return pinned_asset (bytes);
+}
+
+static pinned_asset
+_profile (const cmsCIExyY &white, const cmsCIExyYTRIPLE &primaries,
+          cmsToneCurve *curve, const char *name = nullptr)
+{
+  if (!curve)
+    throw std::bad_alloc ();
+  cmsToneCurve *curves[]{ curve, curve, curve };
+  const icc_handle icc (cmsCreateRGBProfile (&white, &primaries, curves),
+                        cmsCloseProfile);
+  cmsFreeToneCurve (curve);
+  return _serialize (icc, name);
 }
 
 pinned_asset
@@ -94,6 +114,12 @@ builtin_icc (dt_colorspaces_color_profile_type_t type)
         { DT_COLORSPACE_LIN_REC2020,
           _profile (d65, rec2020, cmsBuildGamma (nullptr, 1)) },
         { DT_COLORSPACE_SRGB, _profile (d65, rec709, curve (srgb)) },
+        { DT_COLORSPACE_BRG,
+          _profile (d65, { rec709.Blue, rec709.Red, rec709.Green },
+                    curve (srgb), "BRG") },
+        { DT_COLORSPACE_XYZ,
+          _serialize (icc_handle (cmsCreateXYZProfile (), cmsCloseProfile),
+                      "darktable linear XYZ") },
         { DT_COLORSPACE_SRGB_TRC_REC2020,
           _profile (d65, rec2020, curve (srgb)) },
         { DT_COLORSPACE_DISPLAY_P3, _profile (d65, p3, curve (srgb)) },
@@ -240,9 +266,25 @@ input_profile (const std::array<double, 8> &xy, double exponent)
       cmsBuildGamma (nullptr, exponent));
 }
 
+const working_matrices &
+cicp_xyz ()
+{
+  // H.273 primaries 10 have equal-energy white. cmsAdaptToIlluminant
+  // between (1, 1, 1) and cmsD50_XYZ (), on each unit column
+  static constexpr working_matrices e{
+    { .9977812904f, -.0097573084f, -.0074293394f, -.0041521486f, 1.0183247541f,
+      .0134630356f, -.0294291418f, -.0085674457f, .8188663038f },
+    { 1.0025275077f, .0096811285f, .0089364769f, .0036108963f, .9819040540f,
+      -.0161107895f, .0360675000f, .0106211685f, 1.2213531804f }
+  };
+  return e;
+}
+
 dt_colorspaces_color_profile_type_t
 input_cicp (int primaries, int transfer)
 {
+  if (primaries == 10 && transfer == 8)
+    return DT_COLORSPACE_XYZ;
   if (primaries == 1)
     {
       if (transfer == 8)
@@ -413,6 +455,10 @@ _to_working (const image_buffer &image, const pinned_asset &source,
   if (source.id () == target.id ())
     return image;
   const auto input = icc::open (source);
+  if (cmsGetColorSpace (input.get ()) == cmsSigXYZData)
+    return transformed (_transform (input.get (), TYPE_XYZ_FLT | EXTRA_SH (1),
+                                    target, TYPE_RGBA_FLT),
+                        image);
   if (cmsGetColorSpace (input.get ()) != cmsSigGrayData)
     return transformed (rgb_transform (source, target), image);
   // gray is replicated to RGB on unpack. skip both copies and restore the
@@ -492,48 +538,45 @@ decode_context::finish_rgb (input_facts f, image_buffer pixels,
   // before a matrix mixes the channels
   _bound (pixels);
   const auto &assigned = color.assigned;
+  if (!linear_working (color.working)
+      || assigned.icc.has_value () != (assigned.type == DT_COLORSPACE_FILE))
+    throw std::invalid_argument ("invalid decode profile");
   const bool replaced = assigned.type != DT_COLORSPACE_NONE;
   f.encoding = fallback;
-  if (replaced && fallback == DT_COLORSPACE_LAB)
-    throw std::invalid_argument ("Lab samples take no input profile");
-  if (replaced)
-    fallback = assigned.type;
-  const auto &profile = replaced ? assigned.icc : f.embedded_profile;
-  const auto target = linear_icc (color.working);
-  f.working = color.working;
   if (fallback == DT_COLORSPACE_LAB)
     {
+      if (replaced)
+        throw std::invalid_argument ("Lab samples take no input profile");
       f.samples = color_model::lab;
-      const icc_handle lab (cmsCreateLab4Profile (nullptr), cmsCloseProfile);
-      if (!lab)
-        throw std::runtime_error ("unavailable Lab conversion");
-      const auto transform
-          = _transform (lab.get (), TYPE_LabA_FLT, target, TYPE_RGBA_FLT);
+    }
+  const auto type = replaced ? assigned.type : fallback;
+  const auto &profile = replaced ? assigned.icc : f.embedded_profile;
+  f.working = color.working;
+  if (profile && type != DT_COLORSPACE_LAB)
+    pixels = _to_working (pixels, *profile, linear_icc (color.working), admit);
+  else if (type != color.working)
+    {
+      const auto m
+          = !replaced && f.cicp == DT_COLORSPACE_XYZ
+                ? matrix_between (cicp_xyz (), working_profile (color.working))
+                : input_to_working (type, color.working);
       auto rgb = image_buffer::allocate (f.full, pixels.format ());
-      cmsDoTransform (transform.get (), pixels.raw ()->host, rgb.raw ()->host,
-                      f.full.width * f.full.height);
-      rgb.raw ()->set_host_dirty ();
+      const auto convert = [&] (auto kernel, auto... args)
+        {
+          if (kernel (pixels.raw (), m[0], m[1], m[2], m[3], m[4], m[5], m[6],
+                      m[7], m[8], args..., rgb.raw ()))
+            throw std::runtime_error ("input conversion failed");
+        };
+      if (type == DT_COLORSPACE_LAB)
+        convert (dt_hl_lab_to_rgb_cpu);
+      else if (const auto transfer = dt_colorspaces_hdr_transfer (type))
+        convert (dt_hl_hdr_to_hdr_cpu, transfer, DT_HDR_NONE);
+      else if (linear_input (type))
+        convert (dt_hl_primaries_cpu);
+      else
+        convert (dt_hl_sdr_to_rgb_cpu, type);
       pixels = std::move (rgb);
     }
-  else if (profile)
-    pixels = _to_working (pixels, *profile, target, admit);
-  else if (const auto transfer = dt_colorspaces_hdr_transfer (fallback))
-    {
-      auto linear = image_buffer::allocate (f.full, pixels.format ());
-      if (dt_hl_hdr_to_hdr_cpu (pixels.raw (), 1, 0, 0, 0, 1, 0, 0, 0, 1,
-                                transfer, DT_HDR_NONE, linear.raw ()))
-        throw std::runtime_error ("HDR input transfer failed");
-      static const auto p3 = input_profile (
-          { .68, .32, .265, .69, .15, .06, .31271, .32902 }, 1);
-      const bool wide = fallback == DT_COLORSPACE_PQ_REC2020
-                        || fallback == DT_COLORSPACE_HLG_REC2020;
-      pixels = std::move (linear);
-      pixels = _to_working (pixels,
-                            wide ? linear_icc (DT_COLORSPACE_LIN_REC2020) : p3,
-                            target, admit);
-    }
-  else
-    pixels = _to_working (pixels, builtin_icc (fallback), target, admit);
 
   return _oriented (source.id (), std::move (f), std::move (pixels));
 }

@@ -18,6 +18,7 @@
 #include "tests/unit/support/profile.h"
 #include "ui/bauhaus/controls.h"
 #include "ui/gtk_ffi.hpp"
+#include "ui/gui/preferences_dialogs.hpp"
 #include "ui/libs/modulegroups.hpp"
 #include "ui/panels/color_boundary.hpp"
 
@@ -68,11 +69,12 @@ _control (GtkWidget *root, GType type, const char *name)
         });
 }
 
-struct desk
+struct panel_desk
 {
   GtkWindow *window = GTK_WINDOW (gtk_window_new ());
   GtkBox *box = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 0));
   work_queue workers;
+  settings_store preferences;
   catalog_store store;
   edit_events events;
   version_id version;
@@ -80,8 +82,9 @@ struct desk
   std::shared_ptr<const decoded_image> original;
   std::unique_ptr<panel_stack> panels;
 
-  desk (const cases::profile &paths, const std::filesystem::path &file)
-      : store (paths.database), version (import_source (store, events, file)),
+  panel_desk (const cases::profile &paths, const std::filesystem::path &file)
+      : preferences (paths.output / "choices.ini"), store (paths.database),
+        version (import_source (store, events, file)),
         image (std::make_shared<bound_image> (store, version, events)),
         original (std::make_shared<const decoded_image> (
             decode_source (*pinned_source::read (file))))
@@ -95,7 +98,7 @@ struct desk
       g_main_context_iteration (nullptr, true);
     open_panels ();
   }
-  ~desk ()
+  ~panel_desk ()
   {
     panels.reset ();
     gtk_window_destroy (window);
@@ -107,8 +110,8 @@ struct desk
     panels.reset ();
     panels = std::make_unique<panel_stack> (
         box, store, image, events, exposure_facts{}, 0, editor_panels (),
-        [] (auto) {}, nullptr, nullptr, original, nullptr, module_hooks{},
-        &workers);
+        [] (auto) {}, nullptr, nullptr, original, nullptr,
+        module_hooks{ .preferences = &preferences }, &workers);
   }
 
   void
@@ -229,12 +232,100 @@ _write (const std::filesystem::path &path, const pinned_asset &asset)
 
 using names = std::vector<std::string>;
 
+static names
+_sensor_options (names specific)
+{
+  for (auto name :
+       { "sRGB", "Adobe RGB (compatible)", "linear Rec709 RGB", "Rec709 RGB",
+         "linear Rec2020 RGB", "PQ Rec2020 RGB", "HLG Rec2020 RGB",
+         "PQ P3 RGB", "HLG P3 RGB", "Display P3 RGB",
+         "Rec2020 RGB (sRGB transfer)", "linear ProPhoto RGB", "linear XYZ",
+         "Lab", "linear infrared BGR", "BRG (for testing)",
+         "ICC or DCP file" })
+    specific.emplace_back (name);
+  return specific;
+}
+
+static void
+_special (panel_desk &d)
+{
+  const auto start = d.now ();
+  for (const auto &[name, type] :
+       { std::pair{ "linear XYZ", DT_COLORSPACE_XYZ },
+         std::pair{ "Lab", DT_COLORSPACE_LAB },
+         std::pair{ "linear infrared BGR", DT_COLORSPACE_INFRARED },
+         std::pair{ "BRG (for testing)", DT_COLORSPACE_BRG } })
+    {
+      d.choose ("input profile", name);
+      check (d.now ().color.profile == type
+             && d.now ().working == start.working);
+      d.send (undo{});
+      check (d.now () == start);
+    }
+}
+
+static void
+_optional (const cases::profile &paths)
+{
+  const auto file = paths.home / "optional.tif";
+  cases::write_chart (file, 1, false);
+  panel_desk d (paths, file);
+  for (bool allow : { false, true })
+    {
+      d.preferences.override (allow ? "color/allow_lab_output=1"
+                                    : "color/allow_lab_output=0");
+      d.bind ();
+      d.open_panels ();
+      const auto outputs = d.options ("output profile");
+      check (std::ranges::contains (outputs, "linear XYZ") == allow
+             && !std::ranges::contains (outputs, "Lab")
+             && !std::ranges::contains (outputs, "linear infrared BGR"));
+      const auto start = d.now ();
+      d.choose ("output profile", "BRG (for testing)");
+      check (d.now ().output.type == DT_COLORSPACE_BRG);
+      d.send (undo{});
+      check (d.now () == start);
+      if (!allow)
+        check (cases::refuses (
+            [&]
+              {
+                auto target = d.now ().output;
+                target.type = DT_COLORSPACE_XYZ;
+                color_document{ d.image, d.original, d.workers }.change (
+                    { .output = output_color{ target } });
+              }));
+      if (allow)
+        {
+          d.choose ("output profile", "linear XYZ");
+          check (d.now ().output.type == DT_COLORSPACE_XYZ);
+        }
+      auto box
+          = gtk::hold (GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 0)));
+      files::profile_fields fields (box.get (), DT_COLOR_TARGET_NONE, true,
+                                    allow);
+      auto *items = GTK_STRING_LIST (gtk_drop_down_get_model (fields.type));
+      for (unsigned i = 0; i < outputs.size (); ++i)
+        check (outputs[i] == gtk_string_list_get_string (items, i));
+      const auto wanted = allow ? "linear XYZ" : "BRG (for testing)";
+      gtk_drop_down_set_selected (
+          fields.type, std::ranges::find (outputs, wanted) - outputs.begin ());
+      check (fields.target ()->settings.type
+             == (allow ? DT_COLORSPACE_XYZ : DT_COLORSPACE_BRG));
+    }
+  check (d.image->document.save (d.store, d.events));
+  d.image = std::make_shared<bound_image> (d.store, d.version, d.events);
+  d.preferences.override ("color/allow_lab_output=0");
+  d.bind ();
+  d.open_panels ();
+  check (d.chosen ("output profile") == "linear XYZ");
+}
+
 static void
 _picture (const cases::profile &paths)
 {
   const auto file = paths.home / "chart.tif";
   cases::write_chart (file);
-  desk d (paths, file);
+  panel_desk d (paths, file);
   // no instance is needed. the input comes first, the output last
   check (d.now ().stack.empty ());
   auto *first = _label (d.root (), "input color profile"),
@@ -244,6 +335,7 @@ _picture (const cases::profile &paths)
   check (gtk_widget_compute_point (GTK_WIDGET (last), GTK_WIDGET (first),
                                    graphene_point_init (&p, 0, 0), &p)
          && p.y > 0);
+  _special (d);
   const auto inputs = d.options ("input profile");
   check (std::ranges::find (inputs, "camera matrix") == inputs.end ()
          && std::ranges::find (inputs, "embedded profile") == inputs.end ());
@@ -501,7 +593,7 @@ _sensors (const cases::profile &paths)
                        [] (TIFF *t)
                          { TIFFUnsetField (t, TIFFTAG_COLORMATRIX1); });
   {
-    desk d (paths, no_matrix);
+    panel_desk d (paths, no_matrix);
     check (d.chosen ("input profile") == "linear Rec709 RGB");
     d.choose ("input profile", "linear ProPhoto RGB");
     d.choose ("working profile", "linear Rec709 RGB");
@@ -520,14 +612,13 @@ _sensors (const cases::profile &paths)
                                     { .5, 1, .7 });
         });
   {
-    desk d (paths, matrix);
+    panel_desk d (paths, matrix);
     const auto original = d.now ();
-    check (d.options ("input profile")
-           == names{ "embedded matrix", "standard color matrix",
-                     "enhanced color matrix", "vendor color matrix",
-                     "alternate color matrix", "linear Rec709 RGB",
-                     "linear Rec2020 RGB", "linear ProPhoto RGB",
-                     "ICC or DCP file" });
+    check (
+        d.options ("input profile")
+        == _sensor_options ({ "embedded matrix", "standard color matrix",
+                              "enhanced color matrix", "vendor color matrix",
+                              "alternate color matrix" }));
     const auto from_other = color_document{ d.image, d.original, d.workers };
     check (cases::refuses (
                [&]
@@ -562,12 +653,19 @@ _sensors (const cases::profile &paths)
   const auto dcp = pinned_asset (cases::dcp_file ({}));
   const auto file = _write (paths.output / "camera.dcp", dcp);
   {
-    desk d (paths, path);
+    panel_desk d (paths, path);
     check (d.options ("input profile")
-           == names{ "embedded matrix", "DNG forward matrix",
-                     "standard color matrix", "linear Rec709 RGB",
-                     "linear Rec2020 RGB", "linear ProPhoto RGB",
-                     "ICC or DCP file" });
+           == _sensor_options ({ "embedded matrix", "DNG forward matrix",
+                                 "standard color matrix" }));
+    _special (d);
+    const auto working = d.now ().working;
+    for (auto name : { "sRGB", "Adobe RGB (compatible)", "Rec709 RGB",
+                       "Display P3 RGB", "PQ P3 RGB", "HLG Rec2020 RGB" })
+      {
+        d.choose ("input profile", name);
+        check (d.now ().working == working);
+        d.send (undo{});
+      }
     const auto original = d.now ();
     check (cases::refuses ([&] { d.panels->preset (input_colors, "vendor"); })
            && d.now () == original);
@@ -583,8 +681,10 @@ _sensors (const cases::profile &paths)
     cases::write_sensor (other, { input_kind::bayer }, cases::sensor_signal,
                          [] (TIFF *t)
                            { TIFFUnsetField (t, TIFFTAG_ASSHOTNEUTRAL); });
-    desk e (paths, other);
-    check (e.options ("input profile").size () == 6);
+    panel_desk e (paths, other);
+    check (
+        e.options ("input profile")
+        == _sensor_options ({ "embedded matrix", "standard color matrix" }));
     // D65 gives a negative response in red. without a recorded neutral,
     // a well-formed DCP file for this other camera cannot balance the sensor
     check (!e.original->facts.as_shot_neutral);
@@ -631,7 +731,7 @@ _sensors (const cases::profile &paths)
     {
       const auto plain = paths.home / (std::to_string (int (kind)) + ".dng");
       cases::write_sensor (plain, { kind });
-      desk d (paths, plain);
+      panel_desk d (paths, plain);
       check (d.options ("input profile").size () == 1
              && !gtk_widget_get_sensitive (
                  GTK_WIDGET (d.list ("input profile"))));
@@ -643,7 +743,7 @@ static void
 _teardown (const cases::profile &paths)
 {
   const auto file = paths.home / "chart.tif";
-  desk d (paths, file);
+  panel_desk d (paths, file);
   auto *input = d.list ("input profile"), *output = d.list ("output profile");
   const auto retained_input = gtk::hold (input),
              retained_output = gtk::hold (output);
@@ -672,6 +772,7 @@ main ()
   const cases::profile paths;
   gtk_init ();
   _picture (paths);
+  _optional (paths);
   _sensors (paths);
   _teardown (paths);
 }

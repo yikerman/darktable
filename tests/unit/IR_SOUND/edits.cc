@@ -204,11 +204,12 @@ _rules ()
     };
   _check (assigned (_picture (), DT_COLORSPACE_ADOBERGB)
           && assigned (_picture (), DT_COLORSPACE_PQ_P3)
-          && !assigned (_picture (), DT_COLORSPACE_LAB)
+          && assigned (_picture (), DT_COLORSPACE_LAB)
+          && !assigned (_picture (), DT_COLORSPACE_STANDARD_MATRIX)
           && !assigned (_picture (), DT_COLORSPACE_FILE));
-  // a sensor is linear
   _check (assigned (_raw (), DT_COLORSPACE_LIN_REC2020)
-          && !assigned (_raw (), DT_COLORSPACE_SRGB));
+          && assigned (_raw (), DT_COLORSPACE_SRGB)
+          && !assigned (_raw (), DT_COLORSPACE_DISPLAY));
   // the message for the user names the operation and what it needs
   auto rgb = _picture ();
   rgb.stack[0].params = exposure_settings{ .deflicker = true };

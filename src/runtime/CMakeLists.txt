@@ -31,7 +31,7 @@ dt_device_kernels(dt_spatial reorient resample copy_window)
 
 add_library(dt_camera_profile STATIC camera.cc camera_profile.cc)
 target_link_libraries(dt_camera_profile PUBLIC dt_grid dt_point dt_order PkgConfig::LCMS2 PRIVATE dt_input_image)
-dt_device_kernels(dt_camera_profile dng_look table_input table_output)
+dt_device_kernels(dt_camera_profile dng_look table_input table_output lab_to_rgb hdr_to_hdr sdr_to_rgb)
 
 add_library(dt_analysis STATIC analysis.cc)
 target_link_libraries(dt_analysis PUBLIC dt_request dt_spatial PRIVATE dt_point dt_hl_histogram_raw_cpu

@@ -585,7 +585,8 @@ _output (const color_document &document)
   const auto p = std::make_shared<output_panel> (document);
   std::vector<bauhaus::option> profiles;
   for (const auto &[type, name] : files::profiles)
-    if (type != DT_COLORSPACE_NONE)
+    if (files::output_choice (type, document.allow_lab_output)
+        || type == p->now ().output.type)
       profiles.push_back ({ type, _ (name) });
   const auto weak = std::weak_ptr (p);
   p->profile = _choose (
@@ -696,6 +697,9 @@ color_document::change (color_change colors,
     }
   if (auto &output = colors.output)
     {
+      if (!allow_lab_output && output->target.type == DT_COLORSPACE_XYZ
+          && document.editor.current ()->output.type != DT_COLORSPACE_XYZ)
+        throw std::invalid_argument (_ ("XYZ output is disabled"));
       const auto icc = output->profile
                            ? std::optional (profile (*output->profile))
                            : std::nullopt;

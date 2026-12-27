@@ -80,9 +80,20 @@ inline constexpr profile_choice profiles[]{
   { DT_COLORSPACE_DISPLAY_P3, N_ ("Display P3 RGB") },
   { DT_COLORSPACE_SRGB_TRC_REC2020, N_ ("Rec2020 RGB (sRGB transfer)") },
   { DT_COLORSPACE_PROPHOTO_RGB, N_ ("linear ProPhoto RGB") },
+  { DT_COLORSPACE_XYZ, N_ ("linear XYZ") },
+  { DT_COLORSPACE_LAB, N_ ("Lab") },
+  { DT_COLORSPACE_INFRARED, N_ ("linear infrared BGR") },
+  { DT_COLORSPACE_BRG, N_ ("BRG (for testing)") },
   { DT_COLORSPACE_FILE, N_ ("ICC file") },
   { DT_COLORSPACE_NONE, N_ ("image output") }
 };
+
+inline bool
+output_choice (dt_colorspaces_color_profile_type_t type, bool allow_xyz)
+{
+  return dt_color_output_supported (type)
+         && (allow_xyz || type != DT_COLORSPACE_XYZ);
+}
 
 // read the ICC file, if the type names one
 bound_target bind_profile (dt_color_target_t settings,
@@ -96,7 +107,8 @@ struct profile_fields
   GtkCheckButton *bpc;
 
   profile_fields (GtkBox *body, const dt_color_target_t &initial,
-                  bool allow_image, const char *profile_label = _ ("profile"),
+                  bool allow_image, bool allow_xyz = false,
+                  const char *profile_label = _ ("profile"),
                   const char *intent_label = _ ("intent"));
   std::optional<bound_target> target () const;
   // unbound choices, to save and restore. the file can be missing.

@@ -226,8 +226,8 @@ delivery_options (const photo_delivery &delivery, const edit &image,
   options.depth = delivery.depth;
   options.dithering = delivery.dithering;
   options.plane = delivery.plane;
-  if (model == color_model::cmyk)
-    options.format = { model, channel_role::ink };
+  options.format = { model, model == color_model::cmyk ? channel_role::ink
+                                                       : channel_role::alpha };
   if (delivery.max_width || delivery.max_height)
     {
       const auto scale = [] (int limit, int extent)

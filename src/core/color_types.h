@@ -31,7 +31,8 @@ enum class color_model
   none,
   rgb,
   lab,
-  cmyk
+  cmyk,
+  xyz
 };
 }
 #endif
@@ -151,24 +152,38 @@ dt_color_target_uses_profile (dt_colorspaces_color_profile_type_t type)
          || type == DT_COLORSPACE_EMBEDDED_ICC;
 }
 
-static inline int
-dt_color_output_supported (dt_colorspaces_color_profile_type_t type)
+static inline bool
+linear_input (dt_colorspaces_color_profile_type_t type)
+{
+  return linear_working (type) || type == DT_COLORSPACE_XYZ
+         || type == DT_COLORSPACE_INFRARED;
+}
+
+static inline bool
+builtin_input (dt_colorspaces_color_profile_type_t type)
 {
   switch (type)
     {
-    case DT_COLORSPACE_LIN_REC709:
-    case DT_COLORSPACE_LIN_REC2020:
+    case DT_COLORSPACE_BRG:
+    case DT_COLORSPACE_LAB:
     case DT_COLORSPACE_SRGB:
     case DT_COLORSPACE_ADOBERGB:
     case DT_COLORSPACE_REC709:
-    case DT_COLORSPACE_PROPHOTO_RGB:
     case DT_COLORSPACE_DISPLAY_P3:
     case DT_COLORSPACE_SRGB_TRC_REC2020:
-      return 1;
+      return true;
     default:
-      return dt_color_target_uses_profile (type)
-             || dt_colorspaces_hdr_transfer (type);
+      return linear_input (type)
+             || dt_colorspaces_hdr_transfer (type) != DT_HDR_NONE;
     }
+}
+
+static inline int
+dt_color_output_supported (dt_colorspaces_color_profile_type_t type)
+{
+  return dt_color_target_uses_profile (type)
+         || (builtin_input (type) && type != DT_COLORSPACE_INFRARED
+             && type != DT_COLORSPACE_LAB);
 }
 
 static inline dt_color_target_t

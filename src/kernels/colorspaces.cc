@@ -5,6 +5,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "core/color_types.h"
 #include "pointwise.h"
 #include "transfer.h"
 
@@ -27,6 +28,34 @@ struct ToLab
   operator() (const dt::RGB &xyz) const
   {
     return dt::xyz_to_lab (xyz);
+  }
+};
+
+struct SDRInput
+{
+  GeneratorInput<int> type{ "type" };
+
+  dt::RGB
+  operator() (dt::RGB rgb) const
+  {
+    const Expr video = type == DT_COLORSPACE_REC709;
+    const Expr adobe = type == DT_COLORSPACE_ADOBERGB;
+    const Expr offset = select (video, .099f, adobe, 0.f, .055f);
+    const Expr gamma = select (video, 1.f / .45f, adobe, 2.19921875f, 2.4f);
+    const Expr knee = select (video, .081f, adobe, 0.f, .04045f);
+    const Expr slope = select (video, 1.f / 4.5f, 1.f / 12.92f);
+    // colorin.c:1961-1975 fits the exponent through white and three anchors
+    Expr fit = 0.f;
+    for (float x : { .7f, .8f, .9f })
+      fit += log ((x + offset) / (1.f + offset)) / log (Expr (x));
+    for (auto &v : rgb)
+      {
+        const Expr x = max (v, 0.f);
+        const Expr base = select (x < 1.f, (x + offset) / (1.f + offset), x);
+        v = select (x < knee, slope * x,
+                    pow (base, select (x < 1.f, gamma, gamma * fit / 3.f)));
+      }
+    return rgb;
   }
 };
 
@@ -87,6 +116,7 @@ public:
   }
 };
 
+using SDRToRGB = Convert<SDRInput, dt::LinearRGB>;
 using FrameRGB = Convert<dt::LinearRGB, FrameTransfer>;
 using RGBToLab = Convert<dt::LinearRGB, ToLab>;
 using LabToRGB = Convert<FromLab, dt::LinearRGB>;
@@ -100,6 +130,7 @@ using HDRToTRC = Convert<dt::HDRTransfer<true>, dt::ProfileCurves<false>>;
 using TRCToTRC = Convert<dt::ProfileCurves<true>, dt::ProfileCurves<false>>;
 }
 
+HALIDE_REGISTER_GENERATOR (SDRToRGB, dt_sdr_to_rgb)
 HALIDE_REGISTER_GENERATOR (FrameRGB, dt_frame_rgb)
 HALIDE_REGISTER_GENERATOR (RGBToLab, dt_rgb_to_lab)
 HALIDE_REGISTER_GENERATOR (LabToRGB, dt_lab_to_rgb)

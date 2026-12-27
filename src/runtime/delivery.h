@@ -24,5 +24,6 @@ gamut_flags (const image_buffer &input,
              const bound_target &target, float lower = 0, float upper = 1);
 
 encoded_image deliver_pixels (const render_request &request,
-                              const evaluated_image &image);
+                              const evaluated_image &image,
+                              xyz_encoding xyz = xyz_encoding::icc_d50);
 }

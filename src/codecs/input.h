@@ -11,6 +11,9 @@
 
 namespace dt
 {
+struct working_matrices;
+const working_matrices &cicp_xyz ();
+
 pinned_asset builtin_icc (dt_colorspaces_color_profile_type_t type);
 pinned_asset linear_icc (dt_colorspaces_color_profile_type_t working);
 // the columns to XYZ D50 of a profile without curves or tables. nothing for

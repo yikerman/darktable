@@ -22,7 +22,8 @@ sample_format::channels () const
       && (role == channel_role::sensor || role == channel_role::coverage
           || role == channel_role::gamut))
     return 1;
-  if ((model == color_model::rgb || model == color_model::lab)
+  if ((model == color_model::rgb || model == color_model::lab
+       || model == color_model::xyz)
       && (role == channel_role::alpha || role == channel_role::padding))
     return 4;
   if (model == color_model::cmyk && role == channel_role::ink)

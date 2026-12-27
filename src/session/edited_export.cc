@@ -95,9 +95,12 @@ _check (const pinned_export &job)
   if (!codec || (codec->available && !codec->available ()))
     throw std::invalid_argument ("encoder unavailable");
   const bool ink = request.delivery.model == color_model::cmyk;
-  const auto format
-      = ink ? sample_format{ color_model::cmyk, channel_role::ink }
-            : sample_format{ color_model::rgb, channel_role::alpha };
+  const sample_format format{ request.delivery.model,
+                              ink ? channel_role::ink : channel_role::alpha };
+  if (request.delivery.model == color_model::xyz
+      && out.format != export_format::tiff && out.format != export_format::png
+      && out.format != export_format::jpeg)
+    throw std::invalid_argument (_ ("XYZ requires TIFF, PNG or JPEG"));
   const bool ink_depth
       = options.depth == precision::u8 || options.depth == precision::u16;
   if (options.quality != render_quality::full || options.display
@@ -148,7 +151,11 @@ _encode (int fd, const encoder &codec, const pinned_export &job,
   auto evaluated = dispatch->render (job.request, *input, stop);
   if (job.output.mask_name && !evaluated.plane)
     throw std::invalid_argument ("inactive export mask");
-  const auto result = deliver_pixels (request, evaluated);
+  // PNG truecolor requires RGB in iCCP. signal XYZ with cICP instead
+  const auto xyz = job.output.format == export_format::png
+                       ? xyz_encoding::cicp_e
+                       : xyz_encoding::icc_d50;
+  const auto result = deliver_pixels (request, evaluated, xyz);
   check_canceled (stop);
   codec.write (fd, result, job.output.mask_name ? &*evaluated.plane : nullptr,
                job.output, stop);

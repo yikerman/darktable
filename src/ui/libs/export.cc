@@ -25,7 +25,7 @@ using configure = std::function<void (export_settings &)>;
 
 configure
 _format (GtkBox *body, const export_format_info &selected,
-         const export_settings &initial)
+         const export_settings &initial, bool allow_xyz)
 {
   while (auto *child = gtk_widget_get_first_child (GTK_WIDGET (body)))
     gtk_box_remove (body, child);
@@ -217,7 +217,7 @@ _format (GtkBox *body, const export_format_info &selected,
   if (selected.profile && (netpbm || !restore))
     target = *selected.profile;
   auto *color = section (body, _ ("output color"));
-  profile_fields profile (color, target, true);
+  profile_fields profile (color, target, true, allow_xyz);
   gtk_widget_set_sensitive (GTK_WIDGET (profile.type), !netpbm);
   if (!netpbm)
     {
@@ -246,7 +246,7 @@ _format (GtkBox *body, const export_format_info &selected,
 }
 
 void
-show_export (GtkWindow *parent, const export_settings &initial,
+show_export (GtkWindow *parent, const export_settings &initial, bool allow_xyz,
              std::function<void (export_settings, export_destination)> submit)
 {
   using namespace files;
@@ -290,8 +290,9 @@ show_export (GtkWindow *parent, const export_settings &initial,
   gtk_box_append (dialog.body, GTK_WIDGET (body));
   auto configure
       = std::make_shared<std::function<void (export_settings &)>> ();
-  changed (format, [=] (unsigned n)
-             { *configure = _format (body, *choices[n], initial); });
+  changed (
+      format, [=] (unsigned n)
+        { *configure = _format (body, *choices[n], initial, allow_xyz); });
 
   dialog.accept (_ ("export"),
                  [=]

@@ -9,9 +9,34 @@
 
 #include "core/color_types.h"
 #include "core/source.h"
+#include <array>
 
 namespace dt
 {
+// XYZ D50, with each input's three contributions adjacent as in
+// kernels/color.h
+struct working_matrices
+{
+  std::array<float, 9> to_xyz, from_xyz;
+};
+
+const working_matrices &
+working_profile (dt_colorspaces_color_profile_type_t working);
+
+// the linear space with the primaries of a gamut
+const working_matrices &gamut_profile (color_gamut gamut);
+
+// linear primaries of a built-in RGB encoding
+const working_matrices &
+output_primaries (dt_colorspaces_color_profile_type_t type);
+// the columns from one linear space to another
+std::array<float, 9> matrix_between (const working_matrices &from,
+                                     const working_matrices &to);
+
+std::array<float, 9>
+input_to_working (dt_colorspaces_color_profile_type_t type,
+                  dt_colorspaces_color_profile_type_t working);
+
 enum class device_kind
 {
   matrix_display,

@@ -34,7 +34,12 @@ struct camera_profile
   // a cmsHTRANSFORM. it runs on the host
   using tables = std::shared_ptr<void>;
 
-  std::variant<linear, look, tables> colors;
+  struct encoded
+  {
+    dt_colorspaces_color_profile_type_t type;
+    linear matrix;
+  };
+  std::variant<linear, look, tables, encoded> colors;
   // what the scene was lit with, as XYZ relative to Y=1, or nothing if the
   // file has no neutral or none that a light can have
   std::optional<std::array<float, 3>> illuminant{};

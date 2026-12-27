@@ -10,6 +10,9 @@
 #include "codecs/input.h"
 #include "core/contract.hpp"
 #include "kernels/dng_look.h"
+#include "kernels/hdr_to_hdr.h"
+#include "kernels/lab_to_rgb.h"
+#include "kernels/sdr_to_rgb.h"
 #include "kernels/table_input.h"
 #include "kernels/table_output.h"
 #include "runtime/camera.h"
@@ -316,13 +319,19 @@ camera_profile::camera_profile (const input_facts &facts,
       std::ranges::copy_n (camera_to_pcs (present (matrix)).begin (), 9,
                            to_xyz.emplace ().begin ());
     }
-  else if (linear_working (chosen.profile))
-    to_xyz = working_profile (chosen.profile).to_xyz;
+  else if (builtin_input (chosen.profile))
+    {
+      const auto matrix = input_to_working (chosen.profile, working);
+      if (linear_input (chosen.profile))
+        colors = matrix;
+      else
+        colors = encoded{ chosen.profile, matrix };
+    }
   else
     to_xyz = facts.matrices.at (chosen.profile);
   if (to_xyz)
     colors = columns (product (from_pcs, matrix_of (*to_xyz)));
-  else
+  else if (file)
     colors = rgb_transform (*file, linear_icc (working));
 
   if (const auto &n = facts.as_shot_neutral)
@@ -335,8 +344,18 @@ camera_profile::camera_profile (const input_facts &facts,
           const auto out = _convert (*transform, seen);
           rgb = { { out[0], out[1], out[2] } };
         }
+      else if (const auto *matrix = std::get_if<linear> (&colors))
+        rgb = applied (matrix_of (*matrix), rgb);
       else
-        rgb = applied (matrix_of (std::get<linear> (colors)), rgb);
+        {
+          auto sample = image_buffer::allocate (
+              { 0, 0, 1, 1 }, { color_model::rgb, channel_role::alpha });
+          std::ranges::copy (seen, &sample (0, 0));
+          const auto out
+              = on_host ([&] (device_chain &chain)
+                           { return apply_profile (chain, sample, *this); });
+          rgb = { { out (0, 0), out (0, 0, 1), out (0, 0, 2) } };
+        }
       const auto xyz = applied (
           product (_from_pcs (), matrix_of (working_profile (working).to_xyz)),
           rgb);
@@ -355,6 +374,23 @@ apply_profile (device_chain &chain, const image_buffer &sensor,
       if (const auto *matrix
           = std::get_if<camera_profile::linear> (&profile.colors))
         return apply_matrix (chain, sensor, *matrix);
+      if (const auto *source
+          = std::get_if<camera_profile::encoded> (&profile.colors))
+        {
+          const auto &m = source->matrix;
+          const auto convert = [&] (const auto &kernel, auto... args)
+            {
+              return invoke_image (chain, sensor.bounds (), sensor.format (),
+                                   sensor.grid (), kernel, sensor, m[0], m[1],
+                                   m[2], m[3], m[4], m[5], m[6], m[7], m[8],
+                                   args...);
+            };
+          if (source->type == DT_COLORSPACE_LAB)
+            return convert (kernels::lab_to_rgb);
+          if (const auto transfer = dt_colorspaces_hdr_transfer (source->type))
+            return convert (kernels::hdr_to_hdr, transfer, DT_HDR_NONE);
+          return convert (kernels::sdr_to_rgb, source->type);
+        }
       const auto &look = std::get<camera_profile::look> (profile.colors);
       const auto &a = look.to_prophoto, &b = look.to_working;
       return invoke_image (chain, sensor.bounds (), sensor.format (),

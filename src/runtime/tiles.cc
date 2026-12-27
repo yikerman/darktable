@@ -255,6 +255,7 @@ _evaluate_tiled (const request_ptr &request, const decoded_image &original,
   const bool mask = settings.format.role == channel_role::coverage;
   const auto format
       = settings.format.model == color_model::cmyk
+                || settings.format.model == color_model::xyz
             ? sample_format{ color_model::rgb, channel_role::alpha }
             : settings.format;
   const auto allocate = [&] (sample_format f)

@@ -7,6 +7,7 @@ target_link_libraries(dt_material PUBLIC dt_source dt_buffer PRIVATE dt_hl_inval
 add_library(dt_input_image STATIC input.cc dng_profile.cc camera_matrices.cc)
 target_link_libraries(dt_input_image PUBLIC dt_grid dt_source dt_target
   PRIVATE dt_camera_facts PkgConfig::LCMS2 PkgConfig::EXIV2 PkgConfig::GLIB dt_hl_reorient_cpu dt_hl_hdr_to_hdr_cpu
+          dt_hl_primaries_cpu dt_hl_lab_to_rgb_cpu dt_hl_sdr_to_rgb_cpu
           dt_hl_restore_alpha_cpu dt_hl_unpack_f16_cpu dt_hl_unpack_f16_plane_cpu dt_hl_unpack_f32_cpu
           dt_hl_unpack_u8_cpu dt_hl_unpack_u16_cpu dt_hl_bound_samples_cpu)
 

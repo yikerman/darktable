@@ -23,6 +23,7 @@ struct color_document
   std::shared_ptr<bound_image> image;
   std::shared_ptr<const decoded_image> original;
   work_queue &workers;
+  bool allow_lab_output = false;
 
   // one step in the history. throws std::invalid_argument with the reason if
   // the colors or a profile do not fit, and leaves the edit alone

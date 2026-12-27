@@ -365,6 +365,7 @@ extern const part file_export{
                                       ? c.host.editor ()->current ()
                                       : nullptr;
                 show_export (c.host.window (), current->last,
+                             c.host.settings ().get (files::allow_lab_output),
                              [weak, live, &d = c.host,
                               targets = c.photos] (export_settings settings,
                                                    export_destination where)

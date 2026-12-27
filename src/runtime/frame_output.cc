@@ -36,6 +36,8 @@ _linear (const bound_target &target)
 {
   switch (target.settings.type)
     {
+    case DT_COLORSPACE_BRG:
+      return DT_COLORSPACE_BRG;
     case DT_COLORSPACE_SRGB:
     case DT_COLORSPACE_LIN_REC709:
       return DT_COLORSPACE_LIN_REC709;
@@ -63,16 +65,33 @@ _matrix (profile_type source, profile_type destination)
 }
 
 static image_buffer
-_convert (const image_buffer &input, profile_type from, profile_type to,
-          float headroom = 0, int srgb = 0)
+_convert (const image_buffer &input, sample_format format,
+          const std::array<float, 9> &m, float headroom, int srgb)
 {
-  const auto m = _matrix (from, to);
-  auto output = image_buffer::allocate (input.bounds (), input.format (),
-                                        input.grid ());
+  auto output
+      = image_buffer::allocate (input.bounds (), format, input.grid ());
   if (dt_hl_frame_rgb_cpu (input.raw (), m[0], m[1], m[2], m[3], m[4], m[5],
                            m[6], m[7], m[8], headroom, srgb, output.raw ()))
     throw std::runtime_error ("Halide frame conversion failed");
   return output;
+}
+
+static image_buffer
+_convert (const image_buffer &input, profile_type from, profile_type to,
+          float headroom = 0, int srgb = 0)
+{
+  return _convert (input, input.format (), _matrix (from, to), headroom, srgb);
+}
+
+static image_buffer
+_xyz (const image_buffer &input, profile_type from, xyz_encoding tag)
+{
+  const auto &space = working_profile (from);
+  const auto matrix = tag == xyz_encoding::icc_d50
+                          ? space.to_xyz
+                          : matrix_between (space, cicp_xyz ());
+  return _convert (input, { color_model::xyz, input.format ().role }, matrix,
+                   0, 0);
 }
 
 static image_buffer
@@ -92,6 +111,8 @@ static image_buffer
 _encode (const image_buffer &input, profile_type encoding,
          const bound_target &target)
 {
+  if (target.model == color_model::xyz)
+    return _xyz (input, encoding, xyz_encoding::icc_d50);
   if (_linear (target) != DT_COLORSPACE_NONE)
     {
       const auto transfer = dt_colorspaces_hdr_transfer (target.settings.type);
@@ -128,7 +149,7 @@ output_rgb (const render_request &request, const image_buffer &working)
 {
   const auto &target = request.delivery;
   const auto source = request.closure.root->working;
-  if (target.model == color_model::cmyk)
+  if (target.model != color_model::rgb)
     return _convert (working, source, DT_COLORSPACE_LIN_REC2020);
   const auto space = _linear (target);
   if (space == DT_COLORSPACE_NONE)
@@ -143,7 +164,7 @@ static image_buffer
 _decode_rgb (const image_buffer &input, const bound_target &target,
              profile_type destination)
 {
-  if (target.model == color_model::cmyk)
+  if (target.model != color_model::rgb)
     return _convert (input, DT_COLORSPACE_LIN_REC2020, destination);
   const auto space = _linear (target);
   if (space == DT_COLORSPACE_NONE)
@@ -178,9 +199,15 @@ _check_output (const render_request &request, const evaluated_image &image)
 }
 
 image_buffer
-delivery_channels (const render_request &request, const evaluated_image &image)
+delivery_channels (const render_request &request, const evaluated_image &image,
+                   xyz_encoding xyz)
 {
   _check_output (request, image);
+  if (request.delivery.model == color_model::xyz)
+    return _xyz (image.pixels,
+                 image.output ? DT_COLORSPACE_LIN_REC2020
+                              : request.closure.root->working,
+                 xyz);
   const auto rgb
       = image.output ? image.pixels : output_rgb (request, image.pixels);
   return request.delivery.model == color_model::cmyk
@@ -305,8 +332,14 @@ render_frame
 make_frame (const render_request &request, const evaluated_image &image)
 {
   _check_output (request, image);
-  const auto &delivery = request.delivery;
+  // non-RGB files are presented through linear Rec.2020 (colorout.c:897-905)
   const auto &display = request.options.display;
+  static const auto wide = bind_target ({ DT_COLORSPACE_LIN_REC2020, "",
+                                          DT_INTENT_RELATIVE_COLORIMETRIC, 0,
+                                          DT_HDR_REFERENCE_WHITE_NITS });
+  const auto &delivery = request.delivery.model == color_model::xyz && display
+                             ? wide
+                             : request.delivery;
   const bool encoded = image.output && delivery.model == color_model::rgb;
   auto encoding = image.output ? DT_COLORSPACE_LIN_REC2020
                                : request.closure.root->working;
@@ -419,7 +452,8 @@ make_frame (const render_request &request, const evaluated_image &image)
         {
           if (monitor != encoding)
             convert (monitor);
-          if (monitor == DT_COLORSPACE_DISPLAY_P3)
+          if (monitor == DT_COLORSPACE_DISPLAY_P3
+              || monitor == DT_COLORSPACE_BRG)
             {
               monitor_codes = _encode (pixels, monitor, display->monitor);
               convert (DT_COLORSPACE_LIN_REC2020);
@@ -458,7 +492,7 @@ make_frame (const render_request &request, const evaluated_image &image)
         }
     }
   return {
-    std::move (pixels),        delivery,           display,       encoding,
+    std::move (pixels),        request.delivery,   display,       encoding,
     std::move (monitor_codes), image.observations, image.channel, overlay
   };
 }

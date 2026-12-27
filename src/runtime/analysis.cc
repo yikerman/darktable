@@ -119,7 +119,7 @@ _pick (device_chain &chain, const image_buffer &region)
 static scope_counts
 _scope (device_chain &chain, const image_buffer &region, bool waveform)
 {
-  const bool rgb = region.format ().model == color_model::rgb;
+  const bool rgb = region.format ().model != color_model::lab;
   const int columns = waveform ? region.bounds ().width : 1;
   std::vector<int> extents{ 4, scope_counts::bins };
   if (waveform)
@@ -185,8 +185,9 @@ measure (device_chain &chain, const image_buffer &pixels,
       return { measured, pixels.format (), pixels.grid (), values };
     }
   if (pixels.format ().model != color_model::rgb
-      && pixels.format ().model != color_model::lab)
-    throw std::invalid_argument ("measurement requires RGB or Lab samples");
+      && pixels.format ().model != color_model::lab
+      && pixels.format ().model != color_model::xyz)
+    throw std::invalid_argument ("measurement requires three color channels");
   const auto region = window_of (chain, pixels, request.region);
   if (request.kind == measurement_kind::picker)
     return { request, pixels.format (), pixels.grid (),

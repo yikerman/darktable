@@ -26,7 +26,7 @@ _choices ()
 {
   std::vector<setting_choice> list;
   for (auto [type, name] : files::profiles)
-    if (type != DT_COLORSPACE_NONE)
+    if (files::output_choice (type, false))
       list.push_back ({ type, name });
   return list;
 }

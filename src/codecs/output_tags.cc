@@ -15,6 +15,8 @@ output_cicp (const bound_target &target)
 {
   switch (target.settings.type)
     {
+    case DT_COLORSPACE_XYZ:
+      return cicp_tags{ 10, 8 };
     case DT_COLORSPACE_LIN_REC709:
       return cicp_tags{ 1, 8 };
     case DT_COLORSPACE_LIN_REC2020:

@@ -9,6 +9,7 @@
 #include "ui/gui/desktop/curve.h"
 #include "ui/gui/desktop/dialogs.h"
 #include "ui/gui/desktop/theme.h"
+#include "ui/gui/import_metadata.hpp"
 #include "ui/gui/presets.hpp"
 #include "ui/libs/modulegroups.hpp"
 #include "ui/panels/color_boundary.hpp"
@@ -990,7 +991,9 @@ panel_stack::panel_stack (GtkBox *parent, catalog_store &store,
   binding->context.pick_area = std::move (pick_area);
   binding->context.sample = std::move (hooks.sample);
   if (workers)
-    binding->document.emplace (binding->image, original, *workers);
+    binding->document.emplace (
+        binding->image, original, *workers,
+        hooks.preferences && hooks.preferences->get (files::allow_lab_output));
   binding->context.original = std::move (original);
   if (take_canvas)
     binding->context.take_canvas

@@ -82,7 +82,7 @@ _history (catalog_store &store, edit_events &events, version_id photo,
        { color_change{ .input = input_color{ DT_COLORSPACE_FILE } },
          color_change{ .input
                        = input_color{ DT_COLORSPACE_SRGB, profile.id () } },
-         color_change{ .input = input_color{ DT_COLORSPACE_XYZ } },
+         color_change{ .input = input_color{ DT_COLORSPACE_ENHANCED_MATRIX } },
          color_change{ .working = DT_COLORSPACE_SRGB },
          color_change{ .output
                        = output_color{ { DT_COLORSPACE_FILE, "",
@@ -108,12 +108,11 @@ _history (catalog_store &store, edit_events &events, version_id photo,
   check (again.resources.assets.size () == 1);
   check (again.resources.assets.at (profile.id ()) == profile);
 
-  // a sensor has no sRGB samples
   bound_image raw (store, sensor, events);
   raw.document.editor.initialize (initial_edit (decode_original (
       *raw.document.editor.current (), raw.document.resources)));
   check (_send (raw, { .input = input_color{ DT_COLORSPACE_SRGB } })
-         == action_result::rejected);
+         == action_result::changed);
   check (_send (raw, { .input = input_color{ DT_COLORSPACE_LIN_REC2020 } })
          == action_result::changed);
 }

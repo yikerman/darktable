@@ -111,7 +111,9 @@ make_cache_key (const render_request &request, const decoded_image &original,
   key->region = o.region;
   key->grid = o.grid;
   key->format = o.format;
-  if (stage == cache_stage::working && o.format.role == channel_role::ink)
+  if (stage == cache_stage::working
+      && (o.format.model == color_model::cmyk
+          || o.format.model == color_model::xyz))
     key->format = { color_model::rgb, channel_role::alpha };
   key->plane = o.plane;
   key->view = o.view;
