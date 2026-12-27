@@ -89,6 +89,18 @@ changes (where available).
 
 ## Other Changes
 
+- Edit metadata across a selection, compare camera values with
+  corrections and manage tags in a separate panel. Move a tag with
+  its children or exchange keyword lists with other applications.
+
+- Adjust sensor levels on linear camera DNGs. Raw preparation can
+  apply an embedded flat-field correction and use the edited sensor
+  levels when measuring exposure.
+
+- Assign an input profile independently of the linear working space.
+  With the diagnostic output option enabled, export tagged XYZ
+  samples in TIFF, JPEG or PNG. Lab remains an input option only.
+
 - Correct lens distortion and perspective, reshape an area with
   *liquify*, or position a second photograph with *composite*.
   Perspective adjustments that would send part of the image to
