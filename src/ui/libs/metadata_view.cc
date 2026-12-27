@@ -354,7 +354,9 @@ information (desk &d)
           }
         while (gtk_grid_get_child_at (grid, 0, row))
           gtk_grid_remove_row (grid, row);
-      }
+      },
+    .reset = [&d] { information_presets (d).apply ("[]"); },
+    .presets = information_presets (d)
   };
 }
 }

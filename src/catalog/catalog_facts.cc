@@ -703,9 +703,17 @@ void
 save_setting (catalog_store &store, std::string_view kind,
               std::string_view name, const std::optional<std::string> &value)
 {
+  catalog_write tx (store);
+  save_setting (tx, kind, name, value);
+  tx.commit ();
+}
+
+void
+save_setting (catalog_write &tx, std::string_view kind, std::string_view name,
+              const std::optional<std::string> &value)
+{
   if (kind.empty () || name.empty ())
     throw std::invalid_argument ("missing name");
-  catalog_write tx (store);
   if (value)
     statement (tx,
                "INSERT INTO saved_settings(kind,name,value) VALUES(?,?,?)"
@@ -716,7 +724,6 @@ save_setting (catalog_store &store, std::string_view kind,
     statement (tx, "DELETE FROM saved_settings WHERE kind=? AND name=?", kind,
                name)
         .run ();
-  tx.commit ();
 }
 
 std::map<std::string, std::string>

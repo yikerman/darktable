@@ -133,6 +133,9 @@ facts_change delete_tags (catalog_store &store, edit_events &events,
 void save_setting (catalog_store &store, std::string_view kind,
                    std::string_view name,
                    const std::optional<std::string> &value);
+void save_setting (catalog_write &tx, std::string_view kind,
+                   std::string_view name,
+                   const std::optional<std::string> &value);
 std::map<std::string, std::string> saved_settings (catalog_store &store,
                                                    std::string_view kind);
 

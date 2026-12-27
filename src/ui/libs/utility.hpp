@@ -14,8 +14,17 @@ namespace dt
 {
 settings_spec workspace_preferences ();
 
-// built when it is first expanded in a view, and dropped before that view is
-// left. what must outlive the visit belongs in settings or in a service
+// values are canonical text in saved_settings, keyed by kind across views
+struct panel_presets
+{
+  const char *kind;
+  std::function<std::string ()> capture;
+  std::function<void (const std::string &)> apply;
+  std::map<std::string, std::string> builtins{};
+  std::function<void ()> manage{};
+};
+
+// built on first expansion or menu use, dropped before the view is left
 struct panel_instance
 {
   GtkWidget *widget;
@@ -23,6 +32,7 @@ struct panel_instance
   std::function<void ()>
       update{}; // the collection, selection or current photograph changed
   std::function<void ()> reset{};
+  panel_presets presets{};
 };
 
 struct panel_spec
@@ -91,5 +101,6 @@ private:
   std::vector<std::weak_ptr<const panel_spec>> specs;
   std::vector<std::unique_ptr<mounted>> panels;
   std::string view;
+  std::map<std::string, std::string> last_preset;
 };
 }

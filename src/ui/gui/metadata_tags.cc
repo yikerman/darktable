@@ -67,9 +67,8 @@ _group (bool editor)
 }
 
 field_list
-_saved (const settings_store &settings, bool editor)
+_parse (const std::string &text)
 {
-  const auto text = settings.text (_group (editor), "fields", "[]");
   g_autoptr (GVariant) data = g_variant_parse (
       G_VARIANT_TYPE ("a(ssbb)"), text.c_str (), nullptr, nullptr, nullptr);
   if (!data)
@@ -84,6 +83,35 @@ _saved (const settings_store &settings, bool editor)
       result.push_back ({ key, label, bool (visible), bool (hidden) });
     }
   return result;
+}
+
+field_list
+_saved (const settings_store &settings, bool editor)
+{
+  return _parse (settings.text (_group (editor), "fields", "[]"));
+}
+
+std::string
+_encode (const field_list &fields)
+{
+  GVariantBuilder builder;
+  g_variant_builder_init (&builder, G_VARIANT_TYPE ("a(ssbb)"));
+  for (const auto &field : fields)
+    g_variant_builder_add (&builder, "(ssbb)", field.key.c_str (),
+                           field.label.c_str (), field.visible,
+                           field.is_private);
+  g_autoptr (GVariant) data
+      = g_variant_ref_sink (g_variant_builder_end (&builder));
+  g_autofree char *text = g_variant_print (data, false);
+  return text;
+}
+
+void
+_save (desk &d, bool editor, const field_list &fields)
+{
+  d.change_settings (
+      [&] (settings_store &settings)
+        { settings.set_text (_group (editor), "fields", _encode (fields)); });
 }
 
 field_list
@@ -150,6 +178,22 @@ filter_metadata (const settings_store &settings, export_settings &output)
       }
 }
 
+panel_presets
+information_presets (desk &d)
+{
+  return { "metadata_view",
+           [&d]
+             {
+               auto fields = ordered_fields (d.settings (), false,
+                                             information_fields (d));
+               for (auto &field : fields)
+                 field.label.clear ();
+               return _encode (fields);
+             },
+           [&d] (const std::string &text)
+             { _save (d, false, _parse (text)); } };
+}
+
 void
 metadata_preferences (desk &d, bool editor)
 {
@@ -212,8 +256,7 @@ metadata_preferences (desk &d, bool editor)
       _ ("save"),
       [&d, editor, rows, defaults]
         {
-          GVariantBuilder builder;
-          g_variant_builder_init (&builder, G_VARIANT_TYPE ("a(ssbb)"));
+          field_list fields;
           for (auto *row = gtk_widget_get_first_child (GTK_WIDGET (rows)); row;
                row = gtk_widget_get_next_sibling (row))
             {
@@ -223,24 +266,17 @@ metadata_preferences (desk &d, bool editor)
               auto name = c.name ? files::read (c.name) : "";
               if (name == initial->label)
                 name.clear ();
-              g_variant_builder_add (&builder, "(ssbb)", c.key.c_str (),
-                                     name.c_str (), files::read (c.visible),
-                                     c.privacy && files::read (c.privacy));
+              fields.push_back ({ c.key, std::move (name),
+                                  files::read (c.visible),
+                                  c.privacy && files::read (c.privacy) });
             }
           // custom keys belong to one catalog, privacy survives switching
           // catalogs
           for (const auto &field : _saved (d.settings (), editor))
             if (std::ranges::find (defaults, field.key, &metadata_field::key)
                 == defaults.end ())
-              g_variant_builder_add (&builder, "(ssbb)", field.key.c_str (),
-                                     field.label.c_str (), field.visible,
-                                     field.is_private);
-          g_autoptr (GVariant) data
-              = g_variant_ref_sink (g_variant_builder_end (&builder));
-          g_autofree char *text = g_variant_print (data, false);
-          d.change_settings (
-              [&] (settings_store &settings)
-                { settings.set_text (_group (editor), "fields", text); });
+              fields.push_back (field);
+          _save (d, editor, fields);
         });
 }
 

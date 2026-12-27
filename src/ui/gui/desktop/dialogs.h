@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <functional>
 #include <gtk/gtk.h>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -19,6 +20,8 @@ struct menu_action
 {
   std::string label;
   std::function<void ()> activate;
+  std::optional<bool> selected{}; // radio choices in the same menu
+  bool section = false;
 };
 
 // the receiver owns one pending interaction. capture action targets by value

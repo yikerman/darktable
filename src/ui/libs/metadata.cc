@@ -16,6 +16,57 @@ namespace dt::labels
 {
 namespace
 {
+std::string
+_encode (const metadata_fields &values)
+{
+  GVariantBuilder b;
+  g_variant_builder_init (&b, G_VARIANT_TYPE ("a{ss}"));
+  for (const auto &[key, value] : values)
+    g_variant_builder_add (&b, "{ss}", key.c_str (), value.c_str ());
+  g_autoptr (GVariant) data = g_variant_ref_sink (g_variant_builder_end (&b));
+  g_autofree char *text = g_variant_print (data, false);
+  return text;
+}
+
+metadata_fields
+_decode (const std::string &value)
+{
+  g_autoptr (GVariant) data = g_variant_parse (
+      G_VARIANT_TYPE ("a{ss}"), value.c_str (), nullptr, nullptr, nullptr);
+  if (!data)
+    throw std::invalid_argument (_ ("invalid metadata preset"));
+  metadata_fields fields;
+  GVariantIter it;
+  g_variant_iter_init (&it, data);
+  const char *key, *text;
+  while (g_variant_iter_next (&it, "{&s&s}", &key, &text))
+    fields.emplace (key, text);
+  return fields;
+}
+
+std::map<std::string, std::string>
+_rights ()
+{
+  auto rights
+      = [] (const char *value) { return _encode ({ { "rights", value } }); };
+  return {
+    { _ ("all rights reserved"), rights (_ ("all rights reserved")) },
+    { _ ("CC BY"), rights (_ ("Creative Commons Attribution (CC BY)")) },
+    { _ ("CC BY-NC"),
+      rights (_ ("Creative Commons Attribution-NonCommercial (CC BY-NC)")) },
+    { _ ("CC BY-NC-ND"),
+      rights (_ ("Creative Commons Attribution-NonCommercial-NoDerivs (CC "
+                 "BY-NC-ND)")) },
+    { _ ("CC BY-NC-SA"),
+      rights (_ ("Creative Commons Attribution-NonCommercial-ShareAlike (CC "
+                 "BY-NC-SA)")) },
+    { _ ("CC BY-ND"),
+      rights (_ ("Creative Commons Attribution-NoDerivs (CC BY-ND)")) },
+    { _ ("CC BY-SA"),
+      rights (_ ("Creative Commons Attribution-ShareAlike (CC BY-SA)")) }
+  };
+}
+
 struct field
 {
   GtkTextBuffer *buffer;
@@ -52,11 +103,11 @@ struct editor : std::enable_shared_from_this<editor>
   explicit editor (desk &d) : d (d) {}
 
   void
-  save ()
+  commit (const metadata_patch &changes)
   {
-    if (patch.empty ())
+    if (changes.empty () || photos.empty ())
       return;
-    for (const auto &[key, value] : patch)
+    for (const auto &[key, value] : changes)
       if (value && !value->empty ())
         {
           if (key == "gps")
@@ -64,8 +115,14 @@ struct editor : std::enable_shared_from_this<editor>
           if (key == "capture_time")
             geo::parse_time (*value);
         }
-    d.history ().record (
-        change_facts (d.store (), d.events (), photos, { .metadata = patch }));
+    d.history ().record (change_facts (d.store (), d.events (), photos,
+                                       { .metadata = changes }));
+  }
+
+  void
+  save ()
+  {
+    commit (patch);
     patch.clear ();
   }
 
@@ -132,6 +189,38 @@ struct editor : std::enable_shared_from_this<editor>
     dirty = true;
     update ();
     gtk_window_set_focus (d.window (), nullptr);
+  }
+
+  std::string
+  capture ()
+  {
+    update ();
+    metadata_fields captured;
+    for (const auto &[key, f] : fields)
+      if (auto text = f.text (); !text.empty ())
+        captured.emplace (key, std::move (text));
+    return _encode (captured);
+  }
+
+  void
+  reset ()
+  {
+    update ();
+    metadata_patch clear;
+    for (const auto &item : layout)
+      if (item.visible && !fields.at (item.key).original.empty ())
+        clear[item.key] = "";
+    commit (clear);
+    finish (false);
+  }
+
+  void
+  apply (const std::string &text)
+  {
+    const auto preset = _decode (text);
+    update ();
+    commit (metadata_patch (preset.begin (), preset.end ()));
+    finish (false);
   }
 
   void
@@ -299,11 +388,28 @@ struct editor : std::enable_shared_from_this<editor>
 };
 }
 
+std::map<std::string, metadata_fields>
+metadata_presets (catalog_store &store)
+{
+  auto values = saved_settings (store, "metadata");
+  values.merge (_rights ());
+  std::map<std::string, metadata_fields> presets;
+  for (const auto &[name, text] : values)
+    presets.emplace (name, _decode (text));
+  return presets;
+}
+
 panel_instance
 metadata (desk &d)
 {
   auto s = std::make_shared<editor> (d);
   s->build ();
-  return { GTK_WIDGET (s->box), s, [s] { s->update (); } };
+  return { GTK_WIDGET (s->box),
+           s,
+           [s] { s->update (); },
+           [s] { s->reset (); },
+           { "metadata", [s] { return s->capture (); },
+             [s] (const std::string &text) { s->apply (text); },
+             _rights () } };
 }
 }

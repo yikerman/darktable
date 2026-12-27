@@ -8,6 +8,7 @@
 #include "ui/libs/utility.hpp"
 #include "ui/gtk_ffi.hpp"
 #include "ui/gui/desktop/input.h"
+#include "ui/gui/presets.hpp"
 #include "ui/gui/view_router.hpp"
 
 #include <algorithm>
@@ -18,6 +19,10 @@ namespace dt
 {
 namespace
 {
+const setting<bool> hide_defaults{
+  "plugins/lighttable", "hide_default_presets",
+  N_ ("hide built-in presets for utility modules")
+};
 const setting<bool> single{ "lighttable/ui", "single_module",
                             N_ ("expand a single utility module at a time") };
 const setting<bool> scroll_top{
@@ -43,7 +48,8 @@ workspace_preferences ()
 {
   return { "panels",
            N_ ("panels"),
-           { &single, &scroll_top, &scroll_default, &always, &duration },
+           { &single, &scroll_top, &scroll_default, &always, &duration,
+             &hide_defaults },
            [] (desk &d) { d.panels ().configure (); } };
 }
 
@@ -565,23 +571,144 @@ panel_host::entries () const
   return result;
 }
 
+namespace
+{
+void
+_edit (GtkWidget *button, desk &d, const panel_presets &presets,
+       std::string &last, const std::string &original,
+       const std::string &value)
+{
+  auto *box = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 8));
+  auto *entry = recipe_entry (box, _ ("preset name"),
+                              original.empty () ? _ ("new preset") : original);
+  auto *dialog = recipe_dialog (
+      button, _ ("edit preset"), box, _ ("save"),
+      [=, &d, &last]
+        {
+          const std::string name = gtk_editable_get_text (entry);
+          if (name.empty () || name == _ ("new preset"))
+            throw std::invalid_argument (_ ("please give preset a name"));
+          if (presets.builtins.contains (name))
+            throw std::invalid_argument (_ ("built-in preset"));
+          const auto save = [=, &d, &last]
+            {
+              catalog_write tx (d.store ());
+              save_setting (tx, presets.kind, name, value);
+              if (!original.empty () && original != name)
+                save_setting (tx, presets.kind, original, {});
+              tx.commit ();
+              last = name;
+              d.changed ();
+            };
+          if (original != name
+              && saved_settings (d.store (), presets.kind).contains (name))
+            confirm (button, _ ("overwrite preset?"), name.c_str (), save);
+          else
+            save ();
+        });
+  gtk_window_set_default_size (GTK_WINDOW (dialog), 400, 140);
+  gtk_widget_grab_focus (GTK_WIDGET (entry));
+  gtk_editable_select_region (entry, 0, -1);
+}
+
+void
+_presets (GtkWidget *button, desk &d, const panel_presets &presets,
+          std::string &last, std::vector<menu_action> &entries)
+{
+  const auto current = presets.capture ();
+  const auto personal = saved_settings (d.store (), presets.kind);
+  std::string active;
+  auto append = [&] (bool builtin)
+    {
+      const auto &values = builtin ? presets.builtins : personal;
+      if (values.empty () || (builtin && d.settings ().get (hide_defaults)))
+        return;
+      const auto start = entries.size ();
+      for (const auto &[name, value] : values)
+        {
+          if (value == current)
+            active = builtin ? "" : name;
+          entries.push_back (
+              { name,
+                [apply = presets.apply, name, value, builtin, &last]
+                  {
+                    apply (value);
+                    if (!builtin)
+                      last = name;
+                  },
+                value == current });
+        }
+      sort_presets (std::span (entries).subspan (start));
+      entries[start].section = true;
+    };
+  const bool first = d.settings ().get (builtins_first);
+  append (first);
+  append (!first);
+
+  const auto change = [&] (std::string name, std::optional<std::string> value)
+    {
+      const bool update = value.has_value ();
+      entries.push_back (
+          { update ? std::string (_ ("update preset")) + " " + name
+                   : _ ("delete this preset"),
+            [=, &d, &last]
+              {
+                auto save = [=, &d, &last]
+                  {
+                    save_setting (d.store (), presets.kind, name, value);
+                    if (!update && last == name)
+                      last.clear ();
+                    d.changed ();
+                  };
+                if (d.settings ().get (ask_delete_preset))
+                  confirm (button,
+                           update ? _ ("update preset?")
+                                  : _ ("delete preset?"),
+                           name.c_str (), save);
+                else
+                  save ();
+              } });
+    };
+  if (presets.manage)
+    entries.push_back ({ _ ("manage presets..."), presets.manage, {}, true });
+  else
+    {
+      entries.push_back (
+          { active.empty () ? _ ("store new preset...")
+                            : _ ("edit this preset..."),
+            [=, &d, &last]
+              { _edit (button, d, presets, last, active, current); },
+            {},
+            true });
+      if (!active.empty ())
+        change (active, {});
+      else if (personal.contains (last))
+        change (last, current);
+    }
+}
+}
+
 void
 panel_host::menu (const std::string &name, GtkWidget *button)
 {
-  const auto *p = find (name);
+  auto *p = find (name);
   if (!p)
     return;
+  if (!p->content)
+    build (*p);
+  auto &panel = *p->content;
   std::vector<menu_action> entries;
+  if (panel.presets.capture)
+    _presets (button, owner, panel.presets, last_preset[panel.presets.kind],
+              entries);
   if (p->spec->preferences)
     entries.push_back ({ _ ("preferences..."),
-                         [this, show = p->spec->preferences]
-                           { show (owner); } });
-  if (p->content && p->content->reset)
-    entries.push_back ({ _ ("reset"), [this, name]
-                           {
-                             if (const auto *p = find (name))
-                               p->content->reset ();
-                           } });
+                         [this, show = p->spec->preferences] { show (owner); },
+                         {},
+                         !entries.empty () });
+  if (panel.reset)
+    entries.push_back (
+        { _ ("reset"), panel.reset, {}, bool (panel.presets.capture) });
   entries.push_back ({ _ ("move up"), [this, name] { move (name, -1); } });
   entries.push_back ({ _ ("move down"), [this, name] { move (name, 1); } });
   entries.push_back ({ _ ("hide"), [this, name] { show (name, false); } });

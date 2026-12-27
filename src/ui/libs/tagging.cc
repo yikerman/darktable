@@ -204,6 +204,43 @@ _suggest (desk &d, std::span<const version_id> photos)
                          d.settings ().get (recent_count));
 }
 
+std::string
+_capture (desk &d)
+{
+  const auto &selected = d.browse ().selection ();
+  const auto attached
+      = selected_tags (d.store (), std::vector<version_id> (selected.begin (),
+                                                            selected.end ()));
+  GVariantBuilder b;
+  g_variant_builder_init (&b, G_VARIANT_TYPE ("ax"));
+  for (const auto &[id, tag, count] : list_tags (d.store ()))
+    if (attached.contains (tag.name) && !internal_tag (tag.name))
+      g_variant_builder_add (&b, "x", id);
+  g_autoptr (GVariant) data = g_variant_ref_sink (g_variant_builder_end (&b));
+  g_autofree char *text = g_variant_print (data, false);
+  return text;
+}
+
+std::vector<std::string>
+_resolve (const std::vector<listed_tag> &tags, const std::string &text)
+{
+  g_autoptr (GVariant) data = g_variant_parse (
+      G_VARIANT_TYPE ("ax"), text.c_str (), nullptr, nullptr, nullptr);
+  if (!data)
+    throw std::invalid_argument (_ ("invalid tag preset"));
+  std::set<std::int64_t> ids;
+  GVariantIter it;
+  g_variant_iter_init (&it, data);
+  gint64 id;
+  while (g_variant_iter_next (&it, "x", &id))
+    ids.insert (id);
+  std::vector<std::string> result;
+  for (const auto &item : tags)
+    if (ids.contains (item.id) && !internal_tag (item.tag.name))
+      result.push_back (item.tag.name);
+  return result;
+}
+
 struct node
 {
   std::string name, tip;
@@ -963,13 +1000,37 @@ struct panel : std::enable_shared_from_this<panel>
 };
 }
 
+std::map<std::string, std::vector<std::string>>
+tag_presets (catalog_store &store)
+{
+  const auto tags = list_tags (store);
+  std::map<std::string, std::vector<std::string>> presets;
+  for (const auto &[name, text] : saved_settings (store, "tagging"))
+    if (auto words = _resolve (tags, text); !words.empty ())
+      presets.emplace (name, std::move (words));
+  return presets;
+}
+
 panel_instance
 tagging (desk &d)
 {
   auto s = std::make_shared<panel> (d);
   s->build ();
-  return { GTK_WIDGET (s->box), s, [s] { s->update (); },
-           [s] { gtk_editable_set_text (GTK_EDITABLE (s->entry), ""); } };
+  return { GTK_WIDGET (s->box),
+           s,
+           [s] { s->update (); },
+           [s] { gtk_editable_set_text (GTK_EDITABLE (s->entry), ""); },
+           { "tagging", [&d] { return _capture (d); },
+             [&d] (const std::string &text)
+               {
+                 facts_patch patch;
+                 for (const auto &word :
+                      _resolve (list_tags (d.store ()), text))
+                   patch.tags.emplace (word, true);
+                 if (!patch.tags.empty ())
+                   d.history ().record (change_facts (
+                       d.store (), d.events (), d.targets ().versions, patch));
+               } } };
 }
 
 void

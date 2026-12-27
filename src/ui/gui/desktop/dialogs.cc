@@ -97,19 +97,25 @@ _literal (const std::string &label)
 }
 
 static void
-_attach (const owner &p)
+_attach (const owner &p, GVariant *selected = nullptr)
 {
   auto *group = g_simple_action_group_new ();
-  auto *action = g_simple_action_new ("activate", G_VARIANT_TYPE_UINT32);
-  gtk::on (action, "activate",
-           [target = ticket (p)] (GSimpleAction *, GVariant *value)
-             {
-               if (auto state = target.lock ())
-                 _answer (*state, g_variant_get_uint32 (value));
-             });
-  g_action_map_add_action (G_ACTION_MAP (group), G_ACTION (action));
+  auto add = [&] (GSimpleAction *action)
+    {
+      gtk::on (action, "activate",
+               [target = ticket (p)] (GSimpleAction *, GVariant *value)
+                 {
+                   if (auto state = target.lock ())
+                     _answer (*state, g_variant_get_uint32 (value));
+                 });
+      g_action_map_add_action (G_ACTION_MAP (group), G_ACTION (action));
+      g_object_unref (action);
+    };
+  add (g_simple_action_new ("activate", G_VARIANT_TYPE_UINT32));
+  if (selected)
+    add (g_simple_action_new_stateful ("select", G_VARIANT_TYPE_UINT32,
+                                       selected));
   gtk_widget_insert_action_group (p->popup, "prompt", G_ACTION_GROUP (group));
-  g_object_unref (action);
   g_object_unref (group);
 }
 
@@ -186,19 +192,36 @@ popup_menu (GtkWidget *receiver, std::vector<menu_action> actions,
   const auto p = _begin (receiver);
   p->actions = std::move (actions);
   auto *model = g_menu_new ();
+  g_autoptr (GMenu) section = nullptr;
+  guint selected = GTK_INVALID_LIST_POSITION;
+  bool choices = false;
   for (guint i = 0; i < p->actions.size (); ++i)
     {
       auto *item
           = g_menu_item_new (_literal (p->actions[i].label).c_str (), nullptr);
-      g_menu_item_set_action_and_target (item, "prompt.activate", "u", i);
-      g_menu_append_item (model, item);
+      const auto &action = p->actions[i];
+      if (action.section)
+        {
+          g_clear_object (&section);
+          section = g_menu_new ();
+          g_menu_append_section (model, nullptr, G_MENU_MODEL (section));
+        }
+      if (action.selected)
+        {
+          choices = true;
+          if (*action.selected)
+            selected = i;
+        }
+      g_menu_item_set_action_and_target (
+          item, action.selected ? "prompt.select" : "prompt.activate", "u", i);
+      g_menu_append_item (section ? section : model, item);
       g_object_unref (item);
     }
 
   auto *menu = gtk_popover_menu_new_from_model (G_MENU_MODEL (model));
   g_object_unref (model);
   p->popup = menu;
-  _attach (p);
+  _attach (p, choices ? g_variant_new_uint32 (selected) : nullptr);
   p->links.push_back (gtk::connect (
       menu, "closed",
       [state = p.get ()]

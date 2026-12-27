@@ -7,11 +7,13 @@
 
 #pragma once
 
+#include "core/metadata.h"
 #include "ui/libs/utility.hpp"
 
 namespace dt
 {
 struct action_call;
+class catalog_store;
 struct export_settings;
 }
 
@@ -26,6 +28,10 @@ struct metadata_field
 };
 using field_list = std::vector<metadata_field>;
 field_list editor_fields (desk &d);
+std::map<std::string, metadata_fields> metadata_presets (catalog_store &store);
+std::map<std::string, std::vector<std::string>>
+tag_presets (catalog_store &store);
+panel_presets information_presets (desk &d);
 void filter_metadata (const settings_store &settings, export_settings &output);
 field_list information_fields (desk &d);
 void metadata_preferences (desk &d, bool editor);
