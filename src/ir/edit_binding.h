@@ -32,14 +32,22 @@ struct input_facts;
 enum class render_purpose;
 struct render_options;
 
-// another picture as a setting. no revision denotes this edit, whose stage is
-// then required. no stage denotes the final working image. every reference in
+// no revision denotes this edit, no stage the final working image. a local
+// stage is required unless a filter is declared below. every reference in
 // an edit is a field of this type at the top level
 struct layer_source
 {
   std::optional<revision_id> revision{};
   std::optional<instance_id> through{};
   bool operator== (const layer_source &) const = default;
+};
+
+// a filtered source follows its host's operation order. without a reference
+// it is either this image with the filter applied, or an empty slot
+struct layer_filter
+{
+  bool current;
+  bool (*exclude) (std::string_view name, bool after, bool current);
 };
 
 // an ordered list of entries with their own fields, such as strokes
@@ -155,6 +163,7 @@ struct operation_frame
   const input_facts *facts = nullptr;
   // of the requested image. nested layers are working RGB at full precision
   const render_options *render = nullptr;
+  std::optional<pixel_rect> layer_bounds{};
 };
 
 // what the samples between two operations are. a stack starts with what the
@@ -289,6 +298,8 @@ struct operation_spec : parameter_spec
   const char *name = nullptr, *label = nullptr, *aliases = nullptr;
   bool single_instance = false;
   void (*couple) (operation_values &, const operation_fields &) = nullptr;
+  std::optional<layer_filter> (*filter_layer) (const operation_values &)
+      = nullptr;
   bool input_transfer = false; // a manual transfer before the camera profile
   bool unsafe_copy = false;
   bool scene_default = false;

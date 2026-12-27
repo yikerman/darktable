@@ -1007,6 +1007,22 @@ panel_stack::panel_stack (GtkBox *parent, catalog_store &store,
     { return document.own (std::move (asset)); };
   binding->context.asset = [&document = binding->image->document] (asset_id id)
     { return document.resources.assets.at (id); };
+  binding->context.layers
+      = { &binding->image->document, std::move (hooks.current_photo),
+          std::move (hooks.monitor),
+          [path = store.file ()] (version_id id)
+            {
+              auto reader = catalog_store::read_only (path);
+              return read_document (reader, id);
+            },
+          [weak = std::weak_ptr (binding)] (valid_edit next,
+                                            revision_resources resources)
+            {
+              const auto panel = weak.lock ();
+              return panel && panel->attached
+                     && panel->apply_recipe (std::move (next),
+                                             std::move (resources));
+            } };
   binding->hooks = std::move (hooks);
   binding->attach (parent);
 }

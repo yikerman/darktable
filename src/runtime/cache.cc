@@ -44,6 +44,7 @@ struct branch
   std::vector<instance> stack;
   std::size_t camera_steps = 0;
   std::map<mask_id, mask> masks;
+  std::map<instance_id, revision_stage> layers;
   bool operator== (const branch &) const = default;
 };
 }
@@ -131,6 +132,7 @@ make_cache_key (const render_request &request, const decoded_image &original,
           = start && ops[start - 1].spec->reads == picture::rgb;
       const auto &needed = closure.inputs.at (prefix);
       auto &part = key->upstream.emplace_back ();
+      part.layers = needed.layers;
       part.source = image.source;
       part.input = image.input;
       part.color = image.color;
@@ -168,9 +170,11 @@ make_cache_key (const render_request &request, const decoded_image &original,
           if (candidate)
             {
               // a disabled producer can supply a candidate without its blend
-              auto &op = part.stack.emplace_back (item.id, item.params,
-                                                  item.enabled);
-              if (item.enabled && item.blend_enabled)
+              auto &op = part.stack.emplace_back (
+                  item.id, item.params,
+                  item.enabled
+                      && !prefix.excluded.contains (item.params.name));
+              if (op.enabled && item.blend_enabled)
                 {
                   op.coverage = item.coverage;
                   op.opacity = item.opacity;

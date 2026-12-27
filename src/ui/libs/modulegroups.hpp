@@ -38,6 +38,16 @@ using observation_receiver = std::function<void (const observation *)>;
 using module_sample = std::function<std::function<void ()> (
     measurement_request, sample_extent, observation_receiver)>;
 
+struct panel_layers
+{
+  const document_session *document = nullptr;
+  std::function<bool (session_id, version_id)> current{};
+  std::function<bound_target ()> monitor{};
+  // the worker loads a pinned document. only the main thread can install it
+  std::function<document_data (version_id)> load{};
+  std::function<bool (valid_edit, revision_resources)> install{};
+};
+
 struct panel_context
 {
   edit_session &editor;
@@ -61,6 +71,8 @@ struct panel_context
   pixel_workflow workflow = pixel_workflow::sigmoid;
   std::function<settings (instance_id)> preferred{};
   std::function<bool (instance_id, const std::string &)> automatic{};
+
+  panel_layers layers{};
 
   // null once the instance has left the edit. a change applies before its
   // event reaches the panel, so a callback of a bound panel can find it gone.
@@ -127,6 +139,8 @@ struct module_hooks
   std::function<void (GtkBox *header, GtkBox *body, instance_id)> blend{};
   settings_store *preferences = nullptr;
   module_sample sample{};
+  decltype (panel_layers::current) current_photo{};
+  decltype (panel_layers::monitor) monitor{};
 };
 
 class panel_stack

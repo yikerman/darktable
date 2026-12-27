@@ -27,6 +27,8 @@ struct revision_stage
   std::optional<revision_id> revision; // absent for the live root
   std::optional<instance_id>
       through; // inclusive, absent for the complete stack
+  std::set<std::string_view>
+      excluded{}; // registered names with static lifetime
   auto operator<=> (const revision_stage &) const = default;
 };
 
@@ -34,6 +36,7 @@ struct stage_inputs
 {
   std::set<mask_id> masks;
   std::set<instance_id> candidates;
+  std::map<instance_id, revision_stage> layers{};
 };
 
 struct revision_closure

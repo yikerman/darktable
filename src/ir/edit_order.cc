@@ -217,7 +217,9 @@ struct checker
             rgb_start = i;
           }
         if (const auto *layer = layer_of (item.params);
-            layer && !layer->revision)
+            layer && !layer->revision
+            && (layer->through || !spec.filter_layer
+                || !spec.filter_layer (item.params)))
           {
             const auto stage = layer->through ? position.find (*layer->through)
                                               : position.end ();

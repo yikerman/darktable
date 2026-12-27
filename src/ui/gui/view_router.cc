@@ -987,7 +987,7 @@ desk::set_monitor (bound_target next)
 module_hooks
 desk::modules ()
 {
-  return {
+  module_hooks hooks{
     [this] (instance_id id)
       {
         std::vector<menu_action> entries;
@@ -1009,6 +1009,10 @@ desk::modules ()
             p->header (*this, header, id);
       }
   };
+  hooks.current_photo = [this] (session_id session, version_id id)
+    { return collection.current ({ session.value, id }); };
+  hooks.monitor = [this] { return output ().device; };
+  return hooks;
 }
 
 void

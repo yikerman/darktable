@@ -249,6 +249,8 @@ template <operation_settings T> struct operation_definition
   std::optional<pixel_workflow> workflow{};
   T (*preferred) (const preset_context &) = nullptr;
   bool (*purpose_variant) (const T &, render_purpose) = nullptr;
+  std::optional<layer_filter> (*filter_layer) (const operation_values &)
+      = nullptr;
   bool input_transfer = false;
   void (*couple) (operation_values &, const operation_fields &) = nullptr;
 
@@ -266,6 +268,7 @@ template <operation_settings T> struct operation_definition
       spec.aliases = T::aliases;
     spec.single_instance = single_instance;
     spec.input_transfer = input_transfer;
+    spec.filter_layer = filter_layer;
     spec.couple = couple;
     spec.unsafe_copy = unsafe_copy;
     spec.scene_default = scene_default;

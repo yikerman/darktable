@@ -53,7 +53,8 @@ _steps (prepared_stage &stage, const stage_inputs &needed,
       const auto &item = stack[i];
       const bool bypass
           = !stage.key.revision && options.unframed.contains (item.id);
-      const bool apply = item.enabled && !bypass;
+      const bool apply = item.enabled && !bypass
+                         && !stage.key.excluded.contains (item.params.name);
       const auto &op = stage.image.operations ()[i];
       auto change
           = apply ? op.geometry (stage.frame) : unchanged (stage.frame.bounds);
@@ -225,11 +226,11 @@ prepare_render (request_ptr request,
           const auto &item = image.stack[step.index];
           if (root && options.view && options.view->id == item.id)
             plan.view = step.op.spec->view->parse (options.view->fields);
-          if (const auto *layer = layer_of (item.params))
+          if (auto it = needed.layers.find (item.id);
+              it != needed.layers.end ())
             {
-              step.layer = earlier.at (
-                  { layer->revision ? layer->revision : key.revision,
-                    layer->through });
+              step.layer = earlier.at (it->second);
+              step.frame.layer_bounds = plan.stages[*step.layer].frame.bounds;
               plan.stages[*step.layer].last_reader = plan.stages.size ();
             }
         }

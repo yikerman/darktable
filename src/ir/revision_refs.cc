@@ -56,6 +56,43 @@ struct resolver
     return *it->second;
   }
 
+  std::optional<revision_stage>
+  nested (const edit &host, const instance &reader, const layer_source &layer,
+          std::optional<revision_id> revision)
+  {
+    revision_stage result{ layer.revision ? layer.revision : revision,
+                           layer.through };
+    const auto &spec = operation (reader.params.name);
+    const auto filter
+        = spec.filter_layer ? spec.filter_layer (reader.params) : std::nullopt;
+    if (!filter)
+      return result;
+    // the complete authored stack already owns the inputs of a self-view
+    if (layer == layer_source{} && (!render || !filter->current))
+      return {};
+    if (render)
+      {
+        const auto kind = bind (result.revision).input.kind;
+        std::map<std::string_view, bool> positions;
+        bool after = false;
+        for (const auto &item : host.stack)
+          {
+            positions[item.params.name] = after;
+            after |= item.id == reader.id;
+          }
+        for (const auto *op : operations ())
+          {
+            const auto pos = positions.find (op->name);
+            const bool later = pos == positions.end () ? op->order > spec.order
+                                                       : pos->second;
+            if (op->formats (kind).reads == picture::rgb
+                && filter->exclude (op->name, later, filter->current))
+              result.excluded.emplace (op->name);
+          }
+      }
+    return result;
+  }
+
   void
   visit (revision_stage stage)
   {
@@ -75,8 +112,8 @@ struct resolver
       throw std::invalid_argument ("offline original");
     resources.originals.insert (*original);
 
-    const bool requested
-        = !stage.revision && render && stage.through == render->through;
+    const bool requested = !stage.revision && render && stage.excluded.empty ()
+                           && stage.through == render->through;
     if (image.color.icc)
       asset (*image.color.icc);
     if (image.output_profile
@@ -102,7 +139,8 @@ struct resolver
       for (const auto &[id, part] : image.masks)
         masks.push_back (id);
     for (auto item = image.stack.begin (); item != end; ++item)
-      if (item->enabled || !render)
+      if (!render
+          || (item->enabled && !stage.excluded.contains (item->params.name)))
         {
           needed.candidates.insert (item->id);
           if (item->coverage && item->blend_enabled)
@@ -141,8 +179,11 @@ struct resolver
         if (!needed.candidates.contains (item->id))
           continue;
         if (const auto *layer = layer_of (item->params))
-          visit ({ layer->revision ? layer->revision : stage.revision,
-                   layer->through });
+          if (auto child = nested (image, *item, *layer, stage.revision))
+            {
+              visit (*child);
+              needed.layers.emplace (item->id, std::move (*child));
+            }
         assets (item->params);
       }
 
@@ -209,6 +250,10 @@ resolve_preset (const partial_settings &preset,
         walk.asset (**asset);
       if (const auto *layer = std::get_if<layer_source> (&value))
         {
+          const auto &spec = operation (preset.values.name);
+          if (*layer == layer_source{} && spec.filter_layer
+              && spec.filter_layer (preset.values))
+            continue;
           if (!layer->revision)
             throw std::invalid_argument (
                 "a preset cannot refer to an instance of the source photo");
