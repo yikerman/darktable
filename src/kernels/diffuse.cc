@@ -48,7 +48,7 @@ public:
         const Expr value = input (x, y, channel);
         noise.push_back (abs (dt::gaussian_noise (value, value, flip, state)));
       }
-    output (x, y, c) = select (_highlight (input, x, y, threshold),
+    output (x, y, c) = select (c < 3 && _highlight (input, x, y, threshold),
                                mux (c, noise), input (x, y, c));
     dt::schedule_rgba (get_target (), input, output, x, y, c);
   }
@@ -107,8 +107,9 @@ public:
   {
     Var x, y, c;
     const Func blur = dt::bspline (input, step);
-    const Expr low = blur (x, y, c);
-    bands (x, y, c) = Tuple (low, input (x, y, c) - low);
+    const Expr value = input (x, y, c);
+    const Expr low = select (c == 3, value, blur (x, y, c));
+    bands (x, y, c) = Tuple (low, select (c == 3, 0.f, value - low));
     dt::interleaved_rgba (input);
     _schedule (get_target (), bands, x, y, c, step);
   }
@@ -141,14 +142,17 @@ _laplacian (const Stencil &pixels, const Stencil &guide, Expr anisotropy)
   // a flat guide leaves the five-point Laplacian unchanged
   const Expr vertical = .5f * (guide[7] - guide[1]);
   const Expr horizontal = .5f * (guide[5] - guide[3]);
-  const Expr norm = vertical * vertical + horizontal * horizontal;
-  const Expr damping = exp (-sqrt (norm) * (anisotropy * anisotropy));
-  const Expr scale = select (norm == 0.f, 0.f, (damping - 1.f) / norm);
-  const Expr u = select (anisotropy > 0.f, horizontal, vertical);
-  const Expr v = select (anisotropy > 0.f, vertical, -horizontal);
+  const Expr magnitude = sqrt (vertical * vertical + horizontal * horizontal);
+  const Expr damping = exp (-magnitude * (anisotropy * anisotropy));
+  // normalize before contraction so repeated sharpening cannot overflow
+  // a product of three light-dependent terms
+  const Expr x = select (magnitude == 0.f, 0.f, horizontal / magnitude);
+  const Expr y = select (magnitude == 0.f, 0.f, vertical / magnitude);
+  const Expr u = select (anisotropy > 0.f, x, y);
+  const Expr v = select (anisotropy > 0.f, y, -x);
   const Expr directional = u * u * dxx + v * v * dyy + u * v * dxy;
   return select (anisotropy == 0.f, isotropic,
-                 dxx + dyy + scale * directional);
+                 dxx + dyy + (damping - 1.f) * directional);
 }
 
 class DiffusePde : public Generator<DiffusePde>
@@ -181,17 +185,16 @@ public:
         = h[4] * strength + update / (variance + regularization * energy);
     const Expr active
         = threshold <= 0.f || _highlight (original, x, y, threshold);
-    // fmaxf maps a zero span exactly at the central radius to zero
-    const Expr clipped
-        = select (is_nan (strength), 0.f, max (detail + l[4], 0.f));
-    output (x, y, c) = select (active, clipped, h[4] + l[4]);
+    const Expr restored = detail + l[4];
+    // fmaxf in diffuse.c:1146 also maps undefined updates to zero
+    const Expr clipped = select (is_nan (restored), 0.f, max (restored, 0.f));
+    output (x, y, c) = select (c == 3, l[4], active, clipped, h[4] + l[4]);
     dt::interleaved_rgba (low);
     dt::interleaved_rgba (high);
     dt::interleaved_rgba (original);
     _schedule (get_target (), output, x, y, c, step);
 
-    // without luminance masking the original image need not be sampled.
-    // Share equal diffusion tensors or drop unused stencil terms
+    // share equal diffusion tensors or drop unused stencil terms
     auto unmasked = output.specialize (threshold <= 0.f);
     unmasked.specialize (anisotropy[0] == anisotropy[2]
                          && anisotropy[1] == anisotropy[3]);

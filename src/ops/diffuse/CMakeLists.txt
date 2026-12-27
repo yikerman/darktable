@@ -1,0 +1,1 @@
+dt_operation(diffuse PANEL KERNELS diffuse_inpaint diffuse_decompose diffuse_pde)
