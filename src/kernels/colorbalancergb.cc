@@ -20,6 +20,208 @@ constexpr float to_xyz[]
     = { 1.80794659f, .61783960f, -.12546960f, -1.29971660f, .39595453f,
         .20478038f,  .34785879f, -.04104687f, 1.74274183f };
 
+constexpr float pi = 3.141592653589793f;
+constexpr float red = .21902143f, green = .54371398f;
+
+Expr
+_bin (Expr u, Expr v)
+{
+  return clamp (cast<int> (round ((atan2 (v, u) + pi) * (511.f / (2.f * pi)))),
+                0, 511);
+}
+
+class JzGamut : public Generator<JzGamut>
+{
+public:
+  Input<float[9]> matrix{ "matrix" };
+  Output<Buffer<float, 1>> output{ "output" };
+
+  void
+  generate ()
+  {
+    Var i;
+    Func saturation;
+    saturation (i) = 0.f;
+    RDom rgb (0, 92, 0, 92, 0, 92);
+    const RGB xyz
+        = dt::transform (matrix, { rgb.x / 91.f, rgb.y / 91.f, rgb.z / 91.f });
+    const auto [j, a, b] = dt::xyz_to_jzazbz (xyz);
+    const Expr bin = _bin (a, b);
+    saturation (bin) = max (saturation (bin),
+                            select (j > 0.f, sqrt (a * a + b * b) / j, 0.f));
+    Expr sum = 0.f;
+    for (int offset = -2; offset <= 2; ++offset)
+      sum += saturation ((i + offset) % 512);
+    output (i) = sum / 5.f;
+    output.dim (0).set_bounds (0, 512);
+    saturation.compute_root ();
+  }
+};
+
+class UcsGamut : public Generator<UcsGamut>
+{
+public:
+  Input<float[9]> matrix{ "matrix" };
+  Output<Buffer<float, 1>> output{ "output" };
+
+  void
+  generate ()
+  {
+    Var i;
+    Func bins;
+    bins (i) = Tuple (0.f, 0);
+    RDom sample (0, 50 * 512);
+    const Expr angle = sample * (2.f * pi / (50 * 512)) - pi;
+    const Expr dx = cos (angle), dy = sin (angle);
+    constexpr float x0 = .31271f, y0 = .32902f;
+    std::array<Expr, 3> x, y;
+    for (int k = 0; k < 3; ++k)
+      {
+        const Expr X = max (matrix[3 * k], 0.f),
+                   Y = max (matrix[3 * k + 1], 0.f),
+                   Z = max (matrix[3 * k + 2], 0.f);
+        x[k] = X / (X + Y + Z) - x0;
+        y[k] = Y / (X + Y + Z) - y0;
+      }
+    // D65 is inside the triangle. the first supporting line on each ray
+    // gives the boundary, including at vertical rays
+    Expr radius = 1.f;
+    for (int k = 0; k < 3; ++k)
+      {
+        const int n = (k + 1) % 3;
+        const Expr denom = dx * (y[n] - y[k]) - dy * (x[n] - x[k]);
+        const Expr t = (x[k] * y[n] - y[k] * x[n]) / denom;
+        radius = select (denom > 0.f, min (radius, t), radius);
+      }
+    const Expr xp = x0 + dx * radius, yp = y0 + dy * radius;
+    const RGB luv = dt::xyz_to_ucs_luv ({ xp, yp, 1.f - xp - yp });
+    const Expr u = luv[1], v = luv[2], bin = _bin (u, v);
+    bins (bin) = Tuple (bins (bin)[0] + u * u + v * v, bins (bin)[1] + 1);
+    output (i) = bins (i)[0] / max (bins (i)[1], 1);
+    output.dim (0).set_bounds (0, 512);
+    bins.compute_root ();
+  }
+};
+
+RGB
+_opacity (Expr x, Expr shadow, Expr highlight, Expr gray)
+{
+  const Expr delta = x - gray;
+  const Expr alpha = 1.f / (1.f + exp (delta / gray * shadow));
+  const Expr beta = 1.f / (1.f + exp (-delta / gray * highlight));
+  const Expr middle = (1.f - alpha) * (1.f - beta);
+  const Expr weight = shadow * shadow * highlight * highlight
+                      / (shadow * shadow + highlight * highlight);
+  return { alpha, 8.f * exp (-.25f * delta * delta * weight) * middle * middle,
+           beta };
+}
+
+class BalanceParams : public Generator<BalanceParams>
+{
+public:
+  Input<float[4]> luminance{ "luminance" }, chroma{ "chroma" }, hue{ "hue" };
+  Output<Buffer<float, 2>> output{ "output" };
+  void
+  generate ()
+  {
+    Var i, c;
+    const auto grading = [] (Expr radius, Expr degrees)
+      {
+        const Expr angle = (degrees - 30.f) * (pi / 180.f);
+        return dt::transform (
+            dt::to_grading, dt::yrg_to_lms ({ 1.f, red + radius * cos (angle),
+                                              green + radius * sin (angle) }));
+      };
+    const RGB norm = grading (0.f, 0.f);
+    for (int k = 0; k < 4; ++k)
+      {
+        RGB value = grading (chroma[k], hue[k]);
+        for (int j = 0; j < 3; ++j)
+          {
+            const Expr delta = value[j] - norm[j];
+            value[j] = k == 0   ? delta + norm[j] * luminance[k]
+                       : k == 2 ? 1.f / (1.f + delta)
+                                : 1.f + delta + luminance[k];
+          }
+        if (k == 0)
+          output (c, i) = mux (c, { value[0], value[1], value[2] });
+        else
+          output (c, k) = mux (c, { value[0], value[1], value[2] });
+      }
+    output.dim (0).set_bounds (0, 3);
+    output.dim (1).set_bounds (0, 4);
+  }
+};
+
+class MaskCurves : public Generator<MaskCurves>
+{
+public:
+  Input<float> shadow{ "shadow" }, highlight{ "highlight" }, gray{ "gray" };
+  Output<Buffer<float, 2>> output{ "output" };
+  void
+  generate ()
+  {
+    Var i, c;
+    const auto [a, b, d] = _opacity (i / 511.f, shadow, highlight, gray);
+    output (i, c) = mux (c, { a, b, d });
+    output.dim (0).set_bounds (0, 512);
+    output.dim (1).set_bounds (0, 3);
+    output.bound (c, 0, 3).unroll (c);
+  }
+};
+
+class BalancePick : public Generator<BalancePick>
+{
+public:
+  Input<float[9]> from_pipe{ "from_pipe" };
+  Input<float[3]> rgb{ "rgb" };
+  Output<Buffer<float, 1>> output{ "output" };
+  void
+  generate ()
+  {
+    Var c;
+    const auto [Y, r, g] = dt::lms_to_yrg (
+        dt::transform (from_pipe, { rgb[0], rgb[1], rgb[2] }));
+    const Expr a = r - red, b = g - green;
+    output (c) = mux (c, { Y, sqrt (a * a + b * b) * Y,
+                           atan2 (b, a) * (180.f / pi) + 30.f });
+    output.dim (0).set_bounds (0, 3);
+  }
+};
+
+class BalanceGradient : public Generator<BalanceGradient>
+{
+public:
+  Input<float[9]> to_display{ "to_display" };
+  Input<float> hue{ "hue" };
+  Output<Buffer<float, 2>> output{ "output" };
+  void
+  generate ()
+  {
+    Var i, c;
+    const Expr stop = i / cast<float> (output.dim (0).extent () - 1);
+    const Expr angle
+        = (select (hue < 0.f, 360.f * stop, hue) - 30.f) * (pi / 180.f);
+    const Expr dr = cos (angle), dg = sin (angle);
+    const RGB neutral = dt::transform (
+        to_display,
+        dt::transform (dt::to_lms, { red, green, 1.f - red - green }));
+    const RGB delta = dt::transform (
+        to_display, dt::transform (dt::to_lms, { dr, dg, -dr - dg }));
+    Expr chroma = select (hue < 0.f, .2f, stop);
+    for (int k = 0; k < 3; ++k)
+      chroma = select (delta[k] < 0.f, min (chroma, -neutral[k] / delta[k]),
+                       chroma);
+    RGB rgb;
+    for (int k = 0; k < 3; ++k)
+      rgb[k] = neutral[k] + chroma * delta[k];
+    const Expr peak = max (rgb[0], rgb[1], rgb[2]);
+    output (i, c) = dt::encode_srgb (
+        max (mux (c, { rgb[0], rgb[1], rgb[2] }) / peak, 0.f));
+    output.dim (1).set_bounds (0, 3);
+  }
+};
+
 template <typename Weights>
 static Expr
 _dot (const RGB &v, const Weights &weights)
@@ -39,8 +241,7 @@ public:
   Input<float[3]> offset{ "offset" }, shadows{ "shadows" },
       midtones{ "midtones" }, highlights{ "highlights" };
   Input<float> midtones_y{ "midtones_y" };
-  Input<float> shadows_weight{ "shadows_weight" },
-      midtones_weight{ "midtones_weight" };
+  Input<float> shadows_weight{ "shadows_weight" };
   Input<float> highlights_weight{ "highlights_weight" },
       mask_gray{ "mask_gray" };
   Input<float> white{ "white" }, gray{ "gray" }, contrast{ "contrast" },
@@ -56,23 +257,8 @@ public:
   GeneratorOutput<Buffer<float, 3>> output{ "output" };
 
   RGB
-  opacity (Expr Y)
-  {
-    const Expr delta = pow (Y, .4101205819200422f) - mask_gray;
-    const Expr alpha = 1.f / (1.f + exp (delta / mask_gray * shadows_weight));
-    const Expr beta
-        = 1.f / (1.f + exp (-delta / mask_gray * highlights_weight));
-    const Expr middle = (1.f - alpha) * (1.f - beta);
-    return { alpha,
-             8.f * exp (-.25f * delta * delta * midtones_weight) * middle
-                 * middle,
-             beta };
-  }
-
-  RGB
   rotate (const RGB &yrg, const RGB &mask)
   {
-    constexpr float red = .21902143f, green = .54371398f;
     const Expr r = yrg[1] - red, g = yrg[2] - green;
     const Expr c = sqrt (r * r + g * g);
     const Expr boost = global_chroma + _dot (mask, chroma)
@@ -89,6 +275,15 @@ public:
     return { yrg[0], red + scale * dr, green + scale * dg };
   }
 
+  // at the power and contrast limits the slope can become infinite.
+  // bound each power in log space before multiplying by its pivot
+  Expr
+  power (Expr value, Expr exponent)
+  {
+    return select (exponent == 0.f, 1.f, value == 0.f && exponent > 0.f, 0.f,
+                   exp (min (exponent * log (max (value, FLT_MIN)), 45.f)));
+  }
+
   RGB
   grade (const RGB &yrg, const RGB &mask)
   {
@@ -100,12 +295,12 @@ public:
             = (1.f - mask[2]) * (1.f - mask[0] + mask[0] * shadows[i])
               + mask[2] * highlights[i];
         const Expr v = (rgb[i] + offset[i]) * slope;
-        rgb[i] = pow (abs (v) / white, midtones[i])
+        rgb[i] = power (abs (v) / white, midtones[i])
                  * select (v < 0.f, -white, white);
       }
     RGB adjusted = dt::lms_to_yrg (dt::transform (dt::to_lms, rgb));
-    const Expr Y = white * pow (max (adjusted[0] / white, 0.f), midtones_y);
-    adjusted[0] = gray * pow (Y / gray, contrast);
+    const Expr Y = white * power (max (adjusted[0] / white, 0.f), midtones_y);
+    adjusted[0] = gray * power (Y / gray, contrast);
     return dt::transform (to_xyz, dt::yrg_to_lms (adjusted));
   }
 
@@ -146,7 +341,7 @@ public:
     const Expr a = dt::soft_clip (max (1.f + saturation_boost, 0.f),
                                   .5f * limit, limit);
     const Expr tangent = (a - 1.f) * P;
-    const Expr radial = sqrt (P * P * (1.f - a * a) + W * W)
+    const Expr radial = sqrt (max (P * P * (1.f - a * a) + W * W, 0.f))
                         * max (1.f + brilliance_boost, 0.f);
     const Expr C = max (cos_t * tangent + sin_t * radial, 0.f);
     const Expr B = max (cos_t * radial - sin_t * tangent, 0.f);
@@ -166,17 +361,23 @@ public:
   generate ()
   {
     Var x, y, c;
+    const Expr source = min (x, input.dim (0).max ());
     RGB rgb;
     for (int i = 0; i < 3; i++)
-      rgb[i] = max (input (x, y, i), 0.f);
+      rgb[i] = max (input (source, y, i), 0.f);
     RGB yrg = dt::lms_to_yrg (dt::transform (from_pipe, rgb));
     yrg[0] = max (yrg[0], 0.f);
-    const RGB mask = opacity (yrg[0]);
+    const RGB mask = _opacity (pow (yrg[0], .4101205819200422f),
+                               shadows_weight, highlights_weight, mask_gray);
     const RGB graded = grade (yrg, mask);
     const Expr sat = global_sat + _dot (mask, saturation);
     const Expr bri = global_brilliance + _dot (mask, brilliance);
+    Func stage;
+    stage (x, y) = Tuple (graded[0], graded[1], graded[2], sat, bri);
+    const RGB xyz{ stage (x, y)[0], stage (x, y)[1], stage (x, y)[2] };
     const RGB adjusted
-        = Jz ? jz_adjust (graded, sat, bri) : ucs_adjust (graded, sat, bri);
+        = Jz ? jz_adjust (xyz, stage (x, y)[3], stage (x, y)[4])
+             : ucs_adjust (xyz, stage (x, y)[3], stage (x, y)[4]);
     RGB out = dt::transform (to_pipe, adjusted);
     const Expr even
         = (((x - origin_x) / size + (y - origin_y) / size) & 1) == 0;
@@ -189,12 +390,39 @@ public:
         out[i] = select (display != 0, lerp (color, value, amount), value);
       }
     output (x, y, c)
-        = mux (c, { out[0], out[1], out[2], select (display != 0, 1.f, 0.f) });
-    dt::schedule_rgba (this->get_target (), input, output, x, y, c);
+        = mux (c, { out[0], out[1], out[2], input (source, y, 3) });
+    gamut.dim (0).set_bounds (0, 512);
+    dt::interleaved_rgba (input);
+    dt::interleaved_rgba (output);
+    output.bound (c, 0, 4).reorder (c, x, y).unroll (c);
+    const auto target = this->get_target ();
+    Var xi, yi;
+    if (target.has_gpu_feature ())
+      {
+        output.gpu_tile (x, y, xi, yi, 16, 16, TailStrategy::GuardWithIf);
+        stage.compute_at (output, xi);
+      }
+    else
+      {
+        // use full lanes even at a partial tile edge, where scalar
+        // transcendental functions would round differently
+        const int lanes = target.template natural_vector_size<float> ();
+        output.split (x, x, xi, lanes, TailStrategy::PredicateStores)
+            .vectorize (xi)
+            .parallel (y);
+        stage.compute_at (output, x).vectorize (x, lanes,
+                                                TailStrategy::RoundUp);
+      }
   }
 };
 }
 
+HALIDE_REGISTER_GENERATOR (JzGamut, dt_jz_gamut)
+HALIDE_REGISTER_GENERATOR (UcsGamut, dt_ucs_gamut)
+HALIDE_REGISTER_GENERATOR (BalanceParams, dt_colorbalancergb_params)
+HALIDE_REGISTER_GENERATOR (MaskCurves, dt_colorbalancergb_curves)
+HALIDE_REGISTER_GENERATOR (BalancePick, dt_colorbalancergb_pick)
+HALIDE_REGISTER_GENERATOR (BalanceGradient, dt_colorbalancergb_gradient)
 HALIDE_REGISTER_GENERATOR (ColorBalanceRGB<true>, dt_colorbalancergb_jz)
 HALIDE_REGISTER_GENERATOR (ColorBalanceRGB<false>, dt_colorbalancergb_ucs)
 // clang-format off
