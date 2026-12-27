@@ -1,0 +1,2 @@
+dt_operation(colorharmonizer PANEL KERNELS colorharmonizer colorharmonizer_smooth harmony_histogram
+  LIBRARIES dt_gamut dt_hl_harmony_palette_cpu dt_hl_harmony_pick_cpu)
