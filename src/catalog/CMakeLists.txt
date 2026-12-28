@@ -7,8 +7,7 @@ add_library(dt_versions STATIC catalog_source.cc)
 target_link_libraries(dt_versions PUBLIC dt_store dt_source dt_events)
 
 add_library(dt_facts STATIC catalog_facts.cc keywords.cc variables.cc)
-set_source_files_properties(variables.cc PROPERTIES COMPILE_DEFINITIONS DT_VERSION=\"${DT_VERSION}\")
-target_link_libraries(dt_facts PUBLIC dt_versions dt_camera_facts PRIVATE dt_geo PkgConfig::GLIB)
+target_link_libraries(dt_facts PUBLIC dt_versions dt_camera_facts dt_variables PRIVATE dt_geo PkgConfig::GLIB)
 
 add_library(dt_photo_groups STATIC photo_groups.cc activity.cc)
 target_link_libraries(dt_photo_groups PUBLIC dt_facts)
