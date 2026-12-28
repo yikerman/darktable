@@ -89,6 +89,9 @@ changes (where available).
 
 ## Other Changes
 
+- Keep a disabled operation off when automation changes only its
+  opacity. An explicit enable or disable choice still takes effect.
+
 - Blend raw denoise, hot pixel and highlight corrections before
   demosaicing. Use masks from highlights and raster files in later edits.
 
