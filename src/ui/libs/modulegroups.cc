@@ -6,6 +6,7 @@
 */
 
 #include "ui/libs/modulegroups.hpp"
+#include "ui/dtgtk/paint.hpp"
 #include "ui/libs/modulegroups_menu.hpp"
 
 #include <algorithm>
@@ -22,14 +23,16 @@ module_groups::module_groups (GtkBox *parent, module_layouts &layouts,
     : layouts (layouts),
       tabs (GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0))),
       entry (gtk_search_entry_new ()),
-      presets (gtk_button_new_from_icon_name ("open-menu-symbolic")),
+      presets (
+          icon_button (_ ("presets\nctrl+click to manage"), paint_presets)),
       filter (std::move (filter)), allow_quick (std::move (allow_quick))
 {
   auto *bar = GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0));
   gtk_widget_set_hexpand (GTK_WIDGET (tabs), true);
   gtk_box_set_homogeneous (tabs, true);
   gtk_box_append (bar, GTK_WIDGET (tabs));
-  gtk_widget_set_tooltip_text (presets, _ ("presets\nctrl+click to manage"));
+  gtk_widget_add_css_class (GTK_WIDGET (bar), "module-groups");
+  gtk_widget_add_css_class (entry, "module-search");
   gtk_box_append (bar, presets);
   gtk_box_append (parent, GTK_WIDGET (bar));
   gtk_box_append (parent, entry);

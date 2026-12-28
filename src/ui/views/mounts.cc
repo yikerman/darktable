@@ -65,6 +65,7 @@ extern const part map{
                                    [s] { s->reset (); } };
           },
         .expanded = false,
+        .resettable = true,
         .help = "module-reference/utility-modules/shared/geotagging/" },
       { .name = "location",
         .label = N_ ("find location"),
@@ -74,6 +75,7 @@ extern const part map{
         .build = [] (desk &d)
           { return *gtk::attached<panel_instance> (d.view_tools ()); },
         .expanded = false,
+        .resettable = true,
         .help = "module-reference/utility-modules/map/find-location/" } },
   .views = { { "map",
                N_ ("map"),

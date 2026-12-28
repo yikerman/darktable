@@ -6,6 +6,7 @@
 */
 
 #include "ui/gui/module_header.hpp"
+#include "ui/dtgtk/paint.hpp"
 #include "ui/gui/desktop/input.h"
 
 #include <algorithm>
@@ -118,12 +119,11 @@ add_module_header (GtkWidget *heading, GtkWidget *menu, const char *title,
   gtk_widget_set_name (entry, "instance-name");
   auto *warning
       = add (gtk_image_new_from_icon_name ("dialog-warning-symbolic"));
-  auto *multi = add (gtk_button_new_from_icon_name ("edit-copy-symbolic"));
-  gtk_widget_set_tooltip_text (multi, _ ("multiple instance actions"));
-  auto *defaults = add (gtk_button_new_from_icon_name ("edit-undo-symbolic"));
-  gtk_widget_set_tooltip_text (
-      defaults,
-      _ ("reset parameters\nctrl+click to reapply any automatic presets"));
+  auto *multi
+      = add (icon_button (_ ("multiple instance actions"), paint_instances));
+  auto *defaults = add (icon_button (
+      _ ("reset parameters\nctrl+click to reapply any automatic presets"),
+      paint_reset));
   gtk_widget_set_tooltip_text (menu, _ ("presets"));
   auto &visibility = gtk::attach<button_visibility> (
       header, std::array{ menu, defaults, multi }, heading);

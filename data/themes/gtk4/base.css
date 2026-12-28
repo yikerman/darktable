@@ -12,6 +12,13 @@ window, popover > contents, tooltip {
   color: var(--dt-text);
 }
 
+tooltip {
+  background: color-mix(in srgb, var(--dt-bar) 75%, black);
+  color: var(--dt-text);
+  border-radius: 0;
+  font-size: 1.1rem;
+}
+
 image-canvas {
   background: var(--dt-surround);
 }
@@ -438,6 +445,99 @@ window > box:not(.workspace) > box:last-child {
   min-width: 20px;
   min-height: 20px;
   -gtk-icon-size: 14px;
+}
+
+.workspace #right .quick-access {
+  padding: 0;
+}
+
+.workspace .module-groups {
+  min-height: 38px;
+}
+
+.workspace .module-groups button {
+  padding: 6px 0;
+  min-width: 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  color: var(--dt-muted);
+  box-shadow: none;
+}
+
+.workspace .module-groups button:hover,
+.workspace .module-groups button:checked {
+  color: var(--dt-accent);
+  background: var(--dt-hover);
+}
+
+.workspace .module-groups button:checked {
+  background: var(--dt-selected);
+}
+
+.workspace .module-groups > button {
+  min-width: 20px;
+}
+
+.workspace .module-search {
+  margin: 0 .3em;
+  padding: 0 .2em;
+  min-height: 23px;
+  color: var(--dt-accent);
+  background: var(--dt-field);
+}
+
+.workspace .module-search image {
+  color: var(--dt-text);
+}
+
+.workspace .module-header button.operation-title {
+  padding-left: .45em;
+  font-size: 1.1em;
+  color: var(--dt-text);
+}
+
+.workspace .module.focused .module-header button.operation-title {
+  color: var(--dt-accent);
+}
+
+.workspace .module-header button.operation-title:focus-visible {
+  outline: 1px dotted var(--dt-text);
+}
+
+.workspace .module-header button.image-button:hover {
+  background: linear-gradient(var(--dt-selected), var(--dt-selected)) no-repeat center / 20px 20px;
+}
+
+.workspace .module-header button:disabled {
+  opacity: .5;
+}
+
+.workspace .processing-modules .module > box:not(.module-header) {
+  padding: .28em .75em .28em .2em;
+  color: var(--dt-accent);
+  background: var(--dt-field);
+}
+
+.workspace .processing-modules .bauhaus-slider {
+  padding: .04em 0;
+}
+
+.workspace .processing-modules .bauhaus-chooser > button {
+  color: var(--dt-accent);
+}
+
+.workspace .processing-modules checkbutton:not(.module-power) > check {
+  margin-left: .4em;
+  border-color: var(--dt-hover);
+  background: var(--dt-bar);
+  color: var(--dt-accent);
+}
+
+.workspace .processing-modules expander-widget > box > title {
+  background: var(--dt-selected);
+  margin: .28em .4em;
+  padding: .32em;
 }
 
 .workspace .module-header > checkbutton.module-power > check {

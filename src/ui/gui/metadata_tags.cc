@@ -279,6 +279,7 @@ extern const part metadata{
         .position = 30,
         .build = labels::metadata,
         .expanded = false,
+        .resettable = true,
         .help = "module-reference/utility-modules/shared/metadata-editor/",
         .preferences
         = [] (desk &d) { labels::metadata_preferences (d, true); } },
@@ -289,6 +290,7 @@ extern const part metadata{
         .position = 35,
         .build = labels::tagging,
         .expanded = false,
+        .resettable = true,
         .help = "module-reference/utility-modules/shared/tagging/",
         .preferences = labels::tag_preferences },
       { .name = "metadata_view",
@@ -298,6 +300,7 @@ extern const part metadata{
         .position = 299,
         .build = labels::information,
         .expanded = false,
+        .resettable = true,
         .help = "module-reference/utility-modules/shared/image-information/",
         .preferences
         = [] (desk &d) { labels::metadata_preferences (d, false); } } },

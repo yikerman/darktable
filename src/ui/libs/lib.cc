@@ -8,6 +8,7 @@
 #include "ir/prepare.h"
 #include "ops/channelmixerrgb/settings.h"
 #include "runtime/analysis.h"
+#include "ui/dtgtk/paint.hpp"
 #include "ui/gtk_ffi.hpp"
 #include "ui/gui/desktop/curve.h"
 #include "ui/gui/desktop/dialogs.h"
@@ -75,7 +76,7 @@ struct frame
   GtkWidget *module = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
   GtkWidget *header = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 3);
   GtkWidget *heading = gtk_toggle_button_new ();
-  GtkWidget *menu = gtk_button_new_from_icon_name ("open-menu-symbolic");
+  GtkWidget *menu = icon_button (_ ("module actions"), paint_presets);
 
   // the switch and the icon can be null
   frame (const char *title, GtkWidget *enabled, const char *icon,
@@ -94,9 +95,9 @@ struct frame
     gtk_label_set_xalign (GTK_LABEL (name), 0);
     gtk_button_set_child (GTK_BUTTON (heading), name);
     gtk_widget_add_css_class (heading, "flat");
+    gtk_widget_add_css_class (heading, "operation-title");
     gtk_widget_set_hexpand (heading, true);
     gtk_box_append (GTK_BOX (header), heading);
-    gtk_widget_set_tooltip_text (menu, _ ("module actions"));
     gtk::on (menu, "clicked", std::move (open_menu));
     gtk_box_append (GTK_BOX (header), menu);
     gtk_box_append (GTK_BOX (module), header);
@@ -285,7 +286,8 @@ struct panel_stack::state : std::enable_shared_from_this<state>
         return GTK_BOX (box);
       };
     this->page = page ("modules", _ ("modules"), "view-list-symbolic");
-    modules = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 4));
+    modules = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 0));
+    gtk_widget_add_css_class (GTK_WIDGET (modules), "processing-modules");
     quick = page ("quick", _ ("quick access"), "starred-symbolic");
     history = page ("history", _ ("history"), "document-open-recent-symbolic");
     masks = page ("masks", _ ("masks"), "edit-select-all-symbolic");

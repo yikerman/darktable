@@ -354,6 +354,7 @@ extern const part copy_history{
         .position = 20,
         .build = _build,
         .expanded = false,
+        .resettable = true,
         .help
         = "module-reference/utility-modules/lighttable/history-stack/" } },
   .actions = _actions (),

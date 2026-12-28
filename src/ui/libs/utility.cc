@@ -6,6 +6,7 @@
 */
 
 #include "ui/libs/utility.hpp"
+#include "ui/dtgtk/paint.hpp"
 #include "ui/gtk_ffi.hpp"
 #include "ui/gui/desktop/input.h"
 #include "ui/gui/presets.hpp"
@@ -60,7 +61,7 @@ struct panel_host::mounted
   panel_side side;
   gtk::owned<GtkWidget> frame{};
   GtkRevealer *body = nullptr;
-  GtkWidget *arrow = nullptr;
+  GtkWidget *arrow = nullptr, *reset = nullptr;
   gtk::connections links{};
   std::optional<panel_instance> content{};
 
@@ -237,19 +238,20 @@ panel_host::open (const std::string &next)
       gtk_widget_set_tooltip_text (title, _ (p->spec->label));
       p->arrow = title;
       drag (*p, GTK_WIDGET (handle));
-      if (p->spec->help)
-        {
-          auto *info
-              = gtk_button_new_from_icon_name ("dialog-information-symbolic");
-          gtk_widget_set_tooltip_text (info, _ ("help"));
-          gtk_box_append (header, info);
-          p->links.push_back (gtk::connect (info, "clicked",
-                                            [this, page = p->spec->help]
-                                              { owner.help (page); }));
-        }
-      auto *more = gtk_button_new_from_icon_name ("open-menu-symbolic");
+      p->reset = icon_button (_ ("reset parameters"), paint_reset);
+      gtk_widget_set_sensitive (p->reset, p->spec->resettable);
+      gtk_box_append (header, p->reset);
+      p->links.push_back (gtk::connect (p->reset, "clicked",
+                                        [this, panel = p.get ()]
+                                          {
+                                            if (!panel->content)
+                                              build (*panel);
+                                            if (auto reset
+                                                = panel->content->reset)
+                                              reset ();
+                                          }));
+      auto *more = icon_button (_ ("panel actions"), paint_presets);
       gtk_box_append (header, more);
-      gtk_widget_set_tooltip_text (more, _ ("panel actions"));
       p->links.push_back (gtk::connect (more, "clicked", [this, name, more]
                                           { menu (name, more); }));
       gtk_box_append (GTK_BOX (p->frame.get ()), GTK_WIDGET (header));
@@ -279,6 +281,8 @@ panel_host::build (mounted &panel)
       gtk_label_set_wrap (GTK_LABEL (label), true);
       panel.content = panel_instance{ label };
     }
+  if (panel.reset)
+    gtk_widget_set_sensitive (panel.reset, bool (panel.content->reset));
   if (panel.body)
     gtk_revealer_set_child (panel.body, panel.content->widget);
   else

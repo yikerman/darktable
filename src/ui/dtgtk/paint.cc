@@ -8,6 +8,8 @@
 #include "ui/dtgtk/paint.hpp"
 #include "ui/gtk_ffi.hpp"
 
+#include <algorithm>
+#include <numbers>
 #include <utility>
 
 namespace dt
@@ -47,6 +49,54 @@ drawing_area (const char *label, int width, int height, painter draw,
                                               cairo_t *cr, int w, int h)
                { _draw (self, cr, w, h, draw); });
   return GTK_WIDGET (area);
+}
+
+// the header glyphs use the unit square from src/dtgtk/paint.c at 568e41788a
+static cairo_t *
+_header (const paint_context &ctx)
+{
+  auto *cr = ctx.cr;
+  const double size = .7 * std::min (ctx.width, ctx.height);
+  cairo_translate (cr, (ctx.width - size) / 2, (ctx.height - size) / 2);
+  cairo_scale (cr, size, size);
+  cairo_set_line_width (cr, .07);
+  return cr;
+}
+
+void
+paint_presets (const paint_context &ctx)
+{
+  auto *cr = _header (ctx);
+  for (double y : { .1, .5, .9 })
+    {
+      cairo_move_to (cr, .1, y);
+      cairo_line_to (cr, .9, y);
+    }
+  cairo_stroke (cr);
+}
+
+void
+paint_reset (const paint_context &ctx)
+{
+  auto *cr = _header (ctx);
+  cairo_arc (cr, .5, .5, .46, 0, 2 * std::numbers::pi);
+  cairo_move_to (cr, .5, .32);
+  cairo_line_to (cr, .5, .68);
+  cairo_stroke (cr);
+}
+
+void
+paint_instances (const paint_context &ctx)
+{
+  auto *cr = _header (ctx);
+  cairo_rectangle (cr, .35, .35, .6, .6);
+  cairo_stroke (cr);
+  cairo_rectangle (cr, .05, .05, .9, .9);
+  cairo_rectangle (cr, .85, .25, -.65, .65);
+  cairo_clip (cr);
+  cairo_rectangle (cr, .05, .05, .6, .6);
+  cairo_stroke_preserve (cr);
+  cairo_fill (cr);
 }
 
 static GtkWidget *

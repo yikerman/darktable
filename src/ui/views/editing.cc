@@ -8,6 +8,7 @@
 #include "codecs/icc.h"
 #include "codecs/input.h"
 #include "ui/bauhaus/controls.h"
+#include "ui/dtgtk/paint.hpp"
 #include "ui/gui/metadata_tags.hpp"
 #include "ui/gui/module_header.hpp"
 #include "ui/gui/preferences_dialogs.hpp"
@@ -648,10 +649,8 @@ _order_panel (desk &d)
   label (_ ("module order"));
   auto *status = label ("");
   gtk_widget_set_hexpand (GTK_WIDGET (status), true);
-  auto *reset = gtk_button_new_from_icon_name ("edit-undo-symbolic");
-  auto *menu = gtk_button_new_from_icon_name ("open-menu-symbolic");
-  gtk_widget_set_tooltip_text (reset, _ ("reset module order"));
-  gtk_widget_set_tooltip_text (menu, _ ("presets"));
+  auto *reset = icon_button (_ ("reset module order"), paint_reset);
+  auto *menu = icon_button (_ ("presets"), paint_presets);
   gtk_box_append (GTK_BOX (row), reset);
   gtk_box_append (GTK_BOX (row), menu);
   const auto restore = [&d]

@@ -47,6 +47,7 @@ struct panel_spec
   std::function<panel_instance (desk &)> build;
   bool expanded = true, shown = true; // initially
   bool heading = true;                // without one it is always expanded
+  bool resettable = false; // the header exists before the lazy panel is built
   panel_slot slot = panel_slot::middle;
   const char *help = nullptr;         // below the root of the user manual
   std::function<void (desk &)> preferences{};

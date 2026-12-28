@@ -284,7 +284,7 @@ struct filtering : std::enable_shared_from_this<filtering>
   {
     const auto bound = bind_rows (*this);
     auto *stars = drawing_area (
-        _ ("range rating"), 147, 25,
+        _ ("range rating"), toolbar ? 119 : 147, 25,
         [t] (const paint_context &ctx)
           {
             auto *cr = ctx.cr;

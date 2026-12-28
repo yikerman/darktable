@@ -504,6 +504,7 @@ extern const part import{
             return panel;
           },
         .expanded = false,
+        .resettable = true,
         .help = "module-reference/utility-modules/lighttable/import/" } },
   .actions = { _import_action (false), _import_action (true) }
 };
@@ -519,6 +520,7 @@ extern const part file_export{
                 .position = 100,
                 .build = _export_panel,
                 .expanded = false,
+                .resettable = true,
                 .help = "module-reference/utility-modules/shared/export/" },
               { .name = "darkroom_export",
                 .label = N_ ("export"),
@@ -527,6 +529,7 @@ extern const part file_export{
                 .position = 300,
                 .build = _export_panel,
                 .expanded = false,
+                .resettable = true,
                 .help = "module-reference/utility-modules/shared/export/" } },
   .actions
   = { { "export",

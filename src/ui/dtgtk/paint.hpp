@@ -29,6 +29,9 @@ using painter = std::function<void (const paint_context &)>;
 GtkWidget *drawing_area (const char *label, int width, int height,
                          painter draw,
                          GtkAccessibleRole role = GTK_ACCESSIBLE_ROLE_IMG);
+void paint_presets (const paint_context &ctx);
+void paint_reset (const paint_context &ctx);
+void paint_instances (const paint_context &ctx);
 GtkWidget *icon_button (const char *label, painter draw);
 GtkWidget *toggle_button (const char *label, painter draw);
 }

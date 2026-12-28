@@ -698,6 +698,7 @@ extern const part image{ .panels
                                .position = 10,
                                .build = _build,
                                .expanded = false,
+                               .resettable = true,
                                .help = "module-reference/utility-modules/"
                                        "lighttable/actions-on-selection/" } },
                          .actions = _actions (),

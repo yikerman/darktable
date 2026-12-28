@@ -968,6 +968,7 @@ extern const part collect{
         .position = 10,
         .build = _build,
         .expanded = false,
+        .resettable = true,
         .help = "module-reference/utility-modules/shared/collections/",
         .preferences = _preferences },
       { .name = "filtering",
@@ -977,6 +978,7 @@ extern const part collect{
         .position = 20,
         .build = [] (desk &d) { return filters (d, false); },
         .expanded = false,
+        .resettable = true,
         .help
         = "module-reference/utility-modules/shared/collection-filters/" },
       { .name = "filter",
