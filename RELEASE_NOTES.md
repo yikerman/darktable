@@ -89,6 +89,9 @@ changes (where available).
 
 ## Other Changes
 
+- Blend raw denoise, hot pixel and highlight corrections before
+  demosaicing. Use masks from highlights and raster files in later edits.
+
 - Browse import folders with previews, select new photos by content
   and customize folder and file names when copying.
 
