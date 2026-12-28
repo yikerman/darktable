@@ -119,6 +119,52 @@ main ()
   auto rgb = capture_originals (store, chart_id);
   auto result = derive_images (store, rgb, s);
   _require (result.files.front () == dir / "chart_denoise.tif");
+  auto named = s;
+  named.add_to_catalog = false;
+  named.pattern = "$(FILE_FOLDER)/"
+                  "$(FILE.NAME)_$(Xmp.dc.title)_$(VERSION)_$(SEQUENCE[2,7])";
+  change_facts (store, events, chart_id,
+                { .metadata = { { "title", "summer" } } });
+  const auto copies = std::array{ rgb.front (), rgb.front () };
+  std::ofstream (dir / "chart_summer_0_07.tif") << "reserved";
+  auto batch = derive_images (store, copies, named);
+  _require (batch.files
+                == std::vector<fs::path>{ dir / "chart_summer_0_07_01.tif",
+                                          dir / "chart_summer_0_08.tif" }
+            && fs::file_size (dir / "chart_summer_0_07.tif") == 8);
+  named.hidden.insert ("title");
+  named.compression = 6;
+  named.delivery = bind_target (
+      { DT_COLORSPACE_FILE, "personal.icc", DT_INTENT_PERCEPTUAL, 0, 0 },
+      builtin_icc (DT_COLORSPACE_ADOBERGB));
+  for (const auto &[depth, predictor] :
+       { std::pair{ precision::u8, PREDICTOR_HORIZONTAL },
+         std::pair{ precision::u16, PREDICTOR_HORIZONTAL },
+         std::pair{ precision::f32, PREDICTOR_FLOATINGPOINT },
+         std::pair{ precision::u16, PREDICTOR_NONE } })
+    {
+      named.depth = depth;
+      named.predictor = predictor != PREDICTOR_NONE;
+      auto file = derive_images (store, rgb, named).files.front ();
+      _require (file.filename ().string ().starts_with ("chart__0_07"));
+      std::unique_ptr<TIFF, decltype (&TIFFClose)> tiff (
+          TIFFOpen (file.c_str (), "r"), TIFFClose);
+      std::uint16_t compression, tag, bits;
+      std::uint32_t size;
+      const std::uint8_t *bytes;
+      _require (
+          tiff && TIFFGetField (tiff.get (), TIFFTAG_COMPRESSION, &compression)
+          && compression == COMPRESSION_ADOBE_DEFLATE
+          && TIFFGetFieldDefaulted (tiff.get (), TIFFTAG_PREDICTOR, &tag)
+          && tag == predictor
+          && TIFFGetField (tiff.get (), TIFFTAG_BITSPERSAMPLE, &bits)
+          && bits == sample_bits (depth)
+          && TIFFGetField (tiff.get (), TIFFTAG_ICCPROFILE, &size, &bytes)
+          && std::ranges::equal (std::span (bytes, size),
+                                 named.delivery->profile->bytes ()));
+      std::vector<std::uint8_t> row (TIFFScanlineSize (tiff.get ()));
+      _require (TIFFReadScanline (tiff.get (), row.data (), 0) == 1);
+    }
   ai::remove (denoise);
   auto restored = read_document (store, result.imported.at (0));
   _require (derived_from (store, restored.version.source)

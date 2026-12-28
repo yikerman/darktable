@@ -6,6 +6,7 @@
 */
 
 #include "session/jobs/derived_images.hpp"
+#include "catalog/variables.hpp"
 #include "codecs/decoders/decoder.h"
 #include "codecs/encoders/dng.h"
 #include "codecs/encoders/encoder.h"
@@ -93,7 +94,8 @@ _task (const restore_settings &s)
 }
 
 fs::path
-_destination (const original_input &input, const restore_settings *s)
+_destination (catalog_store &store, const original_input &input,
+              const restore_settings *s, unsigned sequence)
 {
   const auto &src = input.path;
   if (!s)
@@ -102,31 +104,15 @@ _destination (const original_input &input, const restore_settings *s)
   if (pattern.empty ())
     pattern = "$(FILE_FOLDER)/$(FILE.NAME)_"
               + (s->raw ? std::string ("raw-denoise") : _task (*s));
-  std::string path;
-  for (std::size_t i = 0; i < pattern.size ();)
-    {
-      if (pattern.compare (i, 2, "$("))
-        {
-          path += pattern[i++];
-          continue;
-        }
-      auto end = pattern.find (')', i + 2);
-      if (end == std::string::npos)
-        throw std::invalid_argument (_ ("invalid output pattern"));
-      auto key = pattern.substr (i + 2, end - i - 2);
-      if (key == "FILE_FOLDER" || key == "FILE.FOLDER")
-        path += src.parent_path ().string ();
-      else if (key == "FILE.NAME" || key == "FILE_NAME")
-        path += src.stem ().string ();
-      else if (key == "VERSION")
-        path += std::to_string (input.version.id.value);
-      else
-        throw std::invalid_argument (_ ("unknown output pattern variable"));
-      i = end + 1;
-    }
+  auto variables = capture_output_variables (store, input.version.id, {},
+                                             false, s->hidden);
+  variables.path = src;
+  variables.sequence = sequence;
+  variables.export_extension = s->raw ? "dng" : "tif";
+  const auto path = expand_filename (pattern, variables);
   if (path.empty () || path.back () == '/' || path.contains ('\0'))
     throw std::invalid_argument (_ ("invalid output pattern"));
-  return src.parent_path () / (path + (s->raw ? ".dng" : ".tif"));
+  return src.parent_path () / (path + "." + variables.export_extension);
 }
 
 pinned_source
@@ -171,14 +157,13 @@ _rgb (const document_data &doc, const ai::inference &network,
 {
   auto original = decode_original (*doc.root, doc.resources);
   auto target = DT_COLOR_TARGET_NONE;
-  target.type
-      = s.profile == DT_COLORSPACE_NONE ? doc.root->working : s.profile;
+  target.type = doc.root->working;
   auto region = photo_bounds (*doc.root, original);
   auto request = capture_request (doc.root, doc.resources,
                                   { .region = region,
                                     .purpose = render_purpose::export_file,
                                     .depth = s.depth },
-                                  bind_target (target));
+                                  bind_delivery (target, {}, s.delivery));
   auto pixels = render_dispatch{}.render (request, original, stop).pixels;
   auto src = _convert (pixels, doc.root->working, DT_COLORSPACE_LIN_REC709);
   auto dst = ai::restore (network, src, s.parameters, stop);
@@ -365,11 +350,15 @@ _recipe (const ai::inference &network, const restore_settings &s,
   auto &m = network.package;
   auto text = std::format (
       "{} model={} version={} provider={} runtime={} device={} scale={} "
-      "strength={} preserve={} tile={} bits={} compression={} profile={}",
+      "strength={} preserve={} tile={} bits={} compression={} predictor={} "
+      "profile={}",
       task, m.id, m.version, p.name, p.runtime, p.device, s.parameters.scale,
       s.parameters.strength, s.parameters.preserve,
       stem.empty () ? s.parameters.tile : m.variant (stem).tile,
-      sample_bits (s.depth), s.compression, int (s.profile));
+      sample_bits (s.depth), s.compression, s.predictor,
+      int (s.delivery ? s.delivery->settings.type : DT_COLORSPACE_NONE));
+  if (s.delivery && s.delivery->profile)
+    text += " icc=" + ai::digest (s.delivery->profile->id ());
   if (!stem.empty ())
     text += " graph=" + stem;
   for (auto &[name, file] : m.files)
@@ -451,8 +440,8 @@ derive_images (catalog_store &store, std::span<const original_input> sources,
           for (auto &frame : sources)
             inputs.push_back ({ frame.version.source, recipe });
         }
-      auto dest
-          = _destination (sources[merged ? merged->reference : index], s);
+      auto dest = _destination (
+          store, sources[merged ? merged->reference : index], s, index + 1);
       fs::create_directories (dest.parent_path ());
       auto &file = *staged.emplace_back (
           std::make_unique<output_file> (dest.parent_path ()));
@@ -485,7 +474,8 @@ derive_images (catalog_store &store, std::span<const original_input> sources,
               auto request = *rgb.request;
               request.options.region = pixels.bounds ();
               export_output output{ .path = dest,
-                                    .compression = s->compression };
+                                    .compression = s->compression,
+                                    .tiff_predictor = s->predictor };
               auto *tiff = find_encoder (export_format::tiff);
               const auto job = tiff->prepare (output, request.delivery,
                                               pixels.bounds (), s->depth);

@@ -275,7 +275,7 @@ complete_variables (GtkEntry *entry)
   auto *scroll = state->scroller;
   gtk_scrolled_window_set_policy (scroll, GTK_POLICY_NEVER,
                                   GTK_POLICY_AUTOMATIC);
-  gtk_scrolled_window_set_min_content_width (scroll, 320);
+  gtk_widget_set_size_request (GTK_WIDGET (scroll), 320, -1);
   gtk_scrolled_window_set_max_content_height (scroll, 260);
   gtk_scrolled_window_set_propagate_natural_height (scroll, true);
   gtk_scrolled_window_set_child (scroll, GTK_WIDGET (state->choices));

@@ -9,6 +9,7 @@
 
 #include "catalog/library.h"
 #include "codecs/ai/restore.hpp"
+#include "core/bound_target.h"
 #include "core/encoded_image.h"
 #include "runtime/hdr_alignment.h"
 #include "session/session_store.h"
@@ -22,8 +23,10 @@ struct restore_settings
   bool raw = false;
   precision depth = precision::u16;
   int compression = 0;
-  dt_colorspaces_color_profile_type_t profile = DT_COLORSPACE_NONE;
+  bool predictor = false;
+  std::optional<bound_target> delivery{};
   std::string pattern{};
+  std::set<std::string> hidden{};
   bool add_to_catalog = true, mark_output = true;
 };
 struct original_input

@@ -8,11 +8,13 @@
 #include "codecs/encoders/encoder.h"
 #include "codecs/output_tags.h"
 
+#include <algorithm>
 #include <exiv2/exiv2.hpp>
 #include <glib/gi18n.h>
 #include <system_error>
 #include <tiffio.h>
 #include <unistd.h>
+#include <vector>
 
 namespace dt
 {
@@ -26,7 +28,7 @@ _validate (const encoding_job &job)
        && !floating_point (depth))
       || job.packets.xmp.size () > UINT32_MAX
       || job.packets.iptc.size () > UINT32_MAX || o.quality || o.discard_alpha
-      || level < 0 || level > 9
+      || level < 0 || level > 9 || (o.tiff_predictor && !level)
       || (level && !TIFFIsCODECConfigured (COMPRESSION_ADOBE_DEFLATE)))
     throw std::invalid_argument ("unsupported TIFF output");
 }
@@ -64,6 +66,10 @@ _page (TIFF *t, const sample_buffer<T> &pixels, precision depth,
     {
       tag (TIFFTAG_COMPRESSION, COMPRESSION_ADOBE_DEFLATE);
       tag (TIFFTAG_ZIPQUALITY, *output.compression);
+      if (output.tiff_predictor)
+        tag (TIFFTAG_PREDICTOR, floating_point (depth)
+                                    ? PREDICTOR_FLOATINGPOINT
+                                    : PREDICTOR_HORIZONTAL);
     }
   if (!masks.empty ())
     {
@@ -109,11 +115,20 @@ _page (TIFF *t, const sample_buffer<T> &pixels, precision depth,
       for (const auto &[key, value] : output.metadata)
         tag (fields.at (key), value.c_str ());
     }
+  // libtiff can difference scanlines in place
+  std::vector<std::uint8_t> scratch;
+  if (output.tiff_predictor)
+    scratch.resize (TIFFScanlineSize (t));
   for (int y = 0; y < r.height; ++y)
     {
       check_canceled (stop);
       auto *row = pixels.raw ()->host
                   + std::size_t (y) * pixels.row_stride () * sizeof (T);
+      if (output.tiff_predictor)
+        {
+          std::copy_n (row, scratch.size (), scratch.data ());
+          row = scratch.data ();
+        }
       if (TIFFWriteScanline (t, row, y) < 0)
         throw std::runtime_error ("cannot write TIFF row");
     }

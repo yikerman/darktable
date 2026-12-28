@@ -92,6 +92,7 @@ struct export_output
   collision_policy collision = collision_policy::skip;
   metadata_fields metadata{};
   std::optional<int> quality{}, compression{};
+  bool tiff_predictor = false;
   bool discard_alpha = false;
   std::optional<std::string> mask_name{};
   jpeg_sampling sampling = jpeg_sampling::automatic;
