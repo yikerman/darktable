@@ -24,6 +24,12 @@ struct Mode
   {
     return id == int (value);
   }
+
+  Expr
+  between (dt_develop_blend_mode_t first, dt_develop_blend_mode_t last) const
+  {
+    return id >= int (first) && id <= int (last);
+  }
 };
 
 struct Scene
@@ -116,8 +122,82 @@ public:
     output.specialize (images.flags == int (DEVELOP_BLEND_NORMAL2));
   }
 };
+
+static Expr
+_bounded (Expr x)
+{
+  return clamp (x, 0.f, 1.f);
 }
 
+// 568e41788a src/develop/blends/blendif_raw.c:71-325
+static Expr
+_component (Expr a, Expr b, Expr m, const Mode &mode)
+{
+  const Expr x = _bounded (a), y = _bounded (b);
+  const Expr high = 1.f - (1.f - 2.f * (x - .5f)) * (1.f - y);
+  const Expr low = 2.f * x * y;
+  const Expr light
+      = select (mode == DEVELOP_BLEND_OVERLAY, select (x > .5f, high, low),
+                mode == DEVELOP_BLEND_HARDLIGHT, select (y > .5f, high, low),
+                mode == DEVELOP_BLEND_SOFTLIGHT,
+                select (y > .5f, 1.f - (1.f - x) * (1.5f - y), x * (y + .5f)),
+                mode == DEVELOP_BLEND_VIVIDLIGHT,
+                select (y >= 1.f, 1.f, y <= 0.f, 0.f, y > .5f,
+                        x / (2.f * (1.f - y)), 1.f - (1.f - x) / (2.f * y)),
+                mode == DEVELOP_BLEND_LINEARLIGHT, x + 2.f * y - 1.f,
+                select (y > .5f, max (x, 2.f * (y - .5f)), min (x, 2.f * y)));
+  const Expr value = select (
+      mode == DEVELOP_BLEND_LIGHTEN, max (a, b), mode == DEVELOP_BLEND_DARKEN,
+      min (a, b), mode == DEVELOP_BLEND_MULTIPLY, a * b,
+      mode == DEVELOP_BLEND_AVERAGE, .5f * (a + b), mode == DEVELOP_BLEND_ADD,
+      a + b, mode == DEVELOP_BLEND_SUBTRACT, a + b - 1.f,
+      mode == DEVELOP_BLEND_DIFFERENCE2, abs (a - b), b);
+  return select (mode.between (DEVELOP_BLEND_OVERLAY, DEVELOP_BLEND_PINLIGHT),
+                 _bounded (lerp (x, light, m * m)),
+                 mode == DEVELOP_BLEND_SCREEN,
+                 _bounded (lerp (x, 1.f - (1.f - x) * (1.f - y), m)),
+                 mode.between (DEVELOP_BLEND_LIGHTEN, DEVELOP_BLEND_DIFFERENCE)
+                     || mode == DEVELOP_BLEND_DIFFERENCE2
+                     || mode == DEVELOP_BLEND_BOUNDED,
+                 _bounded (lerp (a, value, m)), lerp (a, b, m));
+}
+
+class BlendRaw : public Generator<BlendRaw>
+{
+public:
+  Images images;
+  Output<Buffer<float, 3>> output{ "output" };
+
+  void
+  generate ()
+  {
+    Var x, y, c;
+    const Expr in = images.input (x, y, 0), out = images.processed (x, y, 0);
+    const Expr reverse = images.reverse ();
+    output (x, y, c)
+        = _component (select (reverse, out, in), select (reverse, in, out),
+                      images.mask (x, y, 0), images.mode ());
+    images.input.dim (2).set_bounds (0, 1).set_stride (1);
+    images.processed.dim (2).set_bounds (0, 1).set_stride (1);
+    images.mask.dim (2).set_bounds (0, 1).set_stride (1);
+    output.dim (2).set_bounds (0, 1).set_stride (1);
+    output.bound (c, 0, 1).reorder (c, x, y).unroll (c);
+    if (get_target ().has_gpu_feature ())
+      {
+        Var xi, yi;
+        output.gpu_tile (x, y, xi, yi, 16, 16, TailStrategy::GuardWithIf);
+      }
+    else
+      output
+          .vectorize (x, get_target ().natural_vector_size<float> (),
+                      TailStrategy::GuardWithIf)
+          .parallel (y);
+    output.specialize (images.flags == int (DEVELOP_BLEND_NORMAL2));
+  }
+};
+}
+
+HALIDE_REGISTER_GENERATOR (BlendRaw, dt_blend_raw)
 HALIDE_REGISTER_GENERATOR (Blend<Scene>, dt_blend_scene)
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py

@@ -14,6 +14,7 @@
 #include "kernels/blend_mask_lab.h"
 #include "kernels/blend_mask_rgb.h"
 #include "kernels/blend_opacity.h"
+#include "kernels/blend_raw.h"
 #include "kernels/blend_scene.h"
 #include "kernels/blend_threshold.h"
 #include "kernels/detail_mask.h"
@@ -276,17 +277,23 @@ blend_scene (device_chain &chain, const image_buffer &input,
     return input;
   if (!item.blend_enabled)
     return candidate;
-  if (input.format ().model != color_model::rgb
+  const bool sensor = input.format ().role == channel_role::sensor;
+  if ((!sensor && input.format ().model != color_model::rgb)
       || candidate.format () != input.format ())
-    throw std::invalid_argument ("scene blend requires matching RGB images");
+    throw std::invalid_argument (
+        "blend requires matching sensor or RGB images");
   _check_grid (input, candidate);
 
-  if (!supports_blend (item.mode))
+  if (!supports_blend (item.mode, sensor))
     throw std::invalid_argument ("invalid blend mode");
   const auto plane
       = item.coverage ? _lookup (input, planes, *item.coverage) : std::nullopt;
   const auto coverage = plane ? _opacity (chain, *plane, item.opacity, false)
                               : _fill (chain, input, item.opacity);
+  if (sensor)
+    return invoke_image (chain, input.bounds (), input.format (),
+                         input.grid (), kernels::blend_raw, input, candidate,
+                         coverage, item.mode);
   return invoke_image (chain, input.bounds (), input.format (), input.grid (),
                        kernels::blend_scene, input, candidate, coverage,
                        item.mode, std::exp2 (item.blend_ev), 1);

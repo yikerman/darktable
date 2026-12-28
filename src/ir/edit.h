@@ -113,9 +113,14 @@ drawing (const mask &m)
 }
 
 inline bool
-supports_blend (dt_develop_blend_mode_t flags)
+supports_blend (dt_develop_blend_mode_t flags, bool sensor = false)
 {
   const auto m = unsigned (flags) & ~unsigned (DEVELOP_BLEND_REVERSE);
+  if (sensor)
+    return m == DEVELOP_BLEND_NORMAL2 || m == DEVELOP_BLEND_DIFFERENCE2
+           || m == DEVELOP_BLEND_BOUNDED
+           || (m >= DEVELOP_BLEND_LIGHTEN && m <= DEVELOP_BLEND_SUBTRACT)
+           || (m >= DEVELOP_BLEND_SCREEN && m <= DEVELOP_BLEND_PINLIGHT);
   return m == DEVELOP_BLEND_NORMAL2 || m == DEVELOP_BLEND_DIFFERENCE2
          || (m >= DEVELOP_BLEND_MULTIPLY && m <= DEVELOP_BLEND_DIFFERENCE)
          || m == DEVELOP_BLEND_LIGHTNESS || m == DEVELOP_BLEND_CHROMATICITY
