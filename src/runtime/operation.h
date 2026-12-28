@@ -44,6 +44,7 @@ struct operation_context
   interpolation_filters filters{};
   // owned by this evaluation. the operation and its panel agree on the type
   std::optional<typed_settings> *reading = nullptr;
+  std::optional<image_buffer> *raster = nullptr;
   // during preparation, charge storage kept for all tiles and temporary
   // workspace
   decode_admission retain{}, scratch{};

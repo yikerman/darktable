@@ -55,8 +55,18 @@ A stack leads from what the original holds to a picture. `reads` and `gives` say
 makes: the `codes` of a sensor, a `mosaic` between black and white, or `rgb`. Without them it is a mosaic for
 `color_model::none` and rgb otherwise. A stack is valid if each instance reads what the one before gives and the last
 gives rgb. That alone puts raw black and white point before demosaic, and a new operation on the mosaic between them.
-An operation that gives something else than it reads cannot be disabled, and only rgb is blended. These concern
-operations that follow the sensor:
+A step that changes the picture type cannot be disabled or blended. Operations with `sensor_blend` can blend
+single samples before demosaic (568e41788a src/develop/blends/blendif_raw.c:71-390). Their masks can use shapes,
+groups, raster planes and blur. A color channel, guided feathering and the detail plane need RGB. A style can
+carry the sensor blend and its masks. The destination still supplies its normalization and demosaic.
+
+An operation with `writes_raster` supplies a plane when `operation_context::raster` is set. Declare its support
+and scratch space when `operation_frame::raster` is true. An `operation_raster` mask names its producer by
+instance. It follows the current settings of that instance, including after an asset replacement. A missing
+output contributes zero. An `asset_id` mask instead holds a pinned gray plane on the native grid. Demosaic moves
+each plane from the active sensor lattice to the oriented frame without interpolating sensor colors.
+
+Other fields for operations that follow the sensor include
 
 - `lacks` names the fact that the settings need and this original does not have. The defaults of a settings struct need
   none, so that a user can add the operation to any photograph.

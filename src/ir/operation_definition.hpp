@@ -230,6 +230,8 @@ template <operation_settings T> struct operation_definition
   // without them, a mosaic for color_model::none and rgb otherwise
   std::optional<picture> reads{}, gives{};
   bool accepts_rgb = false;
+  bool sensor_blend = false;
+  bool writes_raster = false;
   double order = 0; // required, see operation_spec
   std::optional<T> (*initial) (const input_facts &) = nullptr;
   const char *(*lacks) (const T &, const input_traits &) = nullptr;
@@ -293,6 +295,11 @@ template <operation_settings T> struct operation_definition
     pre (!accepts_rgb
          || (spec.reads == picture::mosaic && spec.gives == picture::mosaic));
     spec.accepts_rgb = accepts_rgb;
+    pre (!sensor_blend
+         || (spec.reads == picture::mosaic && spec.gives == picture::mosaic
+             && !geometry));
+    spec.sensor_blend = sensor_blend;
+    spec.writes_raster = writes_raster;
     pre ((spec.reads == picture::rgb) == (model != color_model::none)
          && spec.reads <= spec.gives);
     pre (std::ranges::count_if (

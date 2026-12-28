@@ -65,6 +65,7 @@ struct retained_input
 {
   std::size_t step; // in prepared_stage::steps
   image_buffer pixels;
+  std::map<mask_id, std::optional<image_buffer>> planes{};
 };
 
 struct prepared_stage

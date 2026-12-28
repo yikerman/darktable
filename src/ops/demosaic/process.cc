@@ -261,11 +261,44 @@ demosaic_resolve (const image_buffer &complete, const demosaic_settings &input,
   return p;
 }
 
+static image_buffer
+_orient (device_chain &chain, const image_buffer &plane,
+         const operation_context &context)
+{
+  const auto &facts = *context.frame.facts;
+  if (facts.fuji_rotation_pos)
+    {
+      // the affine inverse includes EXIF, so only one sampling pass is needed
+      const auto filter = context.filters.warp;
+      const auto map = facts.sensor_geometry (context.frame.bounds);
+      const auto o = map.reverse ({ 0, 0 }), x = map.reverse ({ 1, 0 }),
+                 y = map.reverse ({ 0, 1 });
+      return invoke_image (
+          chain, context.window, plane.format (), plane.grid (),
+          kernels::projective, plane, float (x.x - o.x), float (y.x - o.x),
+          float (o.x), float (x.y - o.y), float (y.y - o.y), float (o.y), 0.f,
+          0.f, 1.f, 0.f, 0.f, 1.f, filter_width (filter), is_lanczos (filter));
+    }
+
+  // turn the part of the computed area that the window shows
+  const auto shown = grid_map (context.frame.bounds, facts.exif_orientation)
+                         .required (context.window)
+                         .value ();
+  const grid_map turn (shown, facts.exif_orientation);
+  const auto area = plane.bounds ();
+  return invoke_image (chain, context.window, plane.format (), plane.grid (),
+                       kernels::reorient, plane, turn.transpose,
+                       turn.x0 + shown.x - area.x, turn.y0 + shown.y - area.y,
+                       turn.dx, turn.dy);
+}
+
 image_buffer
 demosaic (device_chain &chain, const image_buffer &mosaic,
           const demosaic_settings &p, const operation_context &context)
 {
   const auto &facts = *context.frame.facts;
+  if (mosaic.format ().role == channel_role::coverage)
+    return _orient (chain, mosaic, context);
   const mosaic_pattern sites (facts);
   pre (!p.measures ());
   const auto raw
@@ -297,29 +330,6 @@ demosaic (device_chain &chain, const image_buffer &mosaic,
   if (!p.passthrough () && !p.dual ())
     rgb = _smooth (chain, rgb, p.smooth);
 
-  if (facts.fuji_rotation_pos)
-    {
-      // the affine inverse includes EXIF, so only one sampling pass is needed
-      const auto filter = context.filters.warp;
-      const auto map = facts.sensor_geometry (context.frame.bounds);
-      const auto o = map.reverse ({ 0, 0 }), x = map.reverse ({ 1, 0 }),
-                 y = map.reverse ({ 0, 1 });
-      return invoke_image (
-          chain, context.window, rgb.format (), rgb.grid (),
-          kernels::projective, rgb, float (x.x - o.x), float (y.x - o.x),
-          float (o.x), float (x.y - o.y), float (y.y - o.y), float (o.y), 0.f,
-          0.f, 1.f, 0.f, 0.f, 1.f, filter_width (filter), is_lanczos (filter));
-    }
-
-  // turn the part of the computed area that the window shows
-  const auto shown = grid_map (context.frame.bounds, facts.exif_orientation)
-                         .required (context.window)
-                         .value ();
-  const grid_map turn (shown, facts.exif_orientation);
-  const auto area = rgb.bounds ();
-  return invoke_image (chain, context.window, rgb.format (), rgb.grid (),
-                       kernels::reorient, rgb, turn.transpose,
-                       turn.x0 + shown.x - area.x, turn.y0 + shown.y - area.y,
-                       turn.dx, turn.dy);
+  return _orient (chain, rgb, context);
 }
 }

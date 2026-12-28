@@ -36,6 +36,8 @@ _initial (const input_facts &facts)
 static input_area
 _needs (const s &p, const operation_frame &frame, output_area window)
 {
+  if (frame.raster)
+    window = grown (window, 4, tag<space::output> (pixel_rect (frame.bounds)));
   switch (p.method (frame.facts->kind ()))
     {
     case clip:
@@ -181,8 +183,18 @@ extern const operation_spec highlights_spec = operation_definition<s>{
         .tooltip = N_ ("increase to correct larger clipped areas.\nlarge "
                        "values bring huge performance penalties") } },
   .needs = _needs,
-  .memory = _memory,
+  .memory =
+      [] (const s &p, const operation_frame &frame)
+    {
+      auto memory = _memory (p, frame);
+      if (frame.raster)
+        memory.bytes_per_pixel
+            = std::max (memory.bytes_per_pixel, 2 * sizeof (float));
+      return memory;
+    },
   .accepts_rgb = true,
+  .sensor_blend = true,
+  .writes_raster = true,
   .order = 4,
   .initial = _initial,
   .saturation =

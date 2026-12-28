@@ -93,7 +93,8 @@ tree::create (mask form)
   if (last == INT64_MAX)
     throw std::overflow_error ("no mask identities left");
   mask_id id{ ++last };
-  form.producer = change.target;
+  if (!std::holds_alternative<operation_raster> (form.value))
+    form.producer = change.target;
   change.changes.emplace (id, std::move (form));
   return id;
 }

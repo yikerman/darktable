@@ -91,7 +91,10 @@ _pictures ()
               = expected && (linear ? picture::rgb : spec->reads) == now
                 && !op.lacks (image.input)
                 && (enabled || spec->reads == spec->gives)
-                && (opacity == 1 || (now == picture::rgb && !spec->geometry));
+                && (opacity == 1 || (now == picture::rgb && !spec->geometry)
+                    || params.name == "highlights"
+                    || params.name == "hotpixels"
+                    || params.name == "rawdenoise");
           now = linear ? picture::rgb : spec->gives;
           image.stack.push_back (
               { instance_id{ n + 1 }, params, enabled, {}, opacity });

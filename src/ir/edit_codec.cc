@@ -357,6 +357,9 @@ _mask (IO &io, auto &part)
     }
   else if (auto id = _choice<asset_id> (io, part.value, "raster"))
     io.bytes (id->bytes.data (), id->bytes.size ());
+  else if (io.encoding >= 7
+           && _choice<operation_raster> (io, part.value, "operation-raster"))
+    return;
   else if (auto band = _choice<parametric> (io, part.value, "parametric"))
     {
       if constexpr (std::is_same_v<IO, reader>)

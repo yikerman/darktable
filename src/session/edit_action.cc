@@ -115,6 +115,12 @@ edit_actions::apply (const edit_command &command)
           const auto existing = next.masks.find (id);
           if (part.producer != change->target)
             {
+              if (existing == next.masks.end ()
+                  && part == mask{ part.producer, operation_raster{} })
+                {
+                  next.masks.emplace (id, part);
+                  continue;
+                }
               // the lock is local to a module. another user of a linked
               // shape can edit its geometry, never the owner's settings
               if (!item->coverage || existing == next.masks.end ()

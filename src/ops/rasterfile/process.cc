@@ -92,9 +92,13 @@ image_buffer
 rasterfile (device_chain &chain, const image_buffer &input,
             const rasterfile_settings &p, const operation_context &context)
 {
-  if (!context.view)
+  if (!context.view && !(context.raster && p.source))
     return input;
   auto mask = rasterfile_mask (chain, p, context, input.grid ());
+  if (context.raster && p.source)
+    *context.raster = mask;
+  if (!context.view)
+    return input;
   return invoke_image (chain, input.bounds (), input.format (), input.grid (),
                        input.channels () == 1 ? kernels::rasterfile_raw
                                               : kernels::rasterfile_rgb,

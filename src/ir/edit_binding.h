@@ -174,6 +174,7 @@ struct operation_frame
   const render_options *render = nullptr;
   std::optional<pixel_rect> layer_bounds{};
   bool monochrome = false;
+  bool raster = false; // a consumer needs this operation's raster plane
 };
 
 // what the samples between two operations are. a stack starts with what the
@@ -344,9 +345,11 @@ struct operation_spec : parameter_spec
   std::function<operation_fields (const preset_context &)> preferred{};
   color_model model = color_model::none;
   // an operation that gives another picture than it reads is never disabled
-  // or blended. neither is one before rgb
+  // or blended. a blend on the mosaic requires explicit support
   picture reads = picture::rgb, gives = picture::rgb;
   bool accepts_rgb = false;
+  bool sensor_blend = false;
+  bool writes_raster = false;
   struct pictures
   {
     picture reads, gives;

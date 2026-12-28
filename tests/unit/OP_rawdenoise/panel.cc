@@ -64,6 +64,7 @@ main ()
                        { .colors = palette::dark, .icons = true })
               .empty ())
     return 1;
+  _input ("mousemove 1 1");
   catalog_store store (paths.database);
   edit_events events;
   work_queue workers (2);

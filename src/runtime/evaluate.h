@@ -49,6 +49,10 @@ observation observe_pixels (device_chain &chain, const render_request &request,
                             const measurement_request &measurement,
                             const std::optional<bound_target> &output);
 
+// evaluate the whole sensor up to the last operation that needs it
+void retain_sensor (const prepared_render &plan, prepared_stage &stage,
+                    image_buffer pixels, std::size_t end);
+
 // a prefix stops on the operation grid, before final resizing and delivery
 device_result<image_buffer> evaluate_prefix (const prepared_render &plan,
                                              const prepared_stage &prefix,

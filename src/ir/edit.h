@@ -64,12 +64,19 @@ struct mask_group
   bool operator== (const mask_group &) const = default;
 };
 
+// the producer's side output, distinct from both a pinned gray plane and
+// the coverage of its own blend
+struct operation_raster
+{
+  bool operator== (const operation_raster &) const = default;
+};
+
 struct mask
 {
   // shared masks are evaluated on the producer's grid, before its blend
   instance_id producer;
   std::variant<float, threshold, asset_id, mask_group, ellipse, gradient,
-               stroke, parametric>
+               stroke, parametric, operation_raster>
       value;
   float opacity = 1;
   bool invert = false;
@@ -141,6 +148,11 @@ struct instance
   float blend_ev = 0;
   bool blend_enabled = true;
   bool mask_locked = false;
+  bool
+  has_blend () const
+  {
+    return coverage || opacity != 1 || mode != DEVELOP_BLEND_NORMAL2;
+  }
   bool operator== (const instance &) const = default;
 };
 

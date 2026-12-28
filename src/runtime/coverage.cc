@@ -252,10 +252,17 @@ make_coverage (device_chain &chain, const mask &part,
                          member.opacity, int (member.invert));
         }
     }
-  else if (std::holds_alternative<asset_id> (part.value))
+  else if (std::holds_alternative<asset_id> (part.value)
+           || std::holds_alternative<operation_raster> (part.value))
     {
       if (!raster)
-        throw std::invalid_argument ("missing raster mask");
+        {
+          // an unavailable raster applies nowhere, even in reverse polarity
+          // (568e41788a src/develop/blend.c:1152-1157)
+          if (std::holds_alternative<operation_raster> (part.value))
+            return _fill (chain, input, 0);
+          throw std::invalid_argument ("missing raster mask");
+        }
       _check_plane (input, *raster);
       plane = *raster;
     }

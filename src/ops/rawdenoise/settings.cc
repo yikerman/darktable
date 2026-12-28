@@ -84,6 +84,7 @@ extern const operation_spec rawdenoise_spec = operation_definition<s>{
   .needs = _needs,
   .memory = _memory,
   .valid = _valid,
+  .sensor_blend = true,
   .order = 7,
   .sensor_denoise = true
 };

@@ -34,7 +34,6 @@ make_frame (const render_request &request, const evaluated_image &image,
   const mosaic_pattern pattern (facts);
   const edit_projection view (*root, root->stack.front ().id,
                               original_frame (*original), request.options);
-  const auto map = facts.sensor_geometry (sensor.active) | view.map;
   const auto codes = frame.warnings ? *frame.warnings : encode_frame (frame);
   const auto bounds = codes.bounds ();
   auto output
@@ -51,7 +50,7 @@ make_frame (const render_request &request, const evaluated_image &image,
       for (int j = y; j < y + height; ++j)
         for (int x = bounds.x; x < bounds.x + bounds.width; ++x)
           {
-            const auto p = map.reverse ({ double (x), double (j) });
+            const auto p = view.reverse ({ double (x), double (j) });
             positions (x, j, 0) = float (p.x);
             positions (x, j, 1) = float (p.y);
           }

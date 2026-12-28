@@ -66,6 +66,7 @@ extern const operation_spec hotpixels_spec = operation_definition<s>{
   .memory = _memory,
   .reads = picture::mosaic,
   .gives = picture::mosaic,
+  .sensor_blend = true,
   .order = 6,
   .reading = reading_domain::complete_input,
   .single_instance = true,

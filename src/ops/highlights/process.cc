@@ -123,9 +123,9 @@ _pattern (const input_facts &facts)
 }
 }
 
-image_buffer
-highlights (device_chain &chain, const image_buffer &input,
-            const highlights_settings &p, const operation_context &context)
+static image_buffer
+_reconstruct (device_chain &chain, const image_buffer &input,
+              const highlights_settings &p, const operation_context &context)
 {
   const auto &facts = *context.frame.facts;
   if (facts.kind () == input_kind::monochrome)
@@ -179,6 +179,17 @@ highlights (device_chain &chain, const image_buffer &input,
     return highlight_segments (chain, input, opposed, sensor, g, p, clip,
                                mask);
   return opposed;
+}
+
+image_buffer
+highlights (device_chain &chain, const image_buffer &input,
+            const highlights_settings &p, const operation_context &context)
+{
+  auto result = _reconstruct (chain, input, p, context);
+  if (context.raster && !context.view
+      && context.frame.facts->kind () != input_kind::monochrome)
+    *context.raster = highlights_raster (chain, result, p, context);
+  return result;
 }
 
 image_buffer

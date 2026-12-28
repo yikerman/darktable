@@ -32,7 +32,7 @@ explain (const edit_error &error)
     "missing instance",
     "duplicate instance",
     "invalid mask",
-    "a mask needs an rgb stage",
+    "mask unavailable at this stage",
     "missing mask",
     "duplicate mask",
     "a mask comes after its reader",
@@ -128,10 +128,20 @@ _valid (const mask &m)
 }
 
 bool
-_valid (const instance &item)
+_sensor_mask (const mask &part)
 {
-  return _unit (item.opacity) && std::abs (item.blend_ev) <= 18
-         && supports_blend (item.mode);
+  const auto available = [] (const refinement &r)
+    {
+      return r.feather == 0 && r.details == 0 && r.brightness == 0
+             && r.contrast == 0;
+    };
+  if (!available (part.refine))
+    return false;
+  if (const auto *group = std::get_if<mask_group> (&part.value))
+    return std::ranges::all_of (group->members, available,
+                                &mask_member::refine);
+  return !std::holds_alternative<threshold> (part.value)
+         && !std::holds_alternative<parametric> (part.value);
 }
 
 bool
@@ -195,7 +205,7 @@ struct checker
         if (spec.single_instance && !singles.insert (&spec).second)
           return at (edit_problem::duplicate_instance, item);
         const auto formats = spec.formats (source);
-        if (formats.reads != now)
+        if (formats.reads != now && (original || !spec.sensor_blend))
           return at (edit_problem::wrong_picture, item);
         if (original)
           if (const auto *fact = op->lacks (*original))
@@ -204,12 +214,18 @@ struct checker
               error.fact = fact;
               return error;
             }
-        const bool plain = !item.coverage && item.opacity == 1
-                           && item.mode == DEVELOP_BLEND_NORMAL2;
-        if (!_valid (item)
-            || (!plain && (now != picture::rgb || spec.geometry)))
+        // a style with a dual-format operation can be applied to either
+        // original. the destination decides which modes fit
+        const bool rgb = formats.reads == picture::rgb;
+        const bool sensor = spec.sensor_blend && (!original || !rgb);
+        const bool supported
+            = (rgb && !spec.geometry && supports_blend (item.mode))
+              || (sensor && item.blend_ev == 0
+                  && supports_blend (item.mode, true));
+        if (!_unit (item.opacity) || !(std::abs (item.blend_ev) <= 18)
+            || (item.has_blend () && !supported))
           return at (edit_problem::blending, item);
-        if (formats.gives != now)
+        if (formats.gives != formats.reads)
           {
             if (!item.enabled)
               return at (edit_problem::wrong_picture, item);
@@ -262,7 +278,15 @@ struct checker
         if (!_valid (part))
           return edit_error{ edit_problem::mask_values, part.producer, id };
         const auto i = producer->second;
-        if (i < rgb_start
+        const auto &spec = *operations[i].spec;
+        const bool mosaic
+            = spec.formats (original ? original->kind : input_kind::rgb).gives
+              == picture::mosaic;
+        const bool raster
+            = std::holds_alternative<operation_raster> (part.value);
+        const bool eligible = spec.sensor_blend || spec.writes_raster;
+        if ((raster && !spec.writes_raster)
+            || (mosaic && (!eligible || !_sensor_mask (part)))
             || (!rgb_input && i == rgb_start && part.reads (guide::input)))
           return edit_error{ edit_problem::mask_stage, part.producer, id };
         users.emplace (id, 0);
@@ -436,7 +460,8 @@ validate_fragment (edit_fragment parts, fragment_choices options)
       if (!spec)
         return std::unexpected (
             edit_error{ edit_problem::unknown_operation, {}, {}, name });
-      if (spec->formats (input_kind::rgb).reads != picture::rgb
+      if ((!spec->sensor_blend
+           && spec->formats (input_kind::rgb).reads != picture::rgb)
           || !_plain (label, 4096))
         return std::unexpected (
             edit_error{ edit_problem::settings, {}, {}, name });
@@ -458,16 +483,18 @@ validate_fragment (edit_fragment parts, fragment_choices options)
 std::expected<valid_fragment, edit_error>
 detach (const valid_edit &image)
 {
-  const auto ops = image.operations ();
-  const auto sensor = std::ranges::count_if (
-      ops,
-      [&] (const bound_operation &op)
-        {
-          return op.spec->formats (image->input.kind).reads != picture::rgb;
-        });
-  return validate_fragment (
-      { { image->stack.begin () + sensor, image->stack.end () },
-        image->masks });
+  edit_fragment parts{ {}, image->masks };
+  std::set<instance_id> producers;
+  for (const auto &[id, part] : parts.masks)
+    producers.insert (part.producer);
+  for (const auto &[item, op] :
+       std::views::zip (image->stack, image.operations ()))
+    if (op.spec->formats (image->input.kind).reads == picture::rgb
+        || (op.spec->writes_raster && producers.contains (item.id))
+        || (op.spec->sensor_blend
+            && (!op.spec->accepts_rgb || item.has_blend ())))
+      parts.stack.push_back (item);
+  return validate_fragment (std::move (parts));
 }
 
 std::set<mask_id>
@@ -642,8 +669,9 @@ _copy (edit image, const std::vector<instance> &copies,
       // do not move an existing transfer or precede an earlier matched item
       const auto *spec = find_operation (item.params.name);
       const bool transfer = spec && spec->input_transfer;
-      const bool sensor = !replaces && spec && spec->accepts_rgb
-                          && image.input.kind != input_kind::rgb;
+      const bool sensor
+          = !replaces && spec && position == image.stack.size ()
+            && spec->formats (image.input.kind).reads == picture::mosaic;
       const auto before = transfer || sensor
                               ? (replaces ? std::optional{ item.id }
                                           : _default_place (image, item))

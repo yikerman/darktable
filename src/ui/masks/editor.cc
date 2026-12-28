@@ -24,7 +24,8 @@ namespace dt
 {
 namespace
 {
-static constexpr std::pair<dt_develop_blend_mode_t, const char *> _modes[]{
+using blend_option = std::pair<dt_develop_blend_mode_t, const char *>;
+static constexpr blend_option _modes[]{
   { DEVELOP_BLEND_NORMAL2, N_ ("normal") },
   { DEVELOP_BLEND_MULTIPLY, N_ ("multiply") },
   { DEVELOP_BLEND_AVERAGE, N_ ("average") },
@@ -43,6 +44,32 @@ static constexpr std::pair<dt_develop_blend_mode_t, const char *> _modes[]{
   { DEVELOP_BLEND_GEOMETRIC_MEAN, N_ ("geometric mean") },
   { DEVELOP_BLEND_HARMONIC_MEAN, N_ ("harmonic mean") }
 };
+
+static constexpr blend_option _raw_modes[]{
+  { DEVELOP_BLEND_NORMAL2, N_ ("normal") },
+  { DEVELOP_BLEND_AVERAGE, N_ ("average") },
+  { DEVELOP_BLEND_DIFFERENCE2, N_ ("difference") },
+  { DEVELOP_BLEND_BOUNDED, N_ ("normal bounded") },
+  { DEVELOP_BLEND_LIGHTEN, N_ ("lighten") },
+  { DEVELOP_BLEND_ADD, N_ ("addition") },
+  { DEVELOP_BLEND_SCREEN, N_ ("screen") },
+  { DEVELOP_BLEND_DARKEN, N_ ("darken") },
+  { DEVELOP_BLEND_SUBTRACT, N_ ("subtract") },
+  { DEVELOP_BLEND_MULTIPLY, N_ ("multiply") },
+  { DEVELOP_BLEND_OVERLAY, N_ ("overlay") },
+  { DEVELOP_BLEND_SOFTLIGHT, N_ ("softlight") },
+  { DEVELOP_BLEND_HARDLIGHT, N_ ("hardlight") },
+  { DEVELOP_BLEND_VIVIDLIGHT, N_ ("vividlight") },
+  { DEVELOP_BLEND_LINEARLIGHT, N_ ("linearlight") },
+  { DEVELOP_BLEND_PINLIGHT, N_ ("pinlight") }
+};
+
+bool
+_sensor (const instance &item, const edit &image)
+{
+  return operation (item.params.name).formats (image.input.kind).reads
+         == picture::mosaic;
+}
 
 GtkBox *
 _box (GtkBox *parent, bool row = true)
@@ -120,6 +147,8 @@ _name (mask_id id, const mask &part)
     return _channel (p->component);
   if (std::holds_alternative<mask_group> (part.value))
     return _ ("group");
+  if (std::holds_alternative<operation_raster> (part.value))
+    return std::format ("{} #{}", _ ("raster mask"), part.producer.value);
   const auto *k = std::get_if<stroke> (&part.value);
   const auto *e = std::get_if<ellipse> (&part.value);
   const char *label = k   ? (k->closed ? _ ("path") : _ ("brush"))
@@ -650,10 +679,12 @@ mask_editor::refresh ()
       _pressed (h.lock, op.mask_locked);
       const bool on = mask_active (op);
       _pressed (h.toggle, on);
+      const bool display = !_sensor (op, *doc);
+      gtk_widget_set_has_tooltip (h.show, display);
       _pressed (h.show, op.id == target && overlay);
       _pressed (h.edit, op.id == target && mode == tool::edit);
       _pressed (h.solo, op.id == target && solo);
-      gtk_widget_set_sensitive (h.show, on || !op.mask_locked);
+      gtk_widget_set_sensitive (h.show, display && (on || !op.mask_locked));
       gtk_widget_set_sensitive (h.lock, on || op.mask_locked);
       const bool editable
           = !op.mask_locked && op.params.name != "retouch"
@@ -758,7 +789,9 @@ mask_editor::blending (const instance &op)
       = [this] (float opacity, dt_develop_blend_mode_t mode, float gain)
     { send (set_blend{ *target, opacity, mode, gain, token }); };
   std::vector<bauhaus::option> choices;
-  for (const auto &[rule, label] : _modes)
+  const bool raw = _sensor (op, *editor.current ());
+  using modes = std::span<const blend_option>;
+  for (const auto &[rule, label] : raw ? modes (_raw_modes) : modes (_modes))
     choices.push_back ({ int (rule), _ (label) });
   auto *choice = bauhaus::chooser (
       _ ("blend mode"), choices, op.mode & DEVELOP_BLEND_MODE_MASK,
@@ -784,7 +817,7 @@ mask_editor::blending (const instance &op)
                              op.blend_ev);
                       }),
             op.mode & DEVELOP_BLEND_REVERSE);
-  if ((op.mode & DEVELOP_BLEND_MODE_MASK) != DEVELOP_BLEND_NORMAL2)
+  if (!raw && (op.mode & DEVELOP_BLEND_MODE_MASK) != DEVELOP_BLEND_NORMAL2)
     slider (body, _ ("blend fulcrum"), { -18, 18, .1, 0, 2 }, op.blend_ev,
             [set, op] (double v) { set (op.opacity, op.mode, v); });
   slider (body, _ ("opacity"), { 0, 100, 1, 100, 0, 0, 100, "%" },
@@ -1071,8 +1104,11 @@ mask_editor::toolbar (GtkBox *box)
       make (tool::circle, _ ("add circle"), "mask-circle");
       make (tool::ellipse, _ ("add ellipse"), "mask-ellipse");
       make (tool::gradient, _ ("add gradient"), "mask-gradient");
-      object_button (bar);
+      if (!_sensor (*item (), *editor.current ()))
+        object_button (bar);
     }
+  if (_sensor (*item (), *editor.current ()))
+    return;
   auto *channels = _box (box);
   _space (channels);
   const auto lab = operation (item ()->params.name).model == color_model::lab;
@@ -1699,6 +1735,12 @@ mask_editor::settings (GtkBox *box, row at, const mask &part)
             { modify ([&] (auto &r) { r.*field = float (v / factor); }); });
     };
   const bauhaus::limits percent{ -100, 100, 1, 0, 0, -100, 100, "%" };
+  if (_sensor (*item (), *editor.current ()))
+    {
+      control (_ ("blurring radius"), &refinement::blur,
+               { 0, 1000, .1, 0, 1, 0, 100, " px" });
+      return;
+    }
   if (original->facts.mosaic () || r.details)
     control (_ ("details threshold"), &refinement::details, percent, 100);
   auto *guide = bauhaus::chooser (
@@ -1901,11 +1943,17 @@ mask_editor::sources (GtkWidget *receiver)
   for (const auto &op : doc->stack)
     {
       const auto caption
-          = std::string (_ (operation (op.params.name).label)) + " " + op.name;
+          = std::string (_ (operation (op.params.name).label)) + " "
+            + (op.name.empty () ? std::to_string (op.id.value) : op.name);
+      if (op.id != target && operation (op.params.name).writes_raster)
+        choices.push_back (
+            { std::string (_ ("add raster mask")) + " - " + caption,
+              bound_action ([this, id = op.id]
+                              { add (mask{ id, operation_raster{} }); }) });
       if (op.coverage && op.id != target)
         {
           choices.push_back (
-              { std::string (_ ("add raster mask")) + " - " + caption,
+              { std::string (_ ("add blend mask")) + " - " + caption,
                 [this, id = *op.coverage]
                   {
                     change (
@@ -1963,8 +2011,9 @@ mask_editor::sources (GtkWidget *receiver)
       if (op.id == target)
         break;
     }
-  choices.push_back ({ _ ("external raster masks"),
-                       [this, receiver] { external (receiver); } });
+  if (!_sensor (*item (), *doc))
+    choices.push_back ({ _ ("import working gray mask"),
+                         [this, receiver] { external (receiver); } });
   choices.push_back ({ _ ("clean up unused shapes"), [this]
                          {
                            change (

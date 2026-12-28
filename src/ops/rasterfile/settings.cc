@@ -50,12 +50,13 @@ extern const operation_spec rasterfile_spec = operation_definition<s>{
   .memory =
       [] (const s &p, const operation_frame &frame)
     {
-      if (!frame.render || !frame.render->view)
+      const bool view = frame.render && frame.render->view;
+      if (!view && !frame.raster)
         return operation_memory{};
       // orienting a bottom-up float file needs two RGBA images
       const auto bytes = std::size_t (p.width) * p.height * sizeof (float);
       return operation_memory{ .bytes_per_pixel
-                               = frame.facts->mosaic () ? 16u : 0u,
+                               = view && frame.facts->mosaic () ? 16u : 0u,
                                .fixed_bytes
                                = bytes * (p.file.empty () ? 1 : 8),
                                .managed_bytes_per_pixel = sizeof (float) };
@@ -71,6 +72,7 @@ extern const operation_spec rasterfile_spec = operation_definition<s>{
              && !p.file.contains ('/') && !p.file.contains ('\\');
     },
   .accepts_rgb = true,
+  .writes_raster = true,
   .order = 3.1,
   .view = parameters<rasterfile_view> ({})
 };

@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdio>
 #include <exiv2/exiv2.hpp>
+#include <fstream>
 #include <jpeglib.h>
 
 using namespace dt;
@@ -79,22 +80,40 @@ main ()
   cases::write_bayer (raw, true);
   const auto bare = paths.home / "bare.dng";
   cases::write_bayer (bare);
+  const auto portrait = paths.home / "portrait.dng";
+  cases::write_bayer (portrait, true);
+  {
+    std::ifstream input (plain, std::ios::binary);
+    std::vector<char> jpeg{ std::istreambuf_iterator<char> (input), {} };
+    std::unique_ptr<TIFF, decltype (&TIFFClose)> file (
+        TIFFOpen (portrait.c_str (), "r+"), TIFFClose);
+    auto *t = file.get ();
+    TIFFSetField (t, TIFFTAG_IMAGEWIDTH, 256);
+    TIFFSetField (t, TIFFTAG_IMAGELENGTH, 160);
+    TIFFSetField (t, TIFFTAG_ROWSPERSTRIP, 160);
+    TIFFSetField (t, TIFFTAG_ORIENTATION, cases::sensor.exif_orientation);
+    TIFFUnsetField (t, TIFFTAG_JPEGTABLES);
+    if (TIFFWriteRawStrip (t, 0, jpeg.data (), jpeg.size ()) < 0
+        || !TIFFRewriteDirectory (t))
+      throw std::runtime_error ("cannot write focus preview");
+  }
   catalog_store store (paths.database);
   edit_events events;
   import_photos (store, events,
                  std::array{ prepare_import (subject), prepare_import (raw),
-                             prepare_import (bare), prepare_import (plain) });
+                             prepare_import (bare), prepare_import (plain),
+                             prepare_import (portrait) });
   browse_session b;
   b.refresh (store);
   const auto monitor = bind_target (
       { DT_COLORSPACE_LIN_REC709, "", DT_INTENT_PERCEPTUAL, 0, 203 });
   auto ticket = capture_thumbnail (store, b.page (0, 2), 0,
                                    thumbnail_kind::edited, 256, monitor);
-  const auto near = [] (const auto &regions, double x)
+  const auto near = [] (const auto &regions, double x, double y = .5)
     {
       return std::ranges::any_of (
           regions, [&] (const focus_region &r)
-            { return std::abs (r.x - x) < .08 && std::abs (r.y - .5) < .1; });
+            { return std::abs (r.x - x) < .08 && std::abs (r.y - y) < .1; });
     };
   const auto original = render_thumbnail (ticket);
   if (!near (detect_focus (original.frame.pixels, false), .75))
@@ -128,4 +147,10 @@ main ()
       store, b.page (0, 4), 3, thumbnail_kind::edited, 256, monitor, true);
   if (!render_thumbnail (without).regions.empty ())
     return 7;
+  // the camera preview already carries the quarter turn from EXIF
+  const auto rotated = capture_thumbnail (
+      store, b.page (0, 5), 4, thumbnail_kind::edited, 256, monitor, true);
+  const auto focused = render_thumbnail (rotated);
+  if (!near (focused.regions, .5, .75))
+    return 8;
 }

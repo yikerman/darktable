@@ -31,7 +31,7 @@ enum class edit_problem
   missing_instance,
   duplicate_instance,
   mask_values,
-  mask_stage, // the producer has no rgb to make the mask from
+  mask_stage, // the producer cannot make this kind of mask
   missing_mask,
   duplicate_mask,
   forward_mask,
@@ -170,8 +170,8 @@ validate_order (edit image);
 [[nodiscard]] std::expected<valid_fragment, edit_error>
 validate_fragment (edit_fragment parts, fragment_choices options = {});
 
-// what another original can take over: all but the steps that turn the codes
-// of the sensor into rgb. fails if something refers to these
+// a style may include sensor blends and their masks, but the receiving
+// photograph keeps its own normalization and demosaic
 [[nodiscard]] std::expected<valid_fragment, edit_error>
 detach (const valid_edit &image);
 

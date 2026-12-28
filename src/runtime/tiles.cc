@@ -49,7 +49,8 @@ struct footprint
 
   explicit footprint (const prepared_stage &stage)
       : stage (stage), start (stage.retained ? stage.retained->step : 0),
-        mask_radius (stage.steps.size ())
+        mask_radius (stage.steps.size ()),
+        planes (stage.retained ? stage.retained->planes.size () : 0)
   {
     for (std::size_t i = start; i < stage.steps.size (); ++i)
       {

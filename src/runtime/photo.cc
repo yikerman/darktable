@@ -89,7 +89,7 @@ _change (const instance &item, const operation_frame &frame,
          const render_options &options)
 {
   if (!item.enabled || options.unframed.contains (item.id)
-      || !operation (item.params.name).reframes ())
+      || !operation (item.params.name).geometry)
     return {};
   return present (bind_operation (item.params)).geometry (frame);
 }
@@ -100,13 +100,7 @@ _projection (const edit &image, std::optional<instance_id> instance,
              input_area &bounds)
 {
   if (image.input.kind != input_kind::rgb)
-    {
-      const auto codes
-          = present (bind_operation (image.stack.front ().params));
-      const auto &facts = *frame.facts;
-      const auto sensor = codes.spec->readout (codes.settings, facts);
-      frame.bounds = next (facts.sensor_geometry (sensor.active).bounds);
-    }
+    frame.bounds = tag<space::input> (frame.facts->full);
   std::optional<frame_change> after;
   const auto append = [&] (frame_change change)
     {
@@ -224,8 +218,8 @@ prepared_photo::source (const prepared_stage &stage) const
   return *inputs.at (decode_binding (*stage.image));
 }
 
-// before rgb, only the input of the last step that measures the complete
-// sensor survives. steps after it can still process small windows
+// retain the measured sensor prefix and any masks that are still live
+// so the remaining steps can process small windows
 static void
 _retain (prepared_render &plan, prepared_stage &stage,
          const decoded_image &input, const decode_admission &admit,
@@ -239,6 +233,8 @@ _retain (prepared_render &plan, prepared_stage &stage,
       const auto &step = stage.steps[i];
       if (step.input.model != color_model::none)
         break;
+      if (!step.candidate)
+        continue;
       if (step.measures_input () && step.output.model == color_model::none)
         end = i + 1;
       else if (step.needs_everything ()
@@ -248,56 +244,48 @@ _retain (prepared_render &plan, prepared_stage &stage,
   if (!end)
     return;
 
-  std::size_t count = 0, extra = 0;
+  std::size_t count = 0, extra = 0, planes = 0, tables = 0;
+  bool blur = false, blend = false;
   for (std::size_t i = 0; i < end; ++i)
     {
       const auto &step = stage.steps[i];
       const auto &r = step.frame.bounds;
       const auto pixels = std::size_t (r.width) * r.height;
       count = std::max (count, pixels);
+      const auto &item = stage.image->stack[step.index];
+      blend |= step.apply && item.blend_enabled && item.has_blend ();
+      planes += step.produce.size ();
+      for (auto id : step.produce)
+        {
+          const auto &part = stage.image->masks.at (id);
+          blur |= part.refine.blur > 0;
+          if (const auto *group = std::get_if<mask_group> (&part.value))
+            blur |= std::ranges::any_of (group->members,
+                                         [] (const mask_member &m)
+                                           { return m.refine.blur > 0; });
+          if (const auto *s = std::get_if<stroke> (&part.value))
+            tables += 5 * sizeof (float) * stroke_vertices (*s, r);
+        }
       // the last one only measures its input if it can
       if (i + 1 < end || !resolver (step))
         extra = std::max (extra, step.op.scratch (pixels, step.frame));
     }
   if (admit)
     admit (count * sizeof (float));
-  if (extra > SIZE_MAX - 2 * count * sizeof (float))
+  // source and candidate, plus blend, mask intermediates and blur scans
+  const auto lanes = 2 + planes + 2 * blend + (planes ? 3 : 0) + 10 * blur;
+  if (tables > SIZE_MAX - extra
+      || count > (SIZE_MAX - extra - tables) / lanes / sizeof (float))
     throw std::bad_alloc ();
   if (scratch)
-    scratch (extra + 2 * count * sizeof (float));
+    scratch (extra + tables + lanes * count * sizeof (float));
 
-  auto pixels = _window (input, original_frame (input).bounds);
-  for (std::size_t i = 0; i < end; ++i)
-    {
-      check_canceled (plan.stop);
-      auto &step = stage.steps[i];
-      auto context = context_of (plan, stage, step, step.change.bounds);
-      if (const auto resolve = resolver (step);
-          resolve && step.needs_everything ())
-        {
-          step.op.settings = resolve (pixels, step.op.settings, context);
-          if (i + 1 == end)
-            {
-              stage.retained = { i, std::move (pixels) };
-              return;
-            }
-        }
-      if (!step.measurements.empty ())
-        throw std::invalid_argument ("measurement of a sensor mosaic");
-      if (step.apply)
-        {
-          std::optional<typed_settings> reading;
-          if (step.reading != reading_domain::none)
-            context.reading = &reading;
-          pixels = run_operation (pixels, step.op, context, backend::cpu,
-                                  memory_budget (SIZE_MAX), plan.stop)
-                       .pixels;
-          if (reading)
-            stage.readings.emplace (stage.image->stack[step.index].id,
-                                    std::move (*reading));
-        }
-    }
-  stage.retained = { end, std::move (pixels) };
+  retain_sensor (plan, stage, _window (input, original_frame (input).bounds),
+                 end);
+  if (admit)
+    for (const auto &[id, plane] : stage.retained->planes)
+      if (plane)
+        admit (plane->raw ()->number_of_elements () * sizeof (float));
 }
 
 static std::shared_ptr<const camera_profile>

@@ -146,6 +146,8 @@ _dependencies (prepared_stage &stage, const stage_inputs &needed,
       if (!part.enabled)
         continue;
       step.candidate |= part.reads (guide::candidate);
+      if (step.apply && std::holds_alternative<operation_raster> (part.value))
+        step.frame.raster = true;
       stage.detail |= part.refine.details != 0;
       if (auto *group = std::get_if<mask_group> (&part.value))
         for (const auto &member : group->members)

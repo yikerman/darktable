@@ -55,6 +55,7 @@ struct row
   const panel_definition *definition;
   GtkWidget *heading, *enabled, *menu;
   panel_content content, quick;
+  bool blend;
 };
 
 struct color_row
@@ -954,6 +955,17 @@ struct panel_stack::state : std::enable_shared_from_this<state>
            + (item.name.empty () ? std::to_string (item.id.value) : item.name);
   }
 
+  static bool
+  blending (const instance &item, input_kind kind)
+  {
+    const auto &spec = operation (item.params.name);
+    // earlier edits could blend a sensor operation on an RGB original
+    return !spec.geometry
+           && (spec.reads == picture::rgb || item.has_blend ()
+               || (spec.sensor_blend
+                   && spec.formats (kind).reads == picture::mosaic));
+  }
+
   void
   add (const instance &item)
   {
@@ -975,10 +987,8 @@ struct panel_stack::state : std::enable_shared_from_this<state>
       hooks.header (GTK_BOX (f.header), id);
     auto content
         = def && def->build ? def->build (context, id) : panel_content{};
-    if (content.widget && hooks.blend
-        && spec.formats (context.editor.current ()->input.kind).reads
-               == picture::rgb
-        && !spec.geometry)
+    const bool blend = blending (item, context.editor.current ()->input.kind);
+    if (content.widget && hooks.blend && blend)
       {
         auto *body = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 0));
         gtk_box_append (body, content.widget);
@@ -1031,7 +1041,7 @@ struct panel_stack::state : std::enable_shared_from_this<state>
     if (projection.widget)
       gtk_box_append (quick, projection.widget);
     rows.push_back ({ id, def, f.heading, enabled, f.menu, std::move (content),
-                      std::move (projection) });
+                      std::move (projection), blend });
   }
 
   void
@@ -1039,8 +1049,13 @@ struct panel_stack::state : std::enable_shared_from_this<state>
   {
     const auto root = context.editor.current ();
     if ((document && colors.empty ())
-        || !std::ranges::equal (rows, root->stack, {}, &row::id,
-                                &instance::id))
+        || !std::ranges::equal (
+            rows, root->stack,
+            [&] (const row &r, const instance &item)
+              {
+                return r.id == item.id
+                       && r.blend == blending (item, root->input.kind);
+              }))
       {
         unbind ();
         if (document)

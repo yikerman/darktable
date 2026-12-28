@@ -281,7 +281,8 @@ struct stage_run
   }
 
   void
-  cover (const prepared_step &step, const image_buffer *result)
+  cover (const prepared_step &step, const image_buffer *result,
+         const std::optional<image_buffer> &published)
   {
     mask_domain frame{ step.change.bounds, image.working,
                        detail ? &*detail : nullptr };
@@ -297,7 +298,7 @@ struct stage_run
     for (const auto id : step.produce)
       {
         const auto &part = image.masks.at (id);
-        std::optional<image_buffer> raster;
+        auto raster = published;
         if (const auto *asset = std::get_if<asset_id> (&part.value);
             asset && part.enabled)
           raster = sampled_raster (
@@ -358,18 +359,18 @@ struct stage_run
     std::optional<typed_settings> reading;
     if (step.reading != reading_domain::none)
       context.reading = &reading;
-    std::optional<image_buffer> result;
+    std::optional<image_buffer> result, raster;
+    if (step.frame.raster)
+      context.raster = &raster;
     if (step.replaces ())
       replace (step, context);
     else if (step.candidate && !step.op.spec->geometry)
       result = candidate (step, context);
     if (step.op.spec->geometry || step.replaces ())
       result = current; // what a mask of a bypassed one can compare
-    cover (step, result ? &*result : nullptr);
+    cover (step, result ? &*result : nullptr, raster);
     if (step.apply && !step.replaces ())
-      current = context.view || !item.blend_enabled
-                        || (!item.coverage && item.opacity == 1
-                            && item.mode == DEVELOP_BLEND_NORMAL2)
+      current = context.view || !item.blend_enabled || !item.has_blend ()
                     ? *result
                     : blend_scene (chain, current, *result, item, planes);
     for (const auto id : step.release)
@@ -406,6 +407,11 @@ struct stage_run
   void
   steps (const render_input &input)
   {
+    if (stage.retained)
+      for (const auto &[id, plane] : stage.retained->planes)
+        planes.emplace (
+            id, plane ? std::optional{ plane->crop (current.bounds ()) }
+                      : std::nullopt);
     if (image.input.kind == input_kind::rgb)
       current = clip_gamut (chain, current, image.color.gamut, image.working);
     for (std::size_t i = input.first_step; i < stage.steps.size (); ++i)
@@ -467,6 +473,36 @@ struct stage_run
     return { *plane, plane, detail, std::move (readings), channel };
   }
 };
+
+void
+retain_sensor (const prepared_render &plan, prepared_stage &stage,
+               image_buffer pixels, std::size_t end)
+{
+  device_stats stats{ backend::cpu };
+  device_chain chain (stats, memory_budget (SIZE_MAX), plan.stop);
+  const layer_pictures layers;
+  stage_run run{ chain, plan, stage, layers, std::move (pixels) };
+  std::size_t i = 0;
+  for (; i < end; ++i)
+    {
+      check_canceled (plan.stop);
+      auto &step = stage.steps[i];
+      if (const auto resolve = resolver_for (step.op.spec->name);
+          resolve && step.needs_everything ())
+        {
+          const auto context
+              = context_of (plan, stage, step, step.change.bounds);
+          step.op.settings = resolve (run.current, step.op.settings, context);
+          if (i + 1 == end)
+            break;
+        }
+      if (!step.measurements.empty ())
+        throw std::invalid_argument ("measurement of a sensor mosaic");
+      run.take (step, step.change.bounds);
+    }
+  stage.readings = std::move (run.results);
+  stage.retained.emplace (i, std::move (run.current), std::move (run.planes));
+}
 
 device_result<image_buffer>
 evaluate_prefix (const prepared_render &plan, const prepared_stage &prefix,
