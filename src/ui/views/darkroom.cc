@@ -760,9 +760,8 @@ darkroom::bind_panels ()
       [this] (auto reference) { show_reference (std::move (reference)); },
       [this] (instance_id id, auto receive)
         {
-          const auto &stack = current ()->document.editor.current ()->stack;
-          const auto item = std::ranges::find (stack, id, &instance::id);
-          if (item == stack.end ())
+          const auto *item = current ()->document.editor.control (id);
+          if (!item)
             return;
           const auto space
               = operation (item->params.name).model == color_model::lab
@@ -1302,10 +1301,12 @@ darkroom::measure_sample (GdkModifierType modifiers)
                      || frame->request->closure.root != doc.editor.current ();
   if (current->waiting)
     return;
-  const auto &root = frame->request->closure.root;
   const auto input = primary.input;
   auto measurement = current->measurement;
   const auto id = present (measurement.through);
+  auto draft = doc.editor.with_instance (id);
+  if (!draft)
+    return clear_sample ();
   const bool preview = measurement.grid == measurement_grid::preview;
   if (preview)
     current->preview = frame->id;
@@ -1316,7 +1317,7 @@ darkroom::measure_sample (GdkModifierType modifiers)
       auto geometry = frame->request->options;
       if (!preview)
         geometry.grid = {};
-      edit_projection projection (*root, id, original_frame (*input),
+      edit_projection projection (**draft, id, original_frame (*input),
                                   geometry);
       if (geometry.grid != sample_grid{})
         {
@@ -1347,6 +1348,17 @@ darkroom::measure_sample (GdkModifierType modifiers)
                      current->reduce (measurement.region), current->reduced);
       return;
     }
+  // enabling an input transfer can move the camera profile past the picker
+  if (measurement.space == measurement_space::input_rgb
+      && !present (find_instance (**draft, id)).enabled)
+    {
+      auto active = **draft;
+      std::ranges::find (active.stack, id, &instance::id)->enabled = true;
+      draft = validate_order (std::move (active));
+      if (!draft)
+        return clear_sample ();
+    }
+  const auto &root = *draft;
   // an edit uses native samples, without preview marks, even if proof or zoom
   // changes
   render_options options{};
