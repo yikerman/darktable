@@ -1,13 +1,14 @@
-# dt_operation(NAME [PANEL [QUICK]] [RESOLVE|HISTOGRAM|PREPARE|RGB_RESOLVE] [REPORT] [KERNELS kernels] [SOURCES files] [LIBRARIES libraries]
+# dt_operation(NAME [PANEL [QUICK] [GRAPH]] [RESOLVE|HISTOGRAM|PREPARE|RGB_RESOLVE] [REPORT] [KERNELS kernels] [SOURCES files] [LIBRARIES libraries]
 #              [PANEL_LIBRARIES libraries])
 # registers src/ops/NAME from its CMakeLists.txt. settings.cc defines
 # extern const operation_spec dt::ops::NAME_spec, process.cc the function
 # dt::ops::NAME of the struct NAME_settings and, with RESOLVE, NAME_resolve,
 # see runtime/operation.h. SOURCES
 # are headless helpers. panel.cc defines
-# dt::ops::NAME_panel, and with QUICK also NAME_quick. The desktop compiles it.
+# dt::ops::NAME_panel, with QUICK also NAME_quick, with GRAPH the shortcut
+# elements in NAME_graph. The desktop compiles it.
 function(dt_operation name)
-  cmake_parse_arguments(OP "PANEL;QUICK;RESOLVE;HISTOGRAM;PREPARE;RGB_RESOLVE;REPORT" "" "KERNELS;SOURCES;LIBRARIES;PANEL_LIBRARIES" ${ARGN})
+  cmake_parse_arguments(OP "PANEL;QUICK;GRAPH;RESOLVE;HISTOGRAM;PREPARE;RGB_RESOLVE;REPORT" "" "KERNELS;SOURCES;LIBRARIES;PANEL_LIBRARIES" ${ARGN})
   if(OP_UNPARSED_ARGUMENTS OR NOT name MATCHES "^[a-z][a-z0-9_]*$")
     message(FATAL_ERROR "Invalid operation declaration: ${name}")
   endif()
@@ -36,6 +37,9 @@ function(dt_operation name)
     set_property(GLOBAL APPEND PROPERTY DT_CUSTOM_PANELS "${name}")
     if(OP_QUICK)
       set_property(GLOBAL APPEND PROPERTY DT_CUSTOM_QUICK "${name}")
+    endif()
+    if(OP_GRAPH)
+      set_property(GLOBAL APPEND PROPERTY DT_CUSTOM_GRAPHS "${name}")
     endif()
     dt_panel("${dir}/panel.cc" ${OP_PANEL_LIBRARIES})
   endif()
@@ -131,6 +135,8 @@ endfunction()
 function(dt_write_panels file)
   get_property(panels GLOBAL PROPERTY DT_CUSTOM_PANELS)
   get_property(quick GLOBAL PROPERTY DT_CUSTOM_QUICK)
+  get_property(graphs GLOBAL PROPERTY DT_CUSTOM_GRAPHS)
+  set(elements "")
   set(custom "")
   set(builders "")
   set(quick_builders "")
@@ -142,8 +148,13 @@ function(dt_write_panels file)
     string(APPEND custom "panel_content ${name}_quick(const panel_context &, instance_id);\n")
     string(APPEND quick_builders "  if(name == \"${name}\") return ops::${name}_quick;\n")
   endforeach()
+  foreach(name IN LISTS graphs)
+    string(APPEND custom "std::span<const graph_element> ${name}_graph();\n")
+    string(APPEND elements "  if(name == \"${name}\") return ops::${name}_graph();\n")
+  endforeach()
   file(CONFIGURE OUTPUT "${file}" CONTENT
-"namespace dt::ops {
+"#include \"ui/gui/actions.hpp\"
+namespace dt::ops {
 @custom@}
 namespace dt {
 static auto _builder([[maybe_unused]] std::string_view name) -> decltype(panel_definition::build)
@@ -153,6 +164,10 @@ static auto _builder([[maybe_unused]] std::string_view name) -> decltype(panel_d
 static auto _quick_builder([[maybe_unused]] std::string_view name) -> decltype(panel_definition::quick)
 {
 @quick_builders@  return nullptr;
+}
+std::span<const graph_element> graph_element::list([[maybe_unused]] std::string_view name)
+{
+@elements@  return {};
 }
 }
 " @ONLY)

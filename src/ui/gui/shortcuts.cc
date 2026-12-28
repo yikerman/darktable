@@ -15,6 +15,7 @@
 #include <glib/gi18n.h>
 #include <ranges>
 #include <utility>
+#include <variant>
 
 namespace dt::shortcuts
 {
@@ -167,7 +168,13 @@ pointed (desk &d, GtkWidget *w)
       if (!item)
         return {};
       shortcut_target result{ address->key, item->params.name };
-      if (address->key.empty ())
+      if (const auto *graph = gtk::attached<graph_control> (w))
+        {
+          const auto &element = graph->pointed ();
+          result.name = element.key;
+          result.effect = element.effects.front ();
+        }
+      else if (address->key.empty ())
         result.effect = GTK_IS_CHECK_BUTTON (w) ? shortcut_effect::toggle
                                                 : shortcut_effect::focus;
       else if (const auto spec = field (result))
@@ -215,19 +222,29 @@ store (desk &d, shortcut_set changes)
 
 struct controller::edit
 {
+  struct scalar
+  {
+    const field_spec &spec;
+    bauhaus::limits limits;
+  };
+  using graph = gtk::weak<GtkWidget>;
+  using control = std::variant<graph, scalar>;
+
   shortcut binding;
-  const field_spec &spec;
+  control target;
   std::shared_ptr<bound_image> image;
   edit_session::snapshot base;
   std::optional<instance_id> id;
   settings params;
-  bauhaus::limits limits;
   std::optional<gesture> token{};
   bool changed = false;
 
   bool
   current (desk &d) const
   {
+    if (const auto *area = std::get_if<graph> (&target);
+        area && (!*area || !gtk::attached<graph_control> (area->get ())))
+      return false;
     return d.editor () && d.editor ()->current () == image
            && image->document.editor.accepted () == base
            && image->document.editor.dragging () == token;
@@ -236,12 +253,14 @@ struct controller::edit
   double
   value () const
   {
+    const auto &spec = std::get<scalar> (target).spec;
     return display_value (spec, _number (params.fields.at (spec.key)));
   }
 
   void
   set (double displayed)
   {
+    const auto &spec = std::get<scalar> (target).spec;
     const auto authored = displayed / spec.display_scale;
     auto v = params.fields.at (spec.key);
     if (std::holds_alternative<float> (v))
@@ -251,6 +270,12 @@ struct controller::edit
     else
       v = std::int32_t (std::lround (authored));
     params.patch ({ { spec.key, v } });
+    apply (authored);
+  }
+
+  void
+  apply (std::optional<float> authored = {})
+  {
     changed = true;
     if (!id)
       return;
@@ -263,15 +288,33 @@ struct controller::edit
       return;
     if (exposure)
       actions.send (editor.id (),
-                    set_exposure{ *id, *exposure, float (authored), token });
+                    set_exposure{ *id, *exposure, present (authored), token });
     else
       actions.send (editor.id (), replace_settings{ *id, params, token });
     params = present (find_instance (*editor.current (), *id)).params;
   }
 
   void
-  adjust (double amount, unsigned mods = 0)
+  adjust (desk &d, double amount, unsigned mods)
   {
+    if (const auto *area = std::get_if<graph> (&target))
+      {
+        auto &control = *gtk::attached<graph_control> (area->get ());
+        auto action = binding.target;
+        if (mods && !graph_element::find (action)->fallback (action, mods))
+          return;
+        const auto message
+            = control.adjust (params, action, amount * action.speed);
+        const auto &item = present (
+            find_instance (*image->document.editor.current (), *id));
+        if (item.params != params)
+          apply ();
+        d.report (std::format ("{} / {} : {}",
+                               _ (operation (action.operation).label),
+                               _ ("graph"), message));
+        return;
+      }
+    const auto &[spec, limits] = std::get<scalar> (target);
     using enum shortcut_effect;
     double x = value ();
     const double speed = binding.target.speed;
@@ -314,7 +357,13 @@ struct controller::edit
         x = 0;
         break;
       case focus:
-        return;
+      case boost:
+      case reduce:
+      case raise:
+      case lower:
+      case right:
+      case left:
+        broken_contract ("not a field shortcut");
       }
     this->set (x);
   }
@@ -374,9 +423,10 @@ controller::open (std::shared_ptr<edit> request)
   if (!request->current (d))
     return;
   auto *room = d.editor ();
+  const auto &[spec, limits] = std::get<edit::scalar> (request->target);
   if (request->id && room->panels ())
     {
-      auto *control = room->panels ()->field (*request->id, request->spec.key);
+      auto *control = room->panels ()->field (*request->id, spec.key);
       if (control && GTK_IS_DROP_DOWN (control))
         {
           room->panels ()->focus (*request->id);
@@ -384,10 +434,10 @@ controller::open (std::shared_ptr<edit> request)
           return;
         }
     }
-  if (!request->spec.choices.empty ())
+  if (!spec.choices.empty ())
     {
       std::vector<menu_action> list;
-      for (const auto *choice : request->spec.choices)
+      for (const auto *choice : spec.choices)
         list.push_back ({ _ (choice), [weak = weak_from_this (), request,
                                        index = list.size ()]
                             {
@@ -403,7 +453,7 @@ controller::open (std::shared_ptr<edit> request)
     }
   interrupt ();
   auto *widget = bauhaus::slider (
-      _ (request->spec.label), request->limits, request->value (),
+      _ (spec.label), limits, request->value (),
       [weak = weak_from_this (), request] (drag_phase phase, double value)
         {
           const auto self = weak.lock ();
@@ -565,7 +615,7 @@ controller::assign_at_pointer (control input)
   auto *widget = pointer.get ();
   if (!widget)
     return false;
-  const auto target = pointed (d, widget);
+  auto target = pointed (d, widget);
   if (!target || target->name == "shortcut/mapping")
     return false;
   if (input.type == kind::button && input.code == GDK_BUTTON_PRIMARY
@@ -575,7 +625,13 @@ controller::assign_at_pointer (control input)
       show_editor (d, *target);
     }
   else
-    propose (d, GTK_WIDGET (d.window ()), { input, *target });
+    {
+      if (input.type == kind::scroll || input.type == kind::knob
+          || input.type == kind::axis)
+        if (const auto *element = graph_element::find (*target))
+          target->effect = element->movement;
+      propose (d, GTK_WIDGET (d.window ()), { input, *target });
+    }
   return true;
 }
 
@@ -618,7 +674,7 @@ controller::dispatch (event next)
       && input.type == kind::scroll && d.settings ().get (fallbacks))
     {
       if (editing->current (d))
-        editing->adjust (next.amount, input.modifiers);
+        editing->adjust (d, next.amount, input.modifiers);
       else
         interrupt ();
       return true;
@@ -630,11 +686,15 @@ controller::dispatch (event next)
       constexpr auto optional = unsigned (GDK_SHIFT_MASK | GDK_CONTROL_MASK);
       simple.modifiers &= ~optional;
       if (simple != input)
-        if (auto base = actions.lookup (simple, d.view ());
-            base && field (base->target))
+        if (auto base = actions.lookup (simple, d.view ()))
           {
+            const auto extra = input.modifiers & optional;
+            if (field (base->target))
+              mods = extra;
+            else if (const auto *element = graph_element::find (base->target);
+                     !element || !element->fallback (base->target, extra))
+              return false;
             hit = *base;
-            mods = input.modifiers & optional;
           }
     }
   if (!hit)
@@ -693,24 +753,35 @@ controller::dispatch (event next)
                          ? panels->reset (*id)
                          : panels->focus (*id));
         }
-      const auto *spec = field (target);
-      if (!spec)
-        return false;
+      edit::control control;
+      if (const auto *spec = field (target))
+        {
+          auto limits = field_limits (*spec);
+          if (id && room->panels () && spec->choices.empty ()
+              && !std::holds_alternative<bool> (spec->initial))
+            if (auto *widget = room->panels ()->field (*id, target.name))
+              {
+                const auto original = limits;
+                limits = bauhaus::visible_limits (widget);
+                if (!d.settings ().get (zoom_step))
+                  limits.step = original.increment (original.soft_min,
+                                                    original.soft_max);
+              }
+          control.emplace<edit::scalar> (*spec, std::move (limits));
+        }
+      else
+        {
+          if (!id || !room->panels ())
+            return false;
+          auto *graph = room->panels ()->field (*id, "graph");
+          if (!graph || !gtk::attached<graph_control> (graph))
+            return false;
+          control.emplace<edit::graph> (graph);
+        }
       auto params = id ? present (find_instance (*base, *id)).params
                        : room->new_settings (target.operation);
-      auto limits = field_limits (*spec);
-      if (id && room->panels () && spec->choices.empty ()
-          && !std::holds_alternative<bool> (spec->initial))
-        if (auto *widget = room->panels ()->field (*id, target.name))
-          {
-            const auto original = limits;
-            limits = bauhaus::visible_limits (widget);
-            if (!d.settings ().get (zoom_step))
-              limits.step
-                  = original.increment (original.soft_min, original.soft_max);
-          }
-      editing = std::make_shared<edit> (*hit, *spec, image, base, id,
-                                        std::move (params), limits);
+      editing = std::make_shared<edit> (*hit, std::move (control), image, base,
+                                        id, std::move (params));
     }
   const auto current = editing;
   if (!current->current (d))
@@ -719,7 +790,7 @@ controller::dispatch (event next)
       return false;
     }
   if (next.action == phase::move || target.effect != shortcut_effect::edit)
-    current->adjust (next.amount, mods);
+    current->adjust (d, next.amount, mods);
   if (input.type == kind::scroll || input.type == kind::knob)
     settle = gtk::after (180,
                          [weak = weak_from_this ()]

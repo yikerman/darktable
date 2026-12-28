@@ -33,10 +33,12 @@ _description (desk &d, const shortcut_target &target)
   return std::format ("{} / {}", group, _ (action->label.c_str ()));
 }
 
-constexpr std::array effects{ N_ ("activate"), N_ ("edit"),  N_ ("up"),
-                              N_ ("down"),     N_ ("reset"), N_ ("top"),
-                              N_ ("bottom"),   N_ ("set"),   N_ ("toggle"),
-                              N_ ("on"),       N_ ("off"),   N_ ("focus") };
+constexpr std::array effects{ N_ ("activate"), N_ ("edit"),   N_ ("up"),
+                              N_ ("down"),     N_ ("reset"),  N_ ("top"),
+                              N_ ("bottom"),   N_ ("set"),    N_ ("toggle"),
+                              N_ ("on"),       N_ ("off"),    N_ ("focus"),
+                              N_ ("boost"),    N_ ("reduce"), N_ ("raise"),
+                              N_ ("lower"),    N_ ("right"),  N_ ("left") };
 
 std::string
 _title (desk &d, const shortcut &s)
@@ -332,6 +334,9 @@ struct editor : std::enable_shared_from_this<editor>
         auto *items = flat ? root : _group (operations_group, _ (op->label));
         add (items, { "", op->name, shortcut_effect::focus },
              _ ("processing module"));
+        for (const auto &element : graph_element::list (op->name))
+          add (items, { element.key, op->name, element.effects.front () },
+               _ ("graph"));
         for (const auto &spec : op->fields)
           {
             shortcut_target t{ spec.key, op->name, shortcut_effect::edit };

@@ -346,19 +346,25 @@ _check_input (desk &d)
   check (d.run ("undo") && editor.current () == root);
   auto *slider = room->exposure_slider (a);
   auto *track = bauhaus::track (slider);
+  auto *host = GTK_WIDGET (d.window ());
+  const int scale = gtk_widget_get_scale_factor (track);
+  send (std::format ("windowsize %1 {} {}", 1240 * scale, 930 * scale));
+  wait ([&] { return gtk_widget_get_height (host) >= 900; });
   check (gtk_widget_grab_focus (track));
   gtk_test_widget_wait_for_draw (track);
-  graphene_rect_t box;
-  check (gtk_widget_compute_bounds (track, GTK_WIDGET (d.window ()), &box));
-  const int scale = gtk_widget_get_scale_factor (track);
-  const auto pointer
-      = std::format ("mousemove --window %1 {} {} ",
-                     int ((box.origin.x + .5 * box.size.width) * scale),
-                     int ((box.origin.y + .5 * box.size.height) * scale));
-  // the 2x test display is only 640 logical pixels wide
-  const int x = int ((box.origin.x + .5 * box.size.width) * scale);
-  if (x > 1200)
-    send (std::format ("windowmove -- %1 {} 0", 1000 - x));
+  float x, y;
+  wait (
+      [&]
+        {
+          graphene_rect_t box;
+          check (gtk_widget_compute_bounds (track, host, &box));
+          x = box.origin.x + .5f * box.size.width;
+          y = box.origin.y + .5f * box.size.height;
+          auto *hit = gtk_widget_pick (host, x, y, GTK_PICK_DEFAULT);
+          return hit && (hit == track || gtk_widget_is_ancestor (hit, track));
+        });
+  const auto pointer = std::format ("mousemove --window %1 {} {} ",
+                                    int (x * scale), int (y * scale));
   send (pointer + "click 2");
   wait ([&] { return bauhaus::visible_limits (slider).soft_max == 18; });
   // the full range spans 36 EV. its stepping order is one tenth of an EV
@@ -383,8 +389,6 @@ _check_input (desk &d)
   send ("key Escape");
   wait ([&] { return !ctl->mapping (); });
   shortcuts::store (d, bindings);
-  if (x > 1200)
-    send ("windowmove %1 0 0");
   check (d.run ("second_window"));
   wait (
       [&]

@@ -15,6 +15,15 @@
 
 namespace dt
 {
+const graph_element *
+graph_element::find (const shortcut_target &target)
+{
+  for (const auto &element : list (target.operation))
+    if (target.name == element.key)
+      return &element;
+  return nullptr;
+}
+
 namespace shortcuts
 {
 std::vector<shortcut_effect>
@@ -27,6 +36,8 @@ effects_for (const shortcut_target &target)
     return {};
   if (target.name.empty ())
     return { focus, toggle, reset };
+  if (const auto *element = graph_element::find (target))
+    return { element->effects.begin (), element->effects.end () };
   const auto *spec = field (target);
   if (!spec)
     return {};
@@ -345,7 +356,7 @@ read_shortcuts (const std::string &text)
                            &speed, &disabled);
       if (type > unsigned (inputs::kind::axis) || device > 255
           || (mods & ~unsigned (gtk_accelerator_get_default_mod_mask ()))
-          || effect > unsigned (shortcut_effect::focus)
+          || effect > unsigned (shortcut_effect::left)
           || !(*name || *operation) || instance < -999 || instance > 999
           || !std::isfinite (speed) || std::abs (speed) > 1000000)
         invalid ();

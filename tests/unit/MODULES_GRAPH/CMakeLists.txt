@@ -1,0 +1,5 @@
+if(BUILD_DESKTOP)
+  dt_gtk_test(MODULES_GRAPH graph.cc TIFF::TIFF)
+  dt_desktop(test_MODULES_GRAPH)
+  dt_gtk_run(MODULES_GRAPH_2X env GDK_SCALE=2 $<TARGET_FILE:test_MODULES_GRAPH>)
+endif()

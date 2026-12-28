@@ -8,11 +8,13 @@
 #include "ops/atrous/settings.h"
 #include "ui/dtgtk/paint.hpp"
 #include "ui/gtk_ffi.hpp"
+#include "ui/gui/actions.hpp"
 #include "ui/gui/settings.hpp"
 #include "ui/panels/operation_gui.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <format>
 #include <glib/gi18n.h>
 #include <numbers>
 #include <utility>
@@ -50,6 +52,46 @@ constexpr std::array channels{
                "of luma and chroma tabs"),
            &s::edges, nullptr, .1, .2, .3, .4 }
 };
+
+using effect = shortcut_effect;
+constexpr std::array radius_effects{ effect::up, effect::down, effect::reset,
+                                     effect::top, effect::bottom };
+constexpr std::array node_effects{ effect::reset,  effect::boost,
+                                   effect::reduce, effect::raise,
+                                   effect::lower,  effect::right,
+                                   effect::left };
+bool
+_radius_fallback (shortcut_target &target, unsigned mods)
+{
+  target.speed *= mods & GDK_SHIFT_MASK ? 10. : .1;
+  return true;
+}
+
+bool
+_node_fallback (shortcut_target &target, unsigned mods)
+{
+  if (target.effect != effect::reset
+      || (mods != GDK_SHIFT_MASK && mods != GDK_CONTROL_MASK))
+    return false;
+  target.effect = mods == GDK_SHIFT_MASK ? effect::raise : effect::right;
+  return true;
+}
+
+constexpr graph_element
+_node (const char *key, const char *label)
+{
+  return { key, label, node_effects, effect::boost, _node_fallback };
+}
+
+constexpr std::array elements{ graph_element{ "graph/radius", N_ ("radius"),
+                                              radius_effects, effect::up,
+                                              _radius_fallback },
+                               _node ("graph/coarsest", N_ ("coarsest")),
+                               _node ("graph/coarser", N_ ("coarser")),
+                               _node ("graph/coarse", N_ ("coarse")),
+                               _node ("graph/fine", N_ ("fine")),
+                               _node ("graph/finer", N_ ("finer")),
+                               _node ("graph/finest", N_ ("finest")) };
 
 struct plot
 {
@@ -251,6 +293,103 @@ struct graph
       (p.*ch.lower).x[i] = knots[i];
   }
 
+  void
+  resize (float amount)
+  {
+    radius = std::clamp (radius * (1.f + .1f * amount), .25f / 6, 1.f);
+  }
+
+  void
+  node (s &p, int i, effect action, float amount) const
+  {
+    const auto &ch = channels[page];
+    auto &upper = p.*ch.upper;
+    auto &lower = p.*(ch.lower ? ch.lower : ch.upper);
+    const float step = amount / 100;
+    switch (action)
+      {
+      case effect::reset:
+        upper.y[i] = (s{}.*ch.upper).y[i];
+        if (ch.lower)
+          lower.y[i] = (s{}.*ch.lower).y[i];
+        break;
+      case effect::right:
+      case effect::left:
+        if (i > 0 && i < 5)
+          move (p, i,
+                upper.x[i]
+                    + (action == effect::right ? step : -step)
+                          * (upper.x[i + 1] - upper.x[i - 1] - .002f));
+        break;
+      case effect::boost:
+      case effect::reduce:
+      case effect::raise:
+      case effect::lower:
+        {
+          auto &line = action == effect::raise || action == effect::lower
+                           ? lower
+                           : upper;
+          const bool negative
+              = action == effect::reduce || action == effect::lower;
+          line = line.brushed (line.x[i],
+                               line.y[i] + (negative ? -step : step), radius);
+          break;
+        }
+      default:
+        broken_contract ("invalid node effect");
+      }
+  }
+
+  std::string
+  adjust (operation_values &values, const shortcut_target &target,
+          double amount)
+  {
+    const auto element
+        = std::ranges::find (elements, target.name, &graph_element::key);
+    const auto action = target.effect;
+    if (element == elements.begin ())
+      {
+        switch (action)
+          {
+          case effect::reset:
+            radius = 1.f / 6;
+            break;
+          case effect::top:
+            radius = 1;
+            break;
+          case effect::bottom:
+            radius = .25f / 6;
+            break;
+          case effect::up:
+          case effect::down:
+            resize (action == effect::up ? amount : -amount);
+            break;
+          default:
+            broken_contract ("invalid radius effect");
+          }
+        refresh ();
+        return std::format ("{} {:+.2f}", _ (element->label), radius);
+      }
+
+    const int i = element - elements.begin () - 1;
+    auto p = values.as<s> ();
+    node (p, i, action, amount);
+    values = p;
+    const auto &ch = channels[page];
+    const auto &line = p.*ch.upper;
+    const auto *name = _ (element->label);
+    if (action == effect::reset)
+      return std::format ("{}, {}", name, _ ("reset"));
+    if (action == effect::right || action == effect::left)
+      return std::format ("{}, {} {:+.2f}", name, _ ("x"), line.x[i]);
+    if (action == effect::raise || action == effect::lower)
+      return std::format ("{}, {} {:.2f}", name, _ ("threshold"),
+                          ch.lower ? (p.*ch.lower).y[i] : line.y[i]);
+    return std::format ("{}, {} {:+.2f}", name,
+                        ch.upper == &s::edges ? _ ("sharpness") : _ ("boost"),
+                        line.y[i] * 2 - 1);
+  }
+
   bool
   key (guint key, GdkModifierType mods)
   {
@@ -270,29 +409,20 @@ struct graph
         i = (i + (key == GDK_KEY_Page_Up ? 1 : 5)) % 6;
         break;
       case GDK_KEY_Home:
-        top.y[i] = .5f;
-        if (ch.lower)
-          (*current.*ch.lower).y[i] = 0;
+        node (*current, i, effect::reset, 0);
         break;
       case GDK_KEY_Left:
       case GDK_KEY_Right:
       case GDK_KEY_Up:
       case GDK_KEY_Down:
         {
-          const float step
-              = key == GDK_KEY_Up || key == GDK_KEY_Right ? .01f : -.01f;
-          if (key == GDK_KEY_Left || key == GDK_KEY_Right
-              || (mods & GDK_CONTROL_MASK))
-            {
-              if (i > 0 && i < 5)
-                move (*current, i,
-                      top.x[i] + step * (top.x[i + 1] - top.x[i - 1] - .002f));
-            }
-          else
-            {
-              auto &line = *current.*active;
-              line = line.brushed (line.x[i], line.y[i] + step, radius);
-            }
+          const bool horizontal = key == GDK_KEY_Left || key == GDK_KEY_Right
+                                  || (mods & GDK_CONTROL_MASK);
+          node (*current, i,
+                horizontal           ? effect::right
+                : active == ch.upper ? effect::boost
+                                     : effect::raise,
+                key == GDK_KEY_Up || key == GDK_KEY_Right ? 1 : -1);
           break;
         }
       default:
@@ -367,7 +497,7 @@ struct graph
     if (p.modifiers == GDK_ALT_MASK)
       return step_page (dy);
     else
-      radius = std::clamp (radius * (1.f - .1f * float (dy)), .25f / 6, 1.f);
+      resize (-dy);
     refresh ();
     return true;
   }
@@ -476,6 +606,12 @@ struct graph
 };
 }
 
+std::span<const graph_element>
+atrous_graph ()
+{
+  return elements;
+}
+
 panel_content
 atrous_panel (const panel_context &context, instance_id id)
 {
@@ -498,6 +634,12 @@ atrous_panel (const panel_context &context, instance_id id)
       [state] (const paint_context &c) { state->paint (c); },
       GTK_ACCESSIBLE_ROLE_SLIDER);
   state->area = area;
+  gtk::attach<field_address> (area, id, "graph");
+  gtk::attach<graph_control> (
+      area, [state] () -> const graph_element &
+        { return elements[state->selected.value_or (-1) + 1]; },
+      [state] (operation_values &p, const shortcut_target &target,
+               double amount) { return state->adjust (p, target, amount); });
   gtk_widget_set_margin_start (area, 10);
   gtk_widget_set_margin_end (area, 10);
   gtk_widget_set_focusable (area, true);
@@ -534,6 +676,8 @@ atrous_panel (const panel_context &context, instance_id id)
   fields.unbind = [state, unbind = std::move (fields.unbind)]
     {
       state->switched = {};
+      gtk::detach<graph_control> (state->area);
+      gtk::detach<field_address> (state->area);
       unbind_input (GTK_WIDGET (state->tabs));
       unbind_input (state->area);
       gtk_drawing_area_set_draw_func (GTK_DRAWING_AREA (state->area), nullptr,

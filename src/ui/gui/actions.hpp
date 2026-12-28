@@ -14,6 +14,7 @@
 #include <functional>
 #include <gtk/gtk.h>
 #include <memory>
+#include <span>
 
 namespace dt
 {
@@ -79,18 +80,44 @@ enum class shortcut_effect
   toggle,
   on,
   off,
-  focus
+  focus,
+  boost,
+  reduce,
+  raise,
+  lower,
+  right,
+  left
 };
 
 struct shortcut_target
 {
-  // a command name, or the field key within an operation
+  // a command name, field key or graph element within an operation
   std::string name;
   std::string operation{};
   shortcut_effect effect = shortcut_effect::activate;
   int instance = 0; // zero follows preferences, negative counts from the end
   double speed = 1;
   bool operator== (const shortcut_target &) const = default;
+};
+
+struct graph_element
+{
+  const char *key, *label;
+  std::span<const shortcut_effect> effects;
+  shortcut_effect movement;
+  bool (*fallback) (shortcut_target &, unsigned);
+
+  static std::span<const graph_element> list (std::string_view operation);
+  static const graph_element *find (const shortcut_target &target);
+};
+
+struct operation_values;
+struct graph_control
+{
+  std::function<const graph_element &()> pointed;
+  std::function<std::string (operation_values &, const shortcut_target &,
+                             double)>
+      adjust;
 };
 
 struct shortcut

@@ -62,6 +62,8 @@ name (const shortcut_target &target)
   std::string result = op ? _ (op->label) : target.operation;
   if (const auto *spec = field (target))
     result += std::string (" / ") + _ (spec->label);
+  else if (const auto *element = graph_element::find (target))
+    result += std::format (" / {} / {}", _ ("graph"), _ (element->label));
   return result;
 }
 
