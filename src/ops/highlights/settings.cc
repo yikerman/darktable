@@ -17,11 +17,25 @@ using enum highlight_method;
 highlight_method
 s::method (input_kind kind) const
 {
-  if (kind == input_kind::xtrans && mode == laplacian)
+  if ((kind == input_kind::linear_raw && mode != highlight_method::clip)
+      || (kind == input_kind::xtrans && mode == laplacian))
     return opposed;
   if (kind == input_kind::bayer || kind == input_kind::xtrans)
     return mode;
   return highlight_method::clip;
+}
+
+sensor_levels
+s::saturation (input_kind kind, const sensor_levels &input) const
+{
+  const auto active = method (kind);
+  if (active == opposed || active == laplacian || active == segments)
+    return input;
+  const auto level
+      = kind == input_kind::linear_raw
+            ? std::max (1.f, std::min ({ input[0], input[1], input[2] }))
+            : std::max ({ 1.f, input[0], input[1], input[2] });
+  return { level, level, level, input[3] };
 }
 
 static std::optional<s>
@@ -67,10 +81,18 @@ _memory (const s &p, const operation_frame &frame)
     case opposed:
     case segments:
       {
-        // opposed reduces seven accumulators per column on 64-row stripes
-        const auto columns = 28u * std::size_t (frame.bounds.width);
+        const auto width = std::size_t (frame.bounds.width);
+        const auto columns = 7 * sizeof (float) * width;
         if (p.method (frame.facts->kind ()) == opposed)
-          return { .bytes_per_pixel = 2, .fixed_bytes = 16 + columns };
+          {
+            // even a narrow crop needs a whole mask cell and a whole stripe
+            const auto height = std::size_t (frame.bounds.height);
+            const auto cells
+                = std::max (width / 3, 1uz) * std::max (height / 3, 1uz);
+            const auto stripes = (height + 63) / 64;
+            return { .fixed_bytes = 16 + 2 * sizeof (std::int32_t) * cells
+                                    + columns * (1 + stripes) };
+          }
         // one full mosaic, 3x3 cells for masks, component topology and
         // recovery
         return { .bytes_per_pixel = 16,
@@ -197,15 +219,9 @@ extern const operation_spec highlights_spec = operation_definition<s>{
   .writes_raster = true,
   .order = 4,
   .initial = _initial,
-  .saturation =
-      [] (const s &p, const operation_frame &frame, const sensor_levels &input)
-    {
-      const auto method = p.method (frame.facts->kind ());
-      if (method == opposed || method == laplacian || method == segments)
-        return input;
-      const auto maximum = std::max ({ 1.f, input[0], input[1], input[2] });
-      return sensor_levels{ maximum, maximum, maximum, input[3] };
-    },
+  .saturation
+  = [] (const s &p, const operation_frame &frame, const sensor_levels &input)
+    { return p.saturation (frame.facts->kind (), input); },
   .reading = reading_domain::summary,
   .view = parameters<highlights_view> (
       { { .key = "mask",

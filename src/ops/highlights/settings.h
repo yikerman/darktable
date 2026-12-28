@@ -7,7 +7,7 @@
 
 #pragma once
 
-#include "core/input_kind.h"
+#include "ir/edit_binding.h"
 
 namespace dt::ops
 {
@@ -58,6 +58,7 @@ struct highlights_settings
   int scales = 6;
 
   highlight_method method (input_kind kind) const;
+  sensor_levels saturation (input_kind kind, const sensor_levels &input) const;
   bool operator== (const highlights_settings &) const = default;
 };
 }

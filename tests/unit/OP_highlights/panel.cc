@@ -7,7 +7,7 @@
 
 #include "ops/highlights/settings.h"
 #include "session/prepare_import.h"
-#include "tests/unit/OP_demosaic/fixtures.h"
+#include "tests/unit/RAW_INPUT_CONTROLS/fixture.h"
 #include "tests/unit/support/profile.h"
 #include "ui/gtk_ffi.hpp"
 #include "ui/views/darkroom.hpp"
@@ -38,14 +38,19 @@ main ()
     edit_events events;
     work_queue workers{ 2 };
     const auto raw = paths.home / "raw.dng", xtrans = paths.home / "fuji.dng",
-               rgb = paths.home / "rgb.ppm";
+               rgb = paths.home / "rgb.ppm",
+               linear = paths.home / "linear.dng",
+               four = paths.home / "four.dng";
     cases::write_mosaic (raw, false);
     cases::write_mosaic (xtrans, true);
+    cases::write_linear (linear);
+    cases::write_sensor (four, { input_kind::four_color });
     std::ofstream (rgb, std::ios::binary) << "P6\n2 2\n255\nabcdefghijkl";
-    const auto versions = import_photos (store, events,
-                                         std::array{ prepare_import (raw),
-                                                     prepare_import (xtrans),
-                                                     prepare_import (rgb) });
+    const auto versions = import_photos (
+        store, events,
+        std::array{ prepare_import (raw), prepare_import (xtrans),
+                    prepare_import (rgb), prepare_import (linear),
+                    prepare_import (four) });
     darkroom room (app, store, events, workers);
     const auto wait = [&]
       {
@@ -76,7 +81,13 @@ main ()
         return widget;
       };
     const auto mode = [&] { return GTK_DROP_DOWN (field ("mode")); };
-    const auto open = [&] (int i, guint count, guint selected)
+    constexpr std::array bayer{ "inpaint opposed", "reconstruct in LCh",
+                                "clip highlights", "segmentation based",
+                                "guided laplacians" };
+    constexpr std::array linear_raw{ "inpaint opposed", "clip highlights" };
+    constexpr std::array only_clip{ "clip highlights" };
+    const auto open
+        = [&] (int i, std::span<const char *const> names, guint selected)
       {
         _check (room.open (versions[i]));
         wait ();
@@ -87,18 +98,15 @@ main ()
           }
         _check (room.panels ()->focus (id ()));
         auto *model = gtk_drop_down_get_model (mode ());
-        _check (g_list_model_get_n_items (model) == count);
+        _check (g_list_model_get_n_items (model) == names.size ());
         _check (gtk_drop_down_get_selected (mode ()) == selected);
         _check (bauhaus::visible_limits (field ("clip")).digits == 3);
-        const std::array names{ "inpaint opposed", "reconstruct in LCh",
-                                "clip highlights", "segmentation based",
-                                "guided laplacians" };
-        for (guint j = 0; j < count; ++j)
+        for (guint j = 0; j < names.size (); ++j)
           _check (std::string_view (
                       gtk_string_list_get_string (GTK_STRING_LIST (model), j))
-                  == names[count == 1 ? 2 : j]);
+                  == names[j]);
       };
-    open (0, 5, 0);
+    open (0, bayer, 0);
     _check (settings ().mode == highlight_method::opposed);
     for (guint m : { 1u, 2u, 4u, 3u })
       {
@@ -145,19 +153,49 @@ main ()
     _check (settings () == kept && room.save ());
     auto old = gtk::hold (mode ());
     auto old_clip = gtk::hold (clip);
-    open (1, 4, 0);
+    open (1, std::span (bayer).first (4), 0);
     gtk_drop_down_set_selected (old.get (), 1);
     gtk_toggle_button_set_active (old_clip.get (), true);
     _check (settings ().mode == highlight_method::opposed);
     gtk_drop_down_set_selected (mode (), 3);
     wait ();
     _check (settings ().mode == highlight_method::segments && room.save ());
-    open (2, 1, 0);
+    open (2, only_clip, 0);
     _check (settings ().mode == highlight_method::clip);
-    open (0, 5, 4);
+    open (4, only_clip, 0);
+    _check (settings ().mode == highlight_method::clip);
+    open (3, linear_raw, 0);
+    _check (settings ().mode == highlight_method::opposed
+            && find_instance (*current (), id ())->enabled);
+    _check (
+        !room.view ()->accepted ()->frame->readings.at (id ()).as<bool> ());
+    for (auto *key : { "iterations", "scales", "solid_color", "combine",
+                       "candidating", "recovery", "strength", "noise_level" })
+      _check (!gtk_widget_get_visible (field (key)));
+    auto *mark = toggle ("clip");
+    const auto original = current ();
+    gtk_toggle_button_set_active (mark, true);
+    wait ();
+    _check (gtk_toggle_button_get_active (mark) && current () == original);
+    _check (room.view ()->accepted ()->frame->mask_displayed);
+    gtk_drop_down_set_selected (mode (), 1);
+    wait ();
+    _check (!gtk_toggle_button_get_active (mark)
+            && settings ().mode == highlight_method::clip && room.save ());
+    open (0, bayer, 4);
     _check (settings () == kept);
-    open (1, 4, 3);
+    open (1, std::span (bayer).first (4), 3);
     _check (settings ().mode == highlight_method::segments);
+    open (3, linear_raw, 1);
+    _check (settings ().mode == highlight_method::clip);
+    _check (room.panels ()->preset (id (), "check"));
+    wait ();
+    _check (settings () == kept && gtk_drop_down_get_selected (mode ()) == 0
+            && !gtk_widget_get_visible (field ("iterations")));
+    _check (room.panels ()->reset (id ()));
+    wait ();
+    _check (settings ().mode == highlight_method::opposed
+            && gtk_drop_down_get_selected (mode ()) == 0);
   }
   g_object_unref (app);
 }

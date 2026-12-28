@@ -8,6 +8,7 @@
 #include "ir/edit_order.h"
 #include "core/decoded_image.h"
 #include "ir/operation_definition.hpp"
+#include "ir/sensor_prefix.h"
 
 #include <algorithm>
 #include <cmath>
@@ -474,10 +475,10 @@ valid_edit::working_start () const
   if (image.input.kind == input_kind::rgb)
     return 0;
   const auto ops = operations ();
-  const auto first = first_rgb (image);
+  const auto first = sensor_end (image);
 
-  // only an enabled manual transfer requests a camera RGB prefix. a layer
-  // from another photograph or an earlier working-space edit ends it
+  // a manual transfer extends the camera RGB prefix up to the first
+  // working-space edit or layer from another photograph
   for (std::size_t i = first; i < ops.size (); ++i)
     if (ops[i].spec->input_transfer && image.stack[i].enabled)
       {

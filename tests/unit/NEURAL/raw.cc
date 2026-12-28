@@ -214,10 +214,18 @@ main ()
           < 2e-6f);
   auto linear_doc = read_document (catalog, ids.front ());
   auto edited = *linear_doc.root;
-  cases::set (cases::step<ops::highlights_settings> (edited).params,
-              &ops::highlights_settings::clip, .625f);
-  cases::set (cases::step<exposure_settings> (edited).params,
-              &exposure_settings::ev, -1.f);
+  const auto adjust = [] (edit &image)
+    {
+      auto &highlights = cases::step<ops::highlights_settings> (image).params;
+      _check (highlights.as<ops::highlights_settings> ().mode
+              == ops::highlight_method::opposed);
+      cases::set (highlights, &ops::highlights_settings::mode,
+                  ops::highlight_method::clip);
+      cases::set (highlights, &ops::highlights_settings::clip, .625f);
+      cases::set (cases::step<exposure_settings> (image).params,
+                  &exposure_settings::ev, -1.f);
+    };
+  adjust (edited);
   linear_doc.root = checked (validate_order (std::move (edited)));
   document_session live (linear_doc);
   inputs[0].live = live.capture_save ();
@@ -338,10 +346,7 @@ main ()
                                                .reads
                                            == picture::mosaic;
                                   }));
-  cases::set (cases::step<ops::highlights_settings> (next).params,
-              &ops::highlights_settings::clip, .625f);
-  cases::set (cases::step<exposure_settings> (next).params,
-              &exposure_settings::ev, -1.f);
+  adjust (next);
   reopened.root = checked (validate_order (std::move (next)));
   const auto error = _error (preview.after, reopened);
   std::cout << "preview vs reopened max abs error " << error << "\n"

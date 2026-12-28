@@ -7,6 +7,7 @@
 
 #include "kernels/diffuse_decompose.h"
 #include "kernels/highlights_analyze.h"
+#include "kernels/highlights_analyze_linear.h"
 #include "kernels/highlights_bilinear.h"
 #include "kernels/highlights_clip.h"
 #include "kernels/highlights_guide.h"
@@ -16,6 +17,7 @@
 #include "kernels/highlights_lch.h"
 #include "kernels/highlights_lch_xtrans.h"
 #include "kernels/highlights_opposed.h"
+#include "kernels/highlights_opposed_linear.h"
 #include "kernels/highlights_raster.h"
 #include "kernels/highlights_remosaic.h"
 #include "ops/highlights/segments.h"
@@ -162,17 +164,22 @@ _reconstruct (device_chain &chain, const image_buffer &input,
     return _laplacian (chain, input, p, sensor.filters, clip, g);
 
   // rawprepare has already applied the reference illuminant
+  const bool linear = facts.kind () == input_kind::linear_raw;
   const auto analysis
       = invoke_image (chain, { 0, 0, 1, 1 }, rgba, {},
-                      kernels::highlights_analyze, input, sensor.filters, a, b,
-                      c, clip * g[0], clip * g[1], clip * g[2], 1.f, 1.f, 1.f);
+                      linear ? kernels::highlights_analyze_linear
+                             : kernels::highlights_analyze,
+                      input, sensor.filters, a, b, c, clip * g[0], clip * g[1],
+                      clip * g[2], 1.f, 1.f, 1.f);
   if (context.reading && method == highlight_method::opposed)
     {
       chain.read_host (analysis);
       context.reading->emplace (analysis (0, 0, 3) != 0.f);
     }
   auto opposed
-      = invoke_image (chain, area, format, grid, kernels::highlights_opposed,
+      = invoke_image (chain, area, format, grid,
+                      linear ? kernels::highlights_opposed_linear
+                             : kernels::highlights_opposed,
                       input, sensor.filters, a, b, c, clip * g[0], clip * g[1],
                       clip * g[2], 1.f, 1.f, 1.f, analysis);
   if (method == highlight_method::segments)
@@ -200,7 +207,10 @@ highlights_raster (device_chain &chain, const image_buffer &candidate,
   const auto &facts = *context.frame.facts;
   const auto sensor = _pattern (facts);
   const auto [a, b, c] = sensor.words;
-  const auto &g = context.saturation;
+  // linear RAW reports the post-clip levels to the mask (highlights.c:933-946)
+  const auto g = facts.kind () == input_kind::linear_raw
+                     ? p.saturation (facts.kind (), context.saturation)
+                     : context.saturation;
   const float clip = _threshold (p.clip, p.method (facts.kind ()));
   return invoke_image (
       chain, context.window, { color_model::none, channel_role::coverage },

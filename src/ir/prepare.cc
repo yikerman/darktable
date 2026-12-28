@@ -6,6 +6,7 @@
 */
 
 #include "ir/prepare.h"
+#include "ir/sensor_prefix.h"
 
 #include <algorithm>
 #include <ranges>
@@ -39,7 +40,7 @@ output_start (const edit &image, const render_options &options)
 std::size_t
 resize_start (const edit &image, const render_options &options)
 {
-  return options.resize_early ? first_rgb (image)
+  return options.resize_early ? sensor_end (image)
                               : output_start (image, options);
 }
 

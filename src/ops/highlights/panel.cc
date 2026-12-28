@@ -108,15 +108,18 @@ struct controls : std::enable_shared_from_this<controls>
       }
     active = button;
     mask = which;
-    claim = context.take_canvas ({ .view =
-                                       [this] (render_options &options)
-                                     {
-                                       const auto *now = context.find (id);
-                                       if (now && now->enabled && active)
-                                         options.view = view_of<s> (
-                                             id, highlights_view{ mask });
-                                     },
-                                   .ended = [this] { clear (); } });
+    claim = context.take_canvas (
+        { .view =
+              [this] (render_options &options)
+            {
+              const auto *now = context.find (id);
+              if (now && now->enabled && active)
+                {
+                  options.view = view_of<s> (id, highlights_view{ mask });
+                  options.view->monitor_codes = kind == input_kind::linear_raw;
+                }
+            },
+          .ended = [this] { clear (); } });
   }
 
   void

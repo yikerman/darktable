@@ -1,5 +1,6 @@
 dt_operation(highlights PANEL QUICK KERNELS
   highlights_clip highlights_raster highlights_analyze highlights_opposed
+  highlights_analyze_linear highlights_opposed_linear
   highlights_lch highlights_lch_xtrans highlights_inpaint
   highlights_interpolate highlights_bilinear diffuse_decompose
   highlights_guide highlights_heat highlights_remosaic

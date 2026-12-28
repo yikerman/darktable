@@ -149,8 +149,7 @@ make_cache_key (const render_request &request, const decoded_image &original,
       const auto &image = *bound;
       const auto ops = bound.operations ();
       const auto start = bound.working_start ();
-      const bool deferred
-          = start && ops[start - 1].spec->reads == picture::rgb;
+      const bool deferred = start > first_rgb (image);
       const auto &needed = closure.inputs.at (prefix);
       auto &part = key->upstream.emplace_back ();
       part.layers = needed.layers;
@@ -223,7 +222,7 @@ make_cache_key (const render_request &request, const decoded_image &original,
               if (deferred && i < start && bound.needs_working (i))
                 part.stack.back ().params.name = item.params.name;
             }
-          // a transfer outside the prefix can even change a mask at demosaic
+          // deferring the camera profile can change a mask inside this prefix
           if (deferred && i < start)
             part.camera_steps = part.stack.size ();
           if (item.id == prefix.through)

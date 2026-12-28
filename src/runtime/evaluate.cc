@@ -400,6 +400,8 @@ struct stage_run
                     : blend_scene (chain, current, *result, item, planes,
                                    step.publish_mask ? &raster : nullptr,
                                    step.suppress_mask);
+    if (context.view && request.options.view->monitor_codes)
+      camera.reset ();
     if (step.publish_mask && raster)
       masks.emplace (item.id, std::move (*raster));
     for (const auto id : step.release)
