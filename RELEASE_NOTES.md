@@ -89,6 +89,14 @@ changes (where available).
 
 ## Other Changes
 
+- Choose module groups and quick access controls in the darkroom.
+  Search for an inactive module or open it with a shortcut. Its
+  first adjustment adds a single history entry.
+
+- Rename, duplicate and reorder instances from their headers.
+  Review edit details, compare versions and undo history compression
+  from the darkroom.
+
 - Choose high quality resampling to apply edits at full resolution
   before reducing an export. The desktop and command line use the
   same preset and default to processing on the smaller grid.
