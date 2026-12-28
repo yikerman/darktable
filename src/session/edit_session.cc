@@ -28,11 +28,32 @@ edit_session::edit_session (snapshot initial)
 }
 
 void
+edit_session::bind_frame (source_geometry original)
+{
+  pre (untouched () && !source);
+  checked (check_frame (accepted (), original));
+  source = original;
+}
+
+bool
+edit_session::admits (const snapshot &next) const
+{
+  if (!source)
+    return true;
+  const auto result = check_frame (next, *source);
+  if (!result && rejected_frame)
+    rejected_frame (result.error ().reason);
+  return result.has_value ();
+}
+
+void
 edit_session::initialize (snapshot initial)
 {
   if (!untouched () || !accepted ()->stack.empty ()
       || initial->source != accepted ()->source)
     throw std::logic_error ("cannot replace an active session");
+  if (source)
+    checked (check_frame (initial, *source));
   history.front () = initial;
 }
 
@@ -64,6 +85,8 @@ edit_session::apply (snapshot next)
     return edit_result::rejected;
   if (*next == *accepted ())
     return edit_result::unchanged;
+  if (!admits (next))
+    return edit_result::rejected;
   append (next);
   return edit_result::changed;
 }
@@ -144,6 +167,8 @@ edit_session::update (gesture token, snapshot next)
     return edit_result::rejected;
   if (*next == **preview)
     return edit_result::unchanged;
+  if (!admits (next))
+    return edit_result::rejected;
   preview = next;
   return edit_result::changed;
 }

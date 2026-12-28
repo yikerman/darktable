@@ -10,6 +10,7 @@
 #include "codecs/camera_facts.h"
 #include "ir/edit_binding.h"
 #include <array>
+#include <expected>
 
 namespace dt::ops
 {
@@ -60,6 +61,10 @@ struct ashift_warp
 
   frame_change geometry () const;
 };
+
+// a neutral correction has no warp. an invalid one has a reason
+std::expected<std::optional<ashift_warp>, const char *>
+solve_ashift (const ashift_settings &p, pixel_rect bounds, double scale = 1);
 
 std::optional<ashift_warp>
 resolve_ashift (const ashift_settings &p, pixel_rect bounds, double scale = 1);

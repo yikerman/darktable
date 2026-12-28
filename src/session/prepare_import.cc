@@ -93,10 +93,16 @@ prepare_import (const import_file &file, std::stop_token stop,
   fields["height"] = std::to_string (shown.height);
   fields["full_width"] = std::to_string (facts.full.width);
   fields["full_height"] = std::to_string (facts.full.height);
+  fields["exif_orientation"] = std::to_string (facts.exif_orientation);
   fields["monochrome"] = facts.kind () == input_kind::monochrome ? "1" : "0";
   if (facts.raw ())
     {
       fields["kind"] = "raw";
+      fields["active_x"] = std::to_string (facts.active.x);
+      fields["active_y"] = std::to_string (facts.active.y);
+      fields["active_width"] = std::to_string (facts.active.width);
+      fields["active_height"] = std::to_string (facts.active.height);
+      fields["fuji_rotation_pos"] = std::to_string (facts.fuji_rotation_pos);
       fields["baseline_exposure"] = fact_text (facts.baseline_exposure);
     }
   else if (facts.decoder == image_decoder::pfm

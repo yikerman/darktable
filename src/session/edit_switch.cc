@@ -152,9 +152,12 @@ edit_switch::poll_open ()
     {
       auto opened = ready->get ();
       pending.reset ();
-      bound = std::make_shared<bound_image> (
+      auto next = std::make_shared<bound_image> (
           std::move (opened.data), events,
           camera_exposure (opened.source.facts));
+      next->document.editor.bind_frame (
+          geometry_of (original_frame (opened.source)));
+      bound = std::move (next);
       edited_on_open = opened.edited;
       bound->actions.gesture_ended = wake;
       return std::move (opened.source);

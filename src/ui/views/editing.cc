@@ -650,16 +650,12 @@ _operations (desk &d)
 {
   auto list = std::make_shared<std::vector<action_list::handle>> ();
   for (const auto *spec : operations ())
-    list->push_back (d.actions ().add (
-        { std::string ("add/") + spec->name,
-          spec->label,
-          [name = spec->name] (const action_call &c)
-            {
-              if (!c.host.editor ()->add_operation (name))
-                c.host.report (_ ("operation unavailable at this stage"),
-                               severity::warning);
-            },
-          { "darkroom" } }));
+    list->push_back (
+        d.actions ().add ({ std::string ("add/") + spec->name,
+                            spec->label,
+                            [name = spec->name] (const action_call &c)
+                              { c.host.editor ()->add_operation (name); },
+                            { "darkroom" } }));
   return list;
 }
 }

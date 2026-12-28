@@ -63,6 +63,12 @@ single samples before demosaic (568e41788a src/develop/blends/blendif_raw.c:71-3
 groups, raster planes and blur. A color channel, guided feathering and the detail plane need RGB. A style can
 carry the sensor blend and its masks. The destination still supplies its normalization and demosaic.
 
+An edit fragment has no input dimensions. `check_frame()` binds the enabled geometry of a structurally valid
+edit to the original before it enters history. This includes the effects of sensor borders, orientation and
+upstream crops. An operation declaring `frame_error` can refuse that input, for example when a projective
+denominator crosses zero. Its geometry and kernel must never silently substitute an identity transform.
+A warp can guarantee `fixed_bounds` without supporting blending, as lens correction does.
+
 An operation with `writes_raster` supplies a plane when `operation_context::raster` is set. Declare its support
 and scratch space when `operation_frame::raster` is true. An `operation_raster` mask names its producer by
 instance. It follows the current settings of that instance, including after an asset replacement. A missing

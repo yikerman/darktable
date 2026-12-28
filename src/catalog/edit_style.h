@@ -15,6 +15,10 @@
 
 namespace dt
 {
+// read only the immutable facts of the source, never a version's overrides
+source_geometry imported_geometry (const metadata_fields &source,
+                                   input_kind kind);
+
 struct recipe_options
 {
   std::string description{};

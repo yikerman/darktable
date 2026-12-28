@@ -68,6 +68,12 @@ camera_fields ()
                                           { "height", true },
                                           { "full_width", true },
                                           { "full_height", true },
+                                          { "exif_orientation", true, false },
+                                          { "active_x", true, false },
+                                          { "active_y", true, false },
+                                          { "active_width", true, false },
+                                          { "active_height", true, false },
+                                          { "fuji_rotation_pos", true, false },
                                           { "artist", false },
                                           { "description", false },
                                           { "copyright", false } };

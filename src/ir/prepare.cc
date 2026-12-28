@@ -254,7 +254,7 @@ _output (prepared_stage &stage, const render_options &options)
       step.change = step.apply ? step.op.geometry (step.frame)
                                : unchanged (step.frame.bounds);
       stage.frame.bounds = next (step.change.bounds);
-      if (step.moves () && !step.op.spec->preserves_frame ())
+      if (step.apply && !step.op.spec->fixed_bounds)
         map = grid_after (map, native, step.change);
       if (std::ranges::any_of (step.produce,
                                [&] (mask_id id)

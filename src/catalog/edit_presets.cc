@@ -428,6 +428,9 @@ apply_defaults (catalog_store &store, const valid_edit &basic,
         }
       result.automatic = true;
     }
+  if (requires_frame (result.root))
+    checked (check_frame (result.root,
+                          imported_geometry (facts, result.root->input.kind)));
   return result;
 }
 

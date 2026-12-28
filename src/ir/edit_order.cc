@@ -6,6 +6,7 @@
 */
 
 #include "ir/edit_order.h"
+#include "core/decoded_image.h"
 
 #include <algorithm>
 #include <cmath>
@@ -37,8 +38,11 @@ explain (const edit_error &error)
     "duplicate mask",
     "a mask comes after its reader",
     "a mask contains itself",
-    "no identities are left"
+    "no identities are left",
+    "invalid geometry"
   };
+  if (error.reason)
+    return error.reason;
   if (error.fact)
     return error.operation + " needs " + error.fact;
   std::string text = "invalid edit: ";
@@ -365,6 +369,87 @@ valid_edit::needs_working (std::size_t index) const
          || std::ranges::any_of (
              dt::operations (), [&] (const operation_spec *op)
                { return op->input_transfer && spec.order > op->order; });
+}
+
+source_geometry
+geometry_of (const operation_frame &original)
+{
+  const auto &facts = *original.facts;
+  return { original.bounds, facts.active, facts.exif_orientation,
+           facts.fuji_rotation_pos };
+}
+
+static std::size_t
+_checked_prefix (const valid_edit &image)
+{
+  const auto ops = image.operations ();
+  for (auto i = ops.size (); i; --i)
+    if (ops[i - 1].spec->frame_error && image->stack[i - 1].enabled)
+      return i;
+  return 0;
+}
+
+bool
+requires_frame (const valid_edit &image)
+{
+  return _checked_prefix (image) != 0;
+}
+
+edit_change
+check_frame (const valid_edit &image, const source_geometry &source)
+{
+  const auto count = _checked_prefix (image);
+  if (!count)
+    return image;
+  if (!source.bounds.width)
+    return std::unexpected (
+        edit_error{ .what = edit_problem::geometry,
+                    .reason = "open the photograph to check the correction on "
+                              "the original frame" });
+  // geometry depends on the sampling pattern, not the file encoding
+  input_facts facts{ .decoder = image_decoder::tiff,
+                     .full = source.bounds,
+                     .active = source.active,
+                     .exif_orientation = source.orientation,
+                     .fuji_rotation_pos = source.fuji_rotation_pos };
+  switch (image->input.kind)
+    {
+    case input_kind::rgb:
+      break;
+    case input_kind::four_color:
+      facts.fourth.emplace ();
+      [[fallthrough]];
+    case input_kind::bayer:
+      facts.decoder = image_decoder::bayer;
+      break;
+    case input_kind::xtrans:
+      facts.decoder = image_decoder::xtrans;
+      break;
+    case input_kind::monochrome:
+      facts.decoder = image_decoder::monochrome;
+      break;
+    case input_kind::linear_raw:
+      facts.decoder = image_decoder::linear_raw;
+      break;
+    }
+  operation_frame frame{ tag<space::input> (source.bounds), 1, &facts };
+  const auto ops = image.operations ();
+  for (std::size_t i = 0; i < count; ++i)
+    {
+      const auto &item = image->stack[i];
+      if (!item.enabled)
+        continue;
+      const auto &op = ops[i];
+      if (op.spec->frame_error)
+        if (const auto *reason = op.spec->frame_error (op.settings, frame))
+          return std::unexpected (edit_error{ .what = edit_problem::geometry,
+                                              .instance = item.id,
+                                              .operation = item.params.name,
+                                              .reason = reason });
+      if (i + 1 < count && !op.spec->fixed_bounds)
+        frame.bounds = next (op.geometry (frame).bounds);
+    }
+  return image;
 }
 
 std::size_t

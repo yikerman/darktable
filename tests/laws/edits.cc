@@ -212,7 +212,11 @@ any_change (dice &d, const photograph &photo, const valid_edit &image)
   if (!image->masks.empty ())
     a.last_mask = image->masks.rbegin ()->first.value;
   a.change ();
-  return validate_order (std::move (a.image)).value_or (image);
+  const auto next = validate_order (std::move (a.image));
+  if (!next)
+    return image;
+  return check_frame (*next, geometry_of (original_frame (photo.original)))
+      .value_or (image);
 }
 
 static pixel_rect
@@ -258,6 +262,18 @@ any_options (dice &d, const edit &image, const decoded_image &original)
     if (part.enabled && reached (part.producer) && d.one_in (3))
       options.plane = id;
   options.detail = image.input.kind != input_kind::rgb && d.one_in (3);
+  if (!options.unframed.empty ())
+    {
+      // bypassing a crop may invalidate a later perspective correction
+      edit shown = image;
+      for (auto &item : shown.stack)
+        if (options.unframed.contains (item.id))
+          item.enabled = false;
+      const auto valid = validate_order (std::move (shown));
+      if (!valid
+          || !check_frame (*valid, geometry_of (original_frame (original))))
+        options.unframed.clear ();
+    }
   const auto bounds = photo_bounds (image, original, options);
   options.region = d.one_in (3) ? bounds : _part (d, bounds);
   if (d.one_in (4))

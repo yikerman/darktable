@@ -228,6 +228,8 @@ template <operation_settings T> struct operation_definition
       = nullptr;
   frame_change (*geometry) (const T &, const operation_frame &) = nullptr;
   bool blend_geometry = false;
+  bool fixed_bounds = false;
+  const char *(*frame_error) (const T &, const operation_frame &) = nullptr;
   bool (*valid) (const T &) = nullptr;
   bool uses_target = false;
   bool output_effect = false;
@@ -347,6 +349,11 @@ template <operation_settings T> struct operation_definition
     if (geometry)
       spec.geometry = [f = geometry] (const typed_settings &x,
                                       const operation_frame &frame)
+        { return f (x.as<T> (), frame); };
+    spec.fixed_bounds = spec.preserves_frame () || fixed_bounds;
+    if (frame_error)
+      spec.frame_error = [f = frame_error] (const typed_settings &x,
+                                            const operation_frame &frame)
         { return f (x.as<T> (), frame); };
     if (initial)
       spec.initial

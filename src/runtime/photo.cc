@@ -135,7 +135,7 @@ _projection (const edit &image, std::optional<instance_id> instance,
         }
       if (const auto change = _change (item, frame, options))
         {
-          if (frame.native && !operation (item.params.name).preserves_frame ())
+          if (frame.native && !operation (item.params.name).fixed_bounds)
             {
               const operation_frame native{ tag<space::input> (*frame.native),
                                             1, frame.facts };

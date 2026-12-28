@@ -128,14 +128,15 @@ ashift_valid (const s &p, pixel_rect bounds)
   return lo > 0 || hi < 0;
 }
 
-std::optional<ashift_warp>
-resolve_ashift (const s &p, pixel_rect b, double scale)
+std::expected<std::optional<ashift_warp>, const char *>
+solve_ashift (const s &p, pixel_rect b, double scale)
 {
-  if (_neutral (p))
-    return {};
   auto m = ashift_matrix (p, b);
   auto [lo, hi] = _range (m, b.width, b.height);
   if (lo <= 0 && hi >= 0)
+    return std::unexpected (N_ ("part of the image would project to infinity, "
+                                "reduce the rotation or lens shift"));
+  if (_neutral (p))
     return {};
   if (hi < 0)
     {
@@ -159,9 +160,11 @@ resolve_ashift (const s &p, pixel_rect b, double scale)
   const double h
       = scale * std::floor (((bottom - top) / scale + 1) * (p.cb - p.ct));
   if (w < 4 * scale || h < 4 * scale)
-    return {};
+    return std::unexpected (
+        N_ ("the perspective crop must be at least 4 by 4 pixels"));
   if (w > INT_MAX || h > INT_MAX)
-    throw std::length_error ("unrepresentable perspective grid");
+    return std::unexpected (
+        N_ ("the perspective correction exceeds the image size limit"));
   // crop offsets refer to the integral raster that is actually delivered
   const double offset = .5 * (1 - scale);
   const matrix local
@@ -179,6 +182,15 @@ resolve_ashift (const s &p, pixel_rect b, double scale)
                       lo,
                       hi,
                       { b.x + b.width * .5, b.y + b.height * .5 } };
+}
+
+std::optional<ashift_warp>
+resolve_ashift (const s &p, pixel_rect b, double scale)
+{
+  auto result = solve_ashift (p, b, scale);
+  if (!result)
+    throw std::invalid_argument (result.error ());
+  return *std::move (result);
 }
 
 static matrix
@@ -369,6 +381,13 @@ extern const operation_spec ashift_spec = operation_definition<s>{
         .hidden = true } },
   .needs = _needs,
   .geometry = _geometry,
+  .frame_error = [] (const s &p, const operation_frame &frame) -> const char *
+    {
+      const auto solved
+          = solve_ashift (p, frame.native.value_or (frame.bounds),
+                          frame.native ? 1 : frame.scale);
+      return solved ? nullptr : solved.error ();
+    },
   .valid = _valid,
   .order = 15,
   .single_instance = true

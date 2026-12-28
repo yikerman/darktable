@@ -611,9 +611,25 @@ commit_edit (context &c, live_document open, const list &changes)
   // alone
   {
     edit_session scratch (document.editor.current ());
+    const auto &source = document.editor.frame ();
+    if (source)
+      {
+        scratch.bind_frame (*source);
+        scratch.rejected_frame = [] (const char *reason) { reject (reason); };
+      }
     edit_events unheard;
     edit_actions actions (scratch, unheard);
     change (scratch, actions, changes);
+    // only the final root of an offline batch is published. allow a change
+    // that repairs a revision saved before frame admission
+    const auto next = scratch.current ();
+    if (!source && requires_frame (next))
+      {
+        const auto original = imported_geometry (
+            read_metadata (c.store, next->source), next->input.kind);
+        if (const auto accepted = check_frame (next, original); !accepted)
+          reject (explain (accepted.error ()));
+      }
   }
   change (document.editor, open.actions, changes);
   const auto id = document.version ().id;

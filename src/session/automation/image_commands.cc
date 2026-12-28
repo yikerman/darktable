@@ -387,7 +387,8 @@ _replace (context &c, const std::vector<version_info> &versions,
         for (auto p : photos)
           {
             check_canceled (stop);
-            edit fresh = *initial_edit (decode_source (original (p)));
+            const auto decoded = decode_source (original (p));
+            edit fresh = *initial_edit (decoded);
             // the delivery target is not part of the edit history
             fresh.output = p.root->output;
             fresh.output_profile = p.root->output_profile;
@@ -400,8 +401,11 @@ _replace (context &c, const std::vector<version_info> &versions,
                       = p.resources.assets.at (*p.root->output_profile);
                 continue;
               }
-            const auto change = overwrite_operations (std::move (fresh),
-                                                      p.root, style->fragment);
+            auto change = overwrite_operations (std::move (fresh), p.root,
+                                                style->fragment);
+            if (change)
+              change = check_frame (*change,
+                                    geometry_of (original_frame (decoded)));
             if (!change)
               {
                 refused.push_back (describe (

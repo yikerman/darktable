@@ -1,0 +1,6 @@
+dt_test(GEOMETRY_PREVIEW_FRAME frame.cc dt_switch dt_commands dt_library_jobs TIFF::TIFF)
+if(BUILD_DESKTOP)
+  dt_gtk_test(GEOMETRY_PREVIEW_FRAME_PANEL panel.cc TIFF::TIFF)
+  dt_desktop(test_GEOMETRY_PREVIEW_FRAME_PANEL)
+  dt_gtk_run(GEOMETRY_PREVIEW_FRAME_PANEL_2X env GDK_SCALE=2 $<TARGET_FILE:test_GEOMETRY_PREVIEW_FRAME_PANEL>)
+endif()

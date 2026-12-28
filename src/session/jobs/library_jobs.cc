@@ -9,6 +9,7 @@
 #include "catalog/local_copy.h"
 #include "codecs/input.h"
 #include "core/work_queue.h"
+#include "runtime/photo.h"
 #include "session/edit_action.h"
 #include "session/prepare_import.h"
 
@@ -120,7 +121,7 @@ rotate_photos (catalog_store &store, edit_events &events,
     revision_closure revision;
   };
   std::vector<update> changed;
-  std::map<source_id, int> orientations;
+  std::map<source_id, source_geometry> frames;
   for (const auto &version : targets)
     {
       check_canceled (stop);
@@ -134,14 +135,15 @@ rotate_photos (catalog_store &store, edit_events &events,
       const bool insert = flip == stack.end ();
       if (turn == ops::orientation::automatic && (insert || !flip->enabled))
         continue;
-      auto [entry, fresh] = orientations.try_emplace (version.source);
+      auto [entry, fresh] = frames.try_emplace (version.source);
       if (fresh)
         {
           auto bytes = resolve_source (store, version.source);
           auto *photo = std::get_if<resolved_source> (&bytes);
           if (!photo)
             throw std::invalid_argument (_ ("original unavailable"));
-          entry->second = decode_source (photo->source).facts.exif_orientation;
+          entry->second
+              = geometry_of (original_frame (decode_source (photo->source)));
         }
       instance_id target{};
       if (insert)
@@ -155,10 +157,14 @@ rotate_photos (catalog_store &store, edit_events &events,
       else
         target = flip->id;
       edit_session session (original.root);
+      session.bind_frame (entry->second);
+      session.rejected_frame = [] (const char *reason)
+        { throw std::invalid_argument (_ (reason)); };
       edit_events local;
       edit_actions actions (session, local);
       const auto result = actions.send (
-          session.id (), orient_photo{ target, turn, entry->second, insert });
+          session.id (),
+          orient_photo{ target, turn, entry->second.orientation, insert });
       if (result == action_result::rejected)
         throw std::invalid_argument (_ ("cannot rotate image"));
       if (result == action_result::changed)

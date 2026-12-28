@@ -103,7 +103,8 @@ ashift_guides (const ashift_settings &p, bool rectangle, pixel_rect bounds)
       if (q == decltype (q){})
         {
           q = { .2f, .2f, .2f, .8f, .8f, .2f, .8f, .8f };
-          if (const auto warp = resolve_ashift (p, bounds))
+          if (const auto warp
+              = solve_ashift (p, bounds).value_or (std::nullopt))
             {
               const auto change = warp->geometry ();
               for (int i = 0; i < 8; i += 2)
@@ -220,9 +221,10 @@ ashift_fit (ashift_settings p, pixel_rect b,
   if (!best)
     return {};
   score (*best);
-  if (!ashift_valid (p, b))
+  const auto solution = solve_ashift (ashift_uncropped (p), b);
+  if (!solution)
     return {};
-  const auto warp = resolve_ashift (ashift_uncropped (p), b);
+  const auto &warp = *solution;
   if (warp
       && (warp->output.width - 1.) * (warp->output.height - 1.)
              > 4. * b.width * b.height)
@@ -237,7 +239,10 @@ ashift_autocrop (ashift_settings p, pixel_rect b,
   auto result = ashift_uncropped (p);
   if (p.cropmode == ashift_crop::off)
     return result;
-  const auto warp = resolve_ashift (result, b);
+  const auto solution = solve_ashift (result, b);
+  if (!solution)
+    return p;
+  const auto &warp = *solution;
   if (!warp)
     return result;
   const double w = b.width, h = b.height;

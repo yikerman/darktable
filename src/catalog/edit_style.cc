@@ -11,9 +11,56 @@
 #include "catalog/edit_presets.h"
 
 #include <algorithm>
+#include <charconv>
 
 namespace dt
 {
+source_geometry
+imported_geometry (const metadata_fields &source, input_kind kind)
+{
+  const auto get = [&] (const char *key) -> int
+    {
+      const auto found = source.find (key);
+      if (found == source.end ())
+        return -1;
+      const auto &value = found->second;
+      const auto end = value.data () + value.size ();
+      int n;
+      const auto [at, error] = std::from_chars (value.data (), end, n);
+      return error == std::errc{} && at == end ? n : -1;
+    };
+  const pixel_rect full{ 0, 0, get ("full_width"), get ("full_height") };
+  const pixel_rect shown{ 0, 0, get ("width"), get ("height") };
+  int orientation = get ("exif_orientation");
+  // older RGB imports recorded both sides of EXIF orientation. only the
+  // exchange of axes can affect an extent
+  if (orientation < 0 && kind == input_kind::rgb && full.width != full.height)
+    {
+      if (shown == full)
+        orientation = 1;
+      else if (shown.width == full.height && shown.height == full.width)
+        orientation = 6;
+    }
+  if (orientation < 1 || orientation > 8 || full.width <= 0
+      || full.height <= 0)
+    return {};
+  if (kind == input_kind::rgb)
+    {
+      if (shown.width <= 0 || shown.height <= 0)
+        return {};
+      return { shown, full, orientation };
+    }
+  const pixel_rect active{ get ("active_x"), get ("active_y"),
+                           get ("active_width"), get ("active_height") };
+  const int pivot = get ("fuji_rotation_pos");
+  if (active.x < 0 || active.y < 0 || active.width <= 0 || active.height <= 0
+      || active.x > full.width - active.width
+      || active.y > full.height - active.height || pivot < 0
+      || (pivot && (pivot < 3 || pivot > active.width - 3)))
+    return {};
+  return { full, active, orientation, pivot };
+}
+
 static void
 _check_panel (std::string_view panel, const color_change &colors)
 {
@@ -372,8 +419,12 @@ _apply (catalog_store &store, catalog_write &tx,
           available = std::move (loaded.resources);
           return loaded.root;
         }();
-      const auto styled
+      auto styled
           = preview_styles (store, target.id, root, styles, mode, available);
+      if (styled && !styles.empty () && requires_frame (*styled))
+        styled = check_frame (
+            *styled, imported_geometry (read_metadata (store, target.source),
+                                        root->input.kind));
       if (!styled)
         {
           change.refused.push_back ({ target, styled.error () });

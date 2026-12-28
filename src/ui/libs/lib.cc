@@ -312,6 +312,12 @@ struct panel_stack::state : std::enable_shared_from_this<state>
                       run ([] (state &s) { s.first_match (); }),
                       [this] { return allow_quick (); });
     gtk_box_append (page, GTK_WIDGET (modules));
+    context.editor.rejected_frame
+        = [weak = weak_from_this ()] (const char *reason)
+      {
+        if (auto s = weak.lock (); s && s->hooks.report)
+          s->hooks.report (_ (reason));
+      };
     context.actions.history_changed = [weak = weak_from_this ()]
       {
         if (auto s = weak.lock ())
@@ -426,6 +432,7 @@ struct panel_stack::state : std::enable_shared_from_this<state>
     attached = false;
     cancel_recipe ();
     subscription.reset ();
+    context.editor.rejected_frame = {};
     context.actions.history_changed = {};
     timeline.reset ();
     links.clear ();
@@ -611,6 +618,13 @@ struct panel_stack::state : std::enable_shared_from_this<state>
   {
     if (context.editor.current () != item.change.before)
       return false;
+    if (const auto &source = context.editor.frame ())
+      if (const auto next = check_frame (item.change.after, *source); !next)
+        {
+          if (hooks.report)
+            hooks.report (_ (next.error ().reason));
+          return false;
+        }
     auto &owned = image->document.resources;
     owned.assets.merge (item.resources.assets);
     owned.revisions.merge (item.resources.revisions);

@@ -633,15 +633,24 @@ bool
 darkroom::add_operation (settings params)
 {
   const auto image = current ();
+  const auto unavailable = [this]
+    {
+      const auto *message = _ ("operation unavailable at this stage");
+      if (host.modules.report)
+        host.modules.report (message);
+      else
+        report (message);
+      return false;
+    };
   if (!image || !modules->available (params.name))
-    return false;
+    return unavailable ();
   auto &editor = image->document.editor;
   const auto selected = modules->focused ();
   const auto *current = selected ? editor.control (*selected) : nullptr;
   const bool focus = !current || current->params.name == params.name;
   auto added = activate_operation (editor, std::move (params));
   if (!added)
-    return false;
+    return unavailable ();
   const auto result = image->actions.send (editor.id (), added->change);
   if (result == action_result::rejected)
     return false;
@@ -672,6 +681,8 @@ darkroom::bind_panels ()
   const auto &image = shown->edit;
   const auto &facts = shown->source ().facts;
   auto hooks = host.modules;
+  if (!hooks.report)
+    hooks.report = [this] (const std::string &text) { report (text); };
   hooks.preferences = host.preferences;
   hooks.monitor = [this] { return primary.output.device; };
   hooks.harmony = graphs->services ();

@@ -415,6 +415,10 @@ struct operation_spec : parameter_spec
   // a warp that guarantees the same RGB frame and includes every output
   // window in its input support can blend against the undistorted picture
   bool blend_geometry = false;
+  bool fixed_bounds = false;
+  // a structural edit has no input dimensions until bound to a photograph
+  std::function<const char *(const typed_settings &, const operation_frame &)>
+      frame_error{};
   reading_domain reading = reading_domain::none;
   bool uses_target = false;
   // a final sequence of these operations runs on the delivery RGB grid

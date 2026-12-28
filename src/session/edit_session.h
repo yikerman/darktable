@@ -71,6 +71,16 @@ public:
   const instance *control (instance_id id) const;
   [[nodiscard]] edit_change with_instance (instance_id id) const;
 
+  // bind before the first change. every reachable history row then fits this
+  // source
+  void bind_frame (source_geometry original);
+  const std::optional<source_geometry> &
+  frame () const
+  {
+    return source;
+  }
+  std::function<void (const char *)> rejected_frame{};
+
   void initialize (snapshot initial);
   edit_result apply (snapshot next);
   std::optional<gesture> begin (instance_id instance);
@@ -106,6 +116,8 @@ public:
   bool redo ();
 
 private:
+  bool admits (const snapshot &next) const;
+  std::optional<source_geometry> source{};
   void branch ();
   void append (snapshot next);
   struct checkpoint

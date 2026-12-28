@@ -196,7 +196,7 @@ bound_operation::geometry (const operation_frame &frame) const
 {
   auto change = spec->geometry ? spec->geometry (settings, frame)
                                : unchanged (frame.bounds);
-  post (!spec->blend_geometry || next (change.bounds) == frame.bounds);
+  post (!spec->fixed_bounds || next (change.bounds) == frame.bounds);
   return change;
 }
 

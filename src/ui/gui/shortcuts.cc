@@ -377,9 +377,7 @@ struct controller::edit
     // an untouched or canceled dormant operation has no history entry
     else if (!id && !cancel && changed
              && params != d.editor ()->new_settings (params.name))
-      if (!d.editor ()->add_operation (params))
-        d.report (_ ("operation unavailable at this stage"),
-                  severity::warning);
+      d.editor ()->add_operation (params);
   }
 };
 

@@ -53,6 +53,28 @@ struct trial
     return { frame, scale, &facts };
   }
 
+  bool
+  fits () const
+  {
+    if (!spec.frame_error)
+      return true;
+    const auto op = present (bind_operation (values));
+    const auto *reason = spec.frame_error (op.settings, place ());
+    if (!reason)
+      return true;
+    try
+      {
+        op.geometry (place ());
+      }
+    catch (const std::invalid_argument &error)
+      {
+        if (std::string_view (error.what ()) == reason)
+          return false;
+        throw;
+      }
+    throw std::logic_error ("a rejected operation still produced geometry");
+  }
+
   operation_context
   context (output_area window) const
   {
@@ -138,6 +160,8 @@ _trial (const operation_spec &spec, std::uint64_t seed)
            .delivery = bind_target (target) };
   if (!sensor && d.one_in (2))
     t.scale = std::exp2 (-d.between (0, 5));
+  while (!t.fits ())
+    t.values = any_settings (d, spec, facts);
   t.working = d.among ({ DT_COLORSPACE_LIN_REC709, DT_COLORSPACE_LIN_REC2020,
                          DT_COLORSPACE_PROPHOTO_RGB });
   t.saturation = _levels (t);
@@ -420,7 +444,11 @@ _disturbed (const trial &t, dice &d, bool one_ulp)
 {
   auto result = t;
   if (!one_ulp)
-    result.values = other_digits (d, t.values);
+    {
+      result.values = other_digits (d, t.values);
+      if (!result.fits ())
+        result.values = t.values;
+    }
   const auto r = t.input->bounds ();
   auto input
       = image_buffer::allocate (r, t.input->format (), t.input->grid ());
@@ -539,6 +567,8 @@ _half_size (const trial &given, record &seen)
   auto small = t;
   small.scale = .5;
   small.frame = { 0, 0, frame.width / 2, frame.height / 2 };
+  while (!t.fits () || !small.fits ())
+    t.values = small.values = any_settings (d, t.spec, t.facts);
   for (auto *now : { &t, &small })
     {
       const sample_grid grid{ now->scale };
@@ -624,7 +654,8 @@ _reduced (const char *name, law_function law, trial t, finding found,
     {
       auto simpler = t;
       simpler.values.fields.at (key) = value;
-      if (simpler.values == t.values || !bind_operation (simpler.values))
+      if (simpler.values == t.values || !bind_operation (simpler.values)
+          || !simpler.fits ())
         continue;
       auto unused = seen;
       if (auto still = _run_law (law, simpler, unused))

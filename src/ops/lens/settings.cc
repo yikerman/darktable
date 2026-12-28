@@ -168,6 +168,7 @@ extern const operation_spec lens_spec = operation_definition<s>{
     },
   .geometry = [] (const s &p, const operation_frame &f)
     { return lens_calibration (p, f).geometry (f.bounds); },
+  .fixed_bounds = true,
   .order = 13,
   .view = parameters<lens_view> (
       { { "vignette", &lens_view::vignette,

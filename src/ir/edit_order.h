@@ -36,7 +36,8 @@ enum class edit_problem
   duplicate_mask,
   forward_mask,
   cyclic_mask,
-  identities // no unused ones are left
+  identities, // no unused ones are left
+  geometry
 };
 
 struct edit_error
@@ -46,6 +47,7 @@ struct edit_error
   std::optional<mask_id> mask{};
   std::string operation{};    // of the instance
   const char *fact = nullptr; // what the original lacks, to be translated
+  const char *reason = nullptr;
 };
 
 // for a log or an exception
@@ -198,6 +200,17 @@ std::set<mask_id> mask_closure (const std::map<mask_id, mask> &forms,
 
 // every change gives a valid edit or the reason why there is none
 using edit_change = std::expected<valid_edit, edit_error>;
+
+// immutable frame facts, independent of decoded pixels and color settings
+struct source_geometry
+{
+  pixel_rect bounds{}, active{};
+  int orientation = 1, fuji_rotation_pos = 0;
+};
+source_geometry geometry_of (const operation_frame &original);
+bool requires_frame (const valid_edit &image);
+[[nodiscard]] edit_change check_frame (const valid_edit &image,
+                                       const source_geometry &source);
 
 // mask producers are local to the saved instance
 struct preset_blend

@@ -7,7 +7,7 @@ add_library(dt_fields STATIC edit_binding.cc)
 target_link_libraries(dt_fields PUBLIC dt_shape)
 
 add_library(dt_order STATIC edit_order.cc)
-target_link_libraries(dt_order PUBLIC dt_fields)
+target_link_libraries(dt_order PUBLIC dt_fields PRIVATE Halide::Runtime)
 
 add_library(dt_codec STATIC edit_codec.cc)
 target_link_libraries(dt_codec PUBLIC dt_order)
