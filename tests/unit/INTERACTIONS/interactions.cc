@@ -29,26 +29,30 @@ namespace fs = std::filesystem;
 static std::string
 _at (desk &d, GtkWidget *widget)
 {
-  gtk_test_widget_wait_for_draw (widget);
+  auto *host = GTK_WIDGET (d.window ());
+  auto *pane = gtk_widget_get_ancestor (widget, GTK_TYPE_SCROLLED_WINDOW);
   graphene_rect_t r;
-  check (gtk_widget_compute_bounds (widget, GTK_WIDGET (d.window ()), &r));
-  if (auto *pane = gtk_widget_get_ancestor (widget, GTK_TYPE_SCROLLED_WINDOW))
-    {
-      graphene_rect_t box;
-      check (gtk_widget_compute_bounds (pane, GTK_WIDGET (d.window ()), &box));
-      if (!graphene_rect_contains_rect (&box, &r))
+  gtk_test_widget_wait_for_draw (widget);
+  // scroll_to_header can move a newly expanded module on the next frame
+  wait (
+      [&]
         {
+          check (gtk_widget_compute_bounds (widget, host, &r));
+          if (!pane)
+            return true;
+          graphene_rect_t box;
+          check (gtk_widget_compute_bounds (pane, host, &box));
+          const auto center = r.origin.y + .5 * r.size.height - box.origin.y;
+          if (center >= 0 && center < box.size.height)
+            return true;
           auto *scroll = gtk_scrolled_window_get_vadjustment (
               GTK_SCROLLED_WINDOW (pane));
-          gtk_adjustment_set_value (
-              scroll, gtk_adjustment_get_value (scroll) + r.origin.y
-                          - box.origin.y
-                          - .5 * (box.size.height - r.size.height));
+          gtk_adjustment_set_value (scroll, gtk_adjustment_get_value (scroll)
+                                                + center
+                                                - .5 * box.size.height);
           gtk_test_widget_wait_for_draw (widget);
-          check (gtk_widget_compute_bounds (widget, GTK_WIDGET (d.window ()),
-                                            &r));
-        }
-    }
+          return false;
+        });
   const auto scale = gtk_widget_get_scale_factor (widget);
   return std::format ("mousemove --window %1 {} {} ",
                       int ((r.origin.x + r.size.width / 2) * scale),
