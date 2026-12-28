@@ -29,6 +29,8 @@ enum class ashift_crop
 struct ashift_line
 {
   float x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+  control_space coordinates = control_space::input;
+  ashift_line in (control_space to, const control_projection &path) const;
   bool operator== (const ashift_line &) const = default;
 };
 
@@ -43,7 +45,7 @@ struct ashift_settings
   ashift_crop cropmode = ashift_crop::largest;
   float cl = 0, cr = 1, ct = 0, cb = 1;
   std::vector<ashift_line> lines{};
-  std::array<float, 8> quad{};
+  std::vector<ashift_line> quad{}; // the two opposite sides
   bool operator== (const ashift_settings &) const = default;
 };
 

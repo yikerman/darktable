@@ -230,6 +230,7 @@ template <operation_settings T> struct operation_definition
   bool blend_geometry = false;
   bool fixed_bounds = false;
   const char *(*frame_error) (const T &, const operation_frame &) = nullptr;
+  T (*project) (const T &, const control_projection &) = nullptr;
   bool (*valid) (const T &) = nullptr;
   bool uses_target = false;
   bool output_effect = false;
@@ -311,6 +312,10 @@ template <operation_settings T> struct operation_definition
          || (geometry && model == color_model::rgb
              && spec.reads == spec.gives));
     spec.blend_geometry = blend_geometry;
+    if (project)
+      spec.project = [f = project] (const typed_settings &x,
+                                    const control_projection &path)
+        { return typed_settings (f (x.as<T> (), path)); };
     spec.writes_raster = writes_raster;
     pre ((spec.reads == picture::rgb) == (model != color_model::none)
          && spec.reads <= spec.gives);

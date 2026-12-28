@@ -1610,7 +1610,7 @@ darkroom::refresh_readings ()
   const auto &editor = photo->document.editor;
   const auto &options = result->request->options;
   if (!options.view && !options.through && !options.channel
-      && !options.show_mask && options.unframed.empty ()
+      && !options.show_mask && options.unframed.empty () && !options.uncropped
       && images.untouched ())
     for (const auto &item : editor.current ()->stack)
       if (item.params.is<ops::highlights_settings> ())
@@ -1676,7 +1676,14 @@ darkroom::request (screen &s)
       auto original = pinned ? s.input : shown->originals.find (*root);
       render_options options{};
       if (&s == &primary)
-        adjust_view (s.canvas.get (), options);
+        {
+          adjust_view (s.canvas.get (), options);
+          if (proofing () && options.uncropped)
+            {
+              options.uncropped.reset ();
+              options.unframed.clear ();
+            }
+        }
       const auto frozen = s.reference ? s.reference->variables : nullptr;
       const bool variables
           = !frozen && uses_variables (*root, options.channel);

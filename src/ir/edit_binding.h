@@ -178,6 +178,7 @@ struct operation_frame
   bool raster = false; // a consumer needs this operation's raster plane
   std::optional<pixel_rect> native{}; // before rounding onto the delivery grid
   pixel_point native_offset{};        // sampling offset relative to its origin
+  bool uncropped = false;
 };
 
 // what the samples between two operations are. a stack starts with what the
@@ -217,6 +218,32 @@ struct analysis_memory
 using input_area = rect_in<space::input>;
 using output_area = rect_in<space::output>;
 using frame_change = transform<space::input, space::output>;
+
+enum class control_space
+{
+  input,
+  original
+};
+
+enum class control_units
+{
+  axes,
+  long_side
+};
+
+// the native path before the operation, independent of the canvas and zoom
+struct control_projection
+{
+  input_area original;
+  frame_change input;
+
+  pixel_point convert (pixel_point point, control_space to,
+                       control_units units) const;
+  // a fold can give several input points the same original position.
+  // keep the input record if projecting it back chooses another branch
+  bool round_trips (pixel_point local, pixel_point stored,
+                    control_units units) const;
+};
 
 // the needs of an operation whose samples depend on a neighborhood
 inline input_area
@@ -419,6 +446,10 @@ struct operation_spec : parameter_spec
   // a structural edit has no input dimensions until bound to a photograph
   std::function<const char *(const typed_settings &, const operation_frame &)>
       frame_error{};
+  // bind authored points to this input once, before computing support or tiles
+  std::function<typed_settings (const typed_settings &,
+                                const control_projection &)>
+      project{};
   reading_domain reading = reading_domain::none;
   bool uses_target = false;
   // a final sequence of these operations runs on the delivery RGB grid

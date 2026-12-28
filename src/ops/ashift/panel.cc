@@ -55,6 +55,7 @@ struct motion
   guides before;
   bool secondary, rectangle;
   int endpoint = -1, edge = -1;
+  std::optional<s> adjusted{};
 };
 
 static double
@@ -104,12 +105,17 @@ struct controls : std::enable_shared_from_this<controls>
     return bound ? c.find<s> (id) : std::nullopt;
   }
 
+  control_projection
+  path () const
+  {
+    return controls_before (*checked (c.editor.with_instance (id)), id,
+                            original_frame (*c.original));
+  }
+
   pixel_rect
   bounds () const
   {
-    return edit_projection (*checked (c.editor.with_instance (id)), id,
-                            photo_frame (*c.original))
-        .bounds;
+    return path ().input.bounds;
   }
 
   void
@@ -139,7 +145,7 @@ struct controls : std::enable_shared_from_this<controls>
         bauhaus::set_choice (lens, int (p.mode));
         gtk_widget_set_visible (specific, p.mode == ashift_lens::specific);
         if (!drag && (tool == mode::lines || tool == mode::quad))
-          lines = ashift_guides (p, tool == mode::quad, bounds ());
+          lines = ashift_guides (p, tool == mode::quad, path ());
         redraw ();
       }
   }
@@ -149,7 +155,8 @@ struct controls : std::enable_shared_from_this<controls>
   {
     if (!current ())
       return;
-    invalid = !ashift_valid (p, bounds ());
+    const auto input = bounds ();
+    invalid = !ashift_valid (p, input);
     if (invalid)
       {
         notice (_ ("part of the image would project to infinity, reduce the "
@@ -159,8 +166,14 @@ struct controls : std::enable_shared_from_this<controls>
       }
     notice ();
     if (recrop)
-      p = ashift_autocrop (std::move (p), bounds ());
-    c.actions.send (c.editor.id (), replace_settings{ id, p, active });
+      p = ashift_autocrop (std::move (p), input);
+    if (c.actions.send (c.editor.id (), replace_settings{ id, p, active })
+        == action_result::rejected)
+      {
+        invalid = true;
+        if (const auto value = current ())
+          refresh (*value);
+      }
   }
 
   void
@@ -468,11 +481,16 @@ struct controls : std::enable_shared_from_this<controls>
           .view =
               [weak] (render_options &options)
             {
-              if (auto self = weak.lock (); self && self->current ())
-                {
-                  unframe (options, *self->c.editor.current (), self->id);
-                  options.unframed.erase (self->id);
-                }
+              if (auto self = weak.lock (); self && self->bound)
+                if (const auto *item = self->c.find (self->id))
+                  {
+                    const auto image
+                        = checked (self->c.editor.with_instance (self->id));
+                    unframe (options, *image, self->id);
+                    options.unframed.erase (self->id);
+                    if (item->enabled)
+                      options.uncropped = self->id;
+                  }
             },
           .ended =
               [weak]
@@ -486,7 +504,7 @@ struct controls : std::enable_shared_from_this<controls>
   void
   draw (GtkSnapshot *snapshot, const canvas_frame &frame)
   {
-    const auto project = frame.project (id);
+    const auto project = project_control (frame, c, id);
     if (!project)
       return;
     const auto &shown = frame.image->request;
@@ -497,16 +515,15 @@ struct controls : std::enable_shared_from_this<controls>
     const auto rect = GRAPHENE_RECT_INIT (float (origin.x), float (origin.y),
                                           float (w), float (h));
     auto *cr = gtk_snapshot_append_cairo (snapshot, &rect);
-    const auto settings = *current ();
-    const auto &rendered = present (find_instance (*shown->closure.root, id));
-    const auto displayed = rendered.params.as<s> ();
-    const bool preview
-        = rendered.enabled && displayed == ashift_uncropped (settings);
-    const auto &area = preview ? settings : ashift_uncropped (settings);
+    const auto area = drag && drag->adjusted ? *drag->adjusted
+                      : shown->options.uncropped == id
+                          ? present (find_instance (*shown->closure.root, id))
+                                .params.as<s> ()
+                          : s{};
     const double x = origin.x + w * area.cl, y = origin.y + h * area.ct;
     const double width = w * (area.cr - area.cl),
                  height = h * (area.cb - area.ct);
-    if (preview && displayed != settings)
+    if (area.cl || area.ct || area.cr != 1 || area.cb != 1)
       {
         cairo_set_fill_rule (cr, CAIRO_FILL_RULE_EVEN_ODD);
         cairo_rectangle (cr, origin.x, origin.y, w, h);
@@ -550,7 +567,27 @@ struct controls : std::enable_shared_from_this<controls>
               cairo_stroke (cr);
             }
       }
-    if (drag && (drag->rectangle || tool == mode::none))
+    if (drag && drag->adjusted)
+      {
+        cairo_save (cr);
+        cairo_translate (cr, x + width / 2, y + height / 2);
+        cairo_set_source_rgba (cr, 1, 1, 1, .9);
+        cairo_set_line_width (cr, 2);
+        cairo_arc (cr, 0, 0, width / 30, 0, 2 * G_PI);
+        const double arm = width / 5, tip = width / 25;
+        for (int i = 0; i < 4; ++i)
+          {
+            cairo_move_to (cr, 0, 0);
+            cairo_line_to (cr, arm, 0);
+            cairo_line_to (cr, arm - tip, tip);
+            cairo_move_to (cr, arm, 0);
+            cairo_line_to (cr, arm - tip, -tip);
+            cairo_rotate (cr, G_PI_2);
+          }
+        cairo_stroke (cr);
+        cairo_restore (cr);
+      }
+    else if (drag && (drag->rectangle || tool == mode::none))
       {
         const auto a = drag->from, z = drag->last;
         cairo_set_source_rgb (cr, 1, 1, 1);
@@ -575,9 +612,11 @@ struct controls : std::enable_shared_from_this<controls>
   bool
   move (drag_phase phase, pointer_sample pointer, const canvas_frame &frame)
   {
-    const auto project = frame.project (id);
     auto p = current ();
-    if (!project || !p)
+    if (!p)
+      return false;
+    const auto project = project_control (frame, c, id);
+    if (!project)
       return false;
     const auto &map = frame.map;
     const pixel_point at{ pointer.x, pointer.y };
@@ -588,7 +627,8 @@ struct controls : std::enable_shared_from_this<controls>
     if (phase == drag_phase::begin)
       {
         if (tool == mode::none && !secondary
-            && p->cropmode != ashift_crop::original)
+            && (p->cropmode != ashift_crop::original
+                || frame.image->request->options.uncropped != id))
           return false;
         drag = motion{
           at,
@@ -636,7 +676,25 @@ struct controls : std::enable_shared_from_this<controls>
       }
     auto &d = *drag;
     d.last = at;
-    if (d.endpoint >= 0 || d.edge >= 0)
+    if (tool == mode::none && !d.secondary)
+      {
+        // ashift.c:4576-4591 applies the inverse warp to normalized
+        // pointer positions. undo the preview scale separately
+        const grid_map sampling (map.bounds, 1, map.grid);
+        const auto input = [&] (pixel_point q)
+          {
+            const auto sample = sampling.forward (
+                { (q.x - map.origin.x) / (map.bounds.width * map.scale),
+                  (q.y - map.origin.y) / (map.bounds.height * map.scale) });
+            return project->reverse (tag<space::shown> (sample));
+          };
+        const auto a = input (d.from), z = input (at);
+        const pixel_point center{ (p->cl + p->cr) * .5 + z.x - a.x,
+                                  (p->ct + p->cb) * .5 + z.y - a.y };
+        d.adjusted = ashift_autocrop (d.adjusted ? *d.adjusted : *p,
+                                      project->bounds, center);
+      }
+    else if (d.endpoint >= 0 || d.edge >= 0)
       {
         const float dx = point.x - d.start.x, dy = point.y - d.start.y;
         const int index = d.endpoint >= 0 ? d.endpoint / 2 : d.edge;
@@ -699,44 +757,35 @@ struct controls : std::enable_shared_from_this<controls>
     if (phase == drag_phase::end)
       {
         const auto from = d.from;
-        const auto right = d.secondary;
+        const auto adjusted = std::move (d.adjusted);
         drag.reset ();
-        if (tool == mode::none)
+        if (adjusted)
+          send (*adjusted, false);
+        else if (tool == mode::none)
           {
-            if (right)
+            const auto delta = ashift_straighten (from, at);
+            if (delta != 0)
               {
-                const auto delta = ashift_straighten (from, at);
-                if (delta != 0)
-                  {
-                    p->rotation
-                        = std::clamp (p->rotation + delta, -180.f, 180.f);
-                    send (*p);
-                  }
-              }
-            else
-              {
-                const pixel_point center{
-                  (p->cl + p->cr) * .5
-                      + (at.x - from.x) / (map.bounds.width * map.scale),
-                  (p->ct + p->cb) * .5
-                      + (at.y - from.y) / (map.bounds.height * map.scale)
-                };
-                send (ashift_autocrop (*p, bounds (), center), false);
+                p->rotation = std::clamp (p->rotation + delta, -180.f, 180.f);
+                send (*p);
               }
           }
         else if (tool == mode::quad)
           {
-            const auto &a = lines[0].line, &z = lines[1].line;
-            p->quad = { a.x1, a.y1, a.x2, a.y2, z.x1, z.y1, z.x2, z.y2 };
+            const auto before = path ();
+            p->quad = { lines[0].line.in (control_space::original, before),
+                        lines[1].line.in (control_space::original, before) };
             send (*p, false);
           }
         else if (tool == mode::lines)
           {
             const bool excess = lines.size () > 50;
+            const auto before = path ();
             p->lines.clear ();
             for (const auto &g : lines)
               if (g.selected && p->lines.size () < 50)
-                p->lines.push_back (g.line);
+                p->lines.push_back (
+                    g.line.in (control_space::original, before));
             send (*p, false);
             if (excess)
               notice (_ ("only 50 lines can be saved in parameters"));

@@ -220,7 +220,7 @@ _consensus (std::vector<ashift_guide> &lines, pixel_rect b, bool vertical,
       const auto &guide = lines[i];
       if (!guide.selected || guide.vertical (b) != vertical)
         continue;
-      const auto &[x, y, u, v] = guide.line;
+      const auto &[x, y, u, v, coordinates] = guide.line;
       const double a = (y - v) * b.height, c = (u - x) * b.width,
                    r = std::hypot (a, c);
       set.push_back (

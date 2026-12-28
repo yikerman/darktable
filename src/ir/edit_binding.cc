@@ -13,6 +13,43 @@
 
 namespace dt
 {
+static pixel_point
+_extent (pixel_rect bounds, control_units units)
+{
+  if (units == control_units::axes)
+    return { double (bounds.width), double (bounds.height) };
+  const double size = std::max (bounds.width, bounds.height);
+  return { size, size };
+}
+
+pixel_point
+control_projection::convert (pixel_point point, control_space to,
+                             control_units units) const
+{
+  const bool forward = to == control_space::input;
+  const auto from = forward ? original : next (input.bounds);
+  const auto dest = forward ? next (input.bounds) : original;
+  const auto a = _extent (from, units), b = _extent (dest, units);
+  const pixel_point pixel{ from.x + point.x * a.x - .5,
+                           from.y + point.y * a.y - .5 };
+  const auto mapped = forward
+                          ? next (input.forward (tag<space::input> (pixel)))
+                          : input.reverse (tag<space::output> (pixel));
+  return { (mapped.x - dest.x + .5) / b.x, (mapped.y - dest.y + .5) / b.y };
+}
+
+bool
+control_projection::round_trips (pixel_point local, pixel_point stored,
+                                 control_units units) const
+{
+  constexpr double tolerance = .01; // native pixels
+  const auto projected = convert (stored, control_space::input, units);
+  const auto size = _extent (input.bounds, units);
+  return std::hypot ((projected.x - local.x) * size.x,
+                     (projected.y - local.y) * size.y)
+         <= tolerance;
+}
+
 const operation_spec *
 find_operation (std::string_view name)
 {

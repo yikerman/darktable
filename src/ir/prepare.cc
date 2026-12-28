@@ -8,6 +8,7 @@
 #include "ir/prepare.h"
 
 #include <algorithm>
+#include <ranges>
 #include <stdexcept>
 #include <utility>
 
@@ -80,6 +81,14 @@ _steps (prepared_stage &stage, const stage_inputs &needed,
                  ? rgb
                  : sample_format{ color_model::none, channel_role::sensor };
     };
+  control_projection path{ stage.frame.bounds,
+                           unchanged (stage.frame.bounds) };
+  const auto operations = stage.image.operations ();
+  const auto last
+      = std::ranges::find_if (operations | std::views::reverse,
+                              [] (const bound_operation &op)
+                                { return bool (op.spec->project); })
+            .base ();
   sensor_levels saturation{ 1, 1, 1, 1 };
   for (std::size_t i = 0; i < stack.size (); ++i)
     {
@@ -90,9 +99,15 @@ _steps (prepared_stage &stage, const stage_inputs &needed,
       const bool apply = item.enabled && !bypass
                          && !stage.key.excluded.contains (item.params.name)
                          && (!options.view || candidate);
-      const auto &op = stage.image.operations ()[i];
+      auto op = operations[i];
+      if (op.spec->project)
+        op.settings = op.spec->project (op.settings, path);
+      stage.frame.uncropped
+          = !stage.key.revision && options.uncropped == item.id;
       auto change
           = apply ? op.geometry (stage.frame) : unchanged (stage.frame.bounds);
+      if (operations.begin () + i + 1 < last && apply && op.spec->geometry)
+        path.input = std::move (path.input) | change;
       const auto to = next (change.bounds);
       const auto levels
           = apply ? op.saturation (stage.frame, saturation) : saturation;

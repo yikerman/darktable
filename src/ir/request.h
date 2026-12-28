@@ -168,6 +168,8 @@ struct render_options
   // instances of this edit whose change of frame the view leaves out, such as
   // a crop while its edges are adjusted
   std::set<instance_id> unframed{};
+  // retain this warp, including the part outside its adjustable crop
+  std::optional<instance_id> uncropped{};
   std::optional<mask_id> plane{};
   std::optional<operation_view> view{};
   std::optional<display_targets> display{};

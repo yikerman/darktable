@@ -27,7 +27,8 @@ enum class ashift_axis
 };
 
 std::vector<ashift_guide> ashift_guides (const ashift_settings &p,
-                                         bool rectangle, pixel_rect bounds);
+                                         bool rectangle,
+                                         const control_projection &path);
 float ashift_straighten (pixel_point from, pixel_point to);
 
 std::optional<ashift_settings> ashift_fit (ashift_settings p,

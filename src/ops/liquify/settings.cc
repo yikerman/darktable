@@ -9,9 +9,69 @@
 #include "ir/operation_definition.hpp"
 
 #include <numbers>
+#include <optional>
 
 namespace dt::ops
 {
+namespace
+{
+using coordinate = std::complex<double>;
+
+bool
+_round_trips (const warp_node &local, const warp_node &stored,
+              const control_projection &path)
+{
+  const auto same = [&] (coordinate input, coordinate original)
+    {
+      return path.round_trips ({ input.real (), input.imag () },
+                               { original.real (), original.imag () },
+                               control_units::long_side);
+    };
+  const coordinate a = local.point, b = stored.point;
+  return same (a, b)
+         && same (a + coordinate (local.radius),
+                  b + coordinate (stored.radius))
+         && same (a + coordinate (local.strength),
+                  b + coordinate (stored.strength))
+         && (local.segment != warp_segment::curve
+             || (same (local.first, stored.first)
+                 && same (local.second, stored.second)));
+}
+}
+
+liquify_settings
+liquify_settings::in (control_space to, const control_projection &path) const
+{
+  const auto convert = [&] (coordinate point)
+    {
+      const auto q = path.convert ({ point.real (), point.imag () }, to,
+                                   control_units::long_side);
+      return coordinate{ q.x, q.y };
+    };
+  auto result = *this;
+  for (auto &n : result.nodes)
+    if (n.coordinates != to)
+      {
+        // subtract endpoints before narrowing. a projective warp can put
+        // both ends of a nonzero radius in the same float
+        const auto local = n;
+        const coordinate point = n.point;
+        const auto origin = convert (point);
+        n.radius = convert (point + coordinate (n.radius)) - origin;
+        n.strength = convert (point + coordinate (n.strength)) - origin;
+        n.point = origin;
+        if (n.segment == warp_segment::curve)
+          {
+            n.first = convert (n.first);
+            n.second = convert (n.second);
+          }
+        n.coordinates = to;
+        if (to == control_space::original && !_round_trips (local, n, path))
+          n = local;
+      }
+  return result;
+}
+
 warp_node
 mix_warps (const warp_node &a, const warp_node &b, warp_point position,
            float t)
@@ -79,7 +139,10 @@ warp_stamps (const liquify_settings &p,
                   points[j - 1] + delta * float ((at - begin) / (end - begin)),
                   float (at / length));
               emit (n, true);
-              at += .1 * std::abs (n.radius);
+              const double next = at + .1 * std::abs (n.radius);
+              if (!(next > at))
+                throw std::length_error ("unrepresentable liquify path");
+              at = next;
             }
           begin = end;
         }
@@ -179,30 +242,103 @@ _memory (const liquify_settings &p, const operation_frame &frame)
 
 namespace
 {
-using coordinate = std::complex<double>;
-
-// interpolate displacements between the lattice points the kernel samples.
-// a fold can have multiple preimages. start at the undistorted location
-coordinate
-_delta (const std::vector<warp_stamp> &stamps, coordinate q)
+// one projection can evaluate the same bilinear cell many times
+struct warp_field
 {
-  const auto sample = [&] (double x, double y)
+  const std::vector<warp_stamp> &stamps;
+  struct cell
+  {
+    coordinate origin, a, b, c, d;
+  };
+  std::optional<cell> last{};
+
+  coordinate
+  displacement (double x, double y) const
+  {
+    warp_point sum{};
+    for (const auto &s : stamps)
+      {
+        const warp_point d{ float (x - s.x), float (y - s.y) };
+        if (std::abs (d) < s.radius)
+          sum += s.weight (int (
+                     std::round (std::sqrt (std::norm (d)) * s.oversample)))
+                 * (s.translation + s.radial * d);
+      }
+    return coordinate (sum);
+  }
+
+  coordinate
+  operator() (coordinate q)
+  {
+    const double x = std::floor (q.real ()), y = std::floor (q.imag ());
+    const coordinate origin{ x, y };
+    if (q == origin)
+      return q + displacement (x, y);
+    if (!last || last->origin != origin)
+      last = cell{ origin, displacement (x, y), displacement (x + 1, y),
+                   displacement (x, y + 1), displacement (x + 1, y + 1) };
+    const double u = q.real () - x, v = q.imag () - y;
+    return q
+           + ((1 - v) * ((1 - u) * last->a + u * last->b)
+              + v * ((1 - u) * last->c + u * last->d));
+  }
+};
+
+double
+_cross (coordinate a, coordinate b)
+{
+  return std::imag (std::conj (a) * b);
+}
+
+// a fold can trap Newton's method at a nonzero minimum. a boundary that
+// winds an odd number of times around the goal encloses a preimage. shared
+// edges cancel, so one half must still have odd parity after a split
+coordinate
+_bisect (warp_field &source, coordinate goal)
+{
+  double segments = 1;
+  const auto encloses = [&] (coordinate q, double width, double height)
     {
-      warp_point sum{};
-      for (const auto &s : stamps)
+      auto a = source (q) - goal;
+      bool odd = false;
+      for (const coordinate edge :
+           { coordinate{ width, 0 }, coordinate{ 0, height },
+             coordinate{ -width, 0 }, coordinate{ 0, -height } })
         {
-          const warp_point d{ float (x - s.x), float (y - s.y) };
-          if (std::abs (d) < s.radius)
-            sum += s.weight (int (
-                       std::round (std::sqrt (std::norm (d)) * s.oversample)))
-                   * (s.translation + s.radial * d);
+          const double n = std::clamp (std::abs (edge), 1., segments);
+          const auto step = edge / n;
+          for (double i = 0; i < n; ++i)
+            {
+              q += step;
+              const auto b = source (q) - goal;
+              if ((a.imag () > 0) != (b.imag () > 0)
+                  && _cross (a, b) * (b.imag () - a.imag ()) > 0)
+                odd = !odd;
+              a = b;
+            }
         }
-      return coordinate (sum);
+      return odd;
     };
-  const double x = std::floor (q.real ()), y = std::floor (q.imag ());
-  const double u = q.real () - x, v = q.imag () - y;
-  return (1 - v) * ((1 - u) * sample (x, y) + u * sample (x + 1, y))
-         + v * ((1 - u) * sample (x, y + 1) + u * sample (x + 1, y + 1));
+  const coordinate center{ std::round (goal.real ()),
+                           std::round (goal.imag ()) };
+  // start with chords. the boundary is exact at one segment per cell
+  for (;; segments *= 2)
+    {
+      // once the square surrounds all stamps its boundary is unchanged
+      double r = 1;
+      while (!encloses (center - coordinate{ r, r }, 2 * r, 2 * r))
+        r *= 2;
+      auto q = center - coordinate{ r, r };
+      for (double h = r; h > 1e-12; h *= .5)
+        {
+          if (!encloses (q, h, 2 * h))
+            q += h;
+          if (!encloses (q, h, h))
+            q += coordinate{ 0, h };
+        }
+      if (segments >= 2 * r || std::norm (source (q) - goal) < 1e-12)
+        return q;
+    }
 }
 
 frame_change
@@ -212,13 +348,11 @@ _geometry (const liquify_settings &p, const operation_frame &frame)
       warp_map (p, frame.bounds, tag<space::output> (frame.bounds)));
   if (stamps->empty ())
     return unchanged (frame.bounds);
-  const auto source
-      = [stamps] (coordinate q) { return q + _delta (*stamps, q); };
   return {
     .bounds = tag<space::output> (frame.bounds),
-    .forward
-    = [source, stamps] (point_in<space::input> a) -> point_in<space::output>
+    .forward = [stamps] (point_in<space::input> a) -> point_in<space::output>
       {
+        warp_field source{ *stamps };
         const coordinate goal{ a.x, a.y };
         const auto solve = [&] (coordinate q)
           {
@@ -230,14 +364,12 @@ _geometry (const liquify_settings &p, const operation_frame &frame)
                 constexpr double h = 1e-4;
                 const auto dx = (source (q + h) - origin) / h,
                            dy = (source (q + coordinate{ 0, h }) - origin) / h;
-                const auto cross = [] (coordinate a, coordinate b)
-                  { return std::imag (std::conj (a) * b); };
-                const auto det = cross (dx, dy);
-                auto step
-                    = std::abs (det) < 1e-8
-                          ? error
-                          : coordinate{ cross (error, dy), cross (dx, error) }
-                                / det;
+                const auto det = _cross (dx, dy);
+                auto step = std::abs (det) < 1e-8
+                                ? error
+                                : coordinate{ _cross (error, dy),
+                                              _cross (dx, error) }
+                                      / det;
                 for (int k = 0;
                      std::norm (source (q - step) - goal) >= std::norm (error);
                      ++k)
@@ -258,16 +390,16 @@ _geometry (const liquify_settings &p, const operation_frame &frame)
             const auto closest = std::ranges::min_element (
                 *stamps, {},
                 [&] (const auto &s) { return std::norm (goal - center (s)); });
-            const auto other = solve (center (*closest));
-            if (std::norm (source (other) - goal)
-                < std::norm (source (q) - goal))
-              q = other;
+            q = solve (center (*closest));
+            // refine near a split where roundoff can change the parity
+            if (std::norm (source (q) - goal) > 1e-12)
+              q = solve (_bisect (source, goal));
           }
         return { q.real (), q.imag () };
       },
-    .reverse = [source] (point_in<space::output> a) -> point_in<space::input>
+    .reverse = [stamps] (point_in<space::output> a) -> point_in<space::input>
       {
-        const auto p = source ({ a.x, a.y });
+        const auto p = warp_field{ *stamps }({ a.x, a.y });
         return { p.real (), p.imag () };
       }
   };
@@ -305,6 +437,11 @@ _fields ()
              .label = N_ ("node"),
              .choices = { N_ ("cusp"), N_ ("smooth"), N_ ("symmetrical"),
                           N_ ("autosmooth") } },
+           { .key = "coordinates",
+             .value = &n::coordinates,
+             .label = N_ ("coordinates"),
+             .choices = { N_ ("module input"), N_ ("original image") },
+             .hidden = true },
            { "point", _pair (&n::point), N_ ("position") },
            { "radius", _pair (&n::radius), N_ ("radius") },
            { "strength", _pair (&n::strength), N_ ("strength") },
@@ -325,6 +462,8 @@ extern const operation_spec liquify_spec = operation_definition<s>{
   .memory = _memory,
   .geometry = _geometry,
   .blend_geometry = true,
+  .project = [] (const s &p, const control_projection &path)
+    { return p.in (control_space::input, path); },
   .valid =
       [] (const s &p)
     {
@@ -335,6 +474,13 @@ extern const operation_spec liquify_spec = operation_definition<s>{
                  p.nodes, [] (const warp_node &node)
                    { return std::abs (node.radius) >= 1.f / 65536; });
     },
-  .order = 18
+  .order = 18,
+  .upgrades
+  = { [] (operation_fields &fields)
+        {
+          for (auto &n :
+               std::get<std::vector<operation_record>> (fields.at ("nodes")))
+            n.fields.emplace ("coordinates", int (control_space::input));
+        } }
 };
 }

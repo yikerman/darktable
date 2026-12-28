@@ -252,6 +252,7 @@ struct controls : std::enable_shared_from_this<controls>
   bool continuous = false;
   bool bound = true, repeat = false, pressed = false, dirty = false;
   liquify_settings saved{}, draft{};
+  std::optional<valid_edit> source;
   std::set<std::size_t> selected{};
   warp_hit hot{};
   warp_point start{};
@@ -262,7 +263,7 @@ struct controls : std::enable_shared_from_this<controls>
   controls (const panel_context &c, instance_id target)
       : context (c), id (target)
   {
-    saved = draft = *c.find<liquify_settings> (id);
+    saved = draft = local (*c.find<liquify_settings> (id));
     if (auto *prefs = context.preferences)
       {
         radius_px = prefs->get (radius);
@@ -312,17 +313,33 @@ struct controls : std::enable_shared_from_this<controls>
     sync ();
   }
 
+  control_projection
+  path () const
+  {
+    return controls_before (*checked (context.editor.with_instance (id)), id,
+                            original_frame (*context.original));
+  }
+
+  liquify_settings
+  local (const liquify_settings &p)
+  {
+    source = context.editor.current ();
+    return !context.original || p.nodes.empty ()
+               ? p
+               : p.in (control_space::input, path ());
+  }
+
   void
   refresh ()
   {
-    if (!bound)
+    if (!bound || source == context.editor.current ())
       return;
     const auto now = context.find<liquify_settings> (id);
     if (!now)
       return;
-    if (saved != *now)
+    if (auto projected = local (*now); saved != projected)
       {
-        saved = *now;
+        saved = std::move (projected);
         choose (mode == tool::off ? tool::off : tool::edit);
       }
   }
@@ -346,8 +363,9 @@ struct controls : std::enable_shared_from_this<controls>
     const auto &r = *f.image->request;
     auto options = r.options;
     options.unframed.insert (id);
-    const edit_projection projection (*r.closure.root, id,
-                                      photo_frame (*f.original), options);
+    const auto image = checked (context.editor.with_instance (id));
+    const edit_projection projection (*image, id, photo_frame (*f.original),
+                                      options);
     const auto b = projection.bounds;
     const auto q = projection.reverse (f.map.reverse ({ p.x, p.y }));
     size = std::max (b.width, b.height);
@@ -390,9 +408,11 @@ struct controls : std::enable_shared_from_this<controls>
     const auto next = repeat && creating () ? mode : tool::edit;
     if (saved != draft)
       {
+        const auto authored = draft.in (control_space::original, path ());
         saved = draft;
+        source.reset ();
         if (context.actions.send (context.editor.id (),
-                                  replace_settings{ id, saved })
+                                  replace_settings{ id, authored })
             == action_result::rejected)
           refresh ();
       }
@@ -651,7 +671,9 @@ struct controls : std::enable_shared_from_this<controls>
           .view = call (
               [] (controls &s, render_options &options)
                 {
-                  unframe (options, *s.context.editor.current (), s.id);
+                  const auto image
+                      = checked (s.context.editor.with_instance (s.id));
+                  unframe (options, *image, s.id);
                   options.unframed.erase (s.id);
                 }),
           .ended = call ([] (controls &s) { s.choose (tool::off); }) });

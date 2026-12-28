@@ -11,6 +11,7 @@
 #include "runtime/camera_profile.h"
 
 #include <algorithm>
+#include <ranges>
 #include <stdexcept>
 
 namespace dt
@@ -83,24 +84,21 @@ photo_frame (const decoded_image &original)
   return frame;
 }
 
-// the change that an instance makes to the frame of a picture, if any
-static std::optional<frame_change>
-_change (const instance &item, const operation_frame &frame,
-         const render_options &options)
-{
-  if (!item.enabled || options.unframed.contains (item.id)
-      || !operation (item.params.name).geometry)
-    return {};
-  return present (bind_operation (item.params)).geometry (frame);
-}
-
-static transform<space::input, space::shown>
-_projection (const edit &image, std::optional<instance_id> instance,
-             operation_frame frame, const render_options &options,
-             input_area &bounds)
+static control_projection
+_projection (const edit &image, operation_frame frame,
+             const render_options &options,
+             std::optional<instance_id> from = {},
+             std::optional<instance_id> until = {})
 {
   if (image.input.kind != input_kind::rgb)
     frame.bounds = tag<space::input> (frame.facts->full);
+  control_projection path{ frame.bounds, unchanged (frame.bounds) };
+  auto bounds = frame.bounds;
+  const auto last
+      = std::ranges::find_if (
+            image.stack | std::views::reverse, [] (const instance &item)
+              { return item.enabled && operation (item.params.name).project; })
+            .base ();
   std::optional<frame_change> after;
   const auto append = [&] (frame_change change)
     {
@@ -128,51 +126,74 @@ _projection (const edit &image, std::optional<instance_id> instance,
     {
       if (i++ == first)
         resize ();
-      if (item.id == instance)
+      if (item.id == until)
+        return path;
+      if (item.id == from)
         {
           bounds = frame.bounds;
           after = unchanged (frame.bounds);
         }
-      if (const auto change = _change (item, frame, options))
+      if (item.enabled && !options.unframed.contains (item.id)
+          && operation (item.params.name).geometry)
         {
-          if (frame.native && !operation (item.params.name).fixed_bounds)
+          auto op = present (bind_operation (item.params));
+          if (op.spec->project)
+            op.settings = op.spec->project (op.settings, path);
+          frame.uncropped = options.uncropped == item.id;
+          const auto change = op.geometry (frame);
+          const bool project = until || image.stack.begin () + i < last;
+          const bool resample = frame.native && !op.spec->fixed_bounds;
+          if (project || resample)
             {
-              const operation_frame native{ tag<space::input> (*frame.native),
-                                            1, frame.facts };
-              const auto offset = frame.native_offset;
-              const grid_map input (*frame.native, 1,
-                                    { frame.scale, offset.x, offset.y });
-              const auto map = grid_after (
-                  input, *_change (item, native, options), *change);
-              frame.native = map.area;
-              frame.native_offset = { map.grid.offset_x, map.grid.offset_y };
+              const auto &full
+                  = frame.native
+                        ? op.geometry ({ tag<space::input> (*frame.native), 1,
+                                         frame.facts })
+                        : change;
+              if (project)
+                path.input = std::move (path.input) | full;
+              if (resample)
+                {
+                  const auto offset = frame.native_offset;
+                  const grid_map input (*frame.native, 1,
+                                        { frame.scale, offset.x, offset.y });
+                  const auto map = grid_after (input, full, change);
+                  frame.native = map.area;
+                  frame.native_offset
+                      = { map.grid.offset_x, map.grid.offset_y };
+                }
             }
-          append (*change);
+          append (change);
         }
       if (item.id == options.through)
         break;
     }
   if (i <= first)
     resize ();
-  return after.value_or (unchanged (frame.bounds))
-         | unchanged<space::shown> (frame.bounds);
+  return { bounds, std::move (after).value_or (unchanged (frame.bounds)) };
+}
+
+control_projection
+controls_before (const edit &image, instance_id id, operation_frame original)
+{
+  return _projection (image, original, {}, {}, id);
 }
 
 pixel_rect
 photo_bounds (const edit &image, const decoded_image &original,
               const render_options &options)
 {
-  input_area bounds{};
-  return _projection (image, {}, original_frame (original), options, bounds)
-      .bounds;
+  return _projection (image, original_frame (original), options).input.bounds;
 }
 
 edit_projection::edit_projection (const edit &image, instance_id instance,
                                   operation_frame frame,
                                   const render_options &options)
-    : bounds (frame.bounds),
-      map (_projection (image, instance, frame, options, bounds))
 {
+  auto path = _projection (image, frame, options, instance);
+  bounds = path.original;
+  const auto last = next (path.input.bounds);
+  map = std::move (path.input) | unchanged<space::shown> (last);
 }
 
 point_in<space::shown>

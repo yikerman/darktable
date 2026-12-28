@@ -35,7 +35,7 @@ enum class warp_joint
   autosmooth
 };
 
-// all distances are fractions of the longer input side. the radius and
+// all distances are fractions of the longer side. the radius and
 // strength handles are relative to the knot, the Bezier controls absolute
 struct warp_node
 {
@@ -45,6 +45,7 @@ struct warp_node
   warp_point point{}, radius{ .05f, 0 }, strength{ .025f, 0 }, first{},
       second{};
   float center = .5f, feather = .75f;
+  control_space coordinates = control_space::input;
   bool operator== (const warp_node &) const = default;
 };
 
@@ -53,6 +54,7 @@ struct liquify_settings
   static constexpr auto name = "liquify";
   static constexpr std::size_t limit = 100;
   std::vector<warp_node> nodes{};
+  liquify_settings in (control_space to, const control_projection &path) const;
   bool operator== (const liquify_settings &) const = default;
 };
 

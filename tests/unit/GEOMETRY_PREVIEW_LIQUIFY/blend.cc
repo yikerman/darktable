@@ -162,6 +162,26 @@ _fold (const cases::labels &photo)
 }
 
 void
+_fold_projection ()
+{
+  auto grow = _push (12, 0, 8);
+  grow.nodes.front ().mode = ops::warp_mode::grow;
+  for (const auto &p : { grow, _push (16, 0, 8) })
+    {
+      const auto change
+          = present (bind_operation (p))
+                .geometry (cases::frame_of ({ 0, 0, width, height }));
+      // any branch of the fold must sample the authored point
+      for (double y = 16; y <= 32; y += .5)
+        for (double x = 24; x <= 40; x += .5)
+          {
+            const auto q = change.reverse (change.forward ({ x, y }));
+            check (std::hypot (q.x - x, q.y - y) < 1e-5);
+          }
+    }
+}
+
+void
 _spatial (cases::labels &photo)
 {
   auto image = photo.photo ({ { warp, _push (3, 2, 16), true, spot, .5f } });
@@ -280,6 +300,7 @@ main ()
   _guides (photo);
   _bypass (photo);
   _fold (photo);
+  _fold_projection ();
   _spatial (photo);
   _export ();
 }

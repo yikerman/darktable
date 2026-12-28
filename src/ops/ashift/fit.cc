@@ -94,35 +94,35 @@ ashift_guide::vertical (pixel_rect bounds) const
 }
 
 std::vector<ashift_guide>
-ashift_guides (const ashift_settings &p, bool rectangle, pixel_rect bounds)
+ashift_guides (const ashift_settings &p, bool rectangle,
+               const control_projection &path)
 {
   std::vector<ashift_guide> result;
-  if (rectangle)
+  for (const auto &line : rectangle ? p.quad : p.lines)
+    result.push_back ({ line.in (control_space::input, path) });
+  if (!rectangle)
+    return result;
+  if (result.empty ())
     {
-      auto q = p.quad;
-      if (q == decltype (q){})
+      const auto bounds = path.input.bounds;
+      const auto warp = solve_ashift (ashift_uncropped (p), bounds)
+                            .value_or (std::nullopt);
+      const control_projection turn{ next (bounds),
+                                     warp ? warp->geometry ()
+                                          : unchanged (next (bounds)) };
+      for (float x : { .2f, .8f })
         {
-          q = { .2f, .2f, .2f, .8f, .8f, .2f, .8f, .8f };
-          if (const auto warp
-              = solve_ashift (p, bounds).value_or (std::nullopt))
-            {
-              const auto change = warp->geometry ();
-              for (int i = 0; i < 8; i += 2)
-                {
-                  const auto pt = change.reverse (
-                      { q[i] * warp->output.width - .5,
-                        q[i + 1] * warp->output.height - .5 });
-                  q[i] = float ((pt.x + .5 - bounds.x) / bounds.width);
-                  q[i + 1] = float ((pt.y + .5 - bounds.y) / bounds.height);
-                }
-            }
+          const auto a = turn.convert ({ x, .2f }, control_space::original,
+                                       control_units::axes);
+          const auto b = turn.convert ({ x, .8f }, control_space::original,
+                                       control_units::axes);
+          result.push_back (
+              { { float (a.x), float (a.y), float (b.x), float (b.y) } });
         }
-      for (auto [a, b] : { std::pair{ 0, 2 }, { 4, 6 }, { 0, 4 }, { 2, 6 } })
-        result.push_back ({ { q[a], q[a + 1], q[b], q[b + 1] } });
     }
-  else
-    for (auto line : p.lines)
-      result.push_back ({ line });
+  const auto left = result[0].line, right = result[1].line;
+  result.push_back ({ { left.x1, left.y1, right.x1, right.y1 } });
+  result.push_back ({ { left.x2, left.y2, right.x2, right.y2 } });
   return result;
 }
 
@@ -160,7 +160,7 @@ ashift_fit (ashift_settings p, pixel_rect b,
       const bool v = line.vertical (b);
       if (!line.selected || !(v ? vertical : horizontal))
         continue;
-      const auto &[x, y, u, w] = line.line;
+      const auto &[x, y, u, w, coordinates] = line.line;
       if (x == u && y == w)
         continue;
       selected.push_back ({ { x * b.width, y * b.height },

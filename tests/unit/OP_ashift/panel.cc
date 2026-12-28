@@ -96,30 +96,42 @@ main ()
     enter (rotation, "5 Return");
     check (current ().rotation == 5 && current ().cl > 0 && current ().ct > 0);
     const auto accepted = editor.current ();
-    {
-      const auto preview
-          = photo.photo ({ { id, ashift_uncropped (current ()) } });
-      const auto area = photo_bounds (preview, *original);
-      auto shown = std::make_shared<view_frame> (
-          view_frame{ {}, photo.request (preview), {} });
-      auto *snapshot = gtk_snapshot_new ();
-      tool.overlay (snapshot, { { area, {}, { 0, 0 }, 1 }, shown, original });
-      auto *node = gtk_snapshot_free_to_node (snapshot);
-      check (node);
-      auto *surface = cairo_image_surface_create (CAIRO_FORMAT_A8, area.width,
-                                                  area.height);
-      auto *cr = cairo_create (surface);
-      gsk_render_node_draw (node, cr);
-      cairo_surface_flush (surface);
-      const auto *alpha = cairo_image_surface_get_data (surface);
-      const auto middle
-          = area.height / 2 * cairo_image_surface_get_stride (surface);
-      check (alpha[middle] > 180 && alpha[middle + area.width / 2] == 0);
-      check (editor.current () == accepted);
-      cairo_destroy (cr);
-      cairo_surface_destroy (surface);
-      gsk_render_node_unref (node);
-    }
+    const auto focused = [&]
+      {
+        const auto preview = photo.photo ({ { id, current () } });
+        render_options options{};
+        tool.view (options);
+        const auto area = photo_bounds (preview, *original, options);
+        check (area.width > 320 && area.height > 180);
+        auto shown = std::make_shared<view_frame> (
+            view_frame{ {}, photo.request (preview, options), {} });
+        return canvas_frame{ { area, {}, { 0, 0 }, 1 }, shown, original };
+      };
+    const auto alpha = [&] (const canvas_frame &frame, int x, int y)
+      {
+        const auto area = frame.map.bounds;
+        auto *snapshot = gtk_snapshot_new ();
+        tool.overlay (snapshot, frame);
+        auto *node = gtk_snapshot_free_to_node (snapshot);
+        check (node);
+        auto *surface = cairo_image_surface_create (CAIRO_FORMAT_A8,
+                                                    area.width, area.height);
+        auto *cr = cairo_create (surface);
+        gsk_render_node_draw (node, cr);
+        cairo_surface_flush (surface);
+        const auto sample = cairo_image_surface_get_data (
+            surface)[y * cairo_image_surface_get_stride (surface) + x];
+        cairo_destroy (cr);
+        cairo_surface_destroy (surface);
+        gsk_render_node_unref (node);
+        return sample;
+      };
+    const auto full = focused ();
+    check (
+        alpha (full, 0, full.map.bounds.height / 2) > 180
+        && alpha (full, full.map.bounds.width / 2, full.map.bounds.height / 2)
+               == 0);
+    check (editor.current () == accepted);
     check (gtk_widget_grab_focus (bauhaus::track (rotation)));
     _send ("key alt+bracketleft");
     _wait ([&] { return current ().rotation == 5.1f; });
@@ -144,6 +156,40 @@ main ()
     _wait ([&]
              { return gtk_widget_get_mapped (panels.field (id, "aspect")); });
     gtk_drop_down_set_selected (GTK_DROP_DOWN (crop), 2);
+    const auto stationary = editor.current ();
+    const auto edges = focused ();
+    const auto x
+        = int ((current ().cl + current ().cr) * .5 * edges.map.bounds.width);
+    const auto y
+        = int ((current ().ct + current ().cb) * .5 * edges.map.bounds.height);
+    const pointer_sample down{ double (x), double (y) },
+        to{ double (x + 12), double (y) };
+    for (bool cancel : { true, false })
+      {
+        check (alpha (edges, x + 12, y + 16) == 0);
+        check (tool.drag (drag_phase::begin, down, edges));
+        check (tool.drag (drag_phase::update, to, edges));
+        check (alpha (edges, x + 12, y + 16) > 0);
+        check (editor.current () == stationary);
+        check (tool.drag (cancel ? drag_phase::cancel : drag_phase::end, to,
+                          edges));
+        if (!cancel)
+          {
+            check (editor.current () != stationary);
+            const auto &saved
+                = stationary->stack.front ().params.as<ashift_settings> ();
+            const auto dy
+                = .5 * (current ().ct + current ().cb - saved.ct - saved.cb);
+            // ashift.c:4581 backprojects the drag in normalized coordinates
+            check (std::abs (dy
+                             + std::sin (5 * G_PI / 180) * 12
+                                   / edges.map.bounds.width)
+                   < 1e-6);
+            check (actions.send (editor.id (), undo{})
+                   == action_result::changed);
+          }
+        check (editor.current () == stationary);
+      }
     enter (panels.field (id, "lensshift_v"), "2 Return");
     check (current ().lensshift_v == 2);
     const auto before = editor.current ();
@@ -176,6 +222,7 @@ main ()
     check (tool.drag (drag_phase::begin, { 20, 30 }, picture));
     check (tool.drag (drag_phase::end, { 190, 40 }, picture));
     check (current ().lines.size () == 1
+           && current ().lines[0].coordinates == control_space::original
            && std::abs (current ().lines[0].x1 - .0625f) < 1e-6f);
     const auto saved = editor.current ();
     check (tool.drag (drag_phase::begin, { 20, 30 }, picture));
@@ -185,7 +232,9 @@ main ()
     g_signal_emit_by_name (quad, "clicked");
     check (tool.drag (drag_phase::begin, { 64, 36 }, picture));
     check (tool.drag (drag_phase::end, { 80, 36 }, picture));
-    check (std::abs (current ().quad[0] - .25f) < 1e-6f);
+    check (current ().quad.size () == 2
+           && current ().quad[0].coordinates == control_space::original
+           && std::abs (current ().quad[0].x1 - .25f) < 1e-6f);
     check (panels.reset (id));
     picture = frame ();
     check (tool.secondary_drag (

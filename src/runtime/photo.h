@@ -25,6 +25,9 @@ operation_frame original_frame (const decoded_image &original);
 // the picture once it is rgb, before any change of its frame
 operation_frame photo_frame (const decoded_image &original);
 
+control_projection controls_before (const edit &image, instance_id id,
+                                    operation_frame original);
+
 // between the full input of one instance and the picture that options show.
 // only geometry downstream of the instance moves a point
 struct edit_projection

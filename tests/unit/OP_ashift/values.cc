@@ -33,7 +33,7 @@ _geometry (backend target)
         .ct = .125f,
         .cb = .875f };
   p.lines = { { .2f, .1f, .3f, .9f } };
-  p.quad = { .1f, .2f, .3f, .4f, .5f, .6f, .7f, .8f };
+  p.quad = { { .1f, .2f, .3f, .4f }, { .5f, .6f, .7f, .8f } };
   const auto e = photo.photo ({ { id, p } });
   check (*decode_edit (encode_edit (cases::valid (e))) == e);
   const auto output = photo.render (e);
@@ -55,8 +55,9 @@ _geometry (backend target)
   const auto full = ashift_uncropped (p);
   check (full.cl == 0 && full.cr == 1 && full.lensshift_v == p.lensshift_v
          && p.cl == .25f);
-  const auto guides
-      = ashift_guides (ashift_settings{ .rotation = 11 }, true, frame);
+  const auto guides = ashift_guides (
+      ashift_settings{ .rotation = 11 }, true,
+      { tag<space::input> (frame), unchanged (tag<space::input> (frame)) });
   const auto visible
       = present (resolve_ashift ({ .rotation = 11 }, frame)).geometry ();
   const auto top = visible.forward ({ guides[0].line.x1 * frame.width - .5,
@@ -129,7 +130,9 @@ _fit ()
     for (bool control : { false, true })
       for (bool mod : { false, true })
         {
-          const auto quad = ashift_guides ({}, true, b);
+          const auto quad = ashift_guides (
+              {}, true,
+              { tag<space::input> (b), unchanged (tag<space::input> (b)) });
           const auto solution = ashift_fit ({}, b, quad, axis, control, mod);
           check (solution && std::abs (solution->rotation) < .01f
                  && std::abs (solution->lensshift_v) < .001f);

@@ -158,6 +158,16 @@ capture_request (const valid_edit &root, const revision_resources &available,
       if (item == stack.end () || !operation (item->params.name).reframes ())
         throw std::invalid_argument ("missing geometry stage");
     }
+  if (options.uncropped)
+    {
+      const auto item = std::ranges::find (stack.begin (), end,
+                                           *options.uncropped, &instance::id);
+      if (options.purpose != render_purpose::preview
+          || (options.display && options.display->proof) || item == end
+          || !item->enabled || options.unframed.contains (item->id)
+          || !operation (item->params.name).reframes ())
+        throw std::invalid_argument ("invalid crop preview");
+    }
   if (options.view)
     {
       const auto item = std::ranges::find (stack.begin (), end,

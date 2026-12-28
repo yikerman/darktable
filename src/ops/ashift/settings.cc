@@ -205,6 +205,8 @@ _on_grid (const matrix &m, const grid_map &input, const grid_map &output)
 std::optional<ashift_warp>
 sampled_ashift (const s &p, const operation_frame &f)
 {
+  if (f.uncropped)
+    return resolve_ashift (ashift_uncropped (p), f.bounds, f.scale);
   if (!f.native)
     return resolve_ashift (p, f.bounds, f.scale);
   // rounding the input aspect can move a projective pole into the picture
@@ -265,10 +267,59 @@ _needs (const s &p, const operation_frame &f, output_area window)
 static bool
 _valid (const s &p)
 {
-  return p.cl < p.cr && p.ct < p.cb && p.lines.size () <= 50;
+  return p.cl < p.cr && p.ct < p.cb && p.lines.size () <= 50
+         && (p.quad.empty () || p.quad.size () == 2);
+}
+
+ashift_line
+ashift_line::in (control_space to, const control_projection &path) const
+{
+  if (coordinates == to)
+    return *this;
+  const auto a = path.convert ({ x1, y1 }, to, control_units::axes);
+  const auto b = path.convert ({ x2, y2 }, to, control_units::axes);
+  const ashift_line line{ float (a.x), float (a.y), float (b.x), float (b.y),
+                          to };
+  if (to == control_space::original
+      && (!path.round_trips ({ x1, y1 }, { line.x1, line.y1 },
+                             control_units::axes)
+          || !path.round_trips ({ x2, y2 }, { line.x2, line.y2 },
+                                control_units::axes)))
+    return *this;
+  return line;
 }
 
 using line = ashift_line;
+static std::vector<field<line>>
+_line_fields ()
+{
+  return { { "x1", &line::x1, "x1", -1000, 1000 },
+           { "y1", &line::y1, "y1", -1000, 1000 },
+           { "x2", &line::x2, "x2", -1000, 1000 },
+           { "y2", &line::y2, "y2", -1000, 1000 },
+           { .key = "coordinates",
+             .value = &line::coordinates,
+             .label = N_ ("coordinates"),
+             .choices = { N_ ("module input"), N_ ("original image") } } };
+}
+
+static void
+_input_lines (operation_fields &fields)
+{
+  for (auto &l : std::get<std::vector<operation_record>> (fields.at ("lines")))
+    l.fields.emplace ("coordinates", int (control_space::input));
+  auto &value = fields.at ("quad");
+  const auto &q = std::get<std::vector<float>> (value);
+  if (q.size () != 8)
+    throw std::invalid_argument ("invalid perspective rectangle");
+  std::vector<operation_record> sides;
+  if (std::ranges::any_of (q, [] (float x) { return x != 0; }))
+    for (int i : { 0, 4 })
+      sides.push_back ({ detail::write (
+          _line_fields (), line{ q[i], q[i + 1], q[i + 2], q[i + 3] }) });
+  value = std::move (sides);
+}
+
 extern const operation_spec ashift_spec = operation_definition<s>{
   .label = N_ ("rotate and perspective"),
   .model = color_model::rgb,
@@ -366,18 +417,12 @@ extern const operation_spec ashift_spec = operation_definition<s>{
       { .key = "ct", .value = &s::ct, .label = N_ ("top"), .hidden = true },
       { .key = "cb", .value = &s::cb, .label = N_ ("bottom"), .hidden = true },
       { .key = "lines",
-        .value = { &s::lines,
-                   { { "x1", &line::x1, "x1", -1000, 1000 },
-                     { "y1", &line::y1, "y1", -1000, 1000 },
-                     { "x2", &line::x2, "x2", -1000, 1000 },
-                     { "y2", &line::y2, "y2", -1000, 1000 } } },
+        .value = { &s::lines, _line_fields () },
         .label = N_ ("lines"),
         .hidden = true },
       { .key = "quad",
-        .value = &s::quad,
+        .value = { &s::quad, _line_fields () },
         .label = N_ ("rectangle"),
-        .min = -1000,
-        .max = 1000,
         .hidden = true } },
   .needs = _needs,
   .geometry = _geometry,
@@ -390,6 +435,7 @@ extern const operation_spec ashift_spec = operation_definition<s>{
     },
   .valid = _valid,
   .order = 15,
+  .upgrades = { _input_lines },
   .single_instance = true
 };
 }
