@@ -13,4 +13,4 @@ export GSETTINGS_BACKEND=memory
 export DBUS_SYSTEM_BUS_ADDRESS="unix:path=$home/none"
 
 # let Xvfb allocate the display atomically when CTest runs in parallel
-dbus-run-session -- xvfb-run -d -w 0 -s '-screen 0 1280x960x24' "$@"
+dbus-run-session -- xvfb-run -d -w 0 -s "-screen 0 ${DT_TEST_SCREEN:-1280x960}x24" "$@"

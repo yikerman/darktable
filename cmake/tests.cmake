@@ -18,6 +18,10 @@ function(dt_gtk_run name)
   if(BUILD_DESKTOP)
     add_test(NAME ${name} COMMAND sh "${PROJECT_SOURCE_DIR}/tests/unit/GTK_BUILD/run.sh" ${ARGN})
     set_tests_properties(${name} PROPERTIES TIMEOUT 30)
+    # keep the same logical desktop when replaying pointer gestures at 2x
+    if("GDK_SCALE=2" IN_LIST ARGN)
+      set_property(TEST ${name} APPEND PROPERTY ENVIRONMENT "DT_TEST_SCREEN=2560x1920")
+    endif()
   endif()
 endfunction()
 
