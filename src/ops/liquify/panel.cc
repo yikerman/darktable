@@ -357,21 +357,24 @@ struct controls : std::enable_shared_from_this<controls>
 
   // tools are in the input coordinates of this operation. downstream
   // framing is hidden, and the displayed warp must not move its own handles
+  edit_projection
+  projection (const canvas_frame &f) const
+  {
+    auto options = f.image->request->options;
+    options.unframed.insert (id);
+    const auto image = checked (context.editor.with_instance (id));
+    return { *image, id, photo_frame (*f.original), options };
+  }
+
   warp_point
   position (pointer_sample p, const canvas_frame &f)
   {
-    const auto &r = *f.image->request;
-    auto options = r.options;
-    options.unframed.insert (id);
-    const auto image = checked (context.editor.with_instance (id));
-    const edit_projection projection (*image, id, photo_frame (*f.original),
-                                      options);
-    const auto b = projection.bounds;
-    const auto q = projection.reverse (f.map.reverse ({ p.x, p.y }));
+    const auto view = projection (f);
+    const auto b = view.bounds;
+    const auto q = view.reverse (f.map.reverse ({ p.x, p.y }));
     size = std::max (b.width, b.height);
     pixels = float (size * f.map.scale * f.map.grid.scale);
-    return { float ((q.x - b.x + .5) / size),
-             float ((q.y - b.y + .5) / size) };
+    return { float ((q.x - b.x) / size), float ((q.y - b.y) / size) };
   }
 
   void
@@ -590,13 +593,19 @@ struct controls : std::enable_shared_from_this<controls>
   void
   overlay (GtkSnapshot *snapshot, const canvas_frame &f)
   {
+    if (!f.original || draft.nodes.empty ())
+      return;
     const auto &m = f.map;
+    const auto view = projection (f);
+    const auto b = view.bounds;
+    const auto first = m.forward (
+        view.forward (point_in<space::input>{ double (b.x), double (b.y) }));
     const float w = m.bounds.width * m.scale, h = m.bounds.height * m.scale;
     const auto area
         = GRAPHENE_RECT_INIT (float (m.origin.x), float (m.origin.y), w, h);
     auto *cr = gtk_snapshot_append_cairo (snapshot, &area);
-    cairo_translate (cr, m.origin.x, m.origin.y);
-    const float scale = std::max (w, h);
+    cairo_translate (cr, first.x, first.y);
+    const float scale = std::max (b.width, b.height) * m.scale * m.grid.scale;
     cairo_scale (cr, scale, scale);
     _paint (cr, draft, selected, hot, mode,
             (!pressed || hot.handle == warp_handle::strength) && !creating (),

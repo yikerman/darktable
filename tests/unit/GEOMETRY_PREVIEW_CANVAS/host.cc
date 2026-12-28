@@ -146,7 +146,7 @@ main ()
   drag ({ 20, 60 }, { 28, 60 });
   const auto node = stored ();
   check (node.coordinates == control_space::original);
-  check (std::abs (node.point * 128.f - warp_point (60.5f, 51.5f)) < 1);
+  check (std::abs (node.point * 128.f - warp_point (60, 51)) < .5f);
   check (std::abs (node.strength * 128.f - warp_point (0, -8)) < 1);
   const auto orient = [&] (orientation value)
     {
@@ -161,7 +161,7 @@ main ()
   // a second turn puts the same handle at (35,44). drag it four
   // pixels to the right, so its original moves to the left
   drag ({ 35, 44 }, { 39, 44 });
-  check (std::abs (stored ().point * 128.f - warp_point (56.5f, 51.5f)) < 1);
+  check (std::abs (stored ().point * 128.f - warp_point (56, 51)) < .5f);
   check (d.run ("undo"));
   expect (64, 96);
   check (stored () == node);

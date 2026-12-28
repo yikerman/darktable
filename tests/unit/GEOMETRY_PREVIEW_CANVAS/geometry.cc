@@ -80,6 +80,33 @@ _preview ()
 }
 
 void
+_orientations ()
+{
+  const cases::labels photo (64, 48);
+  // avoid rounding ties. a radius of one changes only (20,24),
+  // copying (18,24) there before any reorientation
+  const liquify_settings warp{ { { .point = { 20.125f / 64, 24.125f / 64 },
+                                   .radius = 1.f / 64,
+                                   .strength = 4.f / 64,
+                                   .coordinates
+                                   = control_space::original } } };
+  for (auto direction :
+       { orientation::horizontal, orientation::vertical, orientation::half,
+         orientation::transpose, orientation::left, orientation::right,
+         orientation::transverse })
+    {
+      auto image = photo.photo (
+          { { liquify, warp }, { { 1 }, flip_settings{ direction } } });
+      const auto after = photo.render (image);
+      std::swap (image.stack[0], image.stack[1]);
+      const auto before = photo.render (image);
+      check (cases::same (before.pixels, after.pixels));
+      if (direction == orientation::horizontal)
+        check (before.pixels (63 - 20, 24) == cases::label (18, 24));
+    }
+}
+
+void
 _controls ()
 {
   cases::labels photo (128, 96);
@@ -112,18 +139,18 @@ _controls ()
              && back.y2 == original.y2);
     }
 
-  // the left crop removes 16 samples. the mirror turns the rightward
-  // eight-pixel strength handle to the left and preserves the 16px radius
+  // the crop leaves 96 columns. the guide is measured from the edge,
+  // the stamp from the first center, so its mirror is 95 - (48 - 16)
   const auto prepared = prepare_photo (photo.request (image), photo.image);
   const auto projected = prepared.plan.stages.back ()
                              .steps.back ()
                              .op.settings.as<liquify_settings> ();
   const auto &node = projected.nodes.front ();
-  check (std::abs (node.point * 96.f - warp_point (64, 24)) < 1e-5f);
+  check (std::abs (node.point * 96.f - warp_point (63, 24)) < 1e-5f);
   check (std::abs (node.radius * 96.f + 16.f) < 1e-5f);
   check (std::abs (node.strength * 96.f + 8.f) < 1e-5f);
   const auto rendered = photo.render (image);
-  check (std::abs (rendered.pixels (64, 24) - cases::label (43, 24)) < .01f);
+  check (std::abs (rendered.pixels (63, 24) - cases::label (44, 24)) < .01f);
   const auto tiles
       = evaluate_tiled (photo.request (image), photo.image,
                         memory_budget (64 << 20), { 7, 9, false });
@@ -169,9 +196,9 @@ _controls ()
                                     = control_space::original } } };
   const auto local = curve.in (control_space::input, scaled);
   const auto &end = local.nodes.back ();
-  check (std::abs (end.first * 128.f - warp_point (63.875f, 47.875f)) < 1e-4f);
-  check (std::abs (end.second * 128.f - warp_point (63.875f, 27.875f))
-         < 1e-4f);
+  // the lens scales around (64,48), leaving that control fixed
+  check (std::abs (end.first * 128.f - warp_point (64, 48)) < 1e-4f);
+  check (std::abs (end.second * 128.f - warp_point (64, 28)) < 1e-4f);
   check (std::abs (local.nodes[0].radius * 128.f - 20.f) < 1e-4f);
   check (std::abs (local.nodes[0].strength * 128.f - 10.f) < 1e-4f);
   const auto line = original.in (control_space::input, scaled);
@@ -205,8 +232,8 @@ _folded_controls ()
                              end.in (control_space::original, path),
                              other.in (control_space::original, path) } };
 
-  constexpr warp_point center{ 32.5f / 64, 24.5f / 64 };
-  constexpr warp_point left{ 20.5f / 64, 24.5f / 64 };
+  constexpr warp_point center{ 32.f / 64, 24.f / 64 };
+  constexpr warp_point left{ 20.f / 64, 24.f / 64 };
   const liquify_settings drawn{ {
       { .point = center, .radius = 8.f / 64, .strength = 4.f / 64 },
       { .point = left, .radius = 8.f / 64, .strength = 4.f / 64 },
@@ -241,7 +268,7 @@ _folded_controls ()
       if (mirror)
         {
           auto &node = expected.nodes[3];
-          node.point = { .875f, .125f };
+          node.point = { (63.f - 8) / 64, .125f };
           node.radius = -.125f;
           node.strength = -.0625f;
         }
@@ -266,12 +293,21 @@ _legacy ()
   const auto p = lines.as<ashift_settings> ();
   check (p.quad.size () == 2 && p.quad[1].x1 == .6f);
   check (p.lines.front ().coordinates == control_space::input);
-  operation_values nodes = liquify_settings{ { warp_node{} } };
+  const liquify_settings local{ { { .point = { 20.f / 64, 24.f / 64 },
+                                    .radius = 1.f / 64,
+                                    .strength = 4.f / 64 } } };
+  operation_values nodes = local;
   std::get<std::vector<operation_record>> (nodes.fields.at ("nodes"))
       .front ()
       .fields.erase ("coordinates");
   upgrade_operation (nodes, 1);
-  check (nodes == operation_values (liquify_settings{ { warp_node{} } }));
+  check (nodes == operation_values (local));
+  // a v1 stamp stays on input column 20, even on a mirrored photograph
+  const cases::labels photo (64, 48);
+  const auto image
+      = photo.photo ({ { { 1 }, flip_settings{ orientation::horizontal } },
+                       { liquify, nodes } });
+  check (photo.render (image).pixels (20, 24) == cases::label (63 - 18, 24));
 }
 }
 
@@ -292,6 +328,7 @@ main (int argc, char **argv)
       return 0;
     }
   _preview ();
+  _orientations ();
   _controls ();
   _folded_controls ();
   _legacy ();

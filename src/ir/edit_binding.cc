@@ -30,12 +30,15 @@ control_projection::convert (pixel_point point, control_space to,
   const auto from = forward ? original : next (input.bounds);
   const auto dest = forward ? next (input.bounds) : original;
   const auto a = _extent (from, units), b = _extent (dest, units);
-  const pixel_point pixel{ from.x + point.x * a.x - .5,
-                           from.y + point.y * a.y - .5 };
+  // axis fractions start at the edge, long-side fractions at the first sample
+  const double offset = units == control_units::axes ? .5 : 0;
+  const pixel_point pixel{ from.x + point.x * a.x - offset,
+                           from.y + point.y * a.y - offset };
   const auto mapped = forward
                           ? next (input.forward (tag<space::input> (pixel)))
                           : input.reverse (tag<space::output> (pixel));
-  return { (mapped.x - dest.x + .5) / b.x, (mapped.y - dest.y + .5) / b.y };
+  return { (mapped.x - dest.x + offset) / b.x,
+           (mapped.y - dest.y + offset) / b.y };
 }
 
 bool

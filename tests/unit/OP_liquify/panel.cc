@@ -80,7 +80,8 @@ main ()
   const canvas_frame shown{ { { 0, 0, 128, 96 }, {}, { 0, 0 }, 4 },
                             frame,
                             original };
-  const pointer_sample at{ 128, 192 }, to{ 180, 210 };
+  // sample (32,48) is half a native pixel inside its cell on each axis
+  const pointer_sample at{ 130, 194 }, to{ 182, 212 };
   callbacks.hover (at, shown);
   click (3);
   check (editor.current () == initial);
@@ -116,6 +117,28 @@ main ()
   check (saved ().size () == 1 && editor.revisions ().size () == 2);
   check (saved ()[0].point == ops::warp_point{ .25f, .375f });
   check (saved ()[0].strength == ops::warp_point{ 52.f / 512, 18.f / 512 });
+  // zoom a rounded preview grid until a half-sample error misses the knot
+  options.grid = { .4 };
+  const auto reduced = std::make_shared<view_frame> ();
+  reduced->request = photo.request (*editor.current (), options);
+  const canvas_frame zoomed{
+    { { 0, 0, 52, 39 }, options.grid, { -600, -900 }, 50 }, reduced, original
+  };
+  const pointer_sample knot{ 32.5 * 20 - 600, 48.5 * 20 - 900 };
+  auto *snapshot = gtk_snapshot_new ();
+  callbacks.overlay (snapshot, zoomed);
+  g_autoptr (GskRenderNode) node = gtk_snapshot_free_to_node (snapshot);
+  check (node);
+  auto *surface = cairo_image_surface_create (CAIRO_FORMAT_A8, 1, 1);
+  auto *cr = cairo_create (surface);
+  cairo_translate (cr, -knot.x, -knot.y);
+  gsk_render_node_draw (node, cr);
+  cairo_surface_flush (surface);
+  check (*cairo_image_surface_get_data (surface) > 180);
+  cairo_destroy (cr);
+  cairo_surface_destroy (surface);
+  check (callbacks.drag (drag_phase::begin, knot, zoomed));
+  callbacks.drag (drag_phase::cancel, knot, zoomed);
   auto cycle = to;
   cycle.modifiers = GDK_CONTROL_MASK;
   for (const auto mode : { ops::warp_mode::grow, ops::warp_mode::shrink,
