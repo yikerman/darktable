@@ -28,14 +28,15 @@ enum class ashift_axis
 
 std::vector<ashift_guide> ashift_guides (const ashift_settings &p,
                                          bool rectangle,
-                                         const control_projection &path);
+                                         const control_projection &path,
+                                         int exif = 1);
 float ashift_straighten (pixel_point from, pixel_point to);
 
 std::optional<ashift_settings> ashift_fit (ashift_settings p,
-                                           pixel_rect bounds,
+                                           const grid_map &axes,
                                            std::span<const ashift_guide> lines,
                                            ashift_axis axis, bool control,
-                                           bool shift);
+                                           bool shift, bool portrait);
 ashift_settings ashift_autocrop (ashift_settings p, pixel_rect bounds,
                                  std::optional<pixel_point> center = {});
 }

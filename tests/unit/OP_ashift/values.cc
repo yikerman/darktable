@@ -8,10 +8,33 @@
 #include "ir/edit_codec.h"
 #include "ops/ashift/structure.h"
 #include "tests/unit/OP_crop/labels.h"
+#include "tests/unit/UPGRADE/sample.h"
 
 using namespace dt;
 using namespace dt::ops;
 using cases::check;
+
+static void
+_saved ()
+{
+  const auto image = decode_edit (
+      cases::read_bytes (std::filesystem::path (DT_FIXTURES) / "v2.edit"));
+  const auto &item = image->stack.front ();
+  check (item.params.as<ashift_settings> ()
+         == ashift_settings{ .lensshift_v = .5f,
+                             .cropmode = ashift_crop::off,
+                             .cl = .125f,
+                             .cr = .75f,
+                             .ct = .25f,
+                             .cb = .875f,
+                             .original_axes = false });
+  check (*decode_edit (encode_edit (image)) == *image);
+  input_facts facts{};
+  facts.exif_orientation = 6;
+  const operation_frame frame{ { 0, 0, 160, 240 }, 1, &facts };
+  check (image.operations ().front ().geometry (frame).bounds
+         == output_area{ 0, 0, 124, 150 });
+}
 
 static void
 _geometry (backend target)
@@ -133,15 +156,16 @@ _fit ()
           const auto quad = ashift_guides (
               {}, true,
               { tag<space::input> (b), unchanged (tag<space::input> (b)) });
-          const auto solution = ashift_fit ({}, b, quad, axis, control, mod);
+          const auto solution
+              = ashift_fit ({}, { b, 1 }, quad, axis, control, mod, false);
           check (solution && std::abs (solution->rotation) < .01f
                  && std::abs (solution->lensshift_v) < .001f);
-          check (!ashift_fit ({}, b, {}, axis, control, mod));
+          check (!ashift_fit ({}, { b, 1 }, {}, axis, control, mod, false));
         }
   const std::array lines{ ashift_guide{ { .1f, .2f, .7f, .28f } },
                           ashift_guide{ { .1f, .5f, .7f, .58f } } };
-  const auto straight
-      = ashift_fit ({}, b, lines, ashift_axis::horizontal, true, false);
+  const auto straight = ashift_fit (
+      {}, { b, 1 }, lines, ashift_axis::horizontal, true, false, false);
   check (straight && std::abs (straight->rotation + 5.71059) < .002);
 }
 
@@ -201,6 +225,7 @@ main (int argc, char **argv)
   const auto lens = ashift_defaults (
       { { "focal_length", "35" }, { "crop_factor", "1.5" } });
   check (lens.f_length == 35 && lens.crop_factor == 1.5f);
+  _saved ();
   _geometry (target);
   _fit ();
   _structure ();

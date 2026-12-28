@@ -6,7 +6,7 @@
 */
 
 #include "settings.h"
-#include "core/grid.h"
+#include "core/decoded_image.h"
 #include "ir/operation_definition.hpp"
 #include "runtime/matrix.h"
 #include <algorithm>
@@ -128,8 +128,8 @@ ashift_valid (const s &p, pixel_rect bounds)
   return lo > 0 || hi < 0;
 }
 
-std::expected<std::optional<ashift_warp>, const char *>
-solve_ashift (const s &p, pixel_rect b, double scale)
+static std::expected<std::optional<ashift_warp>, const char *>
+_solve (const s &p, pixel_rect b, double scale)
 {
   auto m = ashift_matrix (p, b);
   auto [lo, hi] = _range (m, b.width, b.height);
@@ -184,42 +184,78 @@ solve_ashift (const s &p, pixel_rect b, double scale)
                       { b.x + b.width * .5, b.y + b.height * .5 } };
 }
 
-std::optional<ashift_warp>
-resolve_ashift (const s &p, pixel_rect b, double scale)
+grid_map
+ashift_settings::axes (pixel_rect input, int exif) const
 {
-  auto result = solve_ashift (p, b, scale);
-  if (!result)
-    throw std::invalid_argument (result.error ());
-  return *std::move (result);
+  const int orientation = original_axes ? exif : 1;
+  const auto camera = grid_map (input, orientation).bounds ();
+  return { camera, orientation, { 1, -double (input.x), -double (input.y) } };
 }
 
 static matrix
 _on_grid (const matrix &m, const grid_map &input, const grid_map &output)
 {
   const auto a = input.reverse ({}), b = output.forward ({});
-  const double s = 1 / input.grid.scale, t = output.grid.scale;
-  return _product ({ t, 0, b.x, 0, t, b.y, 0, 0, 1 },
-                   _product (m, { s, 0, a.x, 0, s, a.y, 0, 0, 1 }));
+  const double x = input.dx / input.grid.scale,
+               y = input.dy / input.grid.scale;
+  const double u = output.dx * output.grid.scale,
+               v = output.dy * output.grid.scale;
+  const matrix in = input.transpose ? matrix{ 0, x, a.x, y, 0, a.y, 0, 0, 1 }
+                                    : matrix{ x, 0, a.x, 0, y, a.y, 0, 0, 1 };
+  const matrix out = output.transpose
+                         ? matrix{ 0, v, b.x, u, 0, b.y, 0, 0, 1 }
+                         : matrix{ u, 0, b.x, 0, v, b.y, 0, 0, 1 };
+  return _product (out, _product (m, in));
+}
+
+static void
+_reframe (ashift_warp &warp, const grid_map &in, const grid_map &out)
+{
+  warp.forward = _on_grid (warp.forward, in, out);
+  warp.reverse = _on_grid (warp.reverse, out, in);
+  warp.center = in.forward (warp.center);
+  warp.output = tag<space::output> (out.bounds ());
+}
+
+std::expected<std::optional<ashift_warp>, const char *>
+solve_ashift (const s &p, pixel_rect b, double scale, int exif)
+{
+  if (!p.original_axes || exif == 1)
+    return _solve (p, b, scale);
+  // ashift precedes flip in iop_order.c:328-329. measure the crop on
+  // that raster before orienting its integral extent and sample centers
+  const auto in = p.axes (b, exif);
+  auto result = _solve (p, in.area, scale);
+  if (result && *result)
+    _reframe (**result, in, grid_map ((**result).output, exif));
+  return result;
+}
+
+std::optional<ashift_warp>
+resolve_ashift (const s &p, pixel_rect b, double scale, int exif)
+{
+  auto result = solve_ashift (p, b, scale, exif);
+  if (!result)
+    throw std::invalid_argument (result.error ());
+  return *std::move (result);
 }
 
 std::optional<ashift_warp>
 sampled_ashift (const s &p, const operation_frame &f)
 {
+  const int exif = f.facts->exif_orientation;
   if (f.uncropped)
-    return resolve_ashift (ashift_uncropped (p), f.bounds, f.scale);
+    return resolve_ashift (ashift_uncropped (p), f.bounds, f.scale, exif);
   if (!f.native)
-    return resolve_ashift (p, f.bounds, f.scale);
+    return resolve_ashift (p, f.bounds, f.scale, exif);
   // rounding the input aspect can move a projective pole into the picture
-  auto warp = resolve_ashift (p, *f.native);
+  auto warp = resolve_ashift (p, *f.native, 1, exif);
   if (!warp)
     return {};
   const grid_map in (*f.native, 1,
                      { f.scale, f.native_offset.x, f.native_offset.y });
   const grid_map out (warp->output, 1, { f.scale });
-  warp->forward = _on_grid (warp->forward, in, out);
-  warp->reverse = _on_grid (warp->reverse, out, in);
-  warp->center = in.forward (warp->center);
-  warp->output = tag<space::output> (out.bounds ());
+  _reframe (*warp, in, out);
   return warp;
 }
 
@@ -318,6 +354,12 @@ _input_lines (operation_fields &fields)
       sides.push_back ({ detail::write (
           _line_fields (), line{ q[i], q[i + 1], q[i + 2], q[i + 3] }) });
   value = std::move (sides);
+}
+
+static void
+_input_axes (operation_fields &fields)
+{
+  fields.emplace ("original_axes", false);
 }
 
 extern const operation_spec ashift_spec = operation_definition<s>{
@@ -423,19 +465,23 @@ extern const operation_spec ashift_spec = operation_definition<s>{
       { .key = "quad",
         .value = { &s::quad, _line_fields () },
         .label = N_ ("rectangle"),
+        .hidden = true },
+      { .key = "original_axes",
+        .value = &s::original_axes,
+        .label = N_ ("use original axes"),
         .hidden = true } },
   .needs = _needs,
   .geometry = _geometry,
   .frame_error = [] (const s &p, const operation_frame &frame) -> const char *
     {
-      const auto solved
-          = solve_ashift (p, frame.native.value_or (frame.bounds),
-                          frame.native ? 1 : frame.scale);
+      const auto solved = solve_ashift (
+          p, frame.native.value_or (frame.bounds),
+          frame.native ? 1 : frame.scale, frame.facts->exif_orientation);
       return solved ? nullptr : solved.error ();
     },
   .valid = _valid,
   .order = 15,
-  .upgrades = { _input_lines },
+  .upgrades = { _input_lines, _input_axes },
   .single_instance = true
 };
 }

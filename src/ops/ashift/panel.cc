@@ -134,6 +134,12 @@ struct controls : std::enable_shared_from_this<controls>
     return path ().input.bounds;
   }
 
+  int
+  exif () const
+  {
+    return c.original->facts.exif_orientation;
+  }
+
   void
   notice (const char *text = nullptr)
   {
@@ -165,7 +171,7 @@ struct controls : std::enable_shared_from_this<controls>
         bauhaus::set_choice (lens, int (p.mode));
         gtk_widget_set_visible (specific, p.mode == ashift_lens::specific);
         if (!drag && (tool == mode::lines || tool == mode::quad))
-          lines = ashift_guides (p, tool == mode::quad, path ());
+          lines = ashift_guides (p, tool == mode::quad, path (), exif ());
         redraw ();
       }
   }
@@ -175,7 +181,7 @@ struct controls : std::enable_shared_from_this<controls>
   {
     if (!current ())
       return;
-    const auto input = bounds ();
+    const auto input = p.axes (bounds (), exif ()).area;
     invalid = !ashift_valid (p, input);
     if (invalid)
       {
@@ -320,8 +326,9 @@ struct controls : std::enable_shared_from_this<controls>
   {
     if (auto p = current ())
       {
-        if (auto result = ashift_fit (*p, bounds (), lines, request.axis,
-                                      request.control, request.shift))
+        if (auto result = ashift_fit (*p, p->axes (bounds (), exif ()), lines,
+                                      request.axis, request.control,
+                                      request.shift, portrait))
           send (*result, false);
         else
           notice (_ ("automatic correction failed, please correct manually"));
@@ -544,9 +551,16 @@ struct controls : std::enable_shared_from_this<controls>
                           ? present (find_instance (*shown->closure.root, id))
                                 .params.as<s> ()
                           : s{};
-    const double x = origin.x + w * area.cl, y = origin.y + h * area.ct;
-    const double width = w * (area.cr - area.cl),
-                 height = h * (area.cb - area.ct);
+    const auto axes = area.axes (project->bounds, exif ());
+    const control_projection display{ tag<space::input> (axes.area), axes };
+    const auto a = display.convert ({ area.cl, area.ct }, control_space::input,
+                                    control_units::axes);
+    const auto z = display.convert ({ area.cr, area.cb }, control_space::input,
+                                    control_units::axes);
+    const double x = origin.x + w * std::min (a.x, z.x),
+                 y = origin.y + h * std::min (a.y, z.y);
+    const double width = w * std::abs (z.x - a.x),
+                 height = h * std::abs (z.y - a.y);
     if (area.cl || area.ct || area.cr != 1 || area.cb != 1)
       {
         cairo_set_fill_rule (cr, CAIRO_FILL_RULE_EVEN_ODD);
@@ -575,7 +589,8 @@ struct controls : std::enable_shared_from_this<controls>
             cr, hover && _distance (*hover, a, z) < radius ? 3 : 1.5);
         if (!guide.relevant)
           cairo_set_source_rgba (cr, .3, .3, .3, .8);
-        else if (guide.vertical (project->bounds) != (b.width < b.height))
+        else if (guide.vertical (project->bounds)
+                 != (axes.transpose != portrait))
           cairo_set_source_rgba (cr, .8 * !guide.selected, guide.selected, 0,
                                  .8);
         else
@@ -705,18 +720,20 @@ struct controls : std::enable_shared_from_this<controls>
         // ashift.c:4576-4591 applies the inverse warp to normalized
         // pointer positions. undo the preview scale separately
         const grid_map sampling (map.bounds, 1, map.grid);
+        const auto axes = p->axes (project->bounds, exif ());
         const auto input = [&] (pixel_point q)
           {
             const auto sample = sampling.forward (
                 { (q.x - map.origin.x) / (map.bounds.width * map.scale),
                   (q.y - map.origin.y) / (map.bounds.height * map.scale) });
-            return project->reverse (tag<space::shown> (sample));
+            return axes.reverse (
+                project->reverse (tag<space::shown> (sample)));
           };
         const auto a = input (d.from), z = input (at);
         const pixel_point center{ (p->cl + p->cr) * .5 + z.x - a.x,
                                   (p->ct + p->cb) * .5 + z.y - a.y };
-        d.adjusted = ashift_autocrop (d.adjusted ? *d.adjusted : *p,
-                                      project->bounds, center);
+        d.adjusted = ashift_autocrop (d.adjusted ? *d.adjusted : *p, axes.area,
+                                      center);
       }
     else if (d.endpoint >= 0 || d.edge >= 0)
       {
@@ -787,7 +804,9 @@ struct controls : std::enable_shared_from_this<controls>
           send (*adjusted, false);
         else if (tool == mode::none)
           {
-            const auto delta = ashift_straighten (from, at);
+            const auto axes = p->axes (project->bounds, exif ());
+            const auto delta
+                = ashift_straighten (axes.reverse (from), axes.reverse (at));
             if (delta != 0)
               {
                 p->rotation = std::clamp (p->rotation + delta, -180.f, 180.f);

@@ -8,6 +8,7 @@
 #pragma once
 
 #include "codecs/camera_facts.h"
+#include "core/grid.h"
 #include "ir/edit_binding.h"
 #include <array>
 #include <expected>
@@ -46,6 +47,8 @@ struct ashift_settings
   float cl = 0, cr = 1, ct = 0, cb = 1;
   std::vector<ashift_line> lines{};
   std::vector<ashift_line> quad{}; // the two opposite sides
+  bool original_axes = true;
+  grid_map axes (pixel_rect input, int exif) const;
   bool operator== (const ashift_settings &) const = default;
 };
 
@@ -66,10 +69,12 @@ struct ashift_warp
 
 // a neutral correction has no warp. an invalid one has a reason
 std::expected<std::optional<ashift_warp>, const char *>
-solve_ashift (const ashift_settings &p, pixel_rect bounds, double scale = 1);
+solve_ashift (const ashift_settings &p, pixel_rect bounds, double scale = 1,
+              int exif = 1);
 
-std::optional<ashift_warp>
-resolve_ashift (const ashift_settings &p, pixel_rect bounds, double scale = 1);
+std::optional<ashift_warp> resolve_ashift (const ashift_settings &p,
+                                           pixel_rect bounds, double scale = 1,
+                                           int exif = 1);
 std::optional<ashift_warp> sampled_ashift (const ashift_settings &p,
                                            const operation_frame &frame);
 ashift_warp::matrix ashift_matrix (const ashift_settings &p,

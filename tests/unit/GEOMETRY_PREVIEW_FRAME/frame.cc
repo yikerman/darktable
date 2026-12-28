@@ -67,9 +67,10 @@ _limits ()
   const auto exact = ashift_settings{ .cr = .25f, .cb = .25f };
   check (present (resolve_ashift (exact, native)).output
          == output_area{ 0, 0, 4, 4 });
-  operation_frame reduced{ .bounds = { 0, 0, 4, 4 },
-                           .scale = .25,
-                           .native = native };
+  const input_facts facts{};
+  operation_frame reduced{
+    .bounds = { 0, 0, 4, 4 }, .scale = .25, .facts = &facts, .native = native
+  };
   check (present (sampled_ashift (exact, reduced)).output
          == output_area{ 0, 0, 1, 1 });
   for (const auto &p :
@@ -103,9 +104,14 @@ _sensor ()
   image.stack[0].params = rawprepare_settings{};
   auto turned = raw;
   turned["exif_orientation"] = "6";
-  check (
-      check_frame (valid (image), imported_geometry (turned, image.input.kind))
-          .has_value ());
+  const auto rotated = imported_geometry (turned, image.input.kind);
+  check (!check_frame (valid (image), rotated));
+  image.stack.back ().params = _turn (1.1f);
+  check (check_frame (valid (image), rotated).has_value ());
+  auto prior = _turn ();
+  prior.original_axes = false;
+  image.stack.back ().params = prior;
+  check (check_frame (valid (image), rotated).has_value ());
   image.stack.back ().enabled = false;
   check (check_frame (valid (image), frame).has_value ());
 }

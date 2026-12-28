@@ -283,6 +283,7 @@ void
 _legacy ()
 {
   operation_values lines = ashift_settings{ .lines = { original } };
+  lines.fields.erase ("original_axes");
   std::get<std::vector<operation_record>> (lines.fields.at ("lines"))
       .front ()
       .fields.erase ("coordinates");
@@ -291,6 +292,7 @@ _legacy ()
   upgrade_operation (lines, 1);
   check (valid_operation (lines));
   const auto p = lines.as<ashift_settings> ();
+  check (!p.original_axes);
   check (p.quad.size () == 2 && p.quad[1].x1 == .6f);
   check (p.lines.front ().coordinates == control_space::input);
   const liquify_settings local{ { { .point = { 20.f / 64, 24.f / 64 },

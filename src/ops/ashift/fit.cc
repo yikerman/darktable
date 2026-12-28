@@ -95,7 +95,7 @@ ashift_guide::vertical (pixel_rect bounds) const
 
 std::vector<ashift_guide>
 ashift_guides (const ashift_settings &p, bool rectangle,
-               const control_projection &path)
+               const control_projection &path, int exif)
 {
   std::vector<ashift_guide> result;
   for (const auto &line : rectangle ? p.quad : p.lines)
@@ -105,7 +105,7 @@ ashift_guides (const ashift_settings &p, bool rectangle,
   if (result.empty ())
     {
       const auto bounds = path.input.bounds;
-      const auto warp = solve_ashift (ashift_uncropped (p), bounds)
+      const auto warp = solve_ashift (ashift_uncropped (p), bounds, 1, exif)
                             .value_or (std::nullopt);
       const control_projection turn{ next (bounds),
                                      warp ? warp->geometry ()
@@ -137,13 +137,21 @@ ashift_straighten (pixel_point from, pixel_point to)
 }
 
 std::optional<ashift_settings>
-ashift_fit (ashift_settings p, pixel_rect b,
+ashift_fit (ashift_settings p, const grid_map &axes,
             std::span<const ashift_guide> lines, ashift_axis axis,
-            bool control, bool shift)
+            bool control, bool shift, bool portrait)
 {
+  const auto b = axes.area;
+  const control_projection path{ tag<space::input> (b), axes };
+  const auto endpoint = [&] (double x, double y)
+    {
+      const auto q = path.convert ({ x, y }, control_space::original,
+                                   control_units::axes);
+      return pixel_point{ q.x * b.width, q.y * b.height };
+    };
   const bool both = axis == ashift_axis::both;
   const bool rotation = control || !shift, lens = !control || (both && shift);
-  const bool flip = lens && b.width < b.height;
+  const bool flip = lens && portrait;
   const bool vertical = both || ((axis == ashift_axis::vertical) != flip);
   const bool horizontal = both || !vertical;
   struct segment
@@ -157,16 +165,14 @@ ashift_fit (ashift_settings p, pixel_rect b,
   std::array<double, 2> weights{};
   for (auto &line : lines)
     {
-      const bool v = line.vertical (b);
+      const bool v = line.vertical (path.input.bounds) != axes.transpose;
       if (!line.selected || !(v ? vertical : horizontal))
         continue;
       const auto &[x, y, u, w, coordinates] = line.line;
       if (x == u && y == w)
         continue;
-      selected.push_back ({ { x * b.width, y * b.height },
-                            { u * b.width, w * b.height },
-                            line.weight,
-                            v });
+      selected.push_back (
+          { endpoint (x, y), endpoint (u, w), line.weight, v });
       ++count[v];
       weights[v] += line.weight;
     }
