@@ -175,24 +175,16 @@ struct filter
   }
 
   void
-  pick ()
+  pick (GtkWidget *button)
   {
-    pending = std::make_shared<const edit_session::snapshot> (
-        context.editor.current ());
-    context.pick_area (
-        id, measurement_space::lab,
-        [weak = std::weak_ptr (pending), this] (const picker_values &v)
-          {
-            const auto request = weak.lock ();
-            if (!request)
-              return;
-            pending.reset ();
-            if (*request != context.editor.current ())
-              return;
-            const float spread = (v.maximum[1] - v.minimum[1])
-                                 + (v.maximum[2] - v.minimum[2]);
-            change (v.mean[1], v.mean[2], spread / 128.f);
-          });
+    context.arm ({ button, id, measurement_space::lab }, pending,
+                 [this] (const picked_colors &reading)
+                   {
+                     const auto &v = reading.input;
+                     const float spread = (v.maximum[1] - v.minimum[1])
+                                          + (v.maximum[2] - v.minimum[2]);
+                     change (v.mean[1], v.mean[2], spread / 128.f);
+                   });
   }
 };
 
@@ -236,8 +228,8 @@ _panel (const panel_context &context, instance_id id, bool quick)
       = bauhaus::add_picker (panel.primary, _ ("pick filter from image"));
   gtk_widget_set_sensitive (pick, bool (context.pick_area));
   if (context.pick_area)
-    state->picking
-        = gtk::connect (pick, "clicked", [s = state.get ()] { s->pick (); });
+    state->picking = gtk::connect (pick, "clicked", [s = state.get (), pick]
+                                     { s->pick (pick); });
   if (!quick)
     _add_grid (panel, state);
   state->refresh (present (context.find<monochrome_settings> (id)));

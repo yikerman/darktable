@@ -129,11 +129,10 @@ main ()
   {
     panel_stack panels (
         host, store, image, events, {}, 0, editor_panels (), {}, {},
-        [&] (instance_id instance, measurement_space space,
-             sample_receiver receive)
+        [&] (picker_control control, prepare_sample prepare)
           {
-            if (id == instance && space == measurement_space::lab)
-              pending = std::move (receive);
+            if (id == control.id && control.space == measurement_space::lab)
+              pending = prepare ();
           });
     gtk_window_present (window);
     if (!panels.focus (id))
@@ -181,10 +180,10 @@ main ()
     const picker_values sample{ { 53, 32, -32 },
                                 { 50, 0, -51.2f },
                                 { 56, 64, -12.8f } };
-    stale (sample);
+    stale ({ sample });
     if (read ().get ("a") != 1)
       return 8;
-    pending (sample);
+    pending ({ sample });
     if (read ().get ("a") != 32 || read ().get ("b") != -32
         || read ().get ("size") != .8f)
       return 9;
@@ -200,7 +199,7 @@ main ()
     g_signal_emit_by_name (picker, "clicked");
   }
   const auto saved = editor.current ();
-  pending ({ { 53, 0, 0 }, {}, {} });
+  pending ({ { { 53, 0, 0 }, {}, {} } });
   if (editor.current () != saved || !image->document.save (store, events))
     return 12;
   auto next = std::make_shared<bound_image> (store, version, events);

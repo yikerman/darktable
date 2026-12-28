@@ -267,22 +267,16 @@ struct controls : std::enable_shared_from_this<controls>
   }
 
   void
-  pick (sample which)
+  pick (GtkWidget *button, sample which)
   {
     if (!c.find (id))
       return;
     clear_reading ();
-    pending
-        = std::make_shared<const edit_session::snapshot> (c.editor.current ());
-    c.pick_area (
-        id, measurement_space::working,
-        [this, which,
-         ticket = std::weak_ptr (pending)] (const picker_values &v)
+    c.arm (
+        { button, id, measurement_space::working, true }, pending,
+        [this, which] (const picked_colors &reading)
           {
-            const auto current = ticket.lock ();
-            if (!current || *current != c.editor.current ())
-              return;
-            pending.reset ();
+            const auto &v = reading.input;
             change (
                 [&] (agx_settings &p)
                   {
@@ -291,7 +285,8 @@ struct controls : std::enable_shared_from_this<controls>
                     if (which == sample::pivot || which == sample::output)
                       {
                         const auto &m
-                            = working_profile ((*current)->working).to_xyz;
+                            = working_profile (c.editor.current ()->working)
+                                  .to_xyz;
                         const float y = m[1] * v.mean[0] + m[4] * v.mean[1]
                                         + m[7] * v.mean[2];
                         const float x = std::clamp (
@@ -321,7 +316,8 @@ struct controls : std::enable_shared_from_this<controls>
   {
     auto *button = bauhaus::add_picker (widget, name);
     gtk_widget_set_sensitive (button, bool (c.pick_area));
-    return gtk::connect (button, "clicked", [this, which] { pick (which); });
+    return gtk::connect (button, "clicked",
+                         [this, which, button] { pick (button, which); });
   }
 
   void

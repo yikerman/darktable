@@ -32,7 +32,7 @@ struct panel
   std::array<GtkToggleButton *, 3> buttons{};
   gtk::connections links{};
   std::optional<gesture> editing{};
-  std::optional<picker_values> sample{};
+  std::optional<picked_colors> sample{};
   std::optional<scope_counts> histogram{};
   std::shared_ptr<const edit_session::snapshot> pending{};
   bool attached = true;
@@ -82,11 +82,11 @@ struct panel
                       ? t
                       : std::log1p (base * t) / std::log1p (base));
       };
-    const auto left = position (sample->minimum[channel]);
-    const auto mean = position (sample->mean[channel]);
+    const auto left = position (sample->input.minimum[channel]);
+    const auto mean = position (sample->input.mean[channel]);
     cairo_set_source_rgba (cr, .7, .5, .5, .35);
-    cairo_rectangle (cr, left, 0, position (sample->maximum[channel]) - left,
-                     h);
+    cairo_rectangle (cr, left, 0,
+                     position (sample->input.maximum[channel]) - left, h);
     cairo_fill (cr);
     cairo_set_source_rgba (cr, .9, .7, .7, .5);
     cairo_set_line_width (cr, 3);
@@ -96,8 +96,12 @@ struct panel
     cairo_set_source_rgb (cr, .95, .95, .95);
     cairo_set_font_size (cr, .05 * w);
     cairo_move_to (cr, .02 * w, .08 * h);
-    cairo_show_text (cr,
-                     std::format ("{:.1f}", sample->mean[channel]).c_str ());
+    cairo_show_text (cr, std::format ("{:.1f} / {:.1f} ({:+.1f})",
+                                      sample->input.mean[channel],
+                                      present (sample->output).mean[channel],
+                                      present (sample->output).mean[channel]
+                                          - sample->input.mean[channel])
+                             .c_str ());
   }
 
   curve_view
@@ -143,26 +147,18 @@ struct panel
   }
 
   void
-  pick ()
+  pick (bool area)
   {
     if (!context.find (id))
       return;
-    pending = std::make_shared<const edit_session::snapshot> (
-        context.editor.current ());
-    context.pick_area (
-        id, measurement_space::lab,
-        [weak = std::weak_ptr (pending), this] (const picker_values &value)
-          {
-            const auto request = weak.lock ();
-            if (!request)
-              return;
-            pending.reset ();
-            if (*request == context.editor.current () && context.find (id))
-              {
-                sample = value;
-                gtk_widget_queue_draw (graph);
-              }
-          });
+    context.arm ({ picker, id, measurement_space::lab, false,
+                   area ? sample_extent::area : sample_extent::point, true },
+                 pending,
+                 [this] (const picked_colors &reading)
+                   {
+                     sample = reading;
+                     gtk_widget_queue_draw (graph);
+                   });
   }
 
   void
@@ -240,8 +236,19 @@ struct panel
                                  _ ("pick GUI color from image\nctrl+click or "
                                     "right-click to select an area"));
     gtk_widget_set_sensitive (picker, bool (context.pick_area));
-    links.push_back (gtk::connect (picker, "clicked", [this] { pick (); }));
-    bind_input (picker, { .secondary = [this] (pointer_sample) { pick (); } });
+    links.push_back (
+        gtk::connect (picker, "clicked", [this] { pick (false); }));
+    bind_input (picker,
+                { .secondary = [this] (pointer_sample) { pick (true); },
+                  .capture = true,
+                  .press =
+                      [this] (pointer_sample p)
+                    {
+                      if (p.modifiers != GDK_CONTROL_MASK)
+                        return false;
+                      pick (true);
+                      return true;
+                    } });
     gtk_box_append (row, picker);
   }
 };

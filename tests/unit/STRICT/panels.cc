@@ -172,10 +172,9 @@ _controls (photograph &photo)
                                    .facts = {},
                                    .pick = [&] (instance_id, auto receive)
                                      { color = std::move (receive); },
-                                   .pick_area
-                                   = [&] (instance_id, measurement_space,
-                                          sample_receiver receive)
-                                     { area = std::move (receive); },
+                                   .pick_area = [&] (picker_control,
+                                                     prepare_sample prepare)
+                                     { area = prepare (); },
                                    .original = source };
       const auto *def = _panel (name);
       auto panel = def->build (context, id);
@@ -192,7 +191,7 @@ _controls (photograph &photo)
       if (color)
         color ({ .2f, .4f, .1f });
       if (area)
-        area ({});
+        area ({ {} });
       check (editor.current () == before);
       panel.unbind ();
       g_object_unref (panel.widget);

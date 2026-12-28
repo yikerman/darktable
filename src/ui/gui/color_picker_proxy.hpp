@@ -12,6 +12,16 @@
 
 namespace dt
 {
+// fractions of the visible image, including the outer edges
+struct sample_box
+{
+  pixel_point start{ .02, .02 }, end{ .98, .98 };
+  std::optional<pixel_rect>
+  region (const transform<space::input, space::shown> &map,
+          rect_in<space::input> input) const;
+  point_in<space::shown> position (pixel_point p, pixel_rect bounds) const;
+};
+
 class exposure_suggestion
 {
 public:

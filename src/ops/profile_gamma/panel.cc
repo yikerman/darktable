@@ -54,18 +54,13 @@ profile_gamma_panel (const panel_context &context, instance_id id)
       if (context.pick_area)
         state->links.push_back (gtk::connect (
             button, "clicked",
-            [context, id, target, s = state.get ()]
+            [context, id, target, button, s = state.get ()]
               {
-                s->pending = std::make_shared<const valid_edit> (
-                    context.editor.current ());
-                context.pick_area (
-                    id, measurement_space::input_rgb,
-                    [context, id, target, weak = std::weak_ptr (s->pending)] (
-                        const picker_values &sample)
+                context.arm (
+                    { button, id, measurement_space::input_rgb }, s->pending,
+                    [context, id, target] (const picked_colors &reading)
                       {
-                        const auto request = weak.lock ();
-                        if (!request || *request != context.editor.current ())
-                          return;
+                        const auto &sample = reading.input;
                         if (auto p = context.find<profile_gamma_settings> (id))
                           {
                             pick_levels (*p, target, sample);

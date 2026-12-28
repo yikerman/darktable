@@ -77,6 +77,7 @@ _move (GtkWidget *widget, pixel_point p)
 }
 
 static std::optional<panel_context> panel;
+static GtkWidget *pick_button;
 
 // records what a tool is told
 struct probe
@@ -126,7 +127,8 @@ static panel_content
 _panel (const panel_context &context, instance_id)
 {
   panel.emplace (context);
-  return { gtk_button_new_with_label ("frame") };
+  pick_button = gtk_button_new_with_label ("frame");
+  return { pick_button };
 }
 
 static bool
@@ -294,12 +296,16 @@ main ()
     c = { frame };
     c.claim = panel->take_canvas (c.tool ());
     std::optional<picker_values> picked;
-    panel->pick_area (frame, measurement_space::working,
-                      [&] (const picker_values &v) { picked = v; });
+    _check (room.panels ()->focus (frame));
+    panel->pick_area (
+        { pick_button, frame, measurement_space::working },
+        [&] { return [&] (const picked_colors &v) { picked = v.input; }; });
     _check (c.ended == 1);
     _wait (ready);
+    _check (picked.has_value ());
+    picked.reset ();
     _send (at ({ 0, 1 }) + "mousedown 1");
-    _send (at ({ 1, 1 }) + "mouseup 1");
+    _send (at ({ 1.7, 1 }) + "mouseup 1");
     _wait ([&] { return picked.has_value (); });
     // the crop shows columns 2 and 3, at twice the light
     const auto &one = cases::chart[7], &two = cases::chart[8];

@@ -145,7 +145,7 @@ struct panel : std::enable_shared_from_this<panel>
     finish (true);
   }
   void
-  pick (bool scale)
+  pick (GtkWidget *button, bool scale)
   {
     if (!c.find (id))
       return;
@@ -154,30 +154,35 @@ struct panel : std::enable_shared_from_this<panel>
         measuring->cancel ();
         measuring.reset ();
       }
-    pending
-        = std::make_shared<const edit_session::snapshot> (c.editor.current ());
-    c.pick_area (
-        id, measurement_space::working,
-        [this, ticket = std::weak_ptr (pending),
-         scale] (const picker_values &values)
-          {
-            auto now = ticket.lock ();
-            if (!now || *now != c.editor.current () || !current)
-              return;
-            auto p = c.find<params> (id);
-            if (!p)
-              return;
-            if (measuring)
-              measuring->cancel ();
-            pick_scale = scale;
-            measuring = c.workers->submit (
-                [asset = *current->asset, working = (*now)->working,
-                 rgb = values.maximum, scale, p = *p] (std::stop_token)
-                  {
-                    return film::match_white (asset, p, working, rgb, scale);
-                  },
-                ready.remote ());
-          });
+    c.pick_area ({ button, id, measurement_space::working },
+                 [this, scale]
+                   {
+                     pending = std::make_shared<const edit_session::snapshot> (
+                         c.editor.current ());
+                     return [this, ticket = std::weak_ptr (pending),
+                             scale] (const picked_colors &reading)
+                       {
+                         const auto &values = reading.input;
+                         auto now = ticket.lock ();
+                         if (!now || *now != c.editor.current () || !current)
+                           return;
+                         auto p = c.find<params> (id);
+                         if (!p)
+                           return;
+                         if (measuring)
+                           measuring->cancel ();
+                         pick_scale = scale;
+                         measuring = c.workers->submit (
+                             [asset = *current->asset,
+                              working = (*now)->working, rgb = values.maximum,
+                              scale, p = *p] (std::stop_token)
+                               {
+                                 return film::match_white (asset, p, working,
+                                                           rgb, scale);
+                               },
+                             ready.remote ());
+                       };
+                   });
   }
   void
   edit (const char *key, field_value v)
@@ -256,9 +261,9 @@ struct panel : std::enable_shared_from_this<panel>
           {
             auto *picker = bauhaus::add_picker (w, _ ("pick a white point"));
             gtk_widget_set_sensitive (picker, bool (c.pick_area) && c.workers);
-            body.push_back (gtk::connect (picker, "clicked",
-                                          [this, scale = k == "output_scale"]
-                                            { pick (scale); }));
+            body.push_back (gtk::connect (
+                picker, "clicked", [this, picker, scale = k == "output_scale"]
+                  { pick (picker, scale); }));
           }
       }
     else if (std::holds_alternative<bool> (f.initial))

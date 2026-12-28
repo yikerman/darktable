@@ -190,23 +190,17 @@ struct controls : std::enable_shared_from_this<controls>
   }
 
   void
-  pick ()
+  pick (GtkWidget *button)
   {
     if (!c.find (id))
       return;
-    pending
-        = std::make_shared<const edit_session::snapshot> (c.editor.current ());
-    c.pick_area (
-        id, measurement_space::working,
-        [weak = std::weak_ptr (pending), this] (const picker_values &values)
-          {
-            const auto requested = weak.lock ();
-            if (!requested || *requested != c.editor.current ())
-              return;
-            pending.reset ();
-            sample = values.mean;
-            apply ();
-          });
+    c.arm ({ button, id, measurement_space::working }, pending,
+           [this] (const picked_colors &reading)
+             {
+               const auto &values = reading.input;
+               sample = values.mean;
+               apply ();
+             });
   }
 
   void
@@ -412,8 +406,9 @@ _panel (const panel_context &c, instance_id id, bool quick)
       state->ev, _ ("set the exposure adjustment using the selected area"));
   gtk_widget_set_sensitive (button, bool (c.pick_area));
   if (c.pick_area)
-    state->links.push_back (gtk::connect (
-        button, "clicked", [self = state.get ()] { self->pick (); }));
+    state->links.push_back (gtk::connect (button, "clicked",
+                                          [self = state.get (), button]
+                                            { self->pick (button); }));
   state->refresh (present (c.find<exposure_settings> (id)));
   panel_content panel{
     box, [state] { state->unbind (); }, [state] (const instance &item)

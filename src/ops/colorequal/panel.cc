@@ -443,22 +443,16 @@ struct panel_state
   }
 
   void
-  pick (bool white)
+  pick (GtkWidget *white_button = nullptr)
   {
     if (!context.find (id))
       return;
-    pending = std::make_shared<const edit_session::snapshot> (
-        context.editor.current ());
-    const auto weak = std::weak_ptr (pending);
-    if (white)
-      context.pick_area (
-          id, measurement_space::working,
-          [this, weak] (const picker_values &sample)
+    if (white_button)
+      context.arm (
+          { white_button, id, measurement_space::working }, pending,
+          [this] (const picked_colors &reading)
             {
-              auto ticket = weak.lock ();
-              if (!ticket || *ticket != context.editor.current ())
-                return;
-              pending.reset ();
+              const auto &sample = reading.input;
               auto p = context.find<s> (id);
               if (!p)
                 return;
@@ -476,6 +470,9 @@ struct panel_state
             });
     else
       {
+        pending = std::make_shared<const edit_session::snapshot> (
+            context.editor.current ());
+        const auto weak = std::weak_ptr (pending);
         auto *seat
             = gdk_display_get_default_seat (gtk_widget_get_display (graph));
         auto *keyboard = seat ? gdk_seat_get_keyboard (seat) : nullptr;
@@ -588,7 +585,7 @@ colorequal_panel (const panel_context &context, instance_id id)
                                     [p]
                                       {
                                         if (p->request)
-                                          p->pick (false);
+                                          p->pick ();
                                       }));
 
   const auto section = [&] (const setting<bool> &key, GtkWidget *body)
@@ -616,7 +613,7 @@ colorequal_panel (const panel_context &context, instance_id id)
   gtk_widget_set_sensitive (white, bool (context.pick_area));
   if (context.pick_area)
     p->links.push_back (
-        gtk::connect (white, "clicked", [p] { p->pick (true); }));
+        gtk::connect (white, "clicked", [p, white] { p->pick (white); }));
   p->smoothing = move (settings, "smoothing_hue");
   const auto &flag = slider_spec (s::name, "use_filter");
   auto *filter = gtk_check_button_new_with_label (_ (flag.label));

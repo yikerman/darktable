@@ -486,23 +486,15 @@ struct controls
     gtk_widget_set_sensitive (button, bool (context.pick_area));
     links.push_back (gtk::connect (
         button, "clicked",
-        [this, pick]
+        [this, pick, button]
           {
             if (!context.find (id))
               return;
-            pending = std::make_shared<const edit_session::snapshot> (
-                context.editor.current ());
-            context.pick_area (
-                id, measurement_space::working,
-                [this, pick,
-                 weak = std::weak_ptr (pending)] (const picker_values &v)
+            context.arm (
+                { button, id, measurement_space::working, true }, pending,
+                [this, pick] (const picked_colors &reading)
                   {
-                    auto ticket = weak.lock ();
-                    if (!ticket)
-                      return;
-                    pending.reset ();
-                    if (*ticket != context.editor.current ())
-                      return;
+                    const auto &v = reading.input;
                     auto p = context.find<filmicrgb_settings> (id);
                     if (!p)
                       return;

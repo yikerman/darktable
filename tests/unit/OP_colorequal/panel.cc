@@ -56,11 +56,11 @@ main ()
     .events = events,
     .facts = {},
     .pick_area =
-        [&] (instance_id target, measurement_space space,
-             sample_receiver callback)
+        [&] (picker_control control, prepare_sample prepare)
       {
-        _check (target == id && space == measurement_space::working);
-        pending = std::move (callback);
+        _check (control.id == id
+                && control.space == measurement_space::working);
+        pending = prepare ();
       },
     .take_canvas = [&] (canvas_tool tool)
       { return claim_canvas (canvas.get (), std::move (tool)); },
@@ -132,7 +132,7 @@ main ()
   click ("white_level");
   _check (bool (pending));
   const picker_values sample{ {}, {}, { 2, 2, 2 } };
-  pending (sample);
+  pending ({ sample });
   _check (
       std::abs (editor.current ()->stack.front ().params.get ("white_level")
                 - 1.081142f)
@@ -219,7 +219,7 @@ main ()
   _check (editor.current () != last);
   click ("white_level");
   panel.unbind ();
-  pending (sample);
+  pending ({ sample });
   receive ({});
   ops::colorequal_reading (panel.widget, true, ops::colorequal_hsb{});
   _check (!ops::colorequal_scroll (panel.widget, {}, 1)

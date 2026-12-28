@@ -89,11 +89,11 @@ main ()
   {
     panel_stack panels (
         host, store, image, events, facts, .25f, editor_panels (), {}, {},
-        [&] (instance_id which, measurement_space space,
-             sample_receiver receive)
+        [&] (picker_control control, prepare_sample prepare)
           {
-            _check (id == which && space == measurement_space::working);
-            callback = std::move (receive);
+            _check (id == control.id
+                    && control.space == measurement_space::working);
+            callback = prepare ();
           },
         original, {}, { .preferences = &preferences }, &workers);
     gtk_window_present (GTK_WINDOW (window));
@@ -163,7 +163,7 @@ main ()
     auto pick = [&] (float value)
       {
         g_signal_emit_by_name (button, "clicked");
-        callback ({ { value, value, value }, {}, {} });
+        callback ({ { { value, value, value }, {}, {} } });
       };
     gtk_drop_down_set_selected (area, 1);
     const auto unmodified = editor.current ();
@@ -188,7 +188,7 @@ main ()
     stale = GTK_WIDGET (g_object_ref (mode));
   }
   const auto kept = editor.current ();
-  callback ({ { 1, 1, 1 }, {}, {} });
+  callback ({ { { 1, 1, 1 }, {}, {} } });
   gtk_drop_down_set_selected (GTK_DROP_DOWN (stale), 1);
   _check (editor.current () == kept);
   g_object_unref (stale);

@@ -104,11 +104,11 @@ main ()
       {
         panel_stack panels (
             host, store, image, events, facts, 0, editor_panels (), {}, {},
-            [&] (instance_id which, measurement_space space,
-                 sample_receiver callback)
+            [&] (picker_control control, prepare_sample prepare)
               {
-                _check (which == id && space == measurement_space::working);
-                receive = std::move (callback);
+                _check (control.id == id
+                        && control.space == measurement_space::working);
+                receive = prepare ();
               },
             decoded, {}, { .preferences = &prefs }, &workers);
         gtk_window_present (GTK_WINDOW (window));
@@ -187,7 +187,7 @@ main ()
         auto *button = field ("picker");
         g_signal_emit_by_name (button, "clicked");
         _check (bool (receive));
-        receive ({ { .5f, .4f, .3f }, {}, {} });
+        receive ({ { { .5f, .4f, .3f }, {}, {} } });
         _check (read ().illuminant == scene_illuminant::manual
                 && read () != hue);
         undo_one ();
@@ -199,7 +199,7 @@ main ()
         gtk_drop_down_set_selected (mode, 1);
         g_signal_emit_by_name (button, "clicked");
         const auto previous = editor.current ();
-        receive ({ { .25f, .5f, .75f }, {}, {} });
+        receive ({ { { .25f, .5f, .75f }, {}, {} } });
         _check (editor.current () == previous);
         gtk_drop_down_set_selected (mode, 0);
         auto *chart_box = GTK_EXPANDER (gtk_widget_get_last_child (root));
@@ -248,7 +248,7 @@ main ()
         stale = GTK_WIDGET (g_object_ref (source));
       }
       const auto kept = editor.current ();
-      receive ({ { 1, 1, 1 }, {}, {} });
+      receive ({ { { 1, 1, 1 }, {}, {} } });
       gtk_drop_down_set_selected (GTK_DROP_DOWN (stale), 0);
       _check (editor.current () == kept);
       g_object_unref (stale);

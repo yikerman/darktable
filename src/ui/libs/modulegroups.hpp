@@ -25,7 +25,6 @@ struct observation;
 struct scope_counts;
 struct decoded_image;
 enum class measurement_space;
-using sample_receiver = std::function<void (const picker_values &)>;
 
 enum class sample_extent
 {
@@ -34,6 +33,25 @@ enum class sample_extent
   whole
 };
 
+struct picker_control
+{
+  GtkWidget *button;
+  instance_id id;
+  measurement_space space;
+  bool denoise = false;
+  sample_extent extent = sample_extent::area;
+  bool paired = false;
+};
+
+struct picked_colors
+{
+  picker_values input;
+  std::optional<picker_values> output{};
+  GdkModifierType modifiers{};
+};
+using sample_receiver = std::function<void (const picked_colors &)>;
+// each selection has a new receiver bound to the edit at release
+using prepare_sample = std::function<sample_receiver ()>;
 using observation_receiver = std::function<void (const observation *)>;
 // one reading before an instance, or null on cancellation
 // the returned function cancels only this request
@@ -60,8 +78,9 @@ struct panel_context
   // pre-operation sample in working RGB, or linear Rec.709 for Lab controls
   std::function<void (instance_id, std::function<void (std::array<float, 3>)>)>
       pick{};
-  std::function<void (instance_id, measurement_space, sample_receiver)>
-      pick_area{};
+  std::function<void (picker_control, prepare_sample)> pick_area{};
+  void arm (picker_control control, std::shared_ptr<const valid_edit> &pending,
+            sample_receiver receive) const;
   module_sample sample{};
   std::shared_ptr<const decoded_image> original{};
   // work on the photograph. unbinding the panel ends the tool

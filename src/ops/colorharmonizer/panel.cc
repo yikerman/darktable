@@ -213,24 +213,22 @@ struct harmonizer_panel : std::enable_shared_from_this<harmonizer_panel>
   }
 
   void
-  pick (int index, bool area)
+  pick (int index, GtkWidget *area = nullptr)
   {
     const auto p = current ();
     if (!p)
       return;
-    picking = std::make_shared<const edit_session::snapshot> (
-        context.editor.current ());
-    auto accept = [weak = weak_from_this (), ticket = std::weak_ptr (picking),
-                   index] (const std::array<float, 3> &rgb)
+    auto accept
+        = [weak = weak_from_this (), index] (const std::array<float, 3> &rgb)
       {
         const auto s = weak.lock ();
-        const auto request = ticket.lock ();
-        if (!s || !request || *request != s->context.editor.current ())
+        if (!s)
           return;
         s->clear_pick ();
         if (auto p = s->current ())
           {
-            const float hue = harmony_picked_hue (rgb, (*request)->working);
+            const float hue = harmony_picked_hue (
+                rgb, s->context.editor.current ()->working);
             if (index < 0 && p->rule != harmony_rule::custom)
               p->anchor_hue = hue;
             else if (index >= 0 && p->rule == harmony_rule::custom
@@ -240,11 +238,22 @@ struct harmonizer_panel : std::enable_shared_from_this<harmonizer_panel>
           }
       };
     if (area && context.pick_area)
-      context.pick_area (id, measurement_space::working,
-                         [accept] (const picker_values &p)
-                           { accept (p.mean); });
+      context.arm ({ area, id, measurement_space::working }, picking,
+                   [accept] (const picked_colors &sample)
+                     { accept (sample.input.mean); });
     else if (context.pick)
-      context.pick (id, std::move (accept));
+      {
+        picking = std::make_shared<const edit_session::snapshot> (
+            context.editor.current ());
+        context.pick (id,
+                      [ticket = std::weak_ptr (picking), accept,
+                       &editor = context.editor] (const auto &value)
+                        {
+                          if (auto root = ticket.lock ();
+                              root && *root == editor.current ())
+                            accept (value);
+                        });
+      }
   }
 
   void
@@ -386,18 +395,17 @@ _hue_slider (const std::shared_ptr<harmonizer_panel> &state, const char *label,
   gtk_widget_set_sensitive (picker, bool (state->context.pick));
   gtk_widget_set_tooltip_text (
       picker, _ ("pick hue from image, ctrl+click for an area"));
-  state->links.push_back (gtk::connect (picker, "clicked",
-                                        [s = state.get (), index]
-                                          { s->pick (index, false); }));
-  bind_input (picker,
-              { .capture = true,
-                .press = [s = state.get (), index] (pointer_sample sample)
-                  {
-                    if (!(sample.modifiers & GDK_CONTROL_MASK))
-                      return false;
-                    s->pick (index, true);
-                    return true;
-                  } });
+  state->links.push_back (gtk::connect (
+      picker, "clicked", [s = state.get (), index] { s->pick (index); }));
+  bind_input (picker, { .capture = true,
+                        .press = [s = state.get (), index,
+                                  picker] (pointer_sample sample)
+                          {
+                            if (!(sample.modifiers & GDK_CONTROL_MASK))
+                              return false;
+                            s->pick (index, picker);
+                            return true;
+                          } });
   gtk_widget_set_hexpand (slider, true);
   return slider;
 }

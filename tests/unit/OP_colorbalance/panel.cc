@@ -80,12 +80,11 @@ _check_pickers (catalog_store &store, edit_events &events, version_id version,
     settings_store settings (preferences);
     panel_stack panels (
         host, store, image, events, {}, 0, editor_panels (), {}, {},
-        [&] (instance_id picked, measurement_space space,
-             sample_receiver callback)
+        [&] (picker_control control, prepare_sample prepare)
           {
-            if (picked != id || space != measurement_space::lab)
+            if (control.id != id || control.space != measurement_space::lab)
               g_error ("picker requested the wrong input");
-            receive = std::move (callback);
+            receive = prepare ();
           },
         {}, {}, { .preferences = &settings });
     gtk_window_present (window);
@@ -122,7 +121,7 @@ _check_pickers (catalog_store &store, edit_events &events, version_id version,
         _click (button);
         if (!receive)
           g_error ("picker did not ask for a sample");
-        receive (sample);
+        receive ({ sample });
       };
     const auto check = [&] (const char *field, float expected)
       {
@@ -178,7 +177,7 @@ _check_pickers (catalog_store &store, edit_events &events, version_id version,
     auto stale = receive;
     _click (picker ("gain_factor"));
     const auto before = editor.current ();
-    stale (sample);
+    stale ({ sample });
     if (editor.current () != before)
       g_error ("a newer request should supersede the earlier picker");
 
@@ -211,7 +210,7 @@ _check_pickers (catalog_store &store, edit_events &events, version_id version,
     _click (picker ("grey"));
   }
   const auto before = editor.current ();
-  receive (sample);
+  receive ({ sample });
   if (editor.current () != before)
     g_error ("an unbound picker changed the edit");
   {

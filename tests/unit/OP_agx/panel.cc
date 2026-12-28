@@ -75,11 +75,11 @@ _exercise (settings_store &store, bool extra)
     .events = events,
     .facts = {},
     .pick_area =
-        [&] (instance_id which, measurement_space space,
-             sample_receiver receive)
+        [&] (picker_control control, prepare_sample prepare)
       {
-        _check (which == id && space == measurement_space::working);
-        pending = std::move (receive);
+        _check (control.id == id
+                && control.space == measurement_space::working);
+        pending = prepare ();
       },
     .preferences = &store
   };
@@ -133,12 +133,12 @@ _exercise (settings_store &store, bool extra)
   const picker_values pick{ { .36f, .36f, .36f },
                             { .045f, .09f, .18f },
                             { .36f, .72f, 1.44f } };
-  pending (pick);
+  pending ({ pick });
   _check (std::abs (current ().black_ev + 2.2f) < 1e-5
           && std::abs (current ().white_ev - 3.3f) < 1e-5);
   g_signal_emit_by_name (gtk_widget_get_last_child (_child (basic, 2)),
                          "clicked");
-  pending (pick);
+  pending ({ pick });
   _check (std::abs (current ().pivot_ev () - 1) < 1e-5f);
   auto *advanced = gtk_expander_get_child (
       GTK_EXPANDER (extra ? _child (detail, 1) : _child (main, 8)));
@@ -163,7 +163,7 @@ _exercise (settings_store &store, bool extra)
   g_signal_emit_by_name (gtk_widget_get_last_child (panel.primary), "clicked");
   const auto snapshot = editor.current ();
   panel.unbind ();
-  pending (pick);
+  pending ({ pick });
   gtk_spin_button_set_value (bauhaus::entry (contrast), 5);
   _check (editor.current () == snapshot && !editor.dragging ());
   auto quick = definition->quick (context, id);
@@ -193,16 +193,15 @@ _supersede (const cases::profile &paths, bool camera_last)
   edit_actions actions (editor, events);
   work_queue workers;
   sample_receiver pending;
-  const panel_context context{
-    .editor = editor,
-    .actions = actions,
-    .events = events,
-    .facts = camera_exposure (original->facts),
-    .pick_area = [&] (instance_id, measurement_space, sample_receiver receive)
-      { pending = std::move (receive); },
-    .original = original,
-    .workers = &workers
-  };
+  const panel_context context{ .editor = editor,
+                               .actions = actions,
+                               .events = events,
+                               .facts = camera_exposure (original->facts),
+                               .pick_area
+                               = [&] (picker_control, prepare_sample prepare)
+                                 { pending = prepare (); },
+                               .original = original,
+                               .workers = &workers };
   const auto panels = editor_panels ();
   const auto definition = std::ranges::find (panels, std::string_view ("agx"),
                                              &panel_definition::name);
@@ -224,8 +223,9 @@ _supersede (const cases::profile &paths, bool camera_last)
     {
     }
   _check ((editor.current () != before) == camera_last);
-  pending (
-      { { .36f, .36f, .36f }, { .045f, .09f, .18f }, { .36f, .72f, 1.44f } });
+  pending ({ { { .36f, .36f, .36f },
+               { .045f, .09f, .18f },
+               { .36f, .72f, 1.44f } } });
   _check (editor.revisions ().size () == 2);
   panel.unbind ();
 }

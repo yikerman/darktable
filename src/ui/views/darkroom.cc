@@ -220,6 +220,15 @@ darkroom::darkroom (editor_host place, catalog_store &store,
                       }));
   gtk_box_append (GTK_BOX (adder), add);
   gtk_box_append (pages[unsigned (panel_page::modules)].get (), adder);
+  links.push_back (
+      gtk::connect (host.window, "notify::focus-widget",
+                    [this]
+                      {
+                        if (picker && modules)
+                          if (const auto id = modules->focused ();
+                              id && id != picker->measurement.through)
+                            clear_sample ();
+                      }));
   listener = events.subscribe (
       [this] (const edit_event &event)
         {
@@ -231,7 +240,8 @@ darkroom::darkroom (editor_host place, catalog_store &store,
             return;
           for (const auto &item : change->root->stack)
             last_id = std::max (last_id, item.id.value);
-          clear_sample ();
+          if (picker)
+            clear_sample ();
           request (primary);
           if (!second.reference)
             request (second);
@@ -544,6 +554,7 @@ darkroom::bind (screen &s)
           links.push_back (gtk::connect (s.canvas.get (), "unmap",
                                          [this]
                                            {
+                                             clear_sample ();
                                              panel_request = {};
                                              if (modules)
                                                modules->publish ({});
@@ -692,13 +703,18 @@ darkroom::bind_panels ()
                     ? measurement_space::linear_rec709
                     : measurement_space::working;
           start_sample (
-              id, space,
-              [receive = std::move (receive)] (const picker_values &v)
-                { receive (v.mean); }, false);
+              { measurement_kind::picker, space, {}, id, true },
+              sample_extent::point,
+              [receive = std::move (receive)] (const observation *v)
+                {
+                  if (v)
+                    receive (std::get<picker_values> (v->values).mean);
+                },
+              false);
         },
-      [this] (instance_id id, measurement_space space, sample_receiver receive)
-        { start_sample (id, space, std::move (receive), true); },
-      shown->originals.first (), [this] (canvas_tool tool)
+      [this] (picker_control control, prepare_sample prepare)
+        { arm (control, std::move (prepare)); }, shown->originals.first (),
+      [this] (canvas_tool tool)
         { return claim_canvas (primary.canvas.get (), std::move (tool)); },
       std::move (hooks), &workers);
   if (!layout)
@@ -857,11 +873,19 @@ darkroom::clear_sample ()
 {
   auto abandoned = std::exchange (picker, {});
   if (abandoned && abandoned->pending)
-    primary.readings.clear ();
+    abandoned->pending->cancel ();
+  if (abandoned && abandoned->prepare)
+    {
+      if (abandoned->button)
+        gtk_widget_unset_state_flags (abandoned->button.get (),
+                                      GTK_STATE_FLAG_CHECKED);
+      if (gtk_drop_down_get_selected (mode) != 1)
+        sampling.reset ();
+    }
   selection.reset ();
   if (sampling)
     sampling->redraw ();
-  if (abandoned)
+  if (abandoned && abandoned->receive)
     abandoned->receive (nullptr);
 }
 
@@ -883,22 +907,39 @@ darkroom::take_canvas ()
         = [this] (pointer_sample, const canvas_frame &) { sampling->end (); },
         .overlay = [this] (GtkSnapshot *snapshot, const canvas_frame &frame)
           { draw_selection (snapshot, frame); },
-        .ended = [this] { gtk_drop_down_set_selected (mode, 0); } });
+        .ended =
+            [this]
+          {
+            if (picker && picker->prepare)
+              clear_sample ();
+            else
+              gtk_drop_down_set_selected (mode, 0);
+          } });
   sampling->set_cursor ("crosshair");
 }
 
 void
 darkroom::draw_selection (GtkSnapshot *snapshot, const canvas_frame &frame)
 {
-  if (!selection || !picker || picker->extent != sample_extent::area)
+  if (!selection || !picker)
     return;
-  const auto start = frame.map.forward (selection->start),
-             end = frame.map.forward (selection->end);
+  const auto start = frame.map.forward (
+                 selection->position (selection->start, frame.map.bounds)),
+             end = frame.map.forward (
+                 selection->position (selection->end, frame.map.bounds));
   const auto area = GRAPHENE_RECT_INIT (
       0, 0, float (gtk_widget_get_width (primary.canvas.get ())),
       float (gtk_widget_get_height (primary.canvas.get ())));
   auto *cr = gtk_snapshot_append_cairo (snapshot, &area);
-  cairo_rectangle (cr, start.x, start.y, end.x - start.x, end.y - start.y);
+  if (picker->extent == sample_extent::area)
+    cairo_rectangle (cr, start.x, start.y, end.x - start.x, end.y - start.y);
+  else
+    {
+      cairo_move_to (cr, end.x - 8, end.y);
+      cairo_rel_line_to (cr, 16, 0);
+      cairo_move_to (cr, end.x, end.y - 8);
+      cairo_rel_line_to (cr, 0, 16);
+    }
   cairo_set_source_rgba (cr, 0, 0, 0, .8);
   cairo_set_line_width (cr, 3);
   cairo_stroke_preserve (cr);
@@ -908,19 +949,159 @@ darkroom::draw_selection (GtkSnapshot *snapshot, const canvas_frame &frame)
   cairo_destroy (cr);
 }
 
-void
-darkroom::start_sample (instance_id id, measurement_space space,
-                        sample_receiver receive, bool area)
+namespace
 {
-  start_sample (
-      { measurement_kind::picker, space, {}, id, true },
-      area ? sample_extent::area : sample_extent::point,
-      [receive = std::move (receive)] (const observation *reading)
-        {
-          if (reading)
-            receive (std::get<picker_values> (reading->values));
-        },
-      false);
+struct remembered_pick
+{
+  sample_box area;
+  sample_box point{ { .5, .5 }, { .5, .5 } };
+  sample_box &
+  get (sample_extent extent)
+  {
+    return extent == sample_extent::area ? area : point;
+  }
+};
+}
+
+void
+darkroom::arm (picker_control control, prepare_sample prepare)
+{
+  auto *button = control.button;
+  if (picker && picker->button.get () == button
+      && picker->extent == control.extent)
+    return clear_sample ();
+  clear_sample ();
+  take_canvas ();
+  measurement_request request{ .kind = measurement_kind::picker,
+                               .space = control.space,
+                               .region = {},
+                               .through = control.id,
+                               .before = true,
+                               .denoise = control.denoise };
+  picker = std::make_shared<sample_target> (
+      sample_target{ request, control.extent, {}, {} });
+  auto *saved = gtk::attached<remembered_pick> (button);
+  if (!saved)
+    saved = &gtk::attach<remembered_pick> (button);
+  selection = saved->get (control.extent);
+  picker->button = button;
+  picker->prepare = std::move (prepare);
+  picker->paired = control.paired;
+  picker->unmap = gtk::connect (button, "unmap", [this] { clear_sample (); });
+  gtk_widget_set_state_flags (button, GTK_STATE_FLAG_CHECKED, false);
+  sampling->redraw ();
+  measure_sample ();
+}
+
+void
+darkroom::measure_sample (GdkModifierType modifiers)
+{
+  const auto current = picker;
+  if (current->pending)
+    {
+      current->pending->cancel ();
+      current->pending.reset ();
+    }
+  current->modifiers = modifiers;
+  const auto frame = primary.view->accepted ();
+  const auto &doc = shown->edit->document;
+  current->waiting = !frame || !primary.view->current (frame->id)
+                     || frame->request->closure.root != doc.editor.current ();
+  if (current->waiting)
+    return;
+  const auto &root = frame->request->closure.root;
+  const auto input = primary.input;
+  auto measurement = current->measurement;
+  const auto id = present (measurement.through);
+  if (current->extent != sample_extent::whole)
+    {
+      const edit_projection projection (*root, id, original_frame (*input),
+                                        frame->request->options);
+      const auto region
+          = selection->region (projection.map, projection.bounds);
+      if (!region
+          || (measurement.kind == measurement_kind::range
+              && (region->width <= 1 || region->height <= 1)))
+        return;
+      measurement.region = *region;
+      if (current->button)
+        gtk::attached<remembered_pick> (current->button.get ())
+            ->get (current->extent) = *selection;
+    }
+  // an edit uses native samples, without preview marks, even if proof or zoom
+  // changes
+  render_options options{};
+  options.purpose = render_purpose::export_file;
+  options.filters = frame->request->options.filters;
+  options.through = id;
+  const auto bounds = photo_bounds (*root, *input, options);
+  // only observations are retained, the requested output need not span the
+  // image
+  options.region = measurement.region != pixel_rect{}
+                           && contains (bounds, measurement.region)
+                       ? measurement.region
+                       : pixel_rect{ bounds.x, bounds.y, 1, 1 };
+  options.measurements.push_back (measurement);
+  if (current->paired)
+    {
+      measurement.before = false;
+      options.measurements.push_back (measurement);
+    }
+  auto request = capture_request (root, doc.resources, std::move (options));
+  if (current->prepare)
+    current->deliver = current->prepare ();
+  current->pending = workers.submit (
+      [request, input, engine = execution] (std::stop_token stop)
+        { return engine->render (request, *input, stop).observations; },
+      progress.remote ());
+  if (!current->pending)
+    clear_sample ();
+}
+
+void
+darkroom::finish_sample ()
+{
+  auto target = picker;
+  auto done = take_finished (target->pending);
+  if (!done)
+    return;
+  std::vector<observation> readings;
+  try
+    {
+      readings = done->get ();
+    }
+  catch (const std::exception &error)
+    {
+      clear_sample ();
+      return report (error.what ());
+    }
+  if (target->receive)
+    {
+      auto receive = std::move (target->receive);
+      clear_sample ();
+      restore_sample_mode (*target);
+      receive (&readings.front ());
+      return;
+    }
+  if (!target->button)
+    return clear_sample ();
+  const auto deliver = std::exchange (target->deliver, {});
+  picked_colors value{ .input
+                       = std::get<picker_values> (readings.front ().values),
+                       .modifiers = target->modifiers };
+  if (target->paired)
+    value.output = std::get<picker_values> (readings.back ().values);
+  // the receiver may synchronously publish its edit or unbind the entire panel
+  picker.reset ();
+  const auto owner = sampling;
+  deliver (value);
+  if (!picker && sampling == owner && owner->active () && target->button
+      && gtk_widget_get_mapped (target->button.get ()))
+    {
+      selection = gtk::attached<remembered_pick> (target->button.get ())
+                      ->get (target->extent);
+      picker = std::move (target);
+    }
 }
 
 std::function<void ()>
@@ -943,7 +1124,7 @@ darkroom::start_sample (measurement_request measurement, sample_extent extent,
       sample_target{ measurement, extent, std::move (receive), return_mode });
   picker = target;
   if (extent == sample_extent::whole)
-    observe ({ measurement });
+    measure_sample ();
   else
     {
       take_canvas ();
@@ -1002,73 +1183,49 @@ darkroom::select_scope ()
 void
 darkroom::pick (drag_phase phase, pointer_sample p, const canvas_frame &frame)
 {
-  const auto &shown = *frame.image;
-  if (phase == drag_phase::cancel || !primary.view->current (shown.id))
+  if (phase == drag_phase::cancel || !primary.view->current (frame.image->id))
     {
       if (selection)
-        select_scope ();
+        clear_sample ();
       return;
     }
-  const auto &r = frame.map.bounds;
-  auto point = frame.map.reverse ({ p.x, p.y });
+  const auto r = frame.map.bounds;
+  const auto position = frame.map.reverse ({ p.x, p.y });
+  pixel_point point{ (position.x + .5 - r.x) / r.width,
+                     (position.y + .5 - r.y) / r.height };
   if (phase == drag_phase::begin)
     {
-      if (point.x < r.x - .5 || point.y < r.y - .5
-          || point.x >= r.x + r.width - .5 || point.y >= r.y + r.height - .5)
+      if (point.x < 0 || point.y < 0 || point.x >= 1 || point.y >= 1)
         return;
+      if (picker && picker->pending)
+        {
+          picker->pending->cancel ();
+          picker->pending.reset ();
+        }
+      selection = sample_box{ point, point };
     }
   else if (!selection)
     return;
-  point.x = std::clamp (point.x, double (r.x), double (r.x + r.width - 1));
-  point.y = std::clamp (point.y, double (r.y), double (r.y + r.height - 1));
-  const sample_box box{ selection && picker
-                                && picker->extent == sample_extent::area
-                            ? selection->start
-                            : point,
-                        point };
-  if (phase != drag_phase::end)
-    {
-      selection = box;
-      sampling->redraw ();
-      return;
-    }
-  selection.reset ();
-  const auto [from, to] = box;
+  const bool area = picker && picker->extent == sample_extent::area;
+  point.x = std::clamp (point.x, 0., area ? 1. : 1. - .5 / r.width);
+  point.y = std::clamp (point.y, 0., area ? 1. : 1. - .5 / r.height);
+  selection->end = point;
+  if (!area)
+    selection->start = point;
   sampling->redraw ();
-
-  const auto &stack = shown.request->closure.root->stack;
-  pixel_point start = from, end = to;
+  if (phase != drag_phase::end)
+    return;
   if (picker)
-    {
-      const auto projection
-          = frame.project (present (picker->measurement.through));
-      if (!projection)
-        return;
-      start = projection->reverse (from);
-      end = projection->reverse (to);
-    }
-  const auto at = [] (double x) { return int (std::floor (x + .5)); };
-  const pixel_rect region{ at (std::min (start.x, end.x)),
-                           at (std::min (start.y, end.y)),
-                           std::abs (at (end.x) - at (start.x)) + 1,
-                           std::abs (at (end.y) - at (start.y)) + 1 };
-  if (picker)
-    {
-      auto measurement = picker->measurement;
-      if (measurement.kind == measurement_kind::range
-          && (region.width <= 1 || region.height <= 1))
-        return;
-      measurement.region = region;
-      observe ({ measurement });
-    }
-  else
-    {
-      std::optional<instance_id> through;
-      if (!stack.empty () && stack.back ().params.is<exposure_settings> ())
-        through = stack.back ().id;
-      observe ({ { measurement_kind::picker, measurement_space::working,
-                   region, through } });
-    }
+    return measure_sample (p.modifiers);
+  const auto &stack = frame.image->request->closure.root->stack;
+  std::optional<instance_id> through;
+  if (!stack.empty () && stack.back ().params.is<exposure_settings> ())
+    through = stack.back ().id;
+  const pixel_rect region{ r.x + int (point.x * r.width),
+                           r.y + int (point.y * r.height), 1, 1 };
+  selection.reset ();
+  observe ({ { measurement_kind::picker, measurement_space::working, region,
+               through } });
 }
 
 void
@@ -1112,6 +1269,8 @@ darkroom::refresh_readings ()
         }
   if (modules)
     modules->publish (readings);
+  if (picker && picker->waiting)
+    measure_sample (picker->modifiers);
   if (result->frame->observations.empty ())
     return;
   const auto &reading = result->frame->observations.front ();
@@ -1124,19 +1283,6 @@ darkroom::refresh_readings ()
           pick->mean[0], pick->mean[1], pick->mean[2]);
       gtk_label_set_text (sample, label);
       g_free (label);
-    }
-  if (picker && picker->pending == result->id
-      && reading.request.kind == picker->measurement.kind
-      && reading.request.through == picker->measurement.through
-      && primary.view->current (result->id)
-      && current ()->document.editor.current ()
-             == result->request->closure.root)
-    {
-      auto target = std::exchange (picker, {});
-      primary.readings.clear ();
-      restore_sample_mode (*target);
-      target->receive (&reading);
-      return;
     }
   if (!pick)
     return;
@@ -1210,11 +1356,7 @@ darkroom::request (screen &s)
                                        == root->stack.end ();
                        });
       options.measurements = s.readings;
-      const auto id
-          = s.view->request (capture_request (root, doc.resources, options));
-      if (&s == &primary && picker && !s.readings.empty ()
-          && s.readings.front ().before)
-        picker->pending = id;
+      s.view->request (capture_request (root, doc.resources, options));
       progress ();
     }
   catch (const std::exception &error)
@@ -1228,6 +1370,8 @@ darkroom::request (screen &s)
 void
 darkroom::rendering_failed (screen &s, const std::string &reason)
 {
+  if (&s == &primary && picker && picker->waiting)
+    clear_sample ();
   if (&s == &primary && shown && !shown->presented)
     {
       unbind_canvas (s.canvas.get ());
@@ -1252,7 +1396,8 @@ darkroom::decode_missing ()
 bool
 darkroom::busy () const
 {
-  return panel_request || images.requested () || images.saving () || depart
+  return (picker && (picker->pending || picker->waiting)) || panel_request
+         || images.requested () || images.saving () || depart
          || (modules && modules->loading_recipe ())
          || (masks && masks->busy ()) || (shown && shown->originals.busy ())
          || (primary.view && primary.view->busy ())
@@ -1365,6 +1510,8 @@ darkroom::poll ()
       restore ();
     }
 
+  if (picker && picker->pending)
+    finish_sample ();
   bool arrived = false;
   try
     {

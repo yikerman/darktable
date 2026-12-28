@@ -102,9 +102,12 @@ main ()
     if (!room.panels ()->focus (id) || !gtk_widget_get_sensitive (button))
       return 4;
     request ();
+    const auto initial = editor.current ();
+    if (initial == original)
+      return 9;
     const auto green = _move (canvas, { 0, 1 }),
                blue = _move (canvas, { 1, 1 });
-    _send (blue + " mousedown 1");
+    _send (_move (canvas, { 1.75, 1 }) + " mousedown 1");
     auto *controllers = gtk_widget_observe_controllers (canvas);
     const auto dragging = [&]
       {
@@ -124,7 +127,7 @@ main ()
     // first corner
     pan_canvas (canvas, .7 * canvas_mapping (canvas)->scale, 0);
     _send (_move (canvas, { 0, 1 }) + " mouseup 1");
-    _wait ([&] { return editor.current () != original && !room.busy (); });
+    _wait ([&] { return editor.current () != initial && !room.busy (); });
     fit_canvas (canvas);
     auto read = [&] { return editor.current ()->stack[0].params; };
     const auto p = read ();
@@ -136,22 +139,31 @@ main ()
                > .001)
       return 5;
     room.current ()->actions.send (editor.id (), undo{});
-    if (editor.current () != original || editor.revisions ().size () != 2)
+    if (editor.current () != initial || editor.revisions ().size () != 3)
       return 6;
     request ();
-    _send (green + " mousedown 1" + blue + " key Escape mouseup 1");
+    if (read () != p)
+      return 10;
+    const auto before_cancel = editor.current ();
+    _send (green + " mousedown 1");
+    _wait (dragging);
+    _send (blue + " key Escape mouseup 1");
+    _wait ([&] { return !dragging () && !room.busy (); });
+    // the gesture has released the canvas
+    const auto shown = room.view ()->accepted ();
+    _send (green + " mousedown 1");
+    _wait (dragging);
+    _send (" mouseup 1");
     _wait ([&] { return !dragging () && !room.busy (); });
     g_object_unref (controllers);
-    // the request is gone with the gesture. another click only shows the color
-    const auto shown = room.view ()->accepted ();
-    _send (green + " click 1");
-    _wait ([&]
-             { return !room.busy () && room.view ()->accepted () != shown; });
-    if (editor.current () != original || !room.error ().empty ())
+    if (room.view ()->accepted () != shown)
+      return 11;
+    if (editor.current () != before_cancel || !room.error ().empty ())
       return 7;
     request ();
+    const auto before_green = editor.current ();
     _send (green + " click 1");
-    _wait ([&] { return editor.current () != original && !room.busy (); });
+    _wait ([&] { return editor.current () != before_green && !room.busy (); });
     if (std::abs (read ().get ("a") + 79.27312) > .001
         || std::abs (read ().get ("b") - 80.98968) > .001
         || read ().get ("size") != .5f)

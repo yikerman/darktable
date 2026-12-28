@@ -1136,6 +1136,29 @@ struct panel_stack::state : std::enable_shared_from_this<state>
 
 };
 
+void
+panel_context::arm (picker_control control,
+                    std::shared_ptr<const valid_edit> &pending,
+                    sample_receiver receive) const
+{
+  pick_area (control,
+             [&editor = editor, &pending, receive = std::move (receive)]
+               {
+                 pending
+                     = std::make_shared<const valid_edit> (editor.current ());
+                 return [&editor, &pending, weak = std::weak_ptr (pending),
+                         receive] (const picked_colors &sample)
+                   {
+                     const auto root = weak.lock ();
+                     if (root && *root == editor.current ())
+                       {
+                         pending.reset ();
+                         receive (sample);
+                       }
+                   };
+               });
+}
+
 panel_stack::panel_stack (GtkBox *parent, catalog_store &store,
                           std::shared_ptr<bound_image> image,
                           edit_events &events, exposure_facts facts,

@@ -99,11 +99,10 @@ main ()
   {
     panel_stack panels (
         host, store, image, events, {}, 0, editor_panels (), {}, {},
-        [&] (instance_id instance, measurement_space space,
-             sample_receiver receiver)
+        [&] (picker_control control, prepare_sample prepare)
           {
-            if (instance == id && space == measurement_space::lab)
-              callback = std::move (receiver);
+            if (control.id == id && control.space == measurement_space::lab)
+              callback = prepare ();
           });
     gtk_window_present (window);
     if (!panels.focus (id))
@@ -193,11 +192,11 @@ main ()
       return 11;
     auto stale = callback;
     gtk_drop_down_set_selected (choice, 4);
-    stale ({ expected[2].source, {}, {} });
+    stale ({ { expected[2].source, {}, {} } });
     if (gtk_drop_down_get_selected (choice) != 4)
       return 12;
     g_signal_emit_by_name (pick, "clicked");
-    callback ({ expected[2].source, {}, {} });
+    callback ({ { expected[2].source, {}, {} } });
     if (gtk_drop_down_get_selected (choice) != 2
         || *editor.current () != *original)
       return 13;
@@ -205,7 +204,7 @@ main ()
     if (patches ().size () != 24)
       return 14;
     g_signal_emit_by_name (pick, "clicked");
-    callback ({ { 45, 0, 0 }, {}, {} });
+    callback ({ { { 45, 0, 0 }, {}, {} } });
     g_signal_emit_by_name (add, "clicked");
     if (patches ().size () != 25
         || patches ().back ().source != chart::lab{ 45, 0, 0 }
@@ -214,7 +213,7 @@ main ()
     actions.send (editor.id (), undo{});
     gtk_test_widget_wait_for_draw (grid);
     g_signal_emit_by_name (pick, "clicked");
-    callback ({ { 40, 3, 4 }, {}, {} });
+    callback ({ { { 40, 3, 4 }, {}, {} } });
     pointer (2, 0, "keydown Shift_L click 1 keyup Shift_L");
     _wait ([&] { return patches ()[2].source == chart::lab{ 40, 3, 4 }; });
     if (patches ()[2].reference != patches ()[2].source)
@@ -272,7 +271,7 @@ main ()
     if (gtk_widget_get_sensitive (controls))
       return 22;
     g_signal_emit_by_name (pick, "clicked");
-    callback ({ { 0, 0, 0 }, {}, {} });
+    callback ({ { { 0, 0, 0 }, {}, {} } });
     g_signal_emit_by_name (add, "clicked");
     if (!gtk_widget_get_sensitive (controls) || patches ().size () != 1
         || patches ()[0].source != chart::lab{})
@@ -291,7 +290,7 @@ main ()
   const auto closed = editor.current ();
   gtk_spin_button_set_value (bauhaus::entry (offset), 37);
   g_object_unref (offset);
-  callback ({ { 80, 12, 21 }, {}, {} });
+  callback ({ { { 80, 12, 21 }, {}, {} } });
   gtk_window_destroy (window);
   if (editor.current () != closed)
     return 21;

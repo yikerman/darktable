@@ -321,23 +321,14 @@ struct balance_panel : std::enable_shared_from_this<balance_panel>
     links.push_back (gtk::connect (
         button, "clicked",
         bind (
-            [kind, stage] (balance_panel &self)
+            [kind, stage, button] (balance_panel &self)
               {
-                self.pending = std::make_shared<const edit_session::snapshot> (
-                    self.context.editor.current ());
-                self.context.pick_area (
-                    self.id, measurement_space::lab,
-                    self.bind<const picker_values &> (
-                        [ticket = std::weak_ptr (self.pending), kind,
-                         stage] (balance_panel &p, const picker_values &v)
-                          {
-                            const auto start = ticket.lock ();
-                            if (start && *start == p.context.editor.current ())
-                              {
-                                p.pending.reset ();
-                                p.apply (kind, stage, v);
-                              }
-                          }));
+                self.context.arm (
+                    { button, self.id, measurement_space::lab }, self.pending,
+                    self.bind<const picked_colors &> (
+                        [kind, stage] (balance_panel &p,
+                                       const picked_colors &sample)
+                          { p.apply (kind, stage, sample.input); }));
               })));
   }
 

@@ -127,9 +127,17 @@ main ()
 
     auto *picker = gtk_widget_get_last_child (row);
     auto *scope = GTK_DROP_DOWN (gtk_widget_get_first_child (room.scopes ()));
+    const auto before_pick = gtk_drop_down_get_selected (scope);
     gtk_widget_activate (picker);
-    _wait ([&] { return gtk_drop_down_get_selected (scope) == 1; });
-    gtk_drop_down_set_selected (scope, 0);
+    _wait (
+        [&]
+          {
+            return gtk_widget_get_state_flags (picker)
+                   & GTK_STATE_FLAG_CHECKED;
+          });
+    if (gtk_drop_down_get_selected (scope) != before_pick
+        || !room.key (GDK_KEY_Escape, {}))
+      return 18;
     gtk_test_widget_wait_for_draw (graph);
     const auto width = gtk_widget_get_width (graph);
     const auto height = gtk_widget_get_height (graph);

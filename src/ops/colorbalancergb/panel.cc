@@ -185,23 +185,17 @@ struct controls
   }
 
   void
-  pick (const char *key, const char *color)
+  pick (GtkWidget *button, const char *key, const char *color)
   {
     if (!context.find (id))
       return;
-    pending = std::make_shared<const edit_session::snapshot> (
-        context.editor.current ());
-    context.pick_area (
-        id, measurement_space::working,
-        [this, weak = std::weak_ptr (pending), key,
-         color] (const picker_values &sample)
+    context.arm (
+        { button, id, measurement_space::working }, pending,
+        [this, key, color] (const picked_colors &reading)
           {
-            const auto ticket = weak.lock ();
-            if (!ticket)
-              return;
-            pending.reset ();
+            const auto &sample = reading.input;
             const auto *now = context.find<operation_values> (id);
-            if (!now || *ticket != context.editor.current ())
+            if (!now)
               return;
             auto values = *now;
             const bool white = std::string_view (key) == "white_fulcrum";
@@ -215,13 +209,7 @@ struct controls
               return;
             if (color)
               {
-                auto *seat = gdk_display_get_default_seat (
-                    gtk_widget_get_display (graph));
-                auto *keyboard = seat ? gdk_seat_get_keyboard (seat) : nullptr;
-                const bool direct
-                    = keyboard
-                      && (gdk_device_get_modifier_state (keyboard)
-                          & GDK_CONTROL_MASK);
+                const bool direct = reading.modifiers & GDK_CONTROL_MASK;
                 values.fields.at (key)
                     = std::fmod (picked[2] + (direct ? 360.f : 540.f), 360.f);
                 values.fields.at (color) = std::clamp (picked[1], 0.f, 1.f);
@@ -321,8 +309,9 @@ colorbalancergb_panel (const panel_context &context, instance_id id)
                         : _ ("pick luminance from image"));
       gtk_widget_set_sensitive (button, bool (context.pick_area));
       if (context.pick_area)
-        s->links.push_back (gtk::connect (button, "clicked", [s, key, color]
-                                            { s->pick (key, color); }));
+        s->links.push_back (
+            gtk::connect (button, "clicked", [s, key, color, button]
+                            { s->pick (button, key, color); }));
       return slider;
     };
   move ("hue_angle");

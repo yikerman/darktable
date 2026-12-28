@@ -30,7 +30,7 @@ using s = rgbcurve_settings;
 
 struct sample
 {
-  double low, mean, high;
+  double low, mean, high, output = 0;
 
   void
   draw (const paint_context &ctx) const
@@ -47,7 +47,9 @@ struct sample
     cairo_set_source_rgb (cr, .1, .1, .1);
     cairo_set_font_size (cr, .052 * ctx.width);
     cairo_move_to (cr, .02 * ctx.width, .06 * ctx.height);
-    cairo_show_text (cr, std::format ("{:.1f}", 255 * mean).c_str ());
+    cairo_show_text (cr, std::format ("{:.2f} / {:.2f} ({:+.2f})", 100 * mean,
+                                      100 * output, 100 * (output - mean))
+                             .c_str ());
   }
 };
 
@@ -174,7 +176,7 @@ struct panel : std::enable_shared_from_this<panel>
   }
 
   void
-  receive (const picker_values &v, bool make, double increment)
+  receive (const picked_colors &result, bool make)
   {
     const auto p = context.find<s> (id);
     if (!p)
@@ -193,6 +195,11 @@ struct panel : std::enable_shared_from_this<panel>
           throw std::runtime_error (_ ("could not measure the curve sample"));
         return value;
       };
+    const auto &v = result.input;
+    const auto mods = result.modifiers;
+    const double increment = mods == GDK_CONTROL_MASK ? .05
+                             : mods == GDK_SHIFT_MASK ? -.05
+                                                      : 0.;
     const sample value{ convert (v.minimum), convert (v.mean),
                         convert (v.maximum) };
     if (make)
@@ -206,35 +213,36 @@ struct panel : std::enable_shared_from_this<panel>
       {
         reading = { std::clamp (value.low, 0., 1.),
                     std::clamp (value.mean, 0., 1.),
-                    std::clamp (value.high, 0., 1.) };
+                    std::clamp (value.high, 0., 1.),
+                    convert (present (result.output).mean) };
         refresh (*p);
       }
   }
 
   void
-  request (bool make, bool area_pick, GdkModifierType mods = {})
+  request (bool make, bool area_pick)
   {
     if (!context.find (id))
       return;
-    clear ();
-    const auto snapshot = context.editor.current ();
-    auto deliver = [weak = weak_from_this (), ticket = epoch, snapshot, make,
-                    mods] (const picker_values &v)
-      {
-        auto self = weak.lock ();
-        if (!self || !self->bound || self->epoch != ticket
-            || snapshot != self->context.editor.current ())
-          return;
-        ++self->epoch;
-        self->receive (v, make,
-                       mods == GDK_CONTROL_MASK ? .05
-                       : mods == GDK_SHIFT_MASK ? -.05
-                                                : 0.);
-      };
-    if (!area_pick && context.pick)
-      context.pick (id, [deliver] (const auto &v) { deliver ({ v, v, v }); });
-    else if (context.pick_area)
-      context.pick_area (id, measurement_space::working, deliver);
+    context.pick_area (
+        { make ? create : show, id, measurement_space::working, false,
+          area_pick ? sample_extent::area : sample_extent::point, true },
+        [this, make]
+          {
+            clear ();
+            return [weak = weak_from_this (), ticket = epoch,
+                    snapshot = context.editor.current (),
+                    make] (const picked_colors &sample)
+              {
+                auto self = weak.lock ();
+                if (self && self->bound && self->epoch == ticket
+                    && snapshot == self->context.editor.current ())
+                  {
+                    ++self->epoch;
+                    self->receive (sample, make);
+                  }
+              };
+          });
   }
 
   void
@@ -342,7 +350,7 @@ struct panel : std::enable_shared_from_this<panel>
         create, _ ("create a curve based on an area from the image\ndrag to "
                    "create a flat curve\nctrl+drag to create a positive "
                    "curve\nshift+drag to create a negative curve"));
-    gtk_widget_set_sensitive (show, bool (context.pick || context.pick_area));
+    gtk_widget_set_sensitive (show, bool (context.pick_area));
     gtk_widget_set_sensitive (create, bool (context.pick_area));
     for (auto *button : { show, create })
       {
@@ -354,7 +362,7 @@ struct panel : std::enable_shared_from_this<panel>
             [this, make, &modifiers]
               {
                 const auto mods = std::exchange (modifiers, {});
-                request (make, make || mods == GDK_CONTROL_MASK, mods);
+                request (make, make || mods == GDK_CONTROL_MASK);
               }));
         bind_input (button, { .secondary
                               = [this, make] (auto) { request (make, true); },

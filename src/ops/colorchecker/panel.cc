@@ -344,28 +344,32 @@ struct checker : std::enable_shared_from_this<checker>
   void
   request ()
   {
-    const auto ticket = ++epoch;
     sample.reset ();
     gtk_label_set_text (status,
                         _ ("pick a color or drag over an area in the image"));
     display ();
     context.pick_area (
-        id, measurement_space::lab,
-        [weak = weak_from_this (), ticket] (const picker_values &result)
+        { pick, id, measurement_space::lab },
+        [this]
           {
-            auto s = weak.lock ();
-            if (!s || !s->attached || s->epoch != ticket)
-              return;
-            ++s->epoch;
-            s->sample = result.mean;
-            auto nearest = std::ranges::min_element (
-                s->patches, {}, [&] (const patch &p)
-                  { return _distance (p.source, result.mean); });
-            s->selected = nearest - s->patches.begin ();
-            gtk_label_set_text (
-                s->status,
-                _ ("shift-click to replace a patch or add this sample"));
-            s->display ();
+            return [weak = weak_from_this (),
+                    ticket = ++epoch] (const picked_colors &reading)
+              {
+                const auto &result = reading.input;
+                auto s = weak.lock ();
+                if (!s || !s->attached || s->epoch != ticket)
+                  return;
+                ++s->epoch;
+                s->sample = result.mean;
+                auto nearest = std::ranges::min_element (
+                    s->patches, {}, [&] (const patch &p)
+                      { return _distance (p.source, result.mean); });
+                s->selected = nearest - s->patches.begin ();
+                gtk_label_set_text (
+                    s->status,
+                    _ ("shift-click to replace a patch or add this sample"));
+                s->display ();
+              };
           });
   }
 

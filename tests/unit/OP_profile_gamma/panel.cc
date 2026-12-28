@@ -51,11 +51,11 @@ _panel (const cases::profile &paths, bool raw)
   {
     panel_stack panels (
         host, store, image, events, {}, 0, editor_panels (), {}, {},
-        [&] (instance_id target, measurement_space space,
-             sample_receiver receive)
+        [&] (picker_control control, prepare_sample prepare)
           {
-            check (id == target && space == measurement_space::input_rgb);
-            pending = std::move (receive);
+            check (id == control.id
+                   && control.space == measurement_space::input_rgb);
+            pending = prepare ();
           },
         original, {}, {}, &workers);
     gtk_window_present (window);
@@ -141,26 +141,26 @@ _panel (const cases::profile &paths, bool raw)
         check (bool (pending));
       };
     pick (gray);
-    pending (sample);
+    pending ({ sample });
     check (read ().grey_point == 25 && read ().shadows_range == -5);
     pick (black);
-    pending (sample);
+    pending ({ sample });
     check (read ().shadows_range == -2 && read ().dynamic_range == 10);
     pick (range);
-    pending (sample);
+    pending ({ sample });
     check (read ().dynamic_range == 4);
     check (panels.reset (id));
     set_safety (50);
     const auto unmapped = editor.current ();
     pick (auto_tune);
-    pending (sample);
+    pending ({ sample });
     check (read ().grey_point == 25 && read ().shadows_range == -3
            && read ().dynamic_range == 6);
     actions.send (editor.id (), undo{});
     check (editor.current () == unmapped);
     set_safety (0);
     pick (auto_tune);
-    pending ({ sample.mean, sample.mean, sample.mean });
+    pending ({ { sample.mean, sample.mean, sample.mean } });
     check (read ().grey_point == 25 && read ().dynamic_range == .01f);
     pick (gray);
     const auto first = pending;
@@ -172,7 +172,7 @@ _panel (const cases::profile &paths, bool raw)
   }
   gtk_window_destroy (window);
   const auto at_close = editor.current ();
-  pending ({});
+  pending ({ {} });
   check (editor.current () == at_close);
   check (*document_session::open (store, version).editor.current ()
          == *at_close);

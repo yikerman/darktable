@@ -38,12 +38,12 @@ main ()
                          .events = events,
                          .facts = {},
                          .pick_area
-                         = [&] (instance_id target, measurement_space space,
-                                sample_receiver callback)
+                         = [&] (picker_control control, prepare_sample prepare)
                            {
-                             if (target == id
-                                 && space == measurement_space::working)
-                               receive = std::move (callback);
+                             if (control.id == id
+                                 && control.space
+                                        == measurement_space::working)
+                               receive = prepare ();
                            } };
   const auto def
       = std::ranges::find (editor_panels (), std::string_view ("filmicrgb"),
@@ -115,7 +115,7 @@ main ()
   if (!receive)
     return 10;
   const picker_values values{ { .3, .3, .3 }, { 0, 0, 0 }, { .2, .2, 1.476 } };
-  receive (values);
+  receive ({ values });
   const auto after = editor.current ();
   if (settings ().white_point_source != 3)
     return 11;
@@ -131,7 +131,7 @@ main ()
   quick.unbind ();
   panel.unbind ();
   gtk_spin_button_set_value (bauhaus::entry (scale), 30);
-  receive ({});
+  receive ({ {} });
   if (editor.current () != after)
     return 14;
 }

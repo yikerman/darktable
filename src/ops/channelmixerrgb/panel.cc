@@ -537,20 +537,15 @@ struct controls : std::enable_shared_from_this<controls>
   }
 
   void
-  pick ()
+  pick (GtkWidget *button)
   {
     if (!bound || !c.find (id) || !c.pick_area)
       return;
-    pending
-        = std::make_shared<const edit_session::snapshot> (c.editor.current ());
-    c.pick_area (
-        id, measurement_space::working,
-        [weak = std::weak_ptr (pending), this] (const picker_values &v)
+    c.arm (
+        { button, id, measurement_space::working }, pending,
+        [this] (const picked_colors &reading)
           {
-            auto ticket = weak.lock ();
-            if (!ticket || *ticket != c.editor.current () || !c.find (id))
-              return;
-            pending.reset ();
+            const auto &v = reading.input;
             sample = applied (
                 matrix_of (
                     working_profile (c.editor.current ()->working).to_xyz),
@@ -1135,7 +1130,8 @@ struct controls : std::enable_shared_from_this<controls>
                             _ ("set white balance to detected from area")));
     gtk_widget_set_sensitive (button, bool (c.pick_area));
     gtk::attach<field_address> (button, id, "picker");
-    links.push_back (gtk::connect (button, "clicked", [this] { pick (); }));
+    links.push_back (
+        gtk::connect (button, "clicked", [this, button] { pick (button); }));
     source = field (cat, "illuminant");
     if (c.workers && c.original && c.original->facts.xyz_to_camera
         && !c.original->facts.fourth)

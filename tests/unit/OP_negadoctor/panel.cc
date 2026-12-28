@@ -44,14 +44,14 @@ main ()
   gtk_window_set_child (window, GTK_WIDGET (box));
   sample_receiver receive;
   {
-    panel_stack panels (
-        box, store, image, events, {}, 0, editor_panels (), {}, {},
-        [&] (instance_id target, measurement_space space,
-             sample_receiver sample)
-          {
-            if (target == id && space == measurement_space::working)
-              receive = std::move (sample);
-          });
+    panel_stack panels (box, store, image, events, {}, 0, editor_panels (), {},
+                        {},
+                        [&] (picker_control control, prepare_sample prepare)
+                          {
+                            if (control.id == id
+                                && control.space == measurement_space::working)
+                              receive = prepare ();
+                          });
     gtk_window_present (window);
     if (!panels.focus (id))
       return 1;
@@ -101,10 +101,10 @@ main ()
     const auto stale = receive;
     auto *dmax = gtk_widget_get_last_child (field ("dmax"));
     g_signal_emit_by_name (dmax, "clicked");
-    stale ({ { .42f, .32f, .21f }, {}, {} });
+    stale ({ { { .42f, .32f, .21f }, {}, {} } });
     if (read () != negadoctor_settings{})
       return 7;
-    receive ({ { .5f, .2f, .1f }, { 0, 0, 0 }, { 1, 1, 1 } });
+    receive ({ { { .5f, .2f, .1f }, { 0, 0, 0 }, { 1, 1, 1 } } });
     const auto loaded = save ();
     if (value ("dmax") != 6 || read ().dmax != 6 || loaded.get ("dmax") != 6)
       return 8;
@@ -123,7 +123,7 @@ main ()
       {
         const auto original = read ();
         g_signal_emit_by_name (gtk_widget_get_last_child (widget), "clicked");
-        receive (sample);
+        receive ({ sample });
         if (read () == original
             || read () != sample_film (original, pick, sample))
           g_error ("wrong film pick %d", int (pick));
@@ -174,7 +174,7 @@ main ()
     g_signal_emit_by_name (button, "clicked");
   }
   const auto saved = editor.current ();
-  receive ({ { .5f, .2f, .1f }, {}, {} });
+  receive ({ { { .5f, .2f, .1f }, {}, {} } });
   gtk_window_destroy (window);
   if (editor.current () != saved)
     return 15;

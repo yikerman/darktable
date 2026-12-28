@@ -66,11 +66,11 @@ main ()
     .events = events,
     .facts = {},
     .pick_area =
-        [&] (instance_id target, measurement_space space,
-             sample_receiver callback)
+        [&] (picker_control control, prepare_sample prepare)
       {
-        _check (target == id && space == measurement_space::working);
-        pending = std::move (callback);
+        _check (control.id == id
+                && control.space == measurement_space::working);
+        pending = prepare ();
       },
     .take_canvas = [&] (canvas_tool tool)
       { return claim_canvas (canvas.get (), std::move (tool)); },
@@ -128,7 +128,7 @@ main ()
                            "midtones_H", "white_fulcrum", "gray_fulcrum" })
     {
       pick (key);
-      pending (sample);
+      pending ({ sample });
       const float value = editor.current ()->stack.front ().params.get (key);
       if (std::string_view (key) == "white_fulcrum")
         _check (std::abs (value - 1.081142f) < .001f);
@@ -160,7 +160,7 @@ main ()
                                     control ("shadows_weight"))),
                                 true);
   panel.unbind ();
-  pending (sample);
+  pending ({ sample });
   const GdkRGBA green{ 0, 1, 0, 1 };
   gtk_color_dialog_button_set_rgba (swatch, &green);
   _check (!shown () && editor.current () == last);

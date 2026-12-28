@@ -222,14 +222,17 @@ private:
     sample_extent extent;
     observation_receiver receive;
     std::optional<guint> return_mode;
-    std::optional<request_id> pending{};
+    gtk::weak<GtkWidget> button{};
+    prepare_sample prepare{};
+    bool paired = false;
+    bool waiting = false;
+    gtk::connection unmap{};
+    std::optional<job<std::vector<observation>>> pending{};
+    sample_receiver deliver{};
+    GdkModifierType modifiers{};
   };
   std::shared_ptr<sample_target> picker;
   std::shared_ptr<canvas_claim> sampling;
-  struct sample_box
-  {
-    point_in<space::shown> start, end;
-  }; // samples of the shown picture
   std::optional<sample_box> selection;
   std::vector<panel_definition> definitions;
   std::unique_ptr<panel_stack> modules;
@@ -262,8 +265,9 @@ private:
   void save_failed (std::string reason);
   void refresh_readings ();
   void select_scope ();
-  void start_sample (instance_id id, measurement_space space,
-                     sample_receiver receive, bool area);
+  void arm (picker_control control, prepare_sample prepare);
+  void measure_sample (GdkModifierType modifiers = {});
+  void finish_sample ();
   std::function<void ()> start_sample (measurement_request measurement,
                                        sample_extent extent,
                                        observation_receiver receive,

@@ -15,6 +15,45 @@
 
 namespace dt
 {
+point_in<space::shown>
+sample_box::position (pixel_point p, pixel_rect bounds) const
+{
+  return { bounds.x + p.x * bounds.width - .5,
+           bounds.y + p.y * bounds.height - .5 };
+}
+
+std::optional<pixel_rect>
+sample_box::region (const transform<space::input, space::shown> &map,
+                    rect_in<space::input> input) const
+{
+  std::array<double, 4> x, y;
+  unsigned i = 0;
+  for (double u : { start.x, end.x })
+    for (double v : { start.y, end.y })
+      {
+        const auto p = map.reverse (position ({ u, v }, map.bounds));
+        x[i] = p.x + .5 - input.x;
+        y[i] = p.y + .5 - input.y;
+        ++i;
+      }
+  // average the opposing corners after backprojection (color_picker.c:424-465)
+  const auto span = [] (std::array<double, 4> &a, int extent)
+    {
+      std::ranges::sort (a);
+      const auto first = std::floor ((a[0] + a[1]) * .5);
+      const auto last = std::max (first + 1, std::floor ((a[2] + a[3]) * .5));
+      const auto edge = [extent] (double value)
+        { return int (std::clamp (value, 0., double (extent))); };
+      return std::pair{ edge (first), edge (last) };
+    };
+  const auto [left, right] = span (x, input.width);
+  const auto [top, bottom] = span (y, input.height);
+  if (left >= right || top >= bottom)
+    return {};
+  return pixel_rect{ input.x + left, input.y + top, right - left,
+                     bottom - top };
+}
+
 std::optional<exposure_suggestion>
 exposure_suggestion::from (const render_view &view, std::size_t index,
                            exposure_facts facts)

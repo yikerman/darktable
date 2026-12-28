@@ -102,11 +102,11 @@ main ()
   {
     panel_stack panels (
         host, store, image, events, {}, 0, editor_panels (), {}, {},
-        [&] (instance_id target, measurement_space space,
-             sample_receiver receive)
+        [&] (picker_control control, prepare_sample prepare)
           {
-            if (target == id && space == measurement_space::working)
-              callback = std::move (receive);
+            if (control.id == id
+                && control.space == measurement_space::working)
+              callback = prepare ();
           },
         decoded, {}, {}, &workers);
     gtk_window_present (window);
@@ -209,17 +209,17 @@ main ()
                                 { .1f, .1f, .1f },
                                 { .9f, .8f, .7f } };
     const auto unchanged = editor.current ();
-    callback (picked);
+    callback ({ picked, picked });
     if (editor.current () != unchanged)
       return 12;
     g_signal_emit_by_name (create, "clicked");
     auto stale = callback;
     gtk_toggle_button_set_active (green, true);
-    stale (picked);
+    stale ({ picked });
     if (editor.current () != unchanged)
       return 13;
     g_signal_emit_by_name (create, "clicked");
-    callback (picked);
+    callback ({ picked, picked });
     if (current ().channels[1].points.size () != 6
         || current ().channels[1].points[2].x != .3f
         || current ().channels[2].points.size () != 2
@@ -232,7 +232,8 @@ main ()
                  raise ? "keydown ctrl click 1 keyup ctrl"
                        : "keydown shift click 1 keyup shift");
         _wait ([&] { return bool (callback); });
-        callback (picked);
+        callback (
+            { picked, picked, raise ? GDK_CONTROL_MASK : GDK_SHIFT_MASK });
         const auto mid = current ().channels[1].points[2];
         if (std::abs (mid.x - (raise ? .25 : .35)) > 1e-6
             || std::abs (mid.y - (raise ? .35 : .25)) > 1e-6)
@@ -330,7 +331,7 @@ main ()
   const auto closed = editor.current ();
   gtk_drop_down_set_selected (GTK_DROP_DOWN (retained), 1);
   g_object_unref (retained);
-  callback ({ { .3f, .1f, .7f }, {}, {} });
+  callback ({ { { .3f, .1f, .7f }, {}, {} } });
   gtk_window_destroy (window);
   if (editor.current () != closed || editor.dragging ())
     return 26;
