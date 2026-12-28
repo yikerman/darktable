@@ -12,6 +12,7 @@
 #include "core/encoded_image.h"
 #include "core/work_queue.h"
 
+#include <functional>
 #include <span>
 #include <string>
 
@@ -34,6 +35,7 @@ struct encoding_job
   precision depth;
   const encoder &codec;
   metadata_packets packets{};
+  std::function<void (std::size_t)> admit_layers{};
 
   void write (int fd, const encoded_image &image,
               std::span<const mask_layer> masks, std::stop_token stop) const;

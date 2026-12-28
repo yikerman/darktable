@@ -164,8 +164,12 @@ _dependencies (prepared_stage &stage, const stage_inputs &needed,
 
   for (auto &step : stage.steps)
     {
-      const auto id = image.stack[step.index].coverage;
-      if (step.apply && image.stack[step.index].blend_enabled && id)
+      const auto &item = image.stack[step.index];
+      const auto id = item.coverage;
+      step.publish_mask = root && options.all_masks && step.apply
+                          && (step.frame.raster
+                              || (item.blend_enabled && item.has_blend ()));
+      if (step.apply && item.blend_enabled && id)
         last.at (*id) = std::max (last.at (*id), step.index);
     }
   for (auto [id, i] : last)

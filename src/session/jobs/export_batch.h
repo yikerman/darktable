@@ -62,7 +62,11 @@ struct photo_delivery
   std::optional<double> scale{};
   std::string mask{};
   interpolation_filters filters{};
+  bool all_masks = false;
 };
+
+void validate_masks (const photo_delivery &delivery,
+                     const export_output &output);
 
 // size, purpose and camera facts for one decoded original
 render_options delivery_options (const photo_delivery &delivery,

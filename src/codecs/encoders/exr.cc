@@ -169,6 +169,9 @@ _encode (int fd, const encoded_image &image, std::span<const mask_layer> masks,
     }
   std::vector<coded_pixels> layers;
   const bool half = type == Imf::HALF && !output.mask_name;
+  if (half && job.admit_layers)
+    job.admit_layers (std::size_t (r.width) * r.height * masks.size ()
+                      * sizeof (std::uint16_t));
   const auto channel = half ? Imf::HALF : Imf::FLOAT;
   const auto stride = half ? sizeof (std::uint16_t) : sizeof (float);
   for (const auto &mask : masks)

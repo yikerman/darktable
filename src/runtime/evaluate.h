@@ -38,6 +38,7 @@ struct evaluated_image
   operation_readings readings{};
   // clipping before encoding is irrecoverable after output effects
   std::optional<image_buffer> gamut{};
+  std::map<instance_id, image_buffer> masks{};
 };
 
 operation_context context_of (const prepared_render &plan,

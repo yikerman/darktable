@@ -32,6 +32,7 @@ struct prepared_step
       release{}; // children first, release after blending
   std::vector<std::size_t> measurements{}; // indices in render_options
 
+  bool publish_mask = false;
   reading_domain reading = reading_domain::none;
   bool
   measures_input () const
@@ -66,6 +67,7 @@ struct retained_input
   std::size_t step; // in prepared_stage::steps
   image_buffer pixels;
   std::map<mask_id, std::optional<image_buffer>> planes{};
+  std::map<instance_id, image_buffer> masks{};
 };
 
 struct prepared_stage

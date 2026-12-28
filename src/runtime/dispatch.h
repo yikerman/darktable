@@ -35,6 +35,11 @@ public:
   evaluated_image render (request_ptr request, const decoded_image &original,
                           std::stop_token stop = {},
                           render_stats *stats = nullptr);
+  [[nodiscard]] memory_budget::claim
+  reserve (std::size_t bytes, std::stop_token stop) const
+  {
+    return work.reserve (bytes, stop);
+  }
   void
   clear ()
   {

@@ -120,6 +120,13 @@ _write (int fd, const encoded_image &image, std::span<const mask_layer> masks,
   if (size > UINT32_MAX)
     throw std::length_error ("XCF exceeds writer limit");
 
+  if (!masks.empty () && job.admit_layers)
+    {
+      // the file and one packed plane are live together
+      const auto packed
+          = std::size_t (r.width) * r.height * (sample_bits (image.depth) / 8);
+      job.admit_layers (size + packed);
+    }
   xcf_stream stream;
   if (stream.fd < 0)
     throw std::system_error (errno, std::generic_category ());

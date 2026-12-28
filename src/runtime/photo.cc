@@ -254,7 +254,7 @@ _retain (prepared_render &plan, prepared_stage &stage,
       count = std::max (count, pixels);
       const auto &item = stage.image->stack[step.index];
       blend |= step.apply && item.blend_enabled && item.has_blend ();
-      planes += step.produce.size ();
+      planes += step.produce.size () + step.publish_mask;
       for (auto id : step.produce)
         {
           const auto &part = stage.image->masks.at (id);
@@ -283,9 +283,13 @@ _retain (prepared_render &plan, prepared_stage &stage,
   retain_sensor (plan, stage, _window (input, original_frame (input).bounds),
                  end);
   if (admit)
-    for (const auto &[id, plane] : stage.retained->planes)
-      if (plane)
-        admit (plane->raw ()->number_of_elements () * sizeof (float));
+    {
+      for (const auto &[id, mask] : stage.retained->masks)
+        admit (mask.raw ()->number_of_elements () * sizeof (float));
+      for (const auto &[id, plane] : stage.retained->planes)
+        if (plane)
+          admit (plane->raw ()->number_of_elements () * sizeof (float));
+    }
 }
 
 static std::shared_ptr<const camera_profile>

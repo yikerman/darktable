@@ -50,13 +50,15 @@ struct footprint
   explicit footprint (const prepared_stage &stage)
       : stage (stage), start (stage.retained ? stage.retained->step : 0),
         mask_radius (stage.steps.size ()),
-        planes (stage.retained ? stage.retained->planes.size () : 0)
+        planes (stage.retained ? stage.retained->planes.size ()
+                                     + stage.retained->masks.size ()
+                               : 0)
   {
     for (std::size_t i = start; i < stage.steps.size (); ++i)
       {
         const auto &step = stage.steps[i];
         const pixel_rect frame = step.change.bounds;
-        planes += step.produce.size ();
+        planes += step.produce.size () + step.publish_mask;
         whole |= step.candidate && !step.op.spec->analysis
                  && step.needs_everything ();
         reframed += step.moves ();
@@ -557,6 +559,11 @@ _evaluate_tiled (const request_ptr &request, const decoded_image &original,
     result.gamut = allocate ({ color_model::none, channel_role::gamut });
   if (settings.channel)
     result.channel = allocate (scalar);
+  if (settings.all_masks)
+    for (const auto &step : stage.steps)
+      if (step.publish_mask)
+        result.masks.emplace (stage.image->stack[step.index].id,
+                              allocate (scalar));
   if (settings.plane)
     result.plane = mask ? result.pixels : allocate (scalar);
   if (settings.detail && original.facts.raw ())
@@ -570,6 +577,12 @@ _evaluate_tiled (const request_ptr &request, const decoded_image &original,
       if (!stats.tiles)
         result.readings = part.readings;
       _copy (part.pixels, result.pixels);
+      // a raster producer can have no source, on every tile
+      if (!stats.tiles)
+        std::erase_if (result.masks, [&] (const auto &entry)
+                         { return !part.masks.contains (entry.first); });
+      for (auto &[id, mask] : result.masks)
+        _copy (part.masks.at (id), mask);
       if (!part.plane)
         result.plane.reset ();
       else if (!mask)

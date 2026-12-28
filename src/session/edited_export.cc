@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <set>
 #include <system_error>
 #include <vector>
 
@@ -72,6 +73,8 @@ _check (const pinned_export &job)
       || (out.cinema != cinema_preset::none
           && out.format != export_format::j2k))
     throw std::invalid_argument ("settings do not match the selected format");
+  if (options.all_masks && (!supports_masks (out.format) || out.mask_name))
+    throw std::invalid_argument (_ ("invalid mask layer selection"));
   if (out.format == export_format::copy)
     {
       if (out.selected_metadata || !out.metadata.empty () || out.quality
@@ -112,8 +115,31 @@ _check (const pinned_export &job)
   return codec->prepare (out, request.delivery, options.region, options.depth);
 }
 
+std::vector<mask_layer>
+_layers (const edit &image, const evaluated_image &evaluated)
+{
+  std::vector<mask_layer> result;
+  std::set<std::string> used;
+  for (const auto &item : image.stack)
+    if (const auto layer = evaluated.masks.find (item.id);
+        layer != evaluated.masks.end ())
+      {
+        std::string name;
+        if (item.coverage)
+          name = image.masks.at (*item.coverage).name;
+        if (name.empty ())
+          name = item.name.empty () ? _ (operation (item.params.name).label)
+                                    : item.name;
+        const auto base = name;
+        for (unsigned n = 2; !used.insert (name).second; ++n)
+          name = base + " " + std::to_string (n);
+        result.push_back ({ std::move (name), layer->second });
+      }
+  return result;
+}
+
 void
-_encode (int fd, const encoding_job &encoding, const pinned_export &job,
+_encode (int fd, encoding_job encoding, const pinned_export &job,
          const decoded_image *input, std::stop_token stop)
 {
   const auto &request = *job.request;
@@ -140,6 +166,11 @@ _encode (int fd, const encoding_job &encoding, const pinned_export &job,
   std::vector<mask_layer> masks;
   if (job.output.mask_name)
     masks.push_back ({ *job.output.mask_name, *evaluated.plane });
+  if (request.options.all_masks)
+    masks = _layers (image, evaluated);
+  memory_budget::claim scratch;
+  encoding.admit_layers
+      = [&] (std::size_t bytes) { scratch = dispatch->reserve (bytes, stop); };
   encoding.write (fd, result, masks, stop);
 }
 }
@@ -228,7 +259,7 @@ _deliver (const pinned_export &job, const decoded_image *input,
   check_canceled (stop);
   try
     {
-      const auto encoding = _check (job);
+      auto encoding = _check (job);
       const auto *replace = job.output.collision == collision_policy::replace
                                 ? &job.request->closure.resources
                                 : nullptr;
@@ -237,7 +268,7 @@ _deliver (const pinned_export &job, const decoded_image *input,
           [&] (int fd)
             {
               if (encoding)
-                _encode (fd, *encoding, job, input, stop);
+                _encode (fd, std::move (*encoding), job, input, stop);
               else
                 write_bytes (fd, job.request->original ().bytes (), stop);
             },

@@ -278,7 +278,8 @@ make_coverage (device_chain &chain, const mask &part,
 image_buffer
 blend_scene (device_chain &chain, const image_buffer &input,
              const image_buffer &candidate, const instance &item,
-             const coverage_planes &planes)
+             const coverage_planes &planes,
+             std::optional<image_buffer> *finished)
 {
   if (!item.enabled)
     return input;
@@ -297,6 +298,8 @@ blend_scene (device_chain &chain, const image_buffer &input,
       = item.coverage ? _lookup (input, planes, *item.coverage) : std::nullopt;
   const auto coverage = plane ? _opacity (chain, *plane, item.opacity, false)
                               : _fill (chain, input, item.opacity);
+  if (finished)
+    *finished = coverage;
   if (sensor)
     return invoke_image (chain, input.bounds (), input.format (),
                          input.grid (), kernels::blend_raw, input, candidate,

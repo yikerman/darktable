@@ -220,12 +220,24 @@ file_destination (const export_settings &settings, const library_item &item,
   return output;
 }
 
+void
+validate_masks (const photo_delivery &delivery, const export_output &output)
+{
+  const bool single
+      = delivery.plane || !delivery.mask.empty () || output.mask_name;
+  if ((delivery.all_masks && single)
+      || ((delivery.all_masks || single) && !supports_masks (output.format)))
+    throw std::invalid_argument (_ ("invalid mask layer selection"));
+}
+
 render_options
 delivery_options (const photo_delivery &delivery, const edit &image,
                   const decoded_image &original, color_model model)
 {
   const auto full = photo_bounds (image, original);
   render_options options{ full };
+  options.purpose = render_purpose::export_file;
+  options.all_masks = delivery.all_masks;
   options.depth = delivery.depth;
   options.dithering = delivery.dithering;
   options.filters = delivery.filters;
@@ -289,6 +301,7 @@ run_batch (const photo_batch &batch, std::stop_token stop,
       [&] (std::size_t i, auto &decoded)
         {
           const auto &item = batch.items[i];
+          validate_masks (delivery, item.output);
           const auto &image = *item.root;
           const auto &resources = item.resources;
           const auto &source = resources.originals.at (image.source);
@@ -498,6 +511,8 @@ capture_exports (catalog_store &store, std::span<const version_id> ids,
       check_canceled (stop);
       const auto &info = _format (s.output.format);
       const bool copy = info.format == export_format::copy;
+      if (!sidecars)
+        validate_masks (s.delivery, s.output);
       auto &batch = result.emplace_back ();
       batch.delivery = s.delivery;
       if (!sidecars && !copy)

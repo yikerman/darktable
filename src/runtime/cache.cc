@@ -65,6 +65,7 @@ struct cache_key::inputs
   sample_grid grid;
   interpolation_filters filters;
   std::optional<mask_id> plane;
+  bool all_masks;
   std::optional<operation_view> view;
   std::optional<output_variables> variables;
   std::set<instance_id> readings;
@@ -124,6 +125,7 @@ make_cache_key (const render_request &request, const decoded_image &original,
           || o.format.model == color_model::xyz))
     key->format = { color_model::rgb, channel_role::alpha };
   key->plane = o.plane;
+  key->all_masks = o.all_masks;
   key->view = o.view;
   if (o.purpose == render_purpose::preview
       && o.quality == render_quality::full)
@@ -310,14 +312,16 @@ render_cache::publish (const cache_key &key, const evaluated_image &result,
       || k.region != result.pixels.bounds () || k.grid != result.pixels.grid ()
       || bool (k.channel) != bool (result.channel)
       || (!scalar && bool (k.gamut)) != bool (result.gamut)
-      || (!k.plane && result.plane) || (!k.detail && result.detail))
+      || (!k.all_masks && !result.masks.empty ()) || (!k.plane && result.plane)
+      || (!k.detail && result.detail))
     throw std::invalid_argument ("unexpected cache output");
   // an absent requested plane may represent an inactive mask. never retain
   // a partial result in its place.
   if ((k.plane && !result.plane)
       || (k.detail && k.facts.raw () && !result.detail))
     return false;
-  const auto lanes = k.format.channels () + int (!scalar && result.plane)
+  const auto lanes = result.masks.size () + k.format.channels ()
+                     + int (!scalar && result.plane)
                      + int (bool (result.detail)) + int (bool (result.channel))
                      + int (bool (result.gamut));
   auto bytes = std::size_t (k.region.width) * k.region.height * lanes
@@ -363,6 +367,8 @@ render_cache::publish (const cache_key &key, const evaluated_image &result,
             counts.hold (std::move (held));
             report = typed_settings (std::move (counts));
           }
+      for (const auto &[id, mask] : result.masks)
+        saved.masks.emplace (id, copy (mask));
       if (result.plane)
         saved.plane = scalar ? saved.pixels : copy (*result.plane);
       if (result.channel)

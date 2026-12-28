@@ -131,6 +131,7 @@ struct stage_run
   operation_readings results = stage.readings;
   std::optional<image_buffer> detail{};
   coverage_planes planes{};
+  std::map<instance_id, image_buffer> masks{};
   std::optional<image_buffer> channel{};
   std::optional<bound_target> output{};
   std::optional<image_buffer> gamut{};
@@ -205,6 +206,8 @@ struct stage_run
     for (auto &[id, plane] : planes)
       if (plane)
         plane = run (*plane, step, context);
+    for (auto &[id, mask] : masks)
+      mask = run (mask, step, context);
     if (detail)
       detail = run (*detail, step, context);
     if (channel)
@@ -372,7 +375,10 @@ struct stage_run
     if (step.apply && !step.replaces ())
       current = context.view || !item.blend_enabled || !item.has_blend ()
                     ? *result
-                    : blend_scene (chain, current, *result, item, planes);
+                    : blend_scene (chain, current, *result, item, planes,
+                                   step.publish_mask ? &raster : nullptr);
+    if (step.publish_mask && raster)
+      masks.emplace (item.id, std::move (*raster));
     for (const auto id : step.release)
       planes.erase (id);
     if (reading)
@@ -398,6 +404,8 @@ struct stage_run
     for (auto &[id, plane] : planes)
       if (plane)
         move (*plane);
+    for (auto &[id, mask] : masks)
+      move (mask);
     if (detail)
       move (*detail);
     if (channel)
@@ -408,10 +416,14 @@ struct stage_run
   steps (const render_input &input)
   {
     if (stage.retained)
-      for (const auto &[id, plane] : stage.retained->planes)
-        planes.emplace (
-            id, plane ? std::optional{ plane->crop (current.bounds ()) }
-                      : std::nullopt);
+      {
+        for (const auto &[id, mask] : stage.retained->masks)
+          masks.emplace (id, mask.crop (current.bounds ()));
+        for (const auto &[id, plane] : stage.retained->planes)
+          planes.emplace (
+              id, plane ? std::optional{ plane->crop (current.bounds ()) }
+                        : std::nullopt);
+      }
     if (image.input.kind == input_kind::rgb)
       current = clip_gamut (chain, current, image.color.gamut, image.working);
     for (std::size_t i = input.first_step; i < stage.steps.size (); ++i)
@@ -467,7 +479,8 @@ struct stage_run
                channel,
                output,
                std::move (results),
-               gamut };
+               gamut,
+               std::move (masks) };
     if (!plane)
       throw std::invalid_argument ("requested coverage is inactive");
     return { *plane, plane, detail, std::move (readings), channel };
@@ -501,7 +514,8 @@ retain_sensor (const prepared_render &plan, prepared_stage &stage,
       run.take (step, step.change.bounds);
     }
   stage.readings = std::move (run.results);
-  stage.retained.emplace (i, std::move (run.current), std::move (run.planes));
+  stage.retained.emplace (i, std::move (run.current), std::move (run.planes),
+                          std::move (run.masks));
 }
 
 device_result<image_buffer>
@@ -530,6 +544,8 @@ complete (device_chain &chain, const evaluated_image &result)
   complete (chain, result.detail);
   complete (chain, result.channel);
   complete (chain, result.gamut);
+  for (const auto &[id, mask] : result.masks)
+    chain.complete (mask);
 }
 
 device_result<evaluated_image>
@@ -566,6 +582,8 @@ evaluate (const prepared_render &plan,
         });
   auto &image = result.pixels;
   image.pixels = image.pixels.crop (region);
+  for (auto &[id, mask] : image.masks)
+    mask = mask.crop (region);
   for (auto *plane :
        { &image.plane, &image.detail, &image.channel, &image.gamut })
     if (*plane)

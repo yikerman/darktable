@@ -209,6 +209,12 @@ _write (int fd, const encoded_image &image, std::span<const mask_layer> masks,
         throw std::system_error (errno, std::generic_category ());
       file = _open (fd, "a");
     }
+  if (!masks.empty () && !job.output.mask_name && job.admit_layers)
+    {
+      const auto channels = job.delivery.model == color_model::cmyk ? 1 : 4;
+      job.admit_layers (std::size_t (job.region.width) * job.region.height
+                        * channels * (sample_bits (image.depth) / 8));
+    }
   for (std::size_t i = 0; i < masks.size (); ++i)
     {
       check_canceled (stop);

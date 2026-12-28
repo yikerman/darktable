@@ -99,6 +99,7 @@ _fields (export_settings &s, record &fields, bool reading)
   choice ("depth", d.depth, depth_names);
   choice ("dithering", d.dithering, std::array{ "none", "automatic" });
   field ("mask", d.mask);
+  field ("all_masks", d.all_masks);
   if (o.mask_name || fields.contains ("mask_name"))
     {
       std::string name = o.mask_name.value_or ("");
@@ -230,6 +231,7 @@ decode_export (std::string_view json)
   if (!fields.empty ())
     _bad (fields.begin ()->first);
   const auto &o = settings.output;
+  validate_masks (settings.delivery, o);
   const auto &formats = export_formats ();
   const auto &depths
       = std::ranges::find (formats, o.format, &export_format_info::format)

@@ -173,6 +173,7 @@ struct render_options
   std::optional<raw_warning> raw{};
   bool scope = false;
   std::shared_ptr<const output_variables> variables{};
+  bool all_masks = false;
 };
 
 inline bool
