@@ -246,6 +246,7 @@ main ()
   check (voice_note (files[0]) == upper);
   std::ofstream (lower) << "lower";
   check (voice_note (files[0]) == lower && voice_note (files[1]).empty ());
+  d.settings ().override ("ui_last/import_initial_rating=0");
   import_files (d, files);
   wait ([&] { return !d.busy (); });
   auto &b = d.browse ();

@@ -14,10 +14,8 @@
 
 namespace dt::labels
 {
-namespace
-{
 std::string
-_encode (const metadata_fields &values)
+encode_metadata (const metadata_fields &values)
 {
   GVariantBuilder b;
   g_variant_builder_init (&b, G_VARIANT_TYPE ("a{ss}"));
@@ -29,7 +27,7 @@ _encode (const metadata_fields &values)
 }
 
 metadata_fields
-_decode (const std::string &value)
+decode_metadata (const std::string &value)
 {
   g_autoptr (GVariant) data = g_variant_parse (
       G_VARIANT_TYPE ("a{ss}"), value.c_str (), nullptr, nullptr, nullptr);
@@ -44,11 +42,13 @@ _decode (const std::string &value)
   return fields;
 }
 
+namespace
+{
 std::map<std::string, std::string>
 _rights ()
 {
-  auto rights
-      = [] (const char *value) { return _encode ({ { "rights", value } }); };
+  auto rights = [] (const char *value)
+    { return encode_metadata ({ { "rights", value } }); };
   return {
     { _ ("all rights reserved"), rights (_ ("all rights reserved")) },
     { _ ("CC BY"), rights (_ ("Creative Commons Attribution (CC BY)")) },
@@ -199,7 +199,7 @@ struct editor : std::enable_shared_from_this<editor>
     for (const auto &[key, f] : fields)
       if (auto text = f.text (); !text.empty ())
         captured.emplace (key, std::move (text));
-    return _encode (captured);
+    return encode_metadata (captured);
   }
 
   void
@@ -217,7 +217,7 @@ struct editor : std::enable_shared_from_this<editor>
   void
   apply (const std::string &text)
   {
-    const auto preset = _decode (text);
+    const auto preset = decode_metadata (text);
     update ();
     commit (metadata_patch (preset.begin (), preset.end ()));
     finish (false);
@@ -395,7 +395,7 @@ metadata_presets (catalog_store &store)
   values.merge (_rights ());
   std::map<std::string, metadata_fields> presets;
   for (const auto &[name, text] : values)
-    presets.emplace (name, _decode (text));
+    presets.emplace (name, decode_metadata (text));
   return presets;
 }
 

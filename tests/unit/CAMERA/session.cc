@@ -115,6 +115,8 @@ main ()
   _require (provider.detect ({}) == std::vector{ where });
   destination session_folder{ paths.output, "winter" };
   session_folder.defaults.output = DT_COLORSPACE_LIN_REC709;
+  session_folder.defaults.rating.initial = 3;
+  session_folder.defaults.tags = { "winter" };
   session_folder.defaults.metadata["title"] = "indoors";
   std::vector<arrival> received;
   const auto report
@@ -172,6 +174,8 @@ main ()
         auto item = read_item (store, *a.version);
         _require (item.version.head
                   && item.facts.metadata.at ("title") == "indoors");
+        _require (item.facts.rating == 3
+                  && item.facts.tags.contains ("winter"));
         _require (item.facts.metadata.at ("jobcode") == "winter");
         _require (load_revision (store, *item.version.head).root->output.type
                   == DT_COLORSPACE_LIN_REC709);

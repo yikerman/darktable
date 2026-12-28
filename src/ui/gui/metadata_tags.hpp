@@ -19,6 +19,10 @@ class catalog_store;
 namespace dt::labels
 {
 extern const setting<bool> omit_hierarchy, ask_delete, pretty_location;
+std::string encode_metadata (const metadata_fields &values);
+metadata_fields decode_metadata (const std::string &value);
+std::vector<std::string> split_tags (std::string_view input);
+std::string join_tags (const std::set<std::string> &words);
 field_list editor_fields (desk &d);
 std::map<std::string, metadata_fields> metadata_presets (catalog_store &store);
 std::map<std::string, std::vector<std::string>>

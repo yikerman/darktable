@@ -45,6 +45,13 @@ _defaults (const cases::profile &paths)
              image.exifData ()["Exif.Image.Rating"] = 4;
              image.xmpData ()["Xmp.dc.subject"] = "travel";
              image.iptcData ()["Iptc.Application2.Keywords"] = "boat";
+             image.exifData ()["Exif.Image.ImageDescription"] = "EXIF";
+             image.exifData ()["Exif.Image.Artist"] = "camera";
+             image.exifData ()["Exif.Image.Copyright"] = "private";
+             image.iptcData ()["Iptc.Application2.Caption"] = "IPTC";
+             image.iptcData ()["Iptc.Application2.Byline"] = "kay";
+             image.xmpData ()["Xmp.dc.description"] = "XMP";
+             image.xmpData ()["Xmp.xmp.Label"] = "Blue";
            });
   std::ofstream (a.string () + ".xmp")
       << R"(<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="5"/></rdf:RDF></x:xmpmeta>)";
@@ -65,6 +72,10 @@ _defaults (const cases::profile &paths)
   check (dated.source_metadata.at ("capture_time") == "2010-02-03T04:05:06");
   check (!dated.facts.metadata.contains ("capture_time")
          && dated.facts.rating == 4);
+  check (dated.source_metadata.at ("creator") == "kay");
+  check (dated.source_metadata.at ("rights") == "private");
+  check (dated.source_metadata.at ("description") == "XMP");
+  check (dated.facts.labels == std::set<int>{ 3 });
   check (dated.facts.tags == std::set<std::string>{ "boat", "travel" });
   check (expand_variables ("$(EXIF.DATE)", capture_variables (store, ids[0]),
                            variable_context::markup)

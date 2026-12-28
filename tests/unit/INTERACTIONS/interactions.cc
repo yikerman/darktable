@@ -656,14 +656,17 @@ _bindings (desk &d)
   check (!window ("collapsing panels"));
   gtk_widget_grab_focus (d.table ()->widget ());
   send ("key ctrl+shift+i");
+  wait ([] { return window ("import base directory"); });
+  click (GTK_WIDGET (window ("import base directory")), "understood & done");
   wait ([] { return window ("copy & import"); });
   send ("search --onlyvisible --name '^copy & import$' windowfocus --sync key "
         "d ctrl+s");
   run_for (.1);
   check (calls == 1 && !d.editor ());
   auto *dialog = GTK_WIDGET (window ("copy & import"));
-  click (dialog, "choose files");
-  check (!window ("choose photographs") && d.browse ().size () == 3);
+  click (dialog, "select none");
+  check (!gtk_widget_get_sensitive (button (dialog, "copy & import"))
+         && d.browse ().size () == 3);
   click (dialog, "cancel");
   send ("windowfocus --sync");
   wait ([&] { return gtk_window_is_active (d.window ()); });

@@ -44,8 +44,6 @@ _output_choices ()
 const setting<int> output{ "import",           "output", N_ ("output profile"),
                            DT_COLORSPACE_SRGB, 0,        0,
                            _output_choices () };
-const setting<bool> recursive{ "import", "recursive",
-                               N_ ("include subfolders") };
 const setting<bool> ignore_jpeg{ "import", "ignore_jpeg",
                                  N_ ("ignore JPEG files in folders") };
 const setting<std::string> metadata[]{
@@ -204,7 +202,7 @@ import_defaults (const settings_store &s)
 {
   import_options options;
   options.output = dt_colorspaces_color_profile_type_t (s.get (output));
-  options.recursive = s.get (recursive);
+  ingest::apply_parameters (s, options);
   options.ignore_jpeg = s.get (ignore_jpeg);
   for (const auto &field : metadata)
     if (auto value = s.get (field); !value.empty ())
@@ -351,25 +349,27 @@ extern const part preferences{
                      cairo_arc (cr, 0, 0, .145, 0, 2 * G_PI);
                      cairo_stroke (cr);
                    } } },
-  .settings = { { "import",
-                  N_ ("defaults for new photographs"),
-                  { &output, &recursive, &ignore_jpeg, &metadata[0],
-                    &metadata[1], &metadata[2], &metadata[3] } },
-                { "processing",
-                  N_ ("processing"),
-                  { &workflow_choice, &per_camera, &allow_editing_crop,
-                    &warp_interpolator, &scaling_interpolator, &device, &tile,
-                    &work, &cache },
-                  _apply_processing },
-                { "display",
-                  N_ ("display"),
-                  { &monitor, &monitor_icc, &intent, &bpc, &peak },
-                  _apply_display },
-                { "interface",
-                  N_ ("interface"),
-                  { &colors, &compact, &icons, &rounded, &highlight, &focused,
-                    &expanded, &stylesheet, &tooltips },
-                  _apply_interface } }
+  .settings
+  = { { "import",
+        N_ ("defaults for new photographs"),
+        { &output, &ingest::recursive, &ingest::raw_only, &ingest::base,
+          &ingest::folder, &ingest::keep_name, &ingest::filename, &ignore_jpeg,
+          &metadata[0], &metadata[1], &metadata[2], &metadata[3] } },
+      { "processing",
+        N_ ("processing"),
+        { &workflow_choice, &per_camera, &allow_editing_crop,
+          &warp_interpolator, &scaling_interpolator, &device, &tile, &work,
+          &cache },
+        _apply_processing },
+      { "display",
+        N_ ("display"),
+        { &monitor, &monitor_icc, &intent, &bpc, &peak },
+        _apply_display },
+      { "interface",
+        N_ ("interface"),
+        { &colors, &compact, &icons, &rounded, &highlight, &focused, &expanded,
+          &stylesheet, &tooltips },
+        _apply_interface } }
 };
 }
 }

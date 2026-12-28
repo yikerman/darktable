@@ -60,6 +60,7 @@ struct library_result
 {
   std::vector<version_id> removed, retired;
   std::vector<photo_import> refreshed;
+  std::vector<std::filesystem::path> replaced;
   std::vector<std::string> failures;
   std::set<std::filesystem::path> empty_folders;
   // deleting stops at the first refusal. the first item is the failed file

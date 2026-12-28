@@ -8,6 +8,8 @@
 #pragma once
 
 #include "catalog/variables.hpp"
+#include "core/bound_target.h"
+#include "core/interpolation.h"
 #include "session/prepare_import.h"
 
 #include <functional>
@@ -26,8 +28,43 @@ struct import_options
   bool new_only = false;
   std::string jobcode = "no_name", subdirectory{};
   std::optional<std::string> filename{}; // absent keeps the original name
+  bool raw_only = false, import_tags = true, original_name = false;
+  std::optional<std::string> base_pattern{};
+  std::map<std::filesystem::path, source_id> selected{};
   variable_environment environment = capture_environment ();
 };
+
+// lowercase, with the dot
+bool raw_extension (std::string_view suffix);
+
+struct import_candidate
+{
+  std::filesystem::path path;
+  source_id source;
+  std::string modified;
+  bool known;
+};
+
+struct import_listing
+{
+  std::vector<import_candidate> files;
+  std::vector<std::string> failures;
+};
+
+import_listing
+list_imports (catalog_store &catalog, const std::filesystem::path &folder,
+              const import_options &settings, std::stop_token stop,
+              std::span<const std::filesystem::path> preselected = {});
+struct thumbnail_request;
+std::shared_ptr<const thumbnail_request>
+import_thumbnail (catalog_store &catalog, const import_candidate &file,
+                  int extent, bound_target monitor,
+                  interpolation_filters filters, std::stop_token stop,
+                  const import_options &settings = {});
+photo_import prepare_photo_import (const import_file &file,
+                                   const import_options &settings,
+                                   std::stop_token stop = {});
+std::string import_datetime (std::string value);
 
 struct import_result
 {

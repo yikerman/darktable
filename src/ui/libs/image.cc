@@ -8,6 +8,7 @@
 #include "catalog/photo_groups.h"
 #include "session/jobs/library_jobs.hpp"
 #include "ui/bauhaus/controls.h"
+#include "ui/gui/import_metadata.hpp"
 #include "ui/gui/view_router.hpp"
 
 #include <algorithm>
@@ -184,6 +185,12 @@ _files (desk &d, op action, library_selection files, fs::path to,
                       result->failures.back (), std::move (pending));
           else
             pending.finish (d);
+          if (!result->replaced.empty () && !canceled)
+            ask (GTK_WIDGET (d.window ()),
+                 _ ("the file changed - copy and import as a new original?"),
+                 { { _ ("copy & import..."),
+                     [&d, paths = std::move (result->replaced)]
+                       { show_import (d, true, paths); } } });
           if (!result->failures.empty ())
             return { _ ("some files could not be processed"),
                      severity::warning, std::move (result->failures) };

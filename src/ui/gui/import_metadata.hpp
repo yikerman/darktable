@@ -24,8 +24,39 @@ void compact (GtkBox *body, bool inline_fields = false);
 GtkBox *group (GtkBox *parent, const char *label, bool expanded = false);
 }
 
-void show_import (GtkWindow *parent, const import_options &defaults, bool copy,
-                  std::function<void (local_files, import_options)> submit);
+struct panel_instance;
+void show_import (desk &owner, bool copy, local_files preselected = {});
+void import_parameters (desk &owner, panel_instance &panel);
+namespace ingest
+{
+inline const setting<bool> recursive{ "ui_last", "import_recursive",
+                                      N_ ("recursive directory") };
+inline const setting<bool> raw_only{ "ui_last", "import_ignore_nonraws",
+                                     N_ ("ignore non-raw images") };
+inline const setting<bool> select_new{ "ui_last", "import_select_new",
+                                       N_ ("select only new images"), true };
+inline const setting<bool> keep_name{ "session", "use_filename",
+                                      N_ ("keep original filename") };
+inline const setting<std::string> base{ "session", "base_directory_pattern",
+                                        N_ ("base filmroll's directory"),
+                                        "$(PICTURES_FOLDER)/Darktable" };
+inline const setting<std::string> folder{ "session", "sub_directory_pattern",
+                                          N_ ("filmroll name"),
+                                          "$(YEAR)$(MONTH)$(DAY)_$(JOBCODE)" };
+inline const setting<std::string> filename{
+  "session", "filename_pattern", N_ ("file naming pattern"),
+  "$(YEAR)$(MONTH)$(DAY)_$(SEQUENCE).$(FILE_EXTENSION)"
+};
+
+void apply_parameters (const settings_store &settings,
+                       import_options &options);
+
+GtkWidget *import_places (settings_store &settings,
+                          const std::filesystem::path &selected,
+                          std::function<void (std::filesystem::path)> browse);
+void browser (desk &owner, bool copy, local_files preselected);
+}
+
 using export_reader = std::function<export_settings ()>;
 export_reader export_controls (GtkBox *parent, const export_settings &defaults,
                                bool allow_xyz,

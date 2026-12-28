@@ -50,8 +50,10 @@ const setting<int> recent_count{ "plugins/lighttable/tagging",
                                  -1,
                                  1000 };
 
+}
+
 std::string
-_join (const std::set<std::string> &words)
+join_tags (const std::set<std::string> &words)
 {
   std::string text;
   for (const auto &word : words)
@@ -64,7 +66,7 @@ _join (const std::set<std::string> &words)
 }
 
 std::vector<std::string>
-_words (std::string_view input)
+split_tags (std::string_view input)
 {
   std::vector<std::string> words;
   for (auto range : std::views::split (input, ','))
@@ -78,6 +80,8 @@ _words (std::string_view input)
   return words;
 }
 
+namespace
+{
 const char *
 _keyword (GtkEditable *entry)
 {
@@ -301,7 +305,7 @@ struct panel : std::enable_shared_from_this<panel>
       _apply (d, targets, { name }, add);
     else if (add)
       _apply (d, targets,
-              _words (gtk_editable_get_text (GTK_EDITABLE (entry))), true);
+              split_tags (gtk_editable_get_text (GTK_EDITABLE (entry))), true);
     gtk_editable_set_text (GTK_EDITABLE (entry), "");
   }
 
@@ -364,7 +368,7 @@ struct panel : std::enable_shared_from_this<panel>
     auto *category = files::toggle (dialog.body, _ ("category"), tag.category);
     auto *hidden = files::toggle (dialog.body, _ ("private"), tag.is_private);
     auto *synonyms
-        = files::text (dialog.body, _ ("synonyms"), _join (tag.synonyms));
+        = files::text (dialog.body, _ ("synonyms"), join_tags (tag.synonyms));
     gtk_widget_set_tooltip_text (GTK_WIDGET (synonyms),
                                  _ ("separate synonyms with commas"));
     dialog.accept (
@@ -373,11 +377,12 @@ struct panel : std::enable_shared_from_this<panel>
           {
             if (auto s = weak.lock ())
               {
-                tag_definition next{ files::read (input),
-                                     files::read (category),
-                                     files::read (hidden),
-                                     std::ranges::to<std::set<std::string>> (
-                                         _words (files::read (synonyms))) };
+                tag_definition next{
+                  files::read (input), files::read (category),
+                  files::read (hidden),
+                  std::ranges::to<std::set<std::string>> (
+                      split_tags (files::read (synonyms)))
+                };
                 if (internal_tag (next.name))
                   throw std::invalid_argument (_ ("reserved tag name"));
                 if (create && s->tags.contains (next.name))
@@ -666,7 +671,7 @@ struct panel : std::enable_shared_from_this<panel>
             if (tag.tag.category)
               caption = "[" + caption + "]";
             if (!tag.tag.synonyms.empty ())
-              tip += "\n" + _join (tag.tag.synonyms);
+              tip += "\n" + join_tags (tag.tag.synonyms);
             if (tag.tag.is_private)
               tip += std::string ("\n") + _ ("private");
             if (!top)
@@ -1177,8 +1182,8 @@ tag (const action_call &call)
              {
                if (gtk_widget_get_mapped (GTK_WIDGET (entry)))
                  {
-                   _apply (d, photos, _words (gtk_editable_get_text (entry)),
-                           true);
+                   _apply (d, photos,
+                           split_tags (gtk_editable_get_text (entry)), true);
                    gtk_popover_popdown (popup);
                  }
              });

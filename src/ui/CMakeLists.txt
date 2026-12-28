@@ -66,7 +66,7 @@ add_library(dt_variable_completion STATIC panels/variables.cc)
 target_link_libraries(dt_variable_completion PUBLIC dt_input)
 
 add_library(dt_files STATIC gui/import_metadata.cc gui/profile_fields.cc
-  libs/import.cc libs/export.cc libs/export_metadata.cc)
+  libs/export.cc libs/export_metadata.cc)
 target_link_libraries(dt_files PUBLIC dt_import dt_batch dt_dialogs dt_transfer dt_theme dt_input PRIVATE dt_variable_completion)
 
 add_library(dt_map STATIC views/map.cc libs/geotagging.cc)
@@ -117,7 +117,7 @@ dt_part(backup SOURCES gui/backups.cc LIBRARIES dt_backup)
 dt_part(metadata SOURCES gui/metadata_tags.cc libs/metadata.cc libs/metadata_view.cc libs/tagging.cc)
 dt_part(map SOURCES views/mounts.cc LIBRARIES dt_map dt_slideshow)
 dt_part(slideshow)
-dt_part(import SOURCES libs/file_jobs.cc LIBRARIES dt_files)
+dt_part(import SOURCES libs/file_jobs.cc libs/import.cc libs/import_browser.cc libs/import_places.cc LIBRARIES dt_files dt_variable_completion)
 dt_part(file_export)
 dt_part(lighttable SOURCES views/lighttable.cc LIBRARIES dt_thumbtable dt_transfer)
 # further parts of lighttable.cc

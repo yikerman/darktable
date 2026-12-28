@@ -6,8 +6,11 @@
 */
 
 #include "session/jobs/film_jobs.hpp"
+#include "catalog/edit_presets.h"
 #include "catalog/keywords.h"
+#include "core/geo.h"
 #include "core/work_queue.h"
+#include "session/thumbnail.h"
 
 #include <algorithm>
 #include <cctype>
@@ -20,9 +23,22 @@ namespace dt
 namespace fs = std::filesystem;
 using local_files = std::vector<fs::path>;
 
+bool
+raw_extension (std::string_view suffix)
+{
+  constexpr std::array raw{ ".3fr", ".ari", ".arw", ".bay", ".cr2", ".cr3",
+                            ".crw", ".dc2", ".dcr", ".dng", ".erf", ".fff",
+                            ".ia",  ".iiq", ".k25", ".kc2", ".kdc", ".mdc",
+                            ".mef", ".mos", ".mrw", ".nef", ".nrw", ".orf",
+                            ".ori", ".pef", ".raf", ".raw", ".rw2", ".rwl",
+                            ".sr2", ".srf", ".srw", ".sti", ".x3f" };
+  return std::ranges::contains (raw, suffix);
+}
+
 static void
 _scan (local_files &candidates, const fs::path &root,
-       const import_options &settings, std::stop_token stop)
+       const import_options &settings, std::stop_token stop,
+       bool browsing = false)
 {
   if (!fs::is_directory (root))
     {
@@ -47,9 +63,138 @@ _scan (local_files &candidates, const fs::path &root,
         continue;
       if (settings.ignore_jpeg && (suffix == ".jpg" || suffix == ".jpeg"))
         continue;
+      if (browsing || settings.raw_only)
+        {
+          constexpr std::array other{
+            ".avci", ".avif", ".bmp",  ".bmq",  ".cap",  ".cin",  ".cine",
+            ".cs1",  ".dcm",  ".dpx",  ".exr",  ".fit",  ".fits", ".fts",
+            ".gif",  ".gpr",  ".hdr",  ".heic", ".heif", ".hej2", ".hif",
+            ".j2c",  ".j2k",  ".jfif", ".jng",  ".jp2",  ".jpc",  ".jpeg",
+            ".jpf",  ".jpg",  ".jpx",  ".jxl",  ".miff", ".mng",  ".pam",
+            ".pbm",  ".pfm",  ".pgm",  ".png",  ".pnm",  ".ppm",  ".pxn",
+            ".qoi",  ".qtk",  ".rdc",  ".tif",  ".tiff", ".webp"
+          };
+          if (!raw_extension (suffix)
+              && (settings.raw_only || !std::ranges::contains (other, suffix)))
+            continue;
+        }
       candidates.push_back (path);
     }
   std::sort (candidates.begin () + start, candidates.end ());
+}
+
+import_listing
+list_imports (catalog_store &catalog, const fs::path &folder,
+              const import_options &settings, std::stop_token stop,
+              std::span<const std::filesystem::path> preselected)
+{
+  import_listing listing;
+  local_files candidates;
+  if (preselected.empty ())
+    _scan (candidates, folder, settings, stop, true);
+  else
+    candidates.assign_range (preselected);
+  for (const auto &path : candidates)
+    try
+      {
+        const auto file = read_import_file (path, stop);
+        const auto source = file.source.id ();
+        listing.files.emplace_back (
+            file.path, source, file.modified,
+            !source_versions (catalog, source).empty ());
+      }
+    catch (const std::invalid_argument &e)
+      {
+        listing.failures.push_back (path.string () + " - " + e.what ());
+      }
+    catch (const fs::filesystem_error &e)
+      {
+        listing.failures.emplace_back (e.what ());
+      }
+  return listing;
+}
+
+static output_variables
+_variables (const photo_import &photo, const import_options &settings)
+{
+  output_variables v{ .path = photo.location,
+                      .metadata = photo.metadata,
+                      .jobcode = settings.jobcode,
+                      .stars
+                      = *photo.initial.rejected ? -1 : *photo.initial.rating,
+                      .environment = settings.environment };
+  for (const auto &[color, included] : photo.initial.labels)
+    if (included)
+      v.labels.insert (color);
+  for (const auto &[key, value] : photo.initial.metadata)
+    v.metadata[key] = *value;
+  for (const auto &[tag, included] : photo.initial.tags)
+    if (included)
+      {
+        v.hierarchical_tags.insert (tag);
+        v.flat_tags.insert (tag.substr (tag.rfind ('|') + 1));
+      }
+  return v;
+}
+
+thumbnail_ticket
+import_thumbnail (catalog_store &catalog, const import_candidate &candidate,
+                  int extent, bound_target monitor,
+                  interpolation_filters filters, std::stop_token stop,
+                  const import_options &settings)
+{
+  const auto file = read_import_file (candidate.path, stop);
+  if (file.source.id () != candidate.source)
+    throw std::invalid_argument (_ ("file changed - reload the folder"));
+  auto photo = prepare_photo_import (file, settings, stop);
+  auto recipe = apply_defaults (catalog, photo.defaults, photo.metadata);
+  recipe.resources.originals.at (candidate.source) = file.source;
+  thumbnail_request request{ {},
+                             { {}, candidate.source, {} },
+                             thumbnail_kind::edited,
+                             extent,
+                             std::move (monitor),
+                             std::move (recipe.root),
+                             std::move (recipe.resources),
+                             false,
+                             filters };
+  if (uses_variables (**request.root))
+    {
+      auto values = _variables (photo, settings);
+      values.metadata.erase ("gps");
+      request.variables
+          = std::make_shared<const output_variables> (std::move (values));
+    }
+  return std::make_shared<const thumbnail_request> (std::move (request));
+}
+
+photo_import
+prepare_photo_import (const import_file &file, const import_options &settings,
+                      std::stop_token stop)
+{
+  auto photo = prepare_import (file, stop, settings.rating);
+  set_output (photo, settings.output);
+  for (const auto &[key, value] : settings.metadata)
+    photo.initial.metadata[key] = value;
+  if (!settings.import_tags)
+    photo.initial.tags.clear ();
+  for (const auto &tag : settings.tags)
+    photo.initial.tags.emplace (tag, true);
+  return photo;
+}
+
+std::string
+import_datetime (std::string value)
+{
+  if (value.size () == 10)
+    value += " 00:00:00";
+  if (value.size () < 19 || value[4] != ':' || value[7] != ':'
+      || value[10] != ' ')
+    throw std::invalid_argument (_ ("invalid override date/time format"));
+  value[4] = value[7] = '-';
+  value[10] = 'T';
+  geo::parse_time (value, "UTC");
+  return value;
 }
 
 namespace
@@ -64,7 +209,7 @@ struct copy_plan
 {
   const import_options &settings;
   catalog_store *catalog;
-  fs::path root = fs::weakly_canonical (fs::absolute (settings.copy_to));
+
   version_id next = catalog ? next_image_id (*catalog) : version_id{ 1 };
   std::set<fs::path> names{}, folders{};
   unsigned sequence = 0;
@@ -75,7 +220,20 @@ struct copy_plan
     const fs::path relative = expand_filename (settings.subdirectory, v);
     if (relative.is_absolute () || relative.native ().contains ('\0'))
       throw std::invalid_argument (_ ("expected a relative import folder"));
-    auto folder = root;
+    fs::path base = settings.copy_to;
+    if (settings.base_pattern)
+      {
+        base = expand_filename (*settings.base_pattern, v);
+        if (!base.is_absolute () || base.native ().contains ('\0')
+            || std::ranges::contains (base, fs::path ("..")))
+          throw std::invalid_argument (
+              _ ("expected an absolute base directory"));
+      }
+    auto folder = fs::weakly_canonical (fs::absolute (base));
+    if (names.contains (folder)
+        || (fs::exists (folder) && !fs::is_directory (folder)))
+      throw std::invalid_argument (_ ("import folder is not a directory"));
+    folders.insert (folder);
     for (const auto &part : relative)
       {
         if (part.empty () || part == ".")
@@ -111,19 +269,13 @@ struct copy_plan
   transfer
   reserve (const photo_import &photo, std::stop_token stop)
   {
-    output_variables v{ .path = photo.location,
-                        .metadata = photo.metadata,
-                        .jobcode = settings.jobcode,
-                        .sequence = ++sequence,
-                        .next_id = next,
-                        .stars
-                        = *photo.initial.rejected ? -1 : *photo.initial.rating,
-                        .environment = settings.environment };
+    auto v = _variables (photo, settings);
+    v.sequence = ++sequence;
+    v.next_id = next;
     ++next.value;
-    for (const auto &[key, value] : photo.initial.metadata)
-      v.metadata[key] = *value;
     const auto folder = directory (v);
-    const auto first = filename (v);
+    const auto first
+        = settings.original_name ? v.path.filename () : filename (v);
     auto name = first;
     std::set<fs::path> tried{ first };
     for (;;)
@@ -207,7 +359,7 @@ prepare_imports (
           result.failures.push_back (error.what ());
         }
     }
-  const bool copy = !settings.copy_to.empty ();
+  const bool copy = settings.base_pattern || !settings.copy_to.empty ();
   const auto total = candidates.size () * (copy ? 2 : 1);
   std::set<source_id> seen;
   for (std::size_t i = 0; i < candidates.size (); ++i)
@@ -220,6 +372,10 @@ prepare_imports (
         {
           const auto file = read_import_file (path, stop);
           const auto source = file.source.id ();
+          if (!settings.selected.empty ()
+              && settings.selected.at (file.path) != source)
+            throw std::invalid_argument (
+                _ ("file changed - reload the folder"));
           if (!copy && catalog && !can_import_at (*catalog, file.path, source))
             throw std::invalid_argument (
                 _ ("original path in use - copy to a new location"));
@@ -227,13 +383,8 @@ prepare_imports (
               && (!seen.insert (source).second
                   || !source_versions (*catalog, source).empty ()))
             continue;
-          auto photo = prepare_import (file, stop, settings.rating);
-          set_output (photo, settings.output);
-          for (const auto &[key, value] : settings.metadata)
-            photo.initial.metadata[key] = value;
-          for (const auto &tag : settings.tags)
-            photo.initial.tags.emplace (tag, true);
-          result.photos.push_back (std::move (photo));
+          result.photos.push_back (
+              prepare_photo_import (file, settings, stop));
         }
       catch (const job_canceled &)
         {

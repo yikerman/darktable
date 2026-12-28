@@ -285,26 +285,4 @@ path (GtkBox *body, const char *label, file_choice type,
             });
   return entry;
 }
-
-metadata_inputs::metadata_inputs (GtkBox *body,
-                                  const metadata_fields &defaults)
-{
-  for (auto key :
-       { N_ ("artist"), N_ ("copyright"), N_ ("title"), N_ ("description") })
-    {
-      auto it = defaults.find (key);
-      entries.emplace (
-          key, text (body, _ (key), it == defaults.end () ? "" : it->second));
-    }
-}
-
-metadata_fields
-metadata_inputs::get () const
-{
-  metadata_fields result;
-  for (auto [name, entry] : entries)
-    if (auto value = read (entry); !value.empty ())
-      result.emplace (name, std::move (value));
-  return result;
-}
 }

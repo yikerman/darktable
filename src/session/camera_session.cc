@@ -170,8 +170,9 @@ session::receive (catalog_store &store, const object &file,
   auto extension = name.extension ().string ();
   std::ranges::transform (extension, extension.begin (),
                           [] (unsigned char c) { return std::tolower (c); });
-  if (output.defaults.ignore_jpeg
-      && (extension == ".jpg" || extension == ".jpeg"))
+  if ((output.defaults.ignore_jpeg
+       && (extension == ".jpg" || extension == ".jpeg"))
+      || (output.defaults.raw_only && !raw_extension (extension)))
     return { file, {}, {} };
   check_canceled (stop);
   const auto original = camera->download (file, false, stop);
@@ -231,12 +232,10 @@ session::receive (catalog_store &store, const object &file,
 
   try
     {
-      auto photo = prepare_import (path);
+      auto photo
+          = prepare_photo_import (read_import_file (path), output.defaults);
       if (photo.defaults->source != original.id ())
         throw std::runtime_error ("transferred file changed");
-      set_output (photo, output.defaults.output);
-      photo.initial.metadata.insert (output.defaults.metadata.begin (),
-                                     output.defaults.metadata.end ());
       photo.initial.metadata.emplace ("jobcode", output.jobcode);
       edit_events events;
       const auto version

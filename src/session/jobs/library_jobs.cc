@@ -265,8 +265,11 @@ operate_files (catalog_store &store, edit_events &events,
                 {
                   auto photo = prepare_import (file.path, stop);
                   if (photo.defaults->source != file.source)
-                    throw std::invalid_argument (
-                        _ ("the file changed - import it as a new original"));
+                    {
+                      result.replaced.push_back (file.path);
+                      throw std::invalid_argument (_ (
+                          "the file changed - import it as a new original"));
+                    }
                   if (seen.insert (file.source).second)
                     result.refreshed.push_back (std::move (photo));
                 }

@@ -120,13 +120,6 @@ private:
   unsigned index (dt_colorspaces_color_profile_type_t profile) const;
 };
 
-struct metadata_inputs
-{
-  std::map<std::string, GtkEntry *> entries;
-  explicit metadata_inputs (GtkBox *body, const metadata_fields &defaults);
-  metadata_fields get () const;
-};
-
 std::function<void (export_settings &)>
 metadata_selection (GtkBox *body, const export_settings &initial);
 }

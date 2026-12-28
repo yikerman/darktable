@@ -111,15 +111,6 @@ _select (GtkWindow *window, const char *field, const char *option)
   g_error ("missing choice %s", option);
 }
 
-static void
-_send (const char *command)
-{
-  int status;
-  if (!g_spawn_command_line_sync (command, nullptr, nullptr, &status, nullptr)
-      || status)
-    g_error ("could not replay %s", command);
-}
-
 static int
 _workflow (GtkApplication *app, const cases::profile &paths)
 {
@@ -166,25 +157,25 @@ _workflow (GtkApplication *app, const cases::profile &paths)
     return 3;
 
   _click (GTK_WIDGET (host), "import");
-  auto *dialog = _open (host, "add to library...", "import photographs");
-  gtk_window_close (_open (dialog, "choose folder", "choose photographs"));
-  _wait ([] { return !_window ("choose photographs"); }, "folder dismissal");
-  wait ();
+  auto *dialog = _open (host, "add to library...", "add to library");
+  gtk_window_close (_open (dialog, "+", "select directory"));
+  _wait ([] { return !_window ("select directory"); }, "folder dismissal");
   if (library.browse ().size ())
     return 4;
-  auto *chooser = _open (dialog, "choose files", "choose photographs");
-  gtk_test_widget_wait_for_draw (GTK_WIDGET (chooser));
-  _send ("xdotool search --onlyvisible --name '^choose photographs$' "
-         "windowfocus --sync key ctrl+l");
-  _wait ([&] { return GTK_IS_EDITABLE (gtk_window_get_focus (chooser)); },
-         "file entry");
-  gtk_editable_set_text (GTK_EDITABLE (gtk_window_get_focus (chooser)),
-                         file.c_str ());
-  _send ("xdotool key Return");
-  _wait ([] { return !_window ("import photographs"); }, "chosen file");
+  _wait (
+      [&]
+        {
+          return gtk_widget_get_sensitive (
+              gtk_window_get_default_widget (dialog));
+        },
+      "folder contents");
+  _click (GTK_WIDGET (dialog), "add to library");
+  _wait ([] { return !_window ("add to library"); }, "chosen file");
   wait ();
-  if (library.browse ().size () != 1)
+  if (library.browse ().size () != 1 || !library.editor ()
+      || !library.show ("lighttable"))
     return 5;
+  wait ();
   const auto page = library.browse ().page (0, 1);
   library.browse ().select (page.cell (0));
   const auto id = page.cell (0).id;
@@ -306,7 +297,7 @@ _workflow (GtkApplication *app, const cases::profile &paths)
   export_output output{ direct };
   output.selected_metadata
       = export_metadata{ .text = { { "artist", "first" } },
-                         .rating = 0,
+                         .rating = 1,
                          .exif = true,
                          .resolution = 300 };
   output.compression = 0;

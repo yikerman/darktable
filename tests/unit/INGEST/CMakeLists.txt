@@ -1,0 +1,6 @@
+dt_test(INGEST_PREVIEW preview.cc dt_import dt_thumbnails dt_library_jobs TIFF::TIFF)
+if(BUILD_DESKTOP)
+  dt_gtk_test(INGEST browser.cc TIFF::TIFF)
+  dt_desktop(test_INGEST)
+  dt_gtk_run(INGEST_2X env GDK_SCALE=2 $<TARGET_FILE:test_INGEST>)
+endif()

@@ -12,6 +12,7 @@
 #include "ui/gui/preferences.hpp"
 #include "ui/gui/preferences_dialogs.hpp"
 #include "ui/libs/camera.hpp"
+#include "ui/libs/collect.hpp"
 #include "ui/libs/share_panel.hpp"
 #include "ui/views/darkroom.hpp"
 
@@ -28,21 +29,57 @@ import_files (desk &owner, std::vector<std::filesystem::path> files,
   if (files.empty ())
     return;
   const bool open = edit_single && files.size () == 1;
+  struct imported
+  {
+    std::vector<version_id> ids;
+    std::optional<catalog_change> notice;
+    import_result batch;
+  };
   owner.jobs ().start (
       _ ("import photographs"),
-      [files = std::move (files), settings] (std::stop_token stop,
-                                             job_progress &progress)
+      [files = std::move (files), settings,
+       database = owner.store ().file ()] (std::stop_token stop,
+                                           job_progress &progress)
         {
-          return prepare_imports (files, settings, stop, std::ref (progress));
+          auto catalog = catalog_store::existing (database);
+          imported result;
+          result.batch = prepare_imports (files, settings, stop,
+                                          std::ref (progress), &catalog);
+          check_canceled (stop);
+          edit_events events;
+          auto subscription = events.subscribe (
+              [&] (const edit_event &event)
+                { result.notice = std::get<catalog_change> (event); });
+          result.ids = import_photos (catalog, events, result.batch.photos);
+          return result;
         },
-      [&owner, open] (std::optional<import_result> batch,
-                      bool canceled) -> job_report
+      [&owner, open, browser = !settings.selected.empty ()] (
+          std::optional<imported> result, bool canceled) -> job_report
         {
-          // until here nothing is in the catalog
-          if (canceled || !batch)
+          if (!result)
             return { _ ("import canceled - completed copies are kept") };
-          const auto ids
-              = import_photos (owner.store (), owner.events (), batch->photos);
+          const auto &ids = result->ids;
+          auto *batch = &result->batch;
+          if (result->notice)
+            owner.events ().publish (std::move (*result->notice));
+          if (browser && !ids.empty () && !canceled)
+            {
+              auto q = owner.browse ().filter ();
+              collections::reset_filters (q);
+              std::set<std::filesystem::path> folders;
+              for (const auto &photo : batch->photos)
+                folders.insert (photo.location.parent_path ());
+              q.rules.clear ();
+              for (const auto &path : folders)
+                q.rules.push_back (
+                    { collection_test{ collection_property::film_roll,
+                                       comparison::equal, path.string () },
+                      rule_join::unite });
+              if (open)
+                owner.filter (std::move (q));
+              else
+                collections::session (owner)->apply (std::move (q));
+            }
           job_report report;
           for (const auto &photo : batch->photos)
             report.details.push_back (std::string (_ ("imported")) + " - "
@@ -63,7 +100,7 @@ import_files (desk &owner, std::vector<std::filesystem::path> files,
               report.summary
                   = ids.empty () ? _ ("no photographs found") : text;
             }
-          if (open && ids.size () == 1)
+          if (!canceled && open && ids.size () == 1)
             owner.open (ids.front ());
           return report;
         });
@@ -435,13 +472,7 @@ _import_action (bool copy)
   return {
     copy ? "import/copy" : "import",
     copy ? N_ ("copy & import...") : N_ ("add to library..."),
-    [copy] (const action_call &c)
-      {
-        show_import (
-            c.host.window (), import_defaults (c.host.settings ()), copy,
-            [&d = c.host] (local_files files, const import_options &settings)
-              { import_files (d, std::move (files), settings); });
-      },
+    [copy] (const action_call &c) { show_import (c.host, copy); },
     { "lighttable" },
     copy ? std::vector<accelerator>{ { GDK_KEY_i,
                                        GdkModifierType (GDK_CONTROL_MASK
@@ -469,6 +500,7 @@ extern const part import{
             gtk_box_append (box, panel.widget);
             panel.widget = GTK_WIDGET (box);
             attach_cameras (d, box);
+            import_parameters (d, panel);
             return panel;
           },
         .expanded = false,

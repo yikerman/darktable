@@ -8,6 +8,8 @@
 #include "codecs/geotags.h"
 #include "core/geo.h"
 
+#include <algorithm>
+#include <array>
 #include <charconv>
 #include <exiv2/exiv2.hpp>
 #include <glib.h>
@@ -75,6 +77,41 @@ _date (metadata_fields &fields, std::string time)
   catch (const std::invalid_argument &)
     {
     } // zero-filled dates carry no usable capture time
+}
+
+void
+_descriptions (const Exiv2::Image &file, metadata_fields &metadata)
+{
+  const auto &iptc = file.iptcData ();
+  const auto &xmp = file.xmpData ();
+  const auto get = [&] (const char *key, const char *name,
+                        std::initializer_list<const char *> alternatives)
+    {
+      if (const auto tag = xmp.findKey (Exiv2::XmpKey (name));
+          tag != xmp.end () && tag->count ())
+        if (auto text = tag->toString (0); !text.empty ())
+          {
+            metadata[key] = std::move (text);
+            return;
+          }
+      for (const auto *alternative : alternatives)
+        if (const auto tag = iptc.findKey (Exiv2::IptcKey (alternative));
+            tag != iptc.end ())
+          {
+            const auto text = tag->toString ();
+            g_autofree char *valid
+                = g_utf8_make_valid (text.data (), text.size ());
+            metadata[key] = valid;
+            return;
+          }
+    };
+  get ("title", "Xmp.dc.title", { "Iptc.Application2.ObjectName" });
+  get ("description", "Xmp.dc.description", { "Iptc.Application2.Caption" });
+  get ("rights", "Xmp.dc.rights", { "Iptc.Application2.Copyright" });
+  get ("creator", "Xmp.dc.creator",
+       { "Iptc.Application2.Byline", "Iptc.Application2.Writer",
+         "Iptc.Application2.Contact" });
+  get ("publisher", "Xmp.dc.publisher", {});
 }
 
 void
@@ -163,7 +200,22 @@ read_fields (std::span<const std::uint8_t> bytes)
             }
           fields.metadata.emplace ("gps", encode (p));
         }
+      _descriptions (*file, fields.metadata);
       _keywords (*file, fields.tags);
+      constexpr std::array names{ "Red", "Yellow", "Green", "Blue", "Purple" };
+      if (const auto label
+          = std::ranges::find (names, xmp_text ("Xmp.xmp.Label"));
+          label != names.end ())
+        fields.labels.insert (label - names.begin ());
+      else if (const auto colors
+               = xmp.findKey (Exiv2::XmpKey ("Xmp.darktable.colorlabels"));
+               colors != xmp.end ())
+        for (std::size_t i = 0; i < colors->count (); ++i)
+          {
+            const auto value = colors->toString (i);
+            if (value.size () == 1 && value[0] >= '0' && value[0] <= '4')
+              fields.labels.insert (value[0] - '0');
+          }
     }
   catch (const Exiv2::Error &)
     {

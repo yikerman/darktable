@@ -67,7 +67,14 @@ prepare_import (const import_file &file, std::stop_token stop,
   const auto &facts = decoded.facts;
   auto &fields = photo.metadata;
   auto embedded = geo::read_fields (file.source.bytes ());
-  fields.merge (embedded.metadata);
+  for (auto &[key, value] : embedded.metadata)
+    fields[key] = std::move (value);
+  if (fields.contains ("artist"))
+    fields.try_emplace ("creator", fields.at ("artist"));
+  if (fields.contains ("copyright"))
+    fields.try_emplace ("rights", fields.at ("copyright"));
+  for (const auto color : embedded.labels)
+    photo.initial.labels.emplace (color, true);
   // identical bytes at different locations may have different file times
   if (!fields.contains ("capture_time"))
     photo.initial.metadata["capture_time"] = file.modified;
