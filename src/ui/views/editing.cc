@@ -9,6 +9,7 @@
 #include "codecs/input.h"
 #include "ui/bauhaus/controls.h"
 #include "ui/gui/metadata_tags.hpp"
+#include "ui/gui/module_header.hpp"
 #include "ui/gui/preferences_dialogs.hpp"
 #include "ui/gui/presets.hpp"
 #include "ui/gui/view_router.hpp"
@@ -857,7 +858,12 @@ extern const part modules{
                  room.panels ()->show (panel_page::modules);
                  room.panels ()->groups ().show (module_view::active);
                },
-             {}) }
+             {}) },
+  .settings
+  = { { "modules",
+        N_ ("modules"),
+        { &single_module, &group_only, &activate_expand, &scroll_to_module,
+          &automatic_name, &rename_new, &module_warnings } } }
 };
 extern const part history{
   .panels

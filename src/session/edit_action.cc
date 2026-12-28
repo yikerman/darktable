@@ -83,7 +83,11 @@ _create (const edit_session &editor, settings initial,
     {
       if (!base)
         return insert_default (*before, std::move (item));
-      edit image = *before;
+      auto root = editor.with_instance (*base);
+      if (!root)
+        return std::unexpected (root.error ());
+      edit image = **root;
+      item.name = _instance_name (image, item.params.name);
       const auto source
           = std::ranges::find (image.stack, *base, &instance::id);
       if (source == image.stack.end ()
@@ -130,7 +134,7 @@ instance_change
 duplicate_instance (const edit_session &editor, instance_id base)
 {
   const auto root = editor.current ();
-  const auto *item = find_instance (*root, base);
+  const auto *item = editor.control (base);
   if (!item)
     return std::unexpected (
         edit_error{ edit_problem::missing_instance, base });
