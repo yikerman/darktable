@@ -20,9 +20,6 @@
 
 namespace dt
 {
-constexpr char manual[]
-    = "https://docs.darktable.org/usermanual/development/en/";
-
 // another window can hold the lock for its own maintenance or upgrade
 static catalog_store
 _open (const std::filesystem::path &catalog)
@@ -1131,7 +1128,7 @@ void
 desk::help (const char *page) const
 {
   auto *launcher = gtk_uri_launcher_new (
-      (std::string (manual) + (page ? page : "")).c_str ());
+      (std::string (manual_url) + (page ? page : "")).c_str ());
   gtk_uri_launcher_launch (launcher, host.get (), nullptr, nullptr, nullptr);
   g_object_unref (launcher);
 }

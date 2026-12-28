@@ -575,7 +575,7 @@ _first_start (GtkApplication *app, const cases::profile &paths)
       auto *dialog = window ("welcome to darktable");
       check (bool (dialog) == !round);
       if (dialog)
-        click (GTK_WIDGET (dialog), "start");
+        click (GTK_WIDGET (dialog), "_close");
       check (list_backups (catalog).size () == 1);
     }
 }

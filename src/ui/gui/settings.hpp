@@ -31,6 +31,16 @@ struct setting_choice
   std::string_view key{};
 };
 
+enum class welcome_page
+{
+  workflow,
+  directory,
+  catalog,
+  hover,
+  scrolling,
+  theme
+};
+
 // one value of the desktop, declared once. T is bool, int, double or
 // std::string
 template <typename T> struct setting
@@ -40,7 +50,7 @@ template <typename T> struct setting
   T minimum{}, maximum{};                // of numbers
   std::vector<setting_choice> choices{}; // of an int
   std::optional<file_choice> path{};     // of a string
-  bool first_run = false;                // also asked at the first start
+  std::optional<welcome_page> first_run{};
 };
 
 extern const setting<int> warp_interpolator, scaling_interpolator;

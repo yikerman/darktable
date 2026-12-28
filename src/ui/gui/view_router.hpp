@@ -22,6 +22,9 @@ namespace dt
 {
 class darkroom;
 
+inline constexpr char manual_url[]
+    = "https://docs.darktable.org/usermanual/development/en/";
+
 // built when the view is shown, dropped when it is left
 struct view_instance
 {
@@ -88,6 +91,7 @@ public:
     std::function<void (std::filesystem::path)>
         reopen{};         // close this catalog and open that one
     std::string notice{}; // from prepare_catalog
+    bool startup = true;
   };
 
   desk (GtkApplication *app, options setup);

@@ -30,7 +30,7 @@ const setting<int> interval{ "backup",
                                { 7, N_ ("every week") },
                                { 30, N_ ("every month") } },
                              {},
-                             true };
+                             welcome_page::catalog };
 
 const setting<int> keep{
   "backup", "keep", N_ ("backups to keep"), 10, 1, 100

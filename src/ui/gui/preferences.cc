@@ -54,7 +54,7 @@ const setting<int> device{ "processing",
                            0,
                            { { 0, "CPU" }, { 1, "OpenCL" }, { 2, "Vulkan" } },
                            {},
-                           true };
+                           welcome_page::workflow };
 const setting<int> tile{
   "processing", "tile", N_ ("tile size (pixels)"), execution_options{}.edge,
   32,           8192
@@ -132,7 +132,7 @@ const setting<int> colors{ "ui",
                              { 2, N_ ("darker") },
                              { 3, N_ ("high contrast") } },
                            {},
-                           true };
+                           welcome_page::theme };
 const setting<bool> compact{ "ui", "compact", N_ ("compact spacing") };
 const setting<bool> icons{ "ui", "icons", N_ ("module icons") };
 const setting<bool> rounded{ "ui", "rounded", N_ ("rounded headers") };
@@ -386,7 +386,7 @@ extern const part preferences{
       { "interface",
         N_ ("interface"),
         { &colors, &compact, &icons, &rounded, &highlight, &focused, &expanded,
-          &stylesheet, &tooltips, &show_splash_screen },
+          &stylesheet, &tooltips, &show_splash_screen, &show_welcome_screen },
         _apply_interface } }
 };
 }

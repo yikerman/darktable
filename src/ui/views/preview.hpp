@@ -20,8 +20,11 @@ inline const setting<bool> center_strip{
   N_ ("auto-scroll filmstrip to center on selected image"), true
 };
 inline const setting<bool> prefer_hover{
-  "plugins/lighttable", "act_on",
-  N_ ("prioritize the hovered image over the selected images"), true
+  .group = "plugins/lighttable",
+  .key = "act_on",
+  .label = N_ ("prioritize the hovered image over the selected images"),
+  .initial = true,
+  .first_run = welcome_page::hover
 };
 
 void bind_board (desk &d, thumb_table &table, bool strip);

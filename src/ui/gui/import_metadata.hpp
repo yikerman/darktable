@@ -37,9 +37,13 @@ inline const setting<bool> select_new{ "ui_last", "import_select_new",
                                        N_ ("select only new images"), true };
 inline const setting<bool> keep_name{ "session", "use_filename",
                                       N_ ("keep original filename") };
-inline const setting<std::string> base{ "session", "base_directory_pattern",
-                                        N_ ("base filmroll's directory"),
-                                        "$(PICTURES_FOLDER)/Darktable" };
+inline const setting<std::string> base{ .group = "session",
+                                        .key = "base_directory_pattern",
+                                        .label
+                                        = N_ ("base filmroll's directory"),
+                                        .initial
+                                        = "$(PICTURES_FOLDER)/Darktable",
+                                        .first_run = welcome_page::directory };
 inline const setting<std::string> folder{ "session", "sub_directory_pattern",
                                           N_ ("filmroll name"),
                                           "$(YEAR)$(MONTH)$(DAY)_$(JOBCODE)" };

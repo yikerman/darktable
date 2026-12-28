@@ -765,3 +765,57 @@ window.startup-splash {
   font-size: 12pt;
   margin: 13px 40px 2em;
 }
+
+window.welcome {
+  font-family: sans-serif;
+  font-size: 15px;
+  color: var(--dt-accent);
+}
+
+.welcome .welcome-page {
+  padding: 16px;
+}
+
+.welcome .welcome-page > box > label {
+  font-weight: bold;
+}
+
+.welcome .welcome-footer {
+  padding: 8px;
+}
+
+.welcome .welcome-footer > label {
+  font-size: .77em;
+}
+
+.welcome separator {
+  background: transparent;
+}
+
+.welcome button, .welcome entry {
+  min-height: 24px;
+  min-width: 0;
+  padding: 0 3px;
+  color: inherit;
+}
+
+.welcome button:disabled {
+  color: var(--dt-muted);
+}
+
+.welcome link, .welcome checkbutton > check {
+  color: inherit;
+}
+
+.welcome checkbutton > check {
+  min-width: 18px;
+  min-height: 18px;
+  margin-right: 5px;
+  border: 1px solid var(--dt-hover);
+  background: var(--dt-field);
+  box-shadow: none;
+}
+
+.welcome checkbutton > check:checked {
+  background: var(--dt-selected);
+}

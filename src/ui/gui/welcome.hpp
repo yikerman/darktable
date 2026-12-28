@@ -20,6 +20,9 @@ void remember_catalog (settings_store &settings,
 inline const setting<bool> show_splash_screen{
   "ui", "show_splash_screen", N_ ("show splash screen at startup"), true
 };
+inline const setting<bool> show_welcome_screen{
+  "ui", "show_welcome_screen", N_ ("show welcome screen on next run"), true
+};
 
 struct close_splash
 {

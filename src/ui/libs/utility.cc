@@ -31,8 +31,10 @@ const setting<bool> scroll_top{
   N_ ("scroll utility modules to the top when expanded")
 };
 const setting<bool> scroll_default{
-  "darkroom/ui", "sidebar_scroll_default",
-  N_ ("mouse wheel scrolls modules side panel by default")
+  .group = "darkroom/ui",
+  .key = "sidebar_scroll_default",
+  .label = N_ ("mouse wheel scrolls modules side panel by default"),
+  .first_run = welcome_page::scrolling
 };
 const setting<bool> always{ "ui", "panel_scrollbars_always_visible",
                             N_ ("always show panels' scrollbars"), true };

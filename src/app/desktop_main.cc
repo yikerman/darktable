@@ -73,9 +73,10 @@ desktop::open (const fs::path &path)
   // window
   g_application_hold (G_APPLICATION (app));
   desk.reset ();
+  const bool startup = std::exchange (starting, false);
   dt::prepare_catalog (
       app, path,
-      [this, path] (std::string notice)
+      [this, path, startup] (std::string notice)
         {
           try
             {
@@ -84,7 +85,7 @@ desktop::open (const fs::path &path)
                   dt::desk::options{ path, *settings, dt::desktop_parts (),
                                      [this] (fs::path next)
                                        { reopen (std::move (next)); },
-                                     std::move (notice) });
+                                     std::move (notice), startup });
               remember_catalog (*settings, path);
               settings->save ();
               if (!photos.empty ())
@@ -95,9 +96,8 @@ desktop::open (const fs::path &path)
               fail (path, error);
             }
         },
-      std::exchange (starting, false)
-          ? dt::show_startup_splash (app, *settings, DT_VERSION)
-          : dt::startup_window{});
+      startup ? dt::show_startup_splash (app, *settings, DT_VERSION)
+              : dt::startup_window{});
   g_application_release (G_APPLICATION (app));
 }
 

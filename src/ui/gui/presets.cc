@@ -52,7 +52,7 @@ const setting<int> workflow_choice{
     { int (pixel_workflow::display), N_ ("display-referred (legacy)") },
     { int (pixel_workflow::none), N_ ("none") } },
   {},
-  true
+  welcome_page::workflow
 };
 
 void
