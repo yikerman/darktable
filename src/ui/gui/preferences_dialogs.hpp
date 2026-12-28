@@ -99,6 +99,45 @@ output_choice (dt_colorspaces_color_profile_type_t type, bool allow_xyz)
 bound_target bind_profile (dt_color_target_t settings,
                            const std::string &path);
 
+enum class profile_role
+{
+  input,
+  output
+};
+
+struct profile_file
+{
+  std::string name, path;
+  pinned_asset asset;
+};
+
+struct installed_profiles
+{
+  std::filesystem::path config, data;
+  std::vector<profile_file> input, output;
+};
+
+installed_profiles discover_profiles (const std::filesystem::path &config,
+                                      std::stop_token stop,
+                                      std::filesystem::path data = {});
+
+// one inventory per open desk. a panel can open before discovery finishes
+class profile_library
+{
+public:
+  using receiver = std::function<void (const installed_profiles &)>;
+  void when_ready (receiver receive);
+  void publish (installed_profiles found);
+  void tooltip (GtkWidget *target, profile_role role, const char *purpose,
+                std::string prefix = {});
+
+private:
+  std::optional<installed_profiles> installed;
+  std::vector<receiver> waiting;
+};
+
+std::shared_ptr<profile_library> profiles_for (GtkWindow *window);
+
 struct profile_fields
 {
   GtkDropDown *type, *intent;
@@ -110,14 +149,17 @@ struct profile_fields
                   bool allow_image, bool allow_xyz = false,
                   const char *profile_label = _ ("profile"),
                   const char *intent_label = _ ("intent"));
+  void install (profile_library &library);
+  std::optional<pinned_asset> installed () const;
+  bool refreshing () const;
   std::optional<bound_target> target () const;
   // unbound choices, to save and restore. the file can be missing.
   dt_color_target_t settings () const;
   void set (const dt_color_target_t &values) const;
 
 private:
-  std::vector<dt_colorspaces_color_profile_type_t> types;
-  unsigned index (dt_colorspaces_color_profile_type_t profile) const;
+  struct choices;
+  std::shared_ptr<choices> options;
 };
 
 std::function<void (export_settings &)>

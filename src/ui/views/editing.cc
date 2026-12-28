@@ -91,9 +91,9 @@ _displays ()
 }
 
 proof_device
-_device (dt_color_target_t target, const pinned_asset &asset)
+_device (dt_color_target_t target, const pinned_asset &asset,
+         const std::string &name)
 {
-  const auto name = profile_name (asset);
   proof_device device{
     name.empty ()
         ? std::filesystem::path (target.filename).filename ().string ()
@@ -110,45 +110,36 @@ _device (dt_color_target_t target, const pinned_asset &asset)
   return device;
 }
 
-std::vector<proof_device>
-_profiles (const std::filesystem::path &folder, std::stop_token stop)
+struct profiles
 {
+  files::installed_profiles installed;
   std::vector<proof_device> devices;
-  std::error_code error;
-  std::filesystem::directory_iterator it (folder, error);
-  for (; it != std::filesystem::directory_iterator (); it.increment (error))
+};
+
+profiles
+_profiles (const std::filesystem::path &config, std::stop_token stop)
+{
+  profiles result{ files::discover_profiles (config, stop), {} };
+  for (const auto &file : result.installed.output)
     {
       check_canceled (stop);
-      const auto &entry = *it;
-      const auto &file = entry.path ();
-      const auto suffix = file.extension ().string ();
       dt_color_target_t t{ DT_COLORSPACE_FILE, "",
                            DT_INTENT_RELATIVE_COLORIMETRIC, 1,
                            DT_HDR_REFERENCE_WHITE_NITS };
-      if ((g_ascii_strcasecmp (suffix.c_str (), ".icc")
-           && g_ascii_strcasecmp (suffix.c_str (), ".icm"))
-          || !entry.is_regular_file (error)
-          || file.string ().size () >= sizeof t.filename)
-        continue;
+      g_strlcpy (t.filename, file.path.c_str (), sizeof t.filename);
       try
         {
-          if (auto asset = pinned_asset::read (file))
-            {
-              g_strlcpy (t.filename, file.string ().c_str (),
-                         sizeof t.filename);
-              devices.push_back (_device (t, *asset));
-            }
+          result.devices.push_back (_device (t, file.asset, file.name));
         }
       catch (const std::invalid_argument &)
         {
           // a profile without both directions is not a proof device
         }
     }
-  std::ranges::sort (devices, {}, &proof_device::name);
   std::stable_partition (
-      devices.begin (), devices.end (),
+      result.devices.begin (), result.devices.end (),
       [] (const auto &p) { return p.target.device != device_kind::printer; });
-  return devices;
+  return result;
 }
 
 // selection and individual adjustments survive a restart. proof and paper
@@ -219,18 +210,21 @@ _start_proof (desk &d)
 {
   gtk::attach<proof_session> (d.window ()).add (d.settings (), _displays ());
   d.jobs ().start (
-      _ ("softproof ICC profiles"),
-      [folder = d.settings ().file ().parent_path () / "color"
-                / "out"] (std::stop_token stop, job_progress &)
-        { return _profiles (folder, stop); },
-      [&d] (std::optional<std::vector<proof_device>> result, bool canceled)
+      _ ("ICC profiles"),
+      [config = d.settings ().file ().parent_path ()] (std::stop_token stop,
+                                                       job_progress &)
+        { return _profiles (config, stop); },
+      [&d] (std::optional<profiles> result, bool canceled)
         {
           if (!d.window ())
             return job_report{};
           auto &state = _proof (d);
-          if (!canceled && result && !result->empty ())
+          files::profiles_for (d.window ())
+              ->publish (!canceled && result ? std::move (result->installed)
+                                             : files::installed_profiles{});
+          if (!canceled && result && !result->devices.empty ())
             {
-              state.add (d.settings (), std::move (*result));
+              state.add (d.settings (), std::move (result->devices));
               if (state.popup && gtk_widget_get_mapped (state.popup.get ()))
                 d.show_options ("proof");
             }
@@ -251,6 +245,9 @@ _profile_options (desk &d)
   state.popup = GTK_WIDGET (body);
   gtk_widget_set_size_request (GTK_WIDGET (body), 280, -1);
   auto *choice = GTK_MENU_BUTTON (gtk_menu_button_new ());
+  files::profiles_for (d.window ())
+      ->tooltip (GTK_WIDGET (choice), files::profile_role::output,
+                 _ ("softproof ICC profiles"));
   auto *row = GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6));
   gtk_box_append (row, gtk_label_new (_ ("device")));
   gtk_widget_set_hexpand (GTK_WIDGET (choice), true);
@@ -491,6 +488,7 @@ struct editing : std::enable_shared_from_this<editing>
   explicit editing (desk &d) : owner (d), layouts (d.store (), d.settings ())
   {
     auto hooks = d.modules ();
+    hooks.installed = files::profiles_for (d.window ());
     hooks.bind_move = labels::bind_row_move;
     hooks.layouts = &layouts;
     hooks.layout_menu = [this] (GtkWidget *button)
@@ -935,7 +933,8 @@ void
 proof_in_darkroom (desk &d, version_id id, const bound_target &printer,
                    bool override_output)
 {
-  auto next = _device (printer.settings, printer.profile.value ());
+  const auto &profile = printer.profile.value ();
+  auto next = _device (printer.settings, profile, profile_name (profile));
   next.bpc = printer.settings.bpc;
   if (!d.open (id))
     return;

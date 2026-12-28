@@ -5,6 +5,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "core/work_queue.h"
 #include "ui/bauhaus/controls.h"
 #include "ui/gtk_ffi.hpp"
 #include "ui/gui/desktop/input.h"
@@ -26,10 +27,136 @@ using enum precision;
 
 using configure = std::function<void (export_settings &)>;
 
+// a typed path can be incomplete. only delivery binds the file for export
+struct profile_preview
+{
+  struct features
+  {
+    bool intents = false, linear = false;
+  };
+  profile_fields fields;
+  work_queue &workers;
+  features current;
+  gtk::connections links;
+  gtk::source pause;
+  std::optional<job<features>> pending;
+  gtk::wakeup ready{ [this]
+                       {
+                         if (auto done = take_finished (pending))
+                           {
+                             current = done->get ();
+                             show ();
+                           }
+                       } };
+
+  profile_preview (GtkBox *group, const profile_fields &profile,
+                   work_queue &queue)
+      : fields (profile), workers (queue)
+  {
+    links.push_back (gtk::connect (
+        fields.type, "notify::selected",
+        [this]
+          {
+            if (!fields.refreshing ())
+              {
+                const auto t = fields.settings ().type;
+                gtk_spin_button_set_range (fields.peak, 203, 10000);
+                gtk_spin_button_set_value (
+                    fields.peak,
+                    dt_colorspaces_hdr_transfer (t) == DT_HDR_PQ ? 1000 : 203);
+              }
+            update ();
+          }));
+    links.push_back (
+        gtk::connect (fields.intent, "notify::selected", [this] { show (); }));
+    links.push_back (gtk::connect (fields.icc, "changed",
+                                   [this]
+                                     {
+                                       if (!fields.refreshing ())
+                                         update ();
+                                     }));
+    links.push_back (gtk::connect (group, "unmap", [this] { cancel (); }));
+    links.push_back (gtk::connect (group, "map", [this] { update (); }));
+    update ();
+  }
+  ~profile_preview () { cancel (); }
+
+  void
+  cancel ()
+  {
+    pause = {};
+    if (auto work = std::exchange (pending, {}))
+      work->cancel ();
+  }
+
+  void
+  show () const
+  {
+    const auto value = fields.settings ();
+    gtk_widget_set_visible (gtk_widget_get_parent (GTK_WIDGET (fields.intent)),
+                            current.intents);
+    gtk_widget_set_visible (
+        GTK_WIDGET (fields.bpc),
+        current.intents && value.intent == DT_INTENT_RELATIVE_COLORIMETRIC);
+    const bool pq = dt_colorspaces_hdr_transfer (value.type) == DT_HDR_PQ;
+    gtk_widget_set_visible (gtk_widget_get_parent (GTK_WIDGET (fields.peak)),
+                            pq || linear_working (value.type)
+                                || current.linear);
+    gtk_spin_button_set_range (fields.peak, pq ? 204 : 203, 10000);
+  }
+
+  static features
+  inspect (const pinned_asset &asset)
+  {
+    return { profile_has_intents (asset), linear_profile (asset) };
+  }
+
+  static features
+  inspect_file (const std::string &path)
+  {
+    std::error_code error;
+    if (path.size () >= DT_IOP_COLOR_ICC_LEN
+        || !std::filesystem::is_regular_file (path, error))
+      return {};
+    const auto asset = pinned_asset::read (path);
+    if (!asset)
+      return {};
+    try
+      {
+        return inspect (*asset);
+      }
+    catch (const std::invalid_argument &)
+      {
+        return {};
+      }
+  }
+
+  void
+  update ()
+  {
+    cancel ();
+    current = {};
+    if (const auto profile = fields.installed ())
+      current = inspect (*profile);
+    else if (fields.settings ().type == DT_COLORSPACE_FILE
+             && gtk_widget_get_mapped (GTK_WIDGET (fields.type)))
+      pause = gtk::after (150,
+                          [this]
+                            {
+                              pending = workers.submit (
+                                  [path = read (fields.icc)] (std::stop_token)
+                                    { return inspect_file (path); },
+                                  ready.remote ());
+                            });
+    show ();
+  }
+};
+
 configure
 _format (GtkBox *body, const export_format_info &selected,
          const export_settings &initial, bool allow_xyz,
-         const std::vector<std::string> &styles)
+         const std::vector<std::string> &styles, work_queue &workers,
+         profile_library &installed)
 {
   while (auto *child = gtk_widget_get_first_child (GTK_WIDGET (body)))
     gtk_box_remove (body, child);
@@ -318,43 +445,11 @@ _format (GtkBox *body, const export_format_info &selected,
     target = *selected.profile;
   profile_fields profile (size, target, true,
                           allow_xyz || target.type == DT_COLORSPACE_XYZ);
+  profile.install (installed);
   gtk_widget_set_sensitive (GTK_WIDGET (profile.type), !netpbm);
-  const auto update_profile
-      = [=, active = gtk::weak (GTK_WIDGET (profile.type))]
-    {
-      if (!active)
-        return;
-      const auto value = profile.settings ();
-      const auto icc = value.type == DT_COLORSPACE_FILE
-                           ? pinned_asset::read (value.filename)
-                           : std::nullopt;
-      const bool intents = icc && profile_has_intents (*icc);
-      gtk_widget_set_visible (
-          gtk_widget_get_parent (GTK_WIDGET (profile.intent)), intents);
-      gtk_widget_set_visible (
-          GTK_WIDGET (profile.bpc),
-          intents && value.intent == DT_INTENT_RELATIVE_COLORIMETRIC);
-      const bool pq = dt_colorspaces_hdr_transfer (value.type) == DT_HDR_PQ;
-      gtk_widget_set_visible (
-          gtk_widget_get_parent (GTK_WIDGET (profile.peak)),
-          pq || linear_working (value.type) || (icc && linear_profile (*icc)));
-      gtk_spin_button_set_range (profile.peak, pq ? 204 : 203, 10000);
-    };
-  gtk::on (profile.type, "notify::selected",
-           [=]
-             {
-               const auto t = profile.settings ().type;
-               gtk_spin_button_set_range (profile.peak, 203, 10000);
-               gtk_spin_button_set_value (
-                   profile.peak,
-                   dt_colorspaces_hdr_transfer (t) == DT_HDR_PQ ? 1000 : 203);
-               update_profile ();
-             });
-  gtk::on (profile.intent, "notify::selected", update_profile);
-  gtk::on (profile.icc, "changed", update_profile);
   if (!target.peak && dt_colorspaces_hdr_transfer (target.type) != DT_HDR_PQ)
     gtk_spin_button_set_value (profile.peak, 203);
-  update_profile ();
+  gtk::attach<profile_preview> (size, size, profile, workers);
   auto names_of_styles = styles;
   if (!initial.style.empty ()
       && !std::ranges::contains (names_of_styles, initial.style))
@@ -391,6 +486,8 @@ _format (GtkBox *body, const export_format_info &selected,
       s.output.format = f;
       s.output.discard_alpha = drop_alpha;
       s.target = profile.settings ();
+      if (const auto asset = profile.installed ())
+        s.delivery.profile = bind_target (s.target, asset);
       if (s.target.type == DT_COLORSPACE_FILE
           && read (profile.icc).size () >= sizeof s.target.filename)
         throw std::invalid_argument (_ ("ICC filename too long"));
@@ -437,6 +534,8 @@ _watch (GtkWidget *w, const std::function<void ()> &change)
 export_reader
 export_controls (GtkBox *parent, const export_settings &initial,
                  bool allow_xyz, const std::vector<std::string> &styles,
+                 work_queue &workers,
+                 std::shared_ptr<files::profile_library> installed,
                  std::function<void ()> change)
 {
   using namespace files;
@@ -522,7 +621,7 @@ export_controls (GtkBox *parent, const export_settings &initial,
   auto configure
       = std::make_shared<std::function<void (export_settings &)>> ();
   changed (format,
-           [=, state = initial, previous = current,
+           [=, &workers, state = initial, previous = current,
             remembered
             = std::map<export_format, export_settings>{}] (unsigned n) mutable
              {
@@ -578,7 +677,7 @@ export_controls (GtkBox *parent, const export_settings &initial,
                    selected.delivery.mask = it->second.delivery.mask;
                  }
                *configure = _format (body, *choices.at (n), selected,
-                                     allow_xyz, styles);
+                                     allow_xyz, styles, workers, *installed);
                if (change)
                  _watch (GTK_WIDGET (body), change);
              });

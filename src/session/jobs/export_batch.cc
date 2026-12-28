@@ -531,7 +531,14 @@ capture_exports (catalog_store &store, std::span<const version_id> ids,
               std::optional<pinned_asset> profile;
               if (s.target.type == DT_COLORSPACE_FILE)
                 {
-                  profile = pinned_asset::read (s.target.filename);
+                  const auto &bound = s.delivery.profile;
+                  if (bound && *s.target.filename
+                      && bound->settings.type == DT_COLORSPACE_FILE
+                      && std::string_view (bound->settings.filename)
+                             == s.target.filename)
+                    profile = bound->profile;
+                  else
+                    profile = pinned_asset::read (s.target.filename);
                   if (!profile)
                     throw std::invalid_argument (
                         _ ("cannot read ICC profile"));

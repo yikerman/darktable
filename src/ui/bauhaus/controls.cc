@@ -1522,6 +1522,17 @@ mute_scrolling (GtkWidget *widget)
 }
 
 void
+append_choice (GtkWidget *widget, const option &item)
+{
+  auto &state = *gtk::attached<choices> (widget);
+  state.ids.push_back (item.id);
+  auto *drop = GTK_DROP_DOWN (widget);
+  gtk_string_list_append (GTK_STRING_LIST (gtk_drop_down_get_model (drop)),
+                          item.label.c_str ());
+  gtk_drop_down_set_enable_search (drop, state.ids.size () > 8);
+}
+
+void
 set_choice (GtkWidget *widget, int selected)
 {
   auto &state = *gtk::attached<choices> (widget);

@@ -23,6 +23,10 @@ namespace ops
 {
 struct harmony_panel_services;
 }
+namespace files
+{
+class profile_library;
+}
 struct color_panel;
 class work_queue;
 class settings_store;
@@ -201,6 +205,7 @@ struct module_hooks
   std::function<void (GtkBox *header, instance_id)> header{};
   std::function<void (GtkBox *header, GtkBox *body, instance_id)> blend{};
   settings_store *preferences = nullptr;
+  std::shared_ptr<files::profile_library> installed{};
   module_sample sample{};
   decltype (panel_layers::current) current_photo{};
   decltype (panel_layers::monitor) monitor{};

@@ -15,8 +15,10 @@
 
 namespace dt
 {
+class work_queue;
 namespace files
 {
+class profile_library;
 inline const setting<bool> allow_lab_output{
   "color", "allow_lab_output", N_ ("allow XYZ color space as output")
 };
@@ -62,8 +64,10 @@ void browser (desk &owner, bool copy, local_files preselected);
 }
 
 using export_reader = std::function<export_settings ()>;
-export_reader export_controls (GtkBox *parent, const export_settings &defaults,
-                               bool allow_xyz,
-                               const std::vector<std::string> &styles,
-                               std::function<void ()> changed = {});
+export_reader
+export_controls (GtkBox *parent, const export_settings &defaults,
+                 bool allow_xyz, const std::vector<std::string> &styles,
+                 work_queue &workers,
+                 std::shared_ptr<files::profile_library> installed,
+                 std::function<void ()> changed = {});
 }

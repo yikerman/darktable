@@ -14,6 +14,10 @@
 
 namespace dt
 {
+namespace files
+{
+class profile_library;
+}
 struct decoded_image;
 
 // the colors at both ends of a document. they are no step of its stack, so
@@ -24,6 +28,7 @@ struct color_document
   std::shared_ptr<const decoded_image> original;
   work_queue &workers;
   bool allow_lab_output = false;
+  std::shared_ptr<files::profile_library> installed{};
 
   // one step in the history. throws std::invalid_argument with the reason if
   // the colors or a profile do not fit, and leaves the edit alone

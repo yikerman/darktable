@@ -317,6 +317,7 @@ struct export_panel
       gtk_box_remove (body, child);
     read = export_controls (
         body, value, d.settings ().get (files::allow_lab_output), styles,
+        d.workers (), files::profiles_for (d.window ()),
         [self = weak]
           {
             if (const auto panel = self.lock ())
@@ -565,7 +566,8 @@ extern const part file_export{
             auto read
                 = export_controls (dialog.body, _current (d),
                                    d.settings ().get (files::allow_lab_output),
-                                   style_names (d.store ()));
+                                   style_names (d.store ()), d.workers (),
+                                   files::profiles_for (d.window ()));
             dialog.accept (
                 _ ("export"),
                 [&d, read,

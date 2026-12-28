@@ -7,6 +7,7 @@
 
 #include "ui/panels/color_boundary.hpp"
 #include "catalog/edit_style.h"
+#include "codecs/icc.h"
 #include "codecs/input.h"
 #include "runtime/camera_profile.h"
 #include "runtime/photo.h"
@@ -23,11 +24,16 @@ struct panel
   color_document document;
   GtkBox *box = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 4));
   GtkLabel *problem = GTK_LABEL (gtk_label_new (nullptr));
+  GtkWidget *profile = nullptr;
+  GtkEntry *path = nullptr;
+  std::vector<files::profile_file> installed;
   bool attached = true;
   bool showing = false; // the edit, so the controls send nothing
 
   std::optional<job<pinned_asset>> reading;
   std::optional<gtk::wakeup> ready;
+  std::optional<job<std::vector<files::profile_file>>> checking;
+  std::optional<gtk::wakeup> checked;
 
   explicit panel (const color_document &d) : document (d)
   {
@@ -61,6 +67,36 @@ struct panel
         g_utf8_validate (name.c_str (), -1, nullptr) ? name.c_str () : "");
   }
 
+  void
+  show_profile (int choice, const std::optional<asset_id> &active) const
+  {
+    const char *name = "";
+    if (active)
+      for (std::size_t i = 0; i < installed.size (); ++i)
+        if (installed[i].asset.id () == *active)
+          {
+            choice = DT_COLORSPACE_LAST + int (i);
+            name = installed[i].path.c_str ();
+            break;
+          }
+    gtk_editable_set_text (GTK_EDITABLE (path), name);
+    gtk_editable_set_position (GTK_EDITABLE (path), -1);
+    bauhaus::set_choice (profile, choice);
+  }
+
+  void
+  populate (std::vector<files::profile_file> entries,
+            const std::optional<asset_id> &active)
+  {
+    installed = std::move (entries);
+    for (std::size_t i = 0; i < installed.size (); ++i)
+      bauhaus::append_choice (
+          profile, { DT_COLORSPACE_LAST + int (i), installed[i].name });
+    // do not replace an unfinished file choice on a late reply
+    if (active && !reading && files::read (path).empty ())
+      show_profile (DT_COLORSPACE_FILE, active);
+  }
+
   // what the user did, or the reason why not and the edit as it is
   void
   attempt (auto run, auto show)
@@ -90,6 +126,8 @@ struct panel
   {
     attached = false;
     cancel ();
+    if (checking)
+      checking->cancel ();
   }
 
   // a new choice, an undo or an unbind revokes the pending reply
@@ -191,6 +229,52 @@ _original_name (const input_facts &facts)
                                                : _name (facts.encoding);
 }
 
+std::string
+_embedded_info (const input_facts &facts)
+{
+  if (!facts.embedded_profile)
+    return {};
+  icc::profile_handle profile (nullptr, cmsCloseProfile);
+  try
+    {
+      profile = icc::open (*facts.embedded_profile);
+    }
+  catch (const std::invalid_argument &)
+    {
+      // the edit may already replace a damaged embedded profile
+      return {};
+    }
+  const auto info = [&] (cmsInfoType field)
+    {
+      const auto size = cmsGetProfileInfoASCII (profile.get (), field, "en",
+                                                "US", nullptr, 0);
+      std::string value (size, '\0');
+      if (size)
+        cmsGetProfileInfoASCII (profile.get (), field, "en", "US",
+                                value.data (), size);
+      g_autofree char *text = g_utf8_make_valid (value.c_str (), -1);
+      return std::string (text);
+    };
+  const auto version = cmsGetEncodedICCversion (profile.get ());
+  const char *kind
+      = cmsIsMatrixShaper (profile.get ()) ? "Matrix"
+        : cmsIsCLUT (profile.get (), INTENT_PERCEPTUAL, LCMS_USED_AS_INPUT)
+            ? "LUT"
+            : "";
+  g_autofree char *text = g_markup_printf_escaped (
+      _ ("embedded ICC profile properties:\n\n"
+         "name: <b>%s</b>\n"
+         "version: <b>%d.%d</b>\n"
+         "type: <b>%s</b>\n"
+         "manufacturer: <b>%s</b>\n"
+         "model: <b>%s</b>\n"
+         "copyright: <b>%s</b>\n\n"),
+      info (cmsInfoDescription).c_str (), int (version >> 24),
+      int ((version >> 20) & 15), kind, info (cmsInfoManufacturer).c_str (),
+      info (cmsInfoModel).c_str (), info (cmsInfoCopyright).c_str ());
+  return text;
+}
+
 bool
 _takes_file (const input_facts &facts)
 {
@@ -254,8 +338,7 @@ struct input_panel : panel
 {
   input_color shown{};
   std::optional<asset_id> file{}; // the last one, to come back to it
-  GtkWidget *profile = nullptr, *working = nullptr, *gamut = nullptr;
-  GtkEntry *path = nullptr;
+  GtkWidget *working = nullptr, *gamut = nullptr;
 
   using panel::panel;
 
@@ -288,13 +371,12 @@ struct input_panel : panel
   {
     cancel ();
     shown = now ().color;
-    gtk_editable_set_text (GTK_EDITABLE (path), "");
     if (shown.icc && shown.icc != file)
       {
         file = shown.icc;
         describe (path, *file);
       }
-    bauhaus::set_choice (profile, selected ());
+    show_profile (selected (), shown.icc);
     bauhaus::set_choice (gamut, int (shown.gamut));
     show_path (shown.icc.has_value ());
   }
@@ -323,13 +405,25 @@ struct input_panel : panel
   }
 
   void
-  assign (dt_colorspaces_color_profile_type_t type)
+  apply (const pinned_asset &asset)
+  {
+    auto next = now ().color;
+    next.profile = DT_COLORSPACE_FILE;
+    next.icc = asset.id ();
+    document.change ({ .input = next }, { { asset.id (), asset } });
+  }
+
+  void
+  assign (int choice)
   {
     attempt (
         [&]
           {
             report ("");
             cancel ();
+            if (choice >= DT_COLORSPACE_LAST)
+              return apply (installed.at (choice - DT_COLORSPACE_LAST).asset);
+            const auto type = dt_colorspaces_color_profile_type_t (choice);
             auto next = now ().color;
             next.profile = type;
             next.icc.reset ();
@@ -352,15 +446,41 @@ struct input_panel : panel
   open ()
   {
     load (
-        path,
-        [this] (const pinned_asset &asset)
-          {
-            auto next = now ().color;
-            next.profile = DT_COLORSPACE_FILE;
-            next.icc = asset.id ();
-            document.change ({ .input = next }, { { asset.id (), asset } });
-          },
+        path, [this] (const pinned_asset &asset) { apply (asset); },
         [this] { restore (); });
+  }
+
+  void
+  inputs (const std::vector<files::profile_file> &entries)
+  {
+    checked.emplace (
+        [this]
+          {
+            if (auto done = take_finished (checking); attached && done)
+              populate (done->get (), now ().color.icc);
+          });
+    checking = document.workers.submit (
+        [original = document.original,
+         entries = entries] (std::stop_token stop) mutable
+          {
+            std::erase_if (entries,
+                           [&] (const auto &entry)
+                             {
+                               check_canceled (stop);
+                               try
+                                 {
+                                   check_input_profile (entry.asset,
+                                                        original->facts);
+                                   return false;
+                                 }
+                               catch (const std::invalid_argument &)
+                                 {
+                                   return true;
+                                 }
+                             });
+            return std::move (entries);
+          },
+        checked->remote ());
   }
 
   void
@@ -418,6 +538,20 @@ _input (const color_document &document)
   _compact (p->path);
   gtk::on (p->path, "changed", _run (p, &panel::cancel));
   gtk::on (p->path, "activate", _run (p, &input_panel::open));
+  if (document.installed)
+    {
+      document.installed->tooltip (p->profile, files::profile_role::input,
+                                   _ ("external ICC profiles"),
+                                   _embedded_info (p->facts ()));
+      if (_takes_file (p->facts ()))
+        document.installed->when_ready (
+            [weak = std::weak_ptr (p)] (const auto &files)
+              {
+                if (auto self = weak.lock ();
+                    self && self->attached && !files.input.empty ())
+                  self->inputs (files.input);
+              });
+    }
   std::vector<bauhaus::option> spaces;
   for (const auto &[type, name] : files::profiles)
     if (linear_working (type))
@@ -443,9 +577,7 @@ _input (const color_document &document)
 struct output_panel : panel
 {
   std::optional<output_color> shown{}, file{};
-  GtkWidget *profile = nullptr, *intent = nullptr, *peak = nullptr,
-            *pq = nullptr;
-  GtkEntry *path = nullptr;
+  GtkWidget *intent = nullptr, *peak = nullptr, *pq = nullptr;
   GtkCheckButton *bpc = nullptr;
 
   using panel::panel;
@@ -478,7 +610,6 @@ struct output_panel : panel
             cancel ();
             shown = current ();
             const auto &target = shown->target;
-            gtk_editable_set_text (GTK_EDITABLE (path), "");
             std::optional<pinned_asset> icc;
             if (shown->profile)
               {
@@ -490,8 +621,8 @@ struct output_panel : panel
               }
             const bool hdr
                 = dt_colorspaces_hdr_transfer (target.type) == DT_HDR_PQ;
-            bauhaus::set_choice (profile, shown->profile ? DT_COLORSPACE_FILE
-                                                         : target.type);
+            show_profile (shown->profile ? DT_COLORSPACE_FILE : target.type,
+                          shown->profile);
             bauhaus::set_choice (intent, target.intent);
             gtk_check_button_set_active (bpc, target.bpc);
             const auto effective = bind_target (target, icc);
@@ -513,19 +644,21 @@ struct output_panel : panel
   }
 
   void
+  apply (const pinned_asset &asset)
+  {
+    auto target = now ().output;
+    target.type = DT_COLORSPACE_FILE;
+    target.filename[0] = 0;
+    document.change ({ .output = output_color{ target, asset.id () } },
+                     { { asset.id (), asset } });
+    restore ();
+  }
+
+  void
   open ()
   {
     load (
-        path,
-        [this] (const pinned_asset &asset)
-          {
-            auto target = now ().output;
-            target.type = DT_COLORSPACE_FILE;
-            target.filename[0] = 0;
-            document.change ({ .output = output_color{ target, asset.id () } },
-                             { { asset.id (), asset } });
-            restore ();
-          },
+        path, [this] (const pinned_asset &asset) { apply (asset); },
         [this] { restore (); });
   }
 
@@ -553,6 +686,15 @@ struct output_panel : panel
   void
   choose (int type)
   {
+    if (type >= DT_COLORSPACE_LAST)
+      return attempt (
+          [&]
+            {
+              report ("");
+              cancel ();
+              apply (installed.at (type - DT_COLORSPACE_LAST).asset);
+            },
+          [&] { restore (); });
     auto next = current ();
     next.target.type = dt_colorspaces_color_profile_type_t (type);
     next.profile.reset ();
@@ -601,6 +743,17 @@ _output (const color_document &document)
   _compact (p->path);
   gtk::on (p->path, "changed", _run (p, &panel::cancel));
   gtk::on (p->path, "activate", _run (p, &output_panel::open));
+  if (document.installed)
+    {
+      document.installed->tooltip (p->profile, files::profile_role::output,
+                                   _ ("output ICC profiles"));
+      document.installed->when_ready (
+          [weak] (const auto &files)
+            {
+              if (auto self = weak.lock (); self && self->attached)
+                self->populate (files.output, self->now ().output_profile);
+            });
+    }
   p->intent = _choose (
       p->box, _ ("output intent"),
       { { DT_INTENT_PERCEPTUAL, _ ("perceptual") },

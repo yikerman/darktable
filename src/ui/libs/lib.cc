@@ -1819,7 +1819,8 @@ panel_stack::panel_stack (GtkBox *parent, catalog_store &store,
   if (workers)
     binding->document.emplace (
         binding->image, original, *workers,
-        hooks.preferences && hooks.preferences->get (files::allow_lab_output));
+        hooks.preferences && hooks.preferences->get (files::allow_lab_output),
+        hooks.installed);
   binding->context.original = std::move (original);
   binding->context.take_canvas = std::move (take_canvas);
   binding->context.own_asset

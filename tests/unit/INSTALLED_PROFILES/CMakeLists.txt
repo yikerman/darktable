@@ -1,0 +1,5 @@
+if(BUILD_DESKTOP)
+  dt_gtk_test(INSTALLED_PROFILES installed.cc TIFF::TIFF PkgConfig::LCMS2)
+  dt_desktop(test_INSTALLED_PROFILES)
+  dt_gtk_run(INSTALLED_PROFILES_2X env GDK_SCALE=2 $<TARGET_FILE:test_INSTALLED_PROFILES>)
+endif()
