@@ -31,6 +31,35 @@ _logical (GdkTexture *texture, double density)
   return gtk_snapshot_free_to_paintable (snapshot, &area.size);
 }
 
+static void
+_working (GtkDrawingArea *area, cairo_t *cr, int width, int height)
+{
+  const auto *font = pango_context_get_font_description (
+      gtk_widget_get_pango_context (GTK_WIDGET (area)));
+  const double size
+      = double (pango_font_description_get_size (font)) / PANGO_SCALE;
+  g_autoptr (PangoLayout) layout = pango_cairo_create_layout (cr);
+  pango_layout_set_font_description (layout, font);
+  pango_layout_set_text (layout, _ ("working..."), -1);
+  PangoRectangle ink;
+  pango_layout_get_pixel_extents (layout, &ink, nullptr);
+  if (ink.width > .98 * width)
+    {
+      pango_layout_set_text (layout, "...", -1);
+      pango_layout_get_pixel_extents (layout, &ink, nullptr);
+    }
+  cairo_move_to (cr, (width - ink.width) * .5,
+                 height * .85 - 30 - 2 * size / 3);
+  pango_cairo_layout_path (cr, layout);
+  cairo_set_line_width (cr, 2);
+  cairo_set_source_rgb (cr, .1, .1, .1);
+  cairo_stroke_preserve (cr);
+  GdkRGBA color;
+  gtk_widget_get_color (GTK_WIDGET (area), &color);
+  gdk_cairo_set_source_rgba (cr, &color);
+  cairo_fill (cr);
+}
+
 struct thumb_table::state
 {
   struct loaded
@@ -44,6 +73,7 @@ struct thumb_table::state
     GtkPicture *picture;
     std::optional<job<loaded>> result;
     int edge;
+    bool deferred = false;
     bool pressed = false;
     GtkWidget *overlay = nullptr;
     thumbnail_overlay *marks = nullptr;
@@ -172,6 +202,24 @@ struct thumb_table::state
                                    GTK_WIDGET (grid));
     gtk_widget_set_hexpand (scroller.get (), true);
     gtk_widget_set_vexpand (scroller.get (), true);
+    links.push_back (gtk::connect (scroller.get (), "map",
+                                   [this]
+                                     {
+                                       for (auto &[item, t] : bound)
+                                         if (t.deferred
+                                             && this->session.current (t.cell))
+                                           render (t);
+                                     }));
+    links.push_back (gtk::connect (scroller.get (), "unmap",
+                                   [this]
+                                     {
+                                       for (auto &[item, t] : bound)
+                                         if (t.result)
+                                           {
+                                             cancel (t);
+                                             t.deferred = true;
+                                           }
+                                     }));
 
     keys = gtk_event_controller_key_new ();
     gtk_event_controller_set_propagation_phase (keys, GTK_PHASE_CAPTURE);
@@ -277,11 +325,30 @@ struct thumb_table::state
                                    nullptr);
   }
 
+  static void
+  show_progress (const tile &t)
+  {
+    const bool waiting = t.result && !gtk_picture_get_paintable (t.picture);
+    gtk_widget_set_visible (
+        gtk_widget_get_prev_sibling (GTK_WIDGET (t.picture)), waiting);
+    gtk_accessible_update_state (GTK_ACCESSIBLE (t.picture),
+                                 GTK_ACCESSIBLE_STATE_BUSY, waiting, -1);
+  }
+
+  static void
+  cancel (tile &t)
+  {
+    if (auto pending = std::exchange (t.result, {}))
+      {
+        pending->cancel ();
+        show_progress (t);
+      }
+  }
+
   void
   clear (tile &t)
   {
-    if (t.result)
-      t.result->cancel ();
+    cancel (t);
     if (t.inside && session.hovering () == t.cell.id)
       session.hover ({});
     unbind_transfer (GTK_WIDGET (gtk_widget_get_parent (t.overlay)));
@@ -347,7 +414,7 @@ struct thumb_table::state
           if (edge > t.edge)
             {
               t.edge = edge;
-              render (t.index, t);
+              render (t);
             }
         }
   }
@@ -465,7 +532,12 @@ struct thumb_table::state
     auto *box = gtk_overlay_new ();
     gtk_widget_add_css_class (box, "thumbnail");
     gtk_widget_set_overflow (box, GTK_OVERFLOW_HIDDEN);
-    gtk_overlay_set_child (GTK_OVERLAY (box), gtk_drawing_area_new ());
+    auto *progress = gtk_drawing_area_new ();
+    gtk_widget_add_css_class (progress, "thumbnail-progress");
+    gtk_widget_set_can_target (progress, false);
+    gtk_widget_set_visible (progress, false);
+    gtk::draw (GTK_DRAWING_AREA (progress), _working);
+    gtk_overlay_set_child (GTK_OVERLAY (box), progress);
     auto *image = gtk_picture_new ();
     gtk_picture_set_content_fit (GTK_PICTURE (image), GTK_CONTENT_FIT_CONTAIN);
     gtk_overlay_add_overlay (GTK_OVERLAY (box), image);
@@ -768,14 +840,18 @@ struct thumb_table::state
               return payload;
             });
     mark (item, t);
-    render (i, t);
+    render (t);
   }
 
   void
-  render (std::size_t i, tile &t)
+  render (tile &t)
   {
+    t.deferred = !gtk_widget_get_mapped (scroller.get ());
+    if (t.deferred)
+      return;
     if (t.result)
       t.result->cancel ();
+    const auto i = t.index;
     t.result = queue.submit (
         [source
          = browse_page{ page.generation, page.offset + i, { page.rows[i] } },
@@ -797,6 +873,7 @@ struct thumb_table::state
             return loaded{ std::move (photo), std::move (info) };
           },
         done.remote ());
+    show_progress (t);
   }
 
   void
@@ -809,7 +886,7 @@ struct thumb_table::state
     row->head = session.page (*at, 1).rows.front ().head;
     for (auto &[item, t] : bound)
       if (t.cell.id == id)
-        render (row - page.rows.begin (), t);
+        render (t);
   }
 
   bool
@@ -826,7 +903,10 @@ struct thumb_table::state
     for (auto &[item, t] : bound)
       {
         auto result = take_finished (t.result);
-        if (!result || !session.current (t.cell))
+        if (!result)
+          continue;
+        show_progress (t);
+        if (!session.current (t.cell))
           continue;
         try
           {
@@ -904,7 +984,7 @@ struct thumb_table::state
             describe (item, t, page.rows[t.index]);
             mark (item, t);
             t.redraw ();
-            render (t.index, t);
+            render (t);
           }
         return;
       }

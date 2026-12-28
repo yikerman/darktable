@@ -258,6 +258,14 @@ gridview.thumbnails {
   font-size: .9em;
 }
 
+.thumbnail-progress {
+  color: #f1f1f1;
+  font-size: 14px;
+  font-weight: bold;
+  font-family: "Roboto Light", Roboto, "Segoe UI", "SF Pro Display Light", "SF Pro Display",
+               "Ubuntu Light", Ubuntu, IPAPGothic, Cantarell, "Arial Unicode MS", sans-serif;
+}
+
 .wordmark {
   font-size: 1.25em;
   font-weight: 700;

@@ -105,6 +105,7 @@ _filmstrip (desk &d)
       const auto first = std::size_t (std::max (0., std::floor (left)));
       x = std::round ((first - left) * height);
       table.filmstrip ((width + height - 1) / height + 1, height, first);
+      gtk_widget_set_visible (table.widget (), true);
       gtk_widget_queue_allocate (widget.get ());
     }
   };
@@ -116,6 +117,8 @@ _filmstrip (desk &d)
   gtk_widget_set_hexpand (widget, true);
   gtk_widget_set_vexpand (widget, true);
   gtk_widget_set_overflow (widget, GTK_OVERFLOW_HIDDEN);
+  // the first allocation supplies the strip height and the visible rows
+  gtk_widget_set_visible (strip->widget (), false);
   gtk_overlay_add_overlay (GTK_OVERLAY (widget), strip->widget ());
   auto *indicator = gtk_drawing_area_new ();
   gtk_widget_set_size_request (indicator, 32, 16);

@@ -10,8 +10,22 @@
 #include "tests/unit/support/profile.h"
 #include "ui/dtgtk/thumbtable.hpp"
 
+#include <future>
+#include <stdexcept>
+
 using namespace dt;
 using namespace dt::cases;
+
+static void
+_waiting (GtkPicture *picture, bool expected)
+{
+  auto *tile = gtk_widget_get_parent (GTK_WIDGET (picture));
+  auto *notice = gtk_overlay_get_child (GTK_OVERLAY (tile));
+  check (!gtk_widget_get_can_target (notice)
+         && bool (gtk_widget_get_mapped (notice)) == expected);
+  gtk_test_accessible_assert_state (picture, GTK_ACCESSIBLE_STATE_BUSY,
+                                    expected);
+}
 
 int
 main ()
@@ -26,6 +40,9 @@ main ()
   browse_session browse;
   browse.refresh (store);
   work_queue workers (1);
+  std::promise<void> release;
+  auto gate = workers.submit ([&] (std::stop_token)
+                                { release.get_future ().wait (); });
   thumb_table table (
       browse, workers,
       [&] (const browse_page &page, int edge, std::stop_token stop)
@@ -52,7 +69,21 @@ main ()
   gtk_window_set_default_size (window, 700, 580);
   gtk_window_set_child (window, table.widget ());
   table.configure ({ .mode = overlay_mode::extended });
+  check (!table.busy ());
   gtk_window_present (window);
+  wait ([&] { return table.picture (id) && table.busy (); });
+  gtk_test_widget_wait_for_draw (table.widget ());
+  _waiting (table.picture (id), true);
+  gtk_widget_set_visible (table.widget (), false);
+  check (!table.busy ());
+  table.refresh ();
+  table.reload (id);
+  check (!table.busy ());
+  gtk_widget_set_visible (table.widget (), true);
+  wait ([&] { return table.picture (id) && table.busy (); });
+  _waiting (table.picture (id), true);
+  release.set_value ();
+  gate->get ();
   const auto settled = [&]
     {
       auto *picture = table.picture (id);
@@ -60,6 +91,11 @@ main ()
     };
   wait (settled);
   gtk_test_widget_wait_for_draw (table.widget ());
+  _waiting (table.picture (id), false);
+  table.reload (id);
+  check (table.busy () && gtk_picture_get_paintable (table.picture (id)));
+  _waiting (table.picture (id), false);
+  wait (settled);
 
   auto *picture = GTK_WIDGET (table.picture (id));
   auto *tile = gtk_widget_get_parent (picture);
@@ -89,5 +125,13 @@ main ()
   label = gtk_widget_get_next_sibling (gtk_widget_get_next_sibling (picture));
   check (!gtk_widget_get_visible (label)
          && !gtk_widget_get_has_tooltip (tile));
+  table.set_loader (
+      [] (const browse_page &, int, std::stop_token) -> thumbnail_result
+        { throw std::runtime_error ("offline"); });
+  wait ([&] { return table.picture (id) && !table.busy (); });
+  _waiting (table.picture (id), false);
+  check (!gtk_picture_get_paintable (table.picture (id))
+         && !g_strcmp0 (gtk_picture_get_alternative_text (table.picture (id)),
+                        "unavailable"));
   gtk_window_destroy (window);
 }
