@@ -54,6 +54,48 @@ sample_box::region (const transform<space::input, space::shown> &map,
                      bottom - top };
 }
 
+namespace
+{
+sample_box
+_padded (pixel_point a, pixel_point b, pixel_point delta)
+{
+  return { { std::max (0., std::min (a.x, b.x) - delta.x),
+             std::max (0., std::min (a.y, b.y) - delta.y) },
+           { std::min (1., std::max (a.x, b.x) + delta.x),
+             std::min (1., std::max (a.y, b.y) + delta.y) } };
+}
+}
+
+sample_drag::sample_drag (const sample_box *previous, pixel_point press,
+                          pixel_point size, double margin)
+    : press (press), anchor (press),
+      padding{ margin / size.x, margin / size.y }, initial{ press, press }
+{
+  // native row and column picks have no distinct corners to resize
+  if (previous && previous->has_corners ())
+    {
+      const auto [a, b] = *previous;
+      const auto x0 = std::abs (press.x - a.x), x1 = std::abs (press.x - b.x);
+      const auto y0 = std::abs (press.y - a.y), y1 = std::abs (press.y - b.y);
+      if (std::min (x0, x1) * size.x < 6 && std::min (y0, y1) * size.y < 6)
+        {
+          anchor = { x0 < x1 ? b.x : a.x, y0 < y1 ? b.y : a.y };
+          if (margin > 0)
+            initial = *previous;
+          return;
+        }
+    }
+  // preview clicks pick a square. native edits use a single pixel
+  if (margin > 0)
+    initial = _padded (press, press, { .02, .02 * size.x / size.y });
+}
+
+sample_box
+sample_drag::box (pixel_point point) const
+{
+  return point == press ? initial : _padded (anchor, point, padding);
+}
+
 std::optional<exposure_suggestion>
 exposure_suggestion::from (const render_view &view, std::size_t index,
                            exposure_facts facts)

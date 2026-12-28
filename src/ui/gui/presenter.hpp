@@ -25,6 +25,18 @@ struct canvas_transform
   // global frame sample centers <-> logical widget coordinates
   pixel_point forward (point_in<space::shown> sample) const;
   point_in<space::shown> reverse (pixel_point widget) const;
+
+  pixel_point
+  extent () const
+  {
+    return { scale * bounds.width, scale * bounds.height };
+  }
+  pixel_point
+  fraction (pixel_point widget) const
+  {
+    const auto size = extent ();
+    return { (widget.x - origin.x) / size.x, (widget.y - origin.y) / size.y };
+  }
 };
 
 // the geometry of the photograph on screen, which can be older than the edit

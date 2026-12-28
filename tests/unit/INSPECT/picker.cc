@@ -268,14 +268,21 @@ main ()
                      std::pair{ "shift", GDK_SHIFT_MASK } })
       {
         const auto count = readings.size ();
-        send (focus + move ({ 1., 1. }) + "mousedown 1 " + move ({ 3., 1. })
+        send (focus + move ({ 1., 1. }) + "mousedown 1 " + move ({ 3., 1.25 })
               + "keydown " + key + " mouseup 1 keyup " + key);
         _wait ([&] { return readings.size () > count && ready (); });
         _check (readings.back ().modifiers == modifier);
         _check (readings.back ().input.mean
                 == std::array<float, 3>{ 0, .5, .5 });
+        // resize from just inside the left handle. a fresh box here
+        // would sample red alone, omitting green and blue
+        send (focus + move ({ 1. + 3. / screen.scale, 1. }) + "mousedown 1 "
+              + move ({ 0., 1. }) + "mouseup 1");
+        _wait ([&] { return readings.size () == count + 2 && ready (); });
+        for (float channel : readings.back ().input.mean)
+          _check (std::abs (channel - 1.f / 3) < 1e-5);
       }
-    _check (prepared == prepared_before + 2);
+    _check (prepared == prepared_before + 4);
     // a pending proof refresh must not discard the selection
     const auto count_before_proof = readings.size ();
     hold ();
@@ -326,6 +333,23 @@ main ()
     _wait (ready);
     _check (!room.view ()->accepted ()->frame->warnings);
     _check (sampled == gtk_label_get_text (label));
+    const auto value
+        = [&] { return std::string (gtk_label_get_text (label)); };
+    send (focus + move ({ 1., 1. }) + "keydown ctrl click 1 keyup ctrl");
+    _wait ([&] { return ready () && value () != sampled; });
+    const auto area = value ();
+    _check (room.key (GDK_KEY_Escape, {}));
+    _check (gtk_widget_get_sensitive (add));
+    send (focus + move ({ 0., 1. }) + "click 1");
+    _wait ([&] { return ready () && value () != area; });
+    auto *marks = GTK_CHECK_BUTTON (gtk_widget_get_next_sibling (row1));
+    gtk_check_button_set_active (marks, false);
+    send (focus + move ({ 2., 1. }) + "click 3");
+    _wait ([&] { return ready () && value () == area; });
+    gtk_check_button_set_active (marks, true);
+    // the saved point takes precedence over resetting the box
+    send (focus + move ({ 2., 1. }) + "click 3");
+    _wait ([&] { return ready () && value () == sampled; });
     _check (room.key (GDK_KEY_Escape, {}));
     room.take_snapshot ();
     const auto image = room.current ();

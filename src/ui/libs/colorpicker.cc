@@ -172,8 +172,10 @@ struct screen_picker::state : std::enable_shared_from_this<state>
   gtk::connections links;
   std::vector<sample_row> rows;
   std::shared_ptr<canvas_claim> claim{};
-  bool area = false;
+  bool area = false, switching = false;
+  sample_box alternate;
   std::optional<sample_box> drag{};
+  std::optional<sample_drag> resize{};
   std::optional<job<std::vector<std::optional<patch>>>> pending{};
   gtk::wakeup done{ [this] { finish (); } };
   state (darkroom &host, work_queue &queue, settings_store *settings)
@@ -302,15 +304,21 @@ struct screen_picker::state : std::enable_shared_from_this<state>
   }
 
   void
+  choose (bool box_pick)
+  {
+    if (area != box_pick)
+      std::swap (rows.front ().selection, alternate);
+    area = box_pick;
+  }
+
+  void
   arm (bool box_pick)
   {
     if (!room.current ())
       return;
-    if (claim && area == box_pick)
+    if (claim)
       return stop ();
-    area = box_pick;
-    rows.front ().selection
-        = area ? sample_box{} : sample_box{ { .5, .5 }, { .5, .5 } };
+    choose (box_pick);
     claim = claim_canvas (
         room.canvas (),
         { .drag =
@@ -319,21 +327,41 @@ struct screen_picker::state : std::enable_shared_from_this<state>
             {
               if (phase == drag_phase::cancel)
                 {
+                  switching = false;
                   drag.reset ();
                   redraw ();
                   return true;
                 }
               const auto &map = frame.map;
-              const auto point = map.reverse ({ p.x, p.y });
-              const pixel_point fraction{
-                std::clamp ((point.x + .5 - map.bounds.x) / map.bounds.width,
-                            0., 1. - .5 / map.bounds.width),
-                std::clamp ((point.y + .5 - map.bounds.y) / map.bounds.height,
-                            0., 1. - .5 / map.bounds.height)
-              };
-              if (phase == drag_phase::begin || !area)
-                drag = sample_box{ fraction, fraction };
-              drag->end = fraction;
+              auto point = map.fraction ({ p.x, p.y });
+              if (phase == drag_phase::begin)
+                {
+                  if (point.x < 0 || point.y < 0 || point.x >= 1
+                      || point.y >= 1)
+                    return false;
+                  if (p.modifiers == GDK_CONTROL_MASK)
+                    {
+                      switching = true;
+                      choose (!area);
+                      redraw ();
+                      submit ();
+                      return true;
+                    }
+                  if (area)
+                    resize.emplace (&rows.front ().selection, point,
+                                    map.extent (), map.scale * map.grid.scale);
+                }
+              if (switching)
+                {
+                  if (phase == drag_phase::end)
+                    switching = false;
+                  return true;
+                }
+              point.x = std::clamp (point.x, 0.,
+                                    area ? 1. : 1. - .5 / map.bounds.width);
+              point.y = std::clamp (point.y, 0.,
+                                    area ? 1. : 1. - .5 / map.bounds.height);
+              drag = area ? resize->box (point) : sample_box{ point, point };
               if (phase == drag_phase::end)
                 {
                   rows.front ().selection = *drag;
@@ -343,8 +371,23 @@ struct screen_picker::state : std::enable_shared_from_this<state>
               redraw ();
               return true;
             },
-          .secondary
-          = [this] (pointer_sample, const canvas_frame &) { stop (); },
+          .secondary =
+              [this] (pointer_sample p, const canvas_frame &frame)
+            {
+              if (const auto *saved = at ({ p.x, p.y }, frame.map))
+                {
+                  choose (saved->start != saved->end);
+                  rows.front ().selection = *saved;
+                }
+              else if (area)
+                rows.front ().selection = sample_box{};
+              else
+                return;
+              redraw ();
+              submit ();
+            },
+          .key
+          = [this] (tool_key key) { return key == tool_key::cancel && area; },
           .ended = [this] { stop (); } });
     gtk_widget_set_state_flags (button, GTK_STATE_FLAG_CHECKED, false);
     claim->set_cursor ("crosshair");
@@ -434,18 +477,19 @@ struct screen_picker::state : std::enable_shared_from_this<state>
     gtk_widget_set_tooltip_text (button,
                                  _ ("pick color from image\nctrl+click or "
                                     "right-click to select an area"));
-    links.push_back (
-        gtk::connect (button, "clicked", [this] { arm (false); }));
+    links.push_back (gtk::connect (
+        button, "clicked",
+        [this]
+          {
+            auto *seat = gdk_display_get_default_seat (
+                gtk_widget_get_display (button));
+            auto *keyboard = seat ? gdk_seat_get_keyboard (seat) : nullptr;
+            arm (keyboard
+                 && (gdk_device_get_modifier_state (keyboard)
+                     & GDK_CONTROL_MASK));
+          }));
     bind_input (button, { .secondary = [this] (pointer_sample) { arm (true); },
-                          .capture = true,
-                          .press =
-                              [this] (pointer_sample p)
-                            {
-                              if (!(p.modifiers & GDK_CONTROL_MASK))
-                                return false;
-                              arm (true);
-                              return true;
-                            } });
+                          .capture = true });
     gtk_box_append (header, button);
     const std::array<const char *, 10> models{
       _ ("RGB"), _ ("RGB%"), _ ("Lab"),    _ ("LCh"),  _ ("HSL"),
@@ -487,7 +531,7 @@ struct screen_picker::state : std::enable_shared_from_this<state>
     gtk_widget_set_sensitive (add, false);
     gtk_box_append (header, add);
     gtk_box_append (box.get (), GTK_WIDGET (header));
-    append ({});
+    append ({ { .5, .5 }, { .5, .5 } });
     display = GTK_CHECK_BUTTON (
         gtk_check_button_new_with_label (_ (visible_marks.label)));
     gtk_check_button_set_active (
@@ -510,6 +554,30 @@ struct screen_picker::state : std::enable_shared_from_this<state>
                                      }));
   }
 
+  const sample_box *
+  at (pixel_point widget, const canvas_transform &map) const
+  {
+    if (!gtk_check_button_get_active (display))
+      return nullptr;
+    const auto p = map.fraction (widget);
+    for (std::size_t i = 1; i < rows.size (); ++i)
+      {
+        const auto &box = rows[i].selection;
+        const auto [a, b] = box;
+        if (a == b)
+          {
+            const auto point = map.forward (box.position (a, map.bounds));
+            const double radius = std::max (26., std::round (3. * map.scale));
+            if (std::abs (widget.x - point.x) < radius
+                && std::abs (widget.y - point.y) < radius)
+              return &box;
+          }
+        else if (p.x >= a.x && p.x <= b.x && p.y >= a.y && p.y <= b.y)
+          return &box;
+      }
+    return nullptr;
+  }
+
   void
   draw (GtkSnapshot *snapshot, const canvas_frame &frame)
   {
@@ -526,24 +594,62 @@ struct screen_picker::state : std::enable_shared_from_this<state>
         if (first ? !claim : !gtk_check_button_get_active (display))
           continue;
         const auto selected = first && drag ? *drag : entry.selection;
-        const auto a = frame.map.forward (
-            selected.position (selected.start, frame.map.bounds));
-        const auto b = frame.map.forward (
-            selected.position (selected.end, frame.map.bounds));
-        if (selected.start == selected.end)
-          cairo_arc (cr, a.x, a.y, 5, 0, 2 * G_PI);
-        else
-          cairo_rectangle (cr, a.x, a.y, b.x - a.x, b.y - a.y);
-        cairo_set_line_width (cr, 3);
-        cairo_set_source_rgb (cr, 0, 0, 0);
-        cairo_stroke_preserve (cr);
-        cairo_set_line_width (cr, 1);
-        cairo_set_source_rgb (cr, 1, 1, 1);
-        cairo_stroke (cr);
+        draw_sample (cr, frame.map, selected,
+                     first ? area : selected.start != selected.end, first);
       }
     cairo_destroy (cr);
   }
 };
+
+void
+draw_sample (cairo_t *cr, const canvas_transform &map, const sample_box &box,
+             bool area, bool primary)
+{
+  const auto position = [&] (pixel_point p)
+    {
+      const auto pt = map.forward (box.position (p, map.bounds));
+      return pixel_point{ std::floor (pt.x) + .5, std::floor (pt.y) + .5 };
+    };
+  const auto a = position (box.start), b = position (box.end);
+  cairo_save (cr);
+  cairo_set_line_cap (cr, CAIRO_LINE_CAP_SQUARE);
+  if (area)
+    {
+      cairo_rectangle (cr, a.x, a.y, b.x - a.x, b.y - a.y);
+      if (primary && box.has_corners ())
+        for (double x : { a.x, b.x })
+          for (double y : { a.y, b.y })
+            cairo_rectangle (cr, x - 5, y - 5, 10, 10);
+    }
+  else
+    {
+      const double radius = primary ? 16 : 20;
+      if (primary)
+        cairo_arc (cr, a.x, a.y, radius, 0, 2 * G_PI);
+      cairo_move_to (cr, a.x - radius, a.y);
+      cairo_rel_line_to (cr, 2 * radius, 0);
+      cairo_move_to (cr, a.x, a.y - radius);
+      cairo_rel_line_to (cr, 0, 2 * radius);
+    }
+  cairo_set_source_rgba (cr, 0, 0, 0, .4);
+  cairo_set_line_width (cr, 3);
+  cairo_stroke_preserve (cr);
+  if (area && !primary)
+    {
+      const double dash = 4.;
+      cairo_set_dash (cr, &dash, 1, 0);
+    }
+  cairo_set_line_width (cr, 1);
+  cairo_set_source_rgba (cr, 1, 1, 1, .8);
+  cairo_stroke (cr);
+  cairo_restore (cr);
+}
+
+const sample_box *
+screen_picker::at (pixel_point widget, const canvas_transform &map) const
+{
+  return data->at (widget, map);
+}
 
 screen_picker::screen_picker (darkroom &room, work_queue &workers,
                               settings_store *preferences)

@@ -1169,10 +1169,37 @@ darkroom::take_canvas ()
       { .drag = [this] (drag_phase phase, pointer_sample p,
                         const canvas_frame &frame)
           { return pick (phase, p, frame); },
-        .secondary
-        = [this] (pointer_sample, const canvas_frame &) { sampling->end (); },
+        .secondary =
+            [this] (pointer_sample p, const canvas_frame &frame)
+          {
+            if (!picker
+                || picker->measurement.grid != measurement_grid::preview)
+              return sampling->end ();
+            const auto *saved
+                = samples ? samples->at ({ p.x, p.y }, frame.map) : nullptr;
+            if (saved)
+              {
+                selection = *saved;
+                picker->extent = saved->start == saved->end
+                                     ? sample_extent::point
+                                     : sample_extent::area;
+              }
+            else if (picker->extent == sample_extent::area)
+              selection = sample_box{};
+            else
+              return;
+            sampling->redraw ();
+            measure_sample (p.modifiers);
+          },
         .overlay = [this] (GtkSnapshot *snapshot, const canvas_frame &frame)
           { draw_selection (snapshot, frame); },
+        .key =
+            [this] (tool_key key)
+          {
+            return key == tool_key::cancel && picker
+                   && picker->extent == sample_extent::area
+                   && picker->measurement.grid == measurement_grid::preview;
+          },
         .ended =
             [this]
           {
@@ -1189,29 +1216,12 @@ darkroom::draw_selection (GtkSnapshot *snapshot, const canvas_frame &frame)
 {
   if (!selection || !picker)
     return;
-  const auto start = frame.map.forward (
-                 selection->position (selection->start, frame.map.bounds)),
-             end = frame.map.forward (
-                 selection->position (selection->end, frame.map.bounds));
   const auto area = GRAPHENE_RECT_INIT (
       0, 0, float (gtk_widget_get_width (primary.canvas.get ())),
       float (gtk_widget_get_height (primary.canvas.get ())));
   auto *cr = gtk_snapshot_append_cairo (snapshot, &area);
-  if (picker->extent == sample_extent::area)
-    cairo_rectangle (cr, start.x, start.y, end.x - start.x, end.y - start.y);
-  else
-    {
-      cairo_move_to (cr, end.x - 8, end.y);
-      cairo_rel_line_to (cr, 16, 0);
-      cairo_move_to (cr, end.x, end.y - 8);
-      cairo_rel_line_to (cr, 0, 16);
-    }
-  cairo_set_source_rgba (cr, 0, 0, 0, .8);
-  cairo_set_line_width (cr, 3);
-  cairo_stroke_preserve (cr);
-  cairo_set_source_rgb (cr, 1, 1, 1);
-  cairo_set_line_width (cr, 1);
-  cairo_stroke (cr);
+  draw_sample (cr, frame.map, *selection,
+               picker->extent == sample_extent::area, true);
   cairo_destroy (cr);
 }
 
@@ -1494,9 +1504,8 @@ darkroom::pick (drag_phase phase, pointer_sample p, const canvas_frame &frame)
       return true;
     }
   const auto r = frame.map.bounds;
-  const auto position = frame.map.reverse ({ p.x, p.y });
-  pixel_point point{ (position.x + .5 - r.x) / r.width,
-                     (position.y + .5 - r.y) / r.height };
+  auto point = frame.map.fraction ({ p.x, p.y });
+  const bool area = picker && picker->extent == sample_extent::area;
   if (phase == drag_phase::begin)
     {
       if (point.x < 0 || point.y < 0 || point.x >= 1 || point.y >= 1)
@@ -1517,16 +1526,23 @@ darkroom::pick (drag_phase phase, pointer_sample p, const canvas_frame &frame)
           measure_sample ();
           return true;
         }
-      selection = sample_box{ point, point };
+      if (area)
+        {
+          // extend preview areas by one processed pixel. native edit
+          // regions retain the exact half-open interval
+          const double margin
+              = picker->measurement.grid == measurement_grid::preview
+                    ? frame.map.grid.scale * frame.map.scale
+                    : 0.;
+          picker->drag.emplace (selection ? &*selection : nullptr, point,
+                                frame.map.extent (), margin);
+        }
     }
   else if (!selection)
     return false;
-  const bool area = picker && picker->extent == sample_extent::area;
   point.x = std::clamp (point.x, 0., area ? 1. : 1. - .5 / r.width);
   point.y = std::clamp (point.y, 0., area ? 1. : 1. - .5 / r.height);
-  selection->end = point;
-  if (!area)
-    selection->start = point;
+  selection = area ? picker->drag->box (point) : sample_box{ point, point };
   sampling->redraw ();
   if (picker && !area && picker->measurement.grid == measurement_grid::preview)
     {

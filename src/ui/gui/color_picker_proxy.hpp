@@ -16,10 +16,27 @@ namespace dt
 struct sample_box
 {
   pixel_point start{ .02, .02 }, end{ .98, .98 };
+  bool
+  has_corners () const
+  {
+    return start.x != end.x && start.y != end.y;
+  }
   std::optional<pixel_rect>
   region (const transform<space::input, space::shown> &map,
           rect_in<space::input> input) const;
   point_in<space::shown> position (pixel_point p, pixel_rect bounds) const;
+};
+
+class sample_drag
+{
+public:
+  sample_drag (const sample_box *previous, pixel_point press, pixel_point size,
+               double margin);
+  sample_box box (pixel_point point) const;
+
+private:
+  pixel_point press, anchor, padding;
+  sample_box initial;
 };
 
 class exposure_suggestion

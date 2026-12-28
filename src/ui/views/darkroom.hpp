@@ -309,6 +309,7 @@ private:
     analysis_receiver reduced{};
     std::function<void ()> cancel_input{};
     bool switching = false;
+    std::optional<sample_drag> drag{};
     void cancel ();
   };
   std::shared_ptr<sample_target> picker;

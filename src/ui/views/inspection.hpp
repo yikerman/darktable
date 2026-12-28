@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include "core/coords.hpp"
 #include "ui/gui/settings.hpp"
 
 namespace dt::inspection
@@ -90,6 +91,10 @@ class work_queue;
 class darkroom;
 class valid_edit;
 struct canvas_frame;
+struct canvas_transform;
+struct sample_box;
+void draw_sample (cairo_t *cr, const canvas_transform &map,
+                  const sample_box &box, bool area, bool primary);
 
 class screen_picker
 {
@@ -99,6 +104,7 @@ public:
   ~screen_picker ();
   GtkWidget *widget () const;
   bool wanted () const;
+  const sample_box *at (pixel_point widget, const canvas_transform &map) const;
   bool busy () const;
   void refresh ();
   void retire ();
