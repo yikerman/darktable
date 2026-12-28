@@ -74,6 +74,7 @@ struct set_blend
   dt_develop_blend_mode_t mode;
   float gain_ev = 0;
   std::optional<gesture> drag{};
+  activation enable = activation::always;
 };
 inline bool
 mask_active (const instance &item)

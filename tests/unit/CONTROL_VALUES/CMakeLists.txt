@@ -1,0 +1,1 @@
+dt_test(CONTROL_VALUES_AUTOMATION automation.cc dt_commands)

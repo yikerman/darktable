@@ -493,8 +493,12 @@ change (edit_session &session, edit_actions &actions, const list &changes)
       if (const auto *enabled = find<bool> (*c, "enabled"))
         send (set_enabled{ id, *enabled });
       if (c->contains ("opacity"))
-        send (set_blend{ id, float (number (c->at ("opacity")).value_or (-1)),
-                         item->mode, item->blend_ev });
+        send (set_blend{ .target = id,
+                         .opacity
+                         = float (number (c->at ("opacity")).value_or (-1)),
+                         .mode = item->mode,
+                         .gain_ev = item->blend_ev,
+                         .enable = activation::preserve });
       if (c->contains ("before"))
         send (reorder{ id, before });
     }

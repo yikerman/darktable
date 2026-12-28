@@ -152,16 +152,19 @@ edit_actions::apply (const edit_command &command)
       item->blend_enabled = change->blend_enabled;
       return store (std::move (next), change->drag);
     }
+  const auto activate = [] (instance &item, activation mode, bool changed)
+    {
+      if (mode == activation::always
+          || (mode == activation::on_change && changed))
+        item.enabled = true;
+    };
   if (const auto *change = std::get_if<replace_settings> (&command))
     {
       auto *item = find (change->target);
       if (!item || !allows (change->drag, change->target)
           || change->params.name != item->params.name)
         return edit_result::rejected;
-      if (change->enable == activation::always
-          || (change->enable == activation::on_change
-              && item->params != change->params))
-        item->enabled = true;
+      activate (*item, change->enable, item->params != change->params);
       item->params = change->params;
       return store (std::move (next), change->drag);
     }
@@ -186,7 +189,10 @@ edit_actions::apply (const edit_command &command)
       auto *item = find (change->target);
       if (!item || !allows (change->drag, change->target))
         return edit_result::rejected;
-      item->enabled = true;
+      activate (*item, change->enable,
+                item->opacity != change->opacity || item->mode != change->mode
+                    || item->blend_ev != change->gain_ev
+                    || (!item->mask_locked && !item->blend_enabled));
       item->opacity = change->opacity;
       item->mode = change->mode;
       item->blend_ev = change->gain_ev;
