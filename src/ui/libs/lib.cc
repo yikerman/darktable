@@ -1567,10 +1567,9 @@ struct panel_stack::state : std::enable_shared_from_this<state>
         gtk_check_button_set_active (GTK_CHECK_BUTTON (r.enabled),
                                      item.enabled);
         if (r.header)
-          r.header->update (label (item), mask_active (item),
-                            preference (module_warnings)
-                                ? module_warning (context, item)
-                                : nullptr);
+          r.header->update (label (item), preference (module_warnings)
+                                              ? module_warning (context, item)
+                                              : nullptr);
         if (r.content.refresh)
           r.content.refresh (item);
         if (r.quick.refresh)

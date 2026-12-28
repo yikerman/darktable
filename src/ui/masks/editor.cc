@@ -303,16 +303,19 @@ mask_editor::attach (GtkBox *header, GtkBox *parent, instance_id id)
                     options (weak.get ());
                   } });
   _space (bar);
-  h.show = button (bar, "view-reveal-symbolic", _ ("show mask"),
-                   [this]
-                     {
-                       if (!overlay && !enable_mask (true))
-                         return;
-                       overlay = !overlay;
-                       empty_hint.reset ();
-                       take_canvas ();
-                       update ();
-                     });
+  const auto overlay_toggle = [this]
+    {
+      if (!overlay && !enable_mask (true))
+        return;
+      overlay = !overlay;
+      empty_hint.reset ();
+      take_canvas ();
+      update ();
+    };
+  h.show
+      = button (bar, "view-reveal-symbolic", _ ("show mask"), overlay_toggle);
+  h.mark = button (header, "view-reveal-symbolic", _ ("mask applied"),
+                   overlay_toggle);
   h.edit = button (bar, "document-edit-symbolic", _ ("edit shapes"),
                    [this]
                      {
@@ -681,6 +684,8 @@ mask_editor::refresh ()
       _pressed (h.toggle, on);
       const bool display = !_sensor (op, *doc);
       gtk_widget_set_has_tooltip (h.show, display);
+      gtk_widget_set_visible (h.mark, display && on);
+      _pressed (h.mark, op.id == target && overlay);
       _pressed (h.show, op.id == target && overlay);
       _pressed (h.edit, op.id == target && mode == tool::edit);
       _pressed (h.solo, op.id == target && solo);

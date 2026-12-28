@@ -45,9 +45,9 @@ inline const setting<bool> module_warnings{
 struct module_header
 {
   GtkWidget *heading, *menu;
-  GtkWidget *instances, *reset, *mask, *warning, *entry;
+  GtkWidget *instances, *reset, *warning, *entry;
   void rename (const std::string &name) const;
-  void update (const std::string &name, bool masked, const char *notice) const;
+  void update (const std::string &name, const char *notice) const;
 };
 
 module_header add_module_header (GtkWidget *heading, GtkWidget *menu,

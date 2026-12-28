@@ -34,8 +34,6 @@ add_module_header (GtkWidget *heading, GtkWidget *menu,
   gtk_widget_set_name (entry, "instance-name");
   auto *warning
       = add (gtk_image_new_from_icon_name ("dialog-warning-symbolic"));
-  auto *mask = add (gtk_image_new_from_icon_name ("view-reveal-symbolic"));
-  gtk_widget_set_tooltip_text (mask, _ ("mask applied"));
   auto *multi = add (gtk_button_new_from_icon_name ("edit-copy-symbolic"));
   gtk_widget_set_tooltip_text (multi, _ ("multiple instances actions"));
   auto *defaults = add (gtk_button_new_from_icon_name ("edit-undo-symbolic"));
@@ -102,7 +100,7 @@ add_module_header (GtkWidget *heading, GtkWidget *menu,
                            return true;
                          },
                        .capture = true });
-  return { heading, menu, multi, defaults, mask, warning, entry };
+  return { heading, menu, multi, defaults, warning, entry };
 }
 
 void
@@ -116,8 +114,7 @@ module_header::rename (const std::string &name) const
 }
 
 void
-module_header::update (const std::string &name, bool masked,
-                       const char *notice) const
+module_header::update (const std::string &name, const char *notice) const
 {
   auto *label = GTK_LABEL (gtk_button_get_child (GTK_BUTTON (heading)));
   if (name != gtk_label_get_text (label))
@@ -125,7 +122,6 @@ module_header::update (const std::string &name, bool masked,
       gtk_label_set_text (label, name.c_str ());
       gtk_widget_set_tooltip_text (heading, name.c_str ());
     }
-  gtk_widget_set_visible (mask, masked);
   gtk_widget_set_visible (warning, notice != nullptr);
   if (notice)
     gtk_widget_set_tooltip_text (warning, notice);

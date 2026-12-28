@@ -71,7 +71,7 @@ private:
   {
     gtk::weak<GtkBox> body;
     std::shared_ptr<int> lifetime;
-    GtkWidget *lock, *indicator, *show, *edit, *expand, *toggle, *solo;
+    GtkWidget *lock, *indicator, *mark, *show, *edit, *expand, *toggle, *solo;
     gtk::connections links;
   };
   struct drawing
