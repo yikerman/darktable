@@ -89,6 +89,12 @@ changes (where available).
 
 ## Other Changes
 
+- Sample edits at the original image resolution, independent of zoom.
+  Screen readouts and scopes follow the displayed image.
+
+- Compare snapshots side by side or across a movable divider. Pin a
+  photograph in the second preview while editing another.
+
 - Measure small areas and process haze removal and profiled wavelet
   denoising on large photos with less working memory. Opening an RGB
   Levels histogram keeps tiled processing available.
