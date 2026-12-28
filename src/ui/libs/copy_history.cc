@@ -189,8 +189,11 @@ _reset (const action_call &call)
                       auto *source = std::get_if<resolved_source> (&input);
                       if (!source)
                         throw unavailable_original ();
-                      work.push_back ({ version, initial_edit (decode_source (
-                                                     source->source)) });
+                      const auto decoded = decode_source (source->source);
+                      work.push_back ({ .version = version,
+                                        .defaults = initial_edit (decoded),
+                                        .original = geometry_of (
+                                            original_frame (decoded)) });
                       progress (work.size (), targets.size ());
                     }
                   return work;

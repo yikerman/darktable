@@ -64,6 +64,7 @@ struct reset_target
   version_info version;
   valid_edit defaults;
   std::optional<pinned_asset> output_profile{};
+  source_geometry original{};
 };
 
 [[nodiscard]] std::optional<style_change>
@@ -72,11 +73,15 @@ reset_edits (catalog_store &store, edit_events &events,
 
 namespace catalog_detail
 {
+initial_recipe apply_defaults (catalog_store &store, const valid_edit &basic,
+                               const metadata_fields &facts,
+                               source_geometry original);
 revision_id save_initial (catalog_store &store, catalog_write &tx,
                           const version_info &version, const valid_edit &basic,
                           const metadata_fields &facts,
                           const std::optional<pinned_asset> &output_profile
-                          = {});
+                          = {},
+                          source_geometry original = {});
 void store_recipe (catalog_write &tx, std::string_view operation,
                    std::string_view name, std::span<const std::uint8_t> bytes,
                    const revision_resources &resources,

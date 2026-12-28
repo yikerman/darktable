@@ -154,4 +154,17 @@ duplicate_with_style (catalog_store &store, edit_events &events,
                                const style_change &change);
 [[nodiscard]] bool undo_style (catalog_store &store, edit_events &events,
                                const style_change &change);
+
+namespace catalog_detail
+{
+std::map<source_id, input_kind>
+missing_style_frames (catalog_store &store,
+                      std::span<const version_info> targets,
+                      const edit_style &style);
+[[nodiscard]] std::optional<style_change>
+apply_styles (catalog_store &store, edit_events &events,
+              std::span<const version_info> targets,
+              std::span<const edit_style> styles, paste_mode mode,
+              const std::map<source_id, source_geometry> &originals);
+}
 }

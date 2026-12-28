@@ -55,8 +55,9 @@ apply_parts (desk &d, const std::vector<version_info> &targets,
   if (!change)
     throw std::invalid_argument (
         _ ("a photograph changed before the style was applied"));
-  for (const auto &refusal : change->refused)
-    d.report (explain (refusal.reason), severity::warning);
+  for (const auto &[target, error] : change->refused)
+    d.report (error.reason ? _ (error.reason) : explain (error),
+              severity::warning);
   d.history ().record (std::move (*change));
 }
 

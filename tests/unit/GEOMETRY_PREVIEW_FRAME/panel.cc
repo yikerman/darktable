@@ -12,6 +12,7 @@
 #include "tests/unit/support/edits.h"
 #include "tests/unit/support/gtk_x11.h"
 #include "tests/unit/support/profile.h"
+#include "ui/gui/presets.hpp"
 #include "ui/gui/shortcuts.hpp"
 
 #include <fstream>
@@ -41,6 +42,65 @@ _photo (const std::filesystem::path &file, int width, int height)
       << std::string (width * height * 3, 'X');
   return prepare_import (file);
 }
+
+void
+_refresh (desk &d, const std::filesystem::path &path)
+{
+  auto photo = _photo (path, 90, 90);
+  photo.metadata.erase ("exif_orientation");
+  const auto id
+      = import_photos (d.store (), d.events (), { &photo, 1 }).front ();
+  wait ([&] { return !d.busy () && d.browse ().size () == 3; });
+  check (d.browse ().select ({ d.browse ().generation (), id }));
+  const auto version = *find_version (d.store (), id);
+  edit image{};
+  image.stack
+      = { { { 1 },
+            ops::ashift_settings{ .rotation = 90, .lensshift_v = 2 } } };
+  const edit_style turn{ fragment (image), {} };
+  const auto apply = [&]
+    { apply_parts (d, { version }, { &turn, 1 }, paste_mode::append); };
+  apply ();
+  check (posted (d, "refresh EXIF"));
+  check (find_version (d.store (), id)->head == version.head);
+
+  // discard already has a decoded source for its automatic presets
+  save_preset (d.store (), "turn",
+               { image.stack.front ().params, { "rotation", "lensshift_v" } },
+               {}, { .automatic = true });
+  check (d.run ("copy_history/discard"));
+  wait ([] { return window ("discard history"); });
+  click (GTK_WIDGET (window ("discard history")), "yes");
+  wait (
+      [&]
+        {
+          return !d.busy ()
+                 && find_version (d.store (), id)->head != version.head;
+        });
+  const auto head = *find_version (d.store (), id)->head;
+  check (requires_frame (load_owned_revision (d.store (), head).root));
+  check (read_metadata (d.store (), version.source) == photo.metadata);
+  check (d.run ("catalog/undo"));
+  check (remove_style (d.store (), "turn", "ashift"));
+  wait (
+      [&]
+        {
+          return !d.busy ()
+                 && find_version (d.store (), id)->head == version.head;
+        });
+
+  check (d.run ("image/refresh"));
+  wait (
+      [&]
+        {
+          return !d.busy ()
+                 && read_metadata (d.store (), version.source)
+                        .contains ("exif_orientation");
+        });
+  check (find_version (d.store (), id)->head == version.head);
+  apply ();
+  check (find_version (d.store (), id)->head != version.head);
+}
 }
 
 int
@@ -61,6 +121,7 @@ main ()
       std::array{ _photo (profile.output / "landscape.ppm", 160, 90),
                   _photo (profile.output / "small.ppm", 3, 3) });
   wait ([&] { return !d.busy () && d.browse ().size () == 2; });
+  _refresh (d, profile.output / "prior.ppm");
   const auto open = [&] (version_id id)
     {
       check (d.open (id));

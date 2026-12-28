@@ -7,6 +7,7 @@
 
 #include "ir/edit_order.h"
 #include "core/decoded_image.h"
+#include "ir/operation_definition.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -404,8 +405,9 @@ check_frame (const valid_edit &image, const source_geometry &source)
   if (!source.bounds.width)
     return std::unexpected (
         edit_error{ .what = edit_problem::geometry,
-                    .reason = "open the photograph to check the correction on "
-                              "the original frame" });
+                    .reason = N_ ("the original frame is unknown - make the "
+                                  "original available and use 'refresh EXIF' "
+                                  "in the lighttable") });
   // geometry depends on the sampling pattern, not the file encoding
   input_facts facts{ .decoder = image_decoder::tiff,
                      .full = source.bounds,

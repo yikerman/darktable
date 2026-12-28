@@ -15,8 +15,8 @@
 
 namespace dt
 {
-source_geometry
-imported_geometry (const metadata_fields &source, input_kind kind)
+static source_geometry
+_imported_geometry (const metadata_fields &source, bool sensor)
 {
   const auto get = [&] (const char *key) -> int
     {
@@ -34,7 +34,7 @@ imported_geometry (const metadata_fields &source, input_kind kind)
   int orientation = get ("exif_orientation");
   // older RGB imports recorded both sides of EXIF orientation. only the
   // exchange of axes can affect an extent
-  if (orientation < 0 && kind == input_kind::rgb && full.width != full.height)
+  if (orientation < 0 && !sensor && full.width != full.height)
     {
       if (shown == full)
         orientation = 1;
@@ -44,7 +44,7 @@ imported_geometry (const metadata_fields &source, input_kind kind)
   if (orientation < 1 || orientation > 8 || full.width <= 0
       || full.height <= 0)
     return {};
-  if (kind == input_kind::rgb)
+  if (!sensor)
     {
       if (shown.width <= 0 || shown.height <= 0)
         return {};
@@ -59,6 +59,12 @@ imported_geometry (const metadata_fields &source, input_kind kind)
       || (pivot && (pivot < 3 || pivot > active.width - 3)))
     return {};
   return { full, active, orientation, pivot };
+}
+
+source_geometry
+imported_geometry (const metadata_fields &source, input_kind kind)
+{
+  return _imported_geometry (source, kind != input_kind::rgb);
 }
 
 static void
@@ -391,10 +397,57 @@ preview_styles (catalog_store &store, version_id version,
   return result;
 }
 
+static edit_change
+_preview (catalog_store &store, const version_info &target,
+          std::span<const edit_style> styles, paste_mode mode,
+          revision_resources &available)
+{
+  if (!target.head)
+    {
+      available.originals.try_emplace (target.source);
+      edit image{};
+      image.source = target.source;
+      return preview_styles (store, target.id,
+                             checked (validate_order (std::move (image))),
+                             styles, mode, available);
+    }
+  auto loaded = load_owned_revision (store, *target.head);
+  available = std::move (loaded.resources);
+  return preview_styles (store, target.id, loaded.root, styles, mode,
+                         available);
+}
+
+std::map<source_id, input_kind>
+catalog_detail::missing_style_frames (catalog_store &store,
+                                      std::span<const version_info> targets,
+                                      const edit_style &style)
+{
+  std::map<source_id, input_kind> missing;
+  for (const auto &target : targets)
+    {
+      if (missing.contains (target.source))
+        continue;
+      // only older imports need to load a revision before the transaction
+      const auto fields = read_metadata (store, target.source);
+      if (const auto kind = fields.find ("kind");
+          kind != fields.end ()
+          && _imported_geometry (fields, kind->second == "raw").bounds.width)
+        continue;
+      revision_resources available;
+      const auto next = _preview (store, target, { &style, 1 },
+                                  paste_mode::append, available);
+      if (next && requires_frame (*next)
+          && !imported_geometry (fields, (*next)->input.kind).bounds.width)
+        missing.emplace (target.source, (*next)->input.kind);
+    }
+  return missing;
+}
+
 static std::optional<style_change>
 _apply (catalog_store &store, catalog_write &tx,
         std::span<const version_info> targets,
-        std::span<const edit_style> styles, paste_mode mode)
+        std::span<const edit_style> styles, paste_mode mode,
+        const std::map<source_id, source_geometry> &originals = {})
 {
   style_change change;
   for (const auto &target : targets)
@@ -406,25 +459,17 @@ _apply (catalog_store &store, catalog_write &tx,
       if (styles.empty () && !target.head)
         continue;
       revision_resources available;
-      const auto root = [&]
-        {
-          if (!target.head)
-            {
-              available.originals.try_emplace (target.source);
-              edit image{};
-              image.source = target.source;
-              return checked (validate_order (std::move (image)));
-            }
-          auto loaded = load_owned_revision (store, *target.head);
-          available = std::move (loaded.resources);
-          return loaded.root;
-        }();
-      auto styled
-          = preview_styles (store, target.id, root, styles, mode, available);
+      auto styled = _preview (store, target, styles, mode, available);
       if (styled && !styles.empty () && requires_frame (*styled))
-        styled = check_frame (
-            *styled, imported_geometry (read_metadata (store, target.source),
-                                        root->input.kind));
+        {
+          const auto frame = originals.find (target.source);
+          styled = check_frame (
+              *styled,
+              frame != originals.end ()
+                  ? frame->second
+                  : imported_geometry (read_metadata (store, target.source),
+                                       (*styled)->input.kind));
+        }
       if (!styled)
         {
           change.refused.push_back ({ target, styled.error () });
@@ -460,8 +505,18 @@ apply_styles (catalog_store &store, edit_events &events,
               std::span<const version_info> targets,
               std::span<const edit_style> styles, paste_mode mode)
 {
+  return catalog_detail::apply_styles (store, events, targets, styles, mode,
+                                       {});
+}
+
+std::optional<style_change>
+catalog_detail::apply_styles (
+    catalog_store &store, edit_events &events,
+    std::span<const version_info> targets, std::span<const edit_style> styles,
+    paste_mode mode, const std::map<source_id, source_geometry> &originals)
+{
   catalog_write tx (store);
-  auto change = _apply (store, tx, targets, styles, mode);
+  auto change = _apply (store, tx, targets, styles, mode, originals);
   if (!change)
     return {};
   catalog_change notice;

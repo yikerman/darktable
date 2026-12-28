@@ -396,6 +396,7 @@ _replace (context &c, const std::vector<version_info> &versions,
               {
                 auto &target = resets.emplace_back (
                     p.version, checked (validate_order (std::move (fresh))));
+                target.original = geometry_of (original_frame (decoded));
                 if (p.root->output_profile)
                   target.output_profile
                       = p.resources.assets.at (*p.root->output_profile);
@@ -450,7 +451,39 @@ apply_style (context &c, const record &a)
   const auto style = load_style (c.store, *find<std::string> (a, "name"));
   if (get (a, "overwrite", false))
     return _replace (c, versions, style);
-  return _changed (dt::apply_style (c.store, c.events, versions, style), true);
+
+  const auto missing
+      = catalog_detail::missing_style_frames (c.store, versions, style);
+  if (missing.empty ())
+    return _changed (dt::apply_style (c.store, c.events, versions, style),
+                     true);
+  return work{
+    [=, path = c.store.file ()] (std::stop_token stop) -> finish
+      {
+        auto store = catalog_store::read_only (path);
+        std::map<source_id, source_geometry> frames;
+        for (const auto &[id, kind] : missing)
+          {
+            check_canceled (stop);
+            const auto file = resolve_source (store, id);
+            if (const auto *pinned = std::get_if<resolved_source> (&file))
+              {
+                const auto image = decode_source (pinned->source);
+                if (image.facts.kind () == kind)
+                  frames.emplace (id, geometry_of (original_frame (image)));
+              }
+          }
+        check_canceled (stop);
+        return [=] (context &now)
+          {
+            require_closed (now, versions);
+            return _changed (catalog_detail::apply_styles (
+                                 now.store, now.events, versions,
+                                 { &style, 1 }, paste_mode::append, frames),
+                             true);
+          };
+      }
+  };
 }
 
 const char *

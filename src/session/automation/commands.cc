@@ -7,6 +7,7 @@
 
 #include "catalog/map_regions.h"
 #include "runtime/dispatch.h"
+#include "runtime/photo.h"
 #include "session/automation/handlers.h"
 
 #include <algorithm>
@@ -600,38 +601,23 @@ get_history (context &c, const record &a)
   return reply{ .body = std::move (body) };
 }
 
-reply
-commit_edit (context &c, live_document open, const list &changes)
+void
+_require_current (const version_info &expected,
+                  const std::optional<version_info> &current)
 {
-  auto &document = open.document;
+  if (!current || current->head != expected.head
+      || current->source != expected.source)
+    {
+      std::string message;
+      const auto status = _conflict (expected.id, message);
+      throw rejection (status, message);
+    }
+}
+
+reply
+_save_edit (context &c, document_session &document)
+{
   const auto before = document.version ().head;
-  if (document.editor.dragging ())
-    throw rejection (outcome::conflict, "a control is being dragged");
-  // validate the whole list first, so a late error leaves the visible edit
-  // alone
-  {
-    edit_session scratch (document.editor.current ());
-    const auto &source = document.editor.frame ();
-    if (source)
-      {
-        scratch.bind_frame (*source);
-        scratch.rejected_frame = [] (const char *reason) { reject (reason); };
-      }
-    edit_events unheard;
-    edit_actions actions (scratch, unheard);
-    change (scratch, actions, changes);
-    // only the final root of an offline batch is published. allow a change
-    // that repairs a revision saved before frame admission
-    const auto next = scratch.current ();
-    if (!source && requires_frame (next))
-      {
-        const auto original = imported_geometry (
-            read_metadata (c.store, next->source), next->input.kind);
-        if (const auto accepted = check_frame (next, original); !accepted)
-          reject (explain (accepted.error ()));
-      }
-  }
-  change (document.editor, open.actions, changes);
   const auto id = document.version ().id;
   reply result;
   if (!document.save (c.store, c.events))
@@ -642,27 +628,79 @@ commit_edit (context &c, live_document open, const list &changes)
   return result;
 }
 
+work
+_check_original (document_data data, valid_edit next)
+{
+  return work{
+    [data = std::move (data), next] (std::stop_token stop) mutable -> finish
+      {
+        check_canceled (stop);
+        const auto decoded = decode_original (*next, data.resources);
+        check_canceled (stop);
+        if (!matches (*next, decoded))
+          reject ("the original does not match this edit");
+        checked (check_frame (next, geometry_of (original_frame (decoded))));
+        return [data = std::move (data), next] (context &now) mutable
+          {
+            require_closed (now, { &data.version, 1 });
+            // unchanged edits skip the conditional write in document.save()
+            _require_current (data.version,
+                              find_version (now.store, data.version.id));
+            document_session document (std::move (data));
+            document.editor.apply (next);
+            return _save_edit (now, document);
+          };
+      }
+  };
+}
+
 step
 change_edit (context &c, const record &a)
 {
   const auto version = image (c, a);
-  const auto changes = *find<list> (a, "changes");
-  if (auto live = _live (c, version.id))
-    {
-      if (live->document.version ().head != version.head)
-        {
-          reply stale;
-          stale.status = _conflict (version.id, stale.message);
-          return stale;
-        }
-      return commit_edit (c, *live, changes);
-    }
-  if (!version.head)
+  const auto &changes = *find<list> (a, "changes");
+  auto live = _live (c, version.id);
+  if (!live && !version.head)
     reject ("the image has no saved edit, use reset_history first");
-  auto document = document_session::open (c.store, version.id);
+  if (live && live->document.editor.dragging ())
+    throw rejection (outcome::conflict, "a control is being dragged");
+
+  // validate the whole list first, so a late error leaves the visible edit
+  // alone. a closed document only publishes the final state, allowing repairs
+  // to a revision that predates frame admission
+  auto stored = live ? std::nullopt
+                     : std::optional (read_document (c.store, version.id));
+  _require_current (version,
+                    live ? live->document.version () : stored->version);
+  edit_session scratch (live ? live->document.editor.current ()
+                             : stored->root);
+  if (live)
+    if (const auto &frame = live->document.editor.frame ())
+      {
+        scratch.bind_frame (*frame);
+        scratch.rejected_frame = [] (const char *reason) { reject (reason); };
+      }
   edit_events unheard;
-  edit_actions actions (document.editor, unheard);
-  return commit_edit (c, { document, actions }, changes);
+  edit_actions actions (scratch, unheard);
+  change (scratch, actions, changes);
+  const auto next = scratch.current ();
+  if (!scratch.frame () && requires_frame (next))
+    {
+      const auto original = imported_geometry (
+          read_metadata (c.store, next->source), next->input.kind);
+      if (!original.bounds.width && stored
+          && stored->resources.originals.at (version.source))
+        return _check_original (std::move (*stored), next);
+      checked (check_frame (next, original));
+    }
+  if (live)
+    {
+      change (live->document.editor, live->actions, changes);
+      return _save_edit (c, live->document);
+    }
+  document_session document (std::move (*stored));
+  document.editor.apply (next);
+  return _save_edit (c, document);
 }
 
 step

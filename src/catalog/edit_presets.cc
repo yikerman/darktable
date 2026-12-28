@@ -361,6 +361,14 @@ initial_recipe
 apply_defaults (catalog_store &store, const valid_edit &basic,
                 const metadata_fields &facts)
 {
+  return catalog_detail::apply_defaults (store, basic, facts, {});
+}
+
+initial_recipe
+catalog_detail::apply_defaults (catalog_store &store, const valid_edit &basic,
+                                const metadata_fields &facts,
+                                source_geometry original)
+{
   const auto chosen = workflow (store);
   const bool scene
       = chosen != pixel_workflow::display && chosen != pixel_workflow::none;
@@ -429,8 +437,11 @@ apply_defaults (catalog_store &store, const valid_edit &basic,
       result.automatic = true;
     }
   if (requires_frame (result.root))
-    checked (check_frame (result.root,
-                          imported_geometry (facts, result.root->input.kind)));
+    {
+      if (!original.bounds.width)
+        original = imported_geometry (facts, result.root->input.kind);
+      checked (check_frame (result.root, original));
+    }
   return result;
 }
 
@@ -438,9 +449,10 @@ revision_id
 catalog_detail::save_initial (
     catalog_store &store, catalog_write &tx, const version_info &version,
     const valid_edit &basic, const metadata_fields &facts,
-    const std::optional<pinned_asset> &output_profile)
+    const std::optional<pinned_asset> &output_profile,
+    source_geometry original)
 {
-  auto result = apply_defaults (store, basic, facts);
+  auto result = apply_defaults (store, basic, facts, original);
   if (output_profile)
     result.resources.assets.emplace (output_profile->id (), *output_profile);
   const auto saved
@@ -464,7 +476,7 @@ reset_edits (catalog_store &store, edit_events &events,
   catalog_write tx (store);
   catalog_change notice;
   style_change change;
-  for (const auto &[version, basic, profile] : targets)
+  for (const auto &[version, basic, profile, original] : targets)
     {
       statement row (store,
                      "SELECT initial FROM versions WHERE id=? AND source=? "
@@ -478,7 +490,7 @@ reset_edits (catalog_store &store, edit_events &events,
                            : std::optional (revision_id{ row.integer (0) });
       const auto saved = catalog_detail::save_initial (
           store, tx, version, basic, read_metadata (store, version.source),
-          profile);
+          profile, original);
       change.updates.push_back (
           { version, saved,
             facts_change::delta<std::optional<revision_id>>{ old, saved } });

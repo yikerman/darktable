@@ -225,6 +225,157 @@ _rotate (catalog_store &store, edit_events &events, version_id wide)
 }
 
 void
+_prior_sensor (const profile &files)
+{
+  catalog_store store (files.home / "sensor.db");
+  edit_events events;
+  work_queue workers{ 1 };
+  automation::command_service service (store, events, workers);
+  edit_switch images (store, events, workers, [] {});
+  // the 4 by 6 sensor has a 3 by 5 active area after orientation.
+  // a quarter turn stays too small, but both spans at 45 degrees exceed 4
+  const auto raw = files.output / "prior.dng";
+  write_bayer (raw);
+  auto bayer = prepare_import (raw);
+  bayer.metadata.erase ("active_x");
+  const auto sensor_id = import_photos (store, events, { &bayer, 1 }).front ();
+  const auto rotate = [&] (double angle)
+    {
+      return service.run (
+          "change_edit",
+          { { "image", sensor_id.value },
+            { "changes",
+              list{ record{
+                  { "operation", "ashift" },
+                  { "fields", record{ { "rotation", angle } } } } } } });
+    };
+  const auto small = rotate (90);
+  check (small.status == outcome::invalid && small.message.contains ("4 by 4"),
+         small.message);
+  done (rotate (45));
+  _open (images, sensor_id);
+  check (requires_frame (images.current ()->document.editor.current ()));
+}
+
+void
+_prior (const profile &files)
+{
+  catalog_store store (files.home / "prior.db");
+  edit_events events;
+  work_queue workers{ 1 };
+  std::optional<automation::live_document> live;
+  automation::command_service service (
+      store, events, workers, { .live = [&] (version_id) { return live; } });
+  const auto path = files.output / "prior.tif";
+  write_flat (path, .5f, 64);
+  auto photo = prepare_import (path);
+  photo.metadata.erase ("exif_orientation");
+  const auto id = import_photos (store, events, { &photo, 1 }).front ();
+  const auto saved = [&] { return *find_version (store, id)->head; };
+  const auto original = saved ();
+  const record turn{
+    { "image", id.value },
+    { "changes",
+      list{ record{ { "operation", "ashift" },
+                    { "fields", record{ { "rotation", 90. },
+                                        { "lensshift_v", 2. } } } } } }
+  };
+  const record lift{ { "image", id.value },
+                     { "changes",
+                       list{ record{ { "operation", "exposure" } } } } };
+  done (service.run ("change_edit", turn));
+  const auto rotated = saved ();
+  check (rotated != original);
+  check (read_metadata (store, photo.defaults->source) == photo.metadata);
+
+  const auto offline = files.output / "away.tif";
+  std::filesystem::rename (path, offline);
+  const auto refused = service.run ("change_edit", lift);
+  check (refused.status == outcome::invalid
+             && refused.message.contains ("refresh EXIF"),
+         refused.message);
+  check (saved () == rotated);
+  std::filesystem::rename (offline, path);
+  done (service.run ("change_edit", lift));
+  check (saved () != rotated);
+  edit_switch images (store, events, workers, [] {});
+  _open (images, id);
+  check (images.current ()->document.editor.current ()->stack.size () == 2);
+  check (load_owned_revision (store, rotated).root->stack.size () == 1);
+
+  // a photograph can open or be edited elsewhere while the worker decodes
+  std::optional<reply> pending;
+  const auto before_open = saved ();
+  service.submit ("change_edit", lift, [&] (const auto &r) { pending = r; });
+  check (!pending);
+  live.emplace (images.current ()->document, images.current ()->actions);
+  while (service.poll ())
+    std::this_thread::yield ();
+  check (pending && pending->status == outcome::conflict
+         && saved () == before_open);
+  live.reset ();
+  pending.reset ();
+  service.submit ("change_edit", lift, [&] (const auto &r) { pending = r; });
+  std::optional<reply> unchanged;
+  service.submit ("change_edit",
+                  { { "image", id.value }, { "changes", list{} } },
+                  [&] (const auto &r) { unchanged = r; });
+  check (!pending && !unchanged);
+  const auto winner
+      = save_revision (store, events, *find_version (store, id),
+                       photo.defaults, images.current ()->document.resources)
+            .value ();
+  while (service.poll ())
+    std::this_thread::yield ();
+  check (pending && pending->status == outcome::conflict
+         && saved () == winner);
+  check (unchanged && unchanged->status == outcome::conflict);
+
+  save_style (store, "turn",
+              fragment (*load_owned_revision (store, rotated).root));
+  auto wide = _photo (files.output / "prior.ppm", 1600);
+  wide.metadata.erase ("width");
+  const auto other = import_photos (store, events, { &wide, 1 }).front ();
+  const auto prior = *find_version (store, other);
+  const auto result = done (service.run (
+      "apply_style",
+      { { "name", "turn" }, { "images", list{ id.value, other.value } } }));
+  const auto &refusals = at (result.body, "refused");
+  check (refusals.as<list> ()->size () == 1
+         && integer (at (at (refusals, 0), "id")) == other.value
+         && text (at (at (refusals, 0), "reason")).contains ("infinity"));
+  check (saved () != winner
+         && find_version (store, other)->head == prior.head);
+  auto faulty = *wide.defaults;
+  faulty.stack = { { warp, _turn () } };
+  const auto old
+      = save_revision (store, events, prior, valid (faulty),
+                       load_owned_revision (store, *prior.head).resources)
+            .value ();
+  done (service.run (
+      "change_edit",
+      { { "image", other.value },
+        { "changes", list{ record{ { "instance", warp.value },
+                                   { "fields", record{ { "lensshift_v",
+                                                         .2 } } } } } } }));
+  _open (images, other);
+  check (*load_owned_revision (store, old).root == faulty);
+  const auto repaired = images.current ()->document.editor.accepted ();
+  check (repaired->stack.front ().params.as<ashift_settings> ().lensshift_v
+         == .2f);
+
+  save_preset (store, "turn", { _turn (), { "rotation", "lensshift_v" } }, {},
+               { .automatic = true });
+  done (service.run ("reset_history", { { "images", list{ id.value } } }));
+  _open (images, id);
+  const auto reset = images.current ()->document.editor.accepted ();
+  check (reset->stack.size () == 1
+         && reset->stack.front ().params.as<ashift_settings> ().rotation
+                == 90);
+  check (read_metadata (store, photo.defaults->source) == photo.metadata);
+}
+
+void
 _catalog (catalog_store &store, edit_events &events, work_queue &workers,
           version_id wide, version_id square,
           const std::filesystem::path &path)
@@ -326,6 +477,8 @@ main ()
   _limits ();
   _lens ();
   _sensor ();
+  _prior_sensor (files);
+  _prior (files);
   catalog_store store (files.database);
   edit_events events;
   work_queue workers{ 2 };
