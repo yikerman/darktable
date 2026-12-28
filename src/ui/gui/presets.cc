@@ -306,7 +306,7 @@ _edit (GtkWidget *receiver, catalog_store &store, recipe_name recipe, bool ask,
   gtk_box_append (box, conditions);
   GtkCheckButton *blend = nullptr;
   if (root ? spec.formats ((*root)->input.kind).reads == picture::rgb
-                 && !spec.geometry
+                 && spec.preserves_frame ()
            : old->blend.has_value ())
     blend = recipe_check (box, _ ("blending and masks"),
                           !old || old->blend.has_value ());

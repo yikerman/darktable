@@ -223,11 +223,9 @@ struct stage_run
       enter_working ();
   }
 
-  // the step takes the place of the picture and of all that follows it
   void
-  replace (const prepared_step &step, const operation_context &context)
+  move_planes (const prepared_step &step, const operation_context &context)
   {
-    current = run (current, step, context);
     for (auto &[id, plane] : planes)
       if (plane)
         plane = run (*plane, step, context);
@@ -240,9 +238,6 @@ struct stage_run
         *plane = run (**plane, step, context);
     if (gamut)
       gamut = run (*gamut, step, context);
-    if (step.op.spec->reads != picture::rgb
-        && step.output.model == color_model::rgb)
-      enter_rgb (step, context);
   }
 
   image_buffer
@@ -270,9 +265,9 @@ struct stage_run
   }
 
   image_buffer
-  sampled_raster (const pinned_asset &asset, const prepared_step &producer)
+  sampled_raster (const pinned_asset &asset, const prepared_step &producer,
+                  pixel_rect window)
   {
-    const auto window = current.bounds ();
     if (!producer.raster_grid)
       return decode_raster (asset, window);
     const auto &map = *producer.raster_grid;
@@ -291,10 +286,8 @@ struct stage_run
 
   void
   cover (const prepared_step &step, const image_buffer *result,
-         const std::optional<image_buffer> &published)
+         const std::optional<image_buffer> &published, mask_domain frame)
   {
-    mask_domain frame{ step.change.bounds, image.working,
-                       detail ? &*detail : nullptr };
     std::array<std::optional<image_buffer>, 2> projected;
     if (camera)
       frame.profile = [&] (const image_buffer &rgb) -> const image_buffer &
@@ -311,7 +304,8 @@ struct stage_run
         if (const auto *asset = std::get_if<asset_id> (&part.value);
             asset && part.enabled)
           raster = sampled_raster (
-              request.closure.resources.assets.at (*asset), step);
+              request.closure.resources.assets.at (*asset), step,
+              frame.warp ? frame.source : current.bounds ());
         std::optional<image_buffer> input, converted;
         const auto *band = std::get_if<parametric> (&part.value);
         if (output && step.op.spec->output_effect && part.enabled && band
@@ -375,13 +369,31 @@ struct stage_run
       context.raster = &selection;
     else if (step.frame.raster)
       context.raster = &raster;
+    if (step.moves ())
+      move_planes (step, context);
     if (step.replaces ())
-      replace (step, context);
-    else if (step.candidate && !step.op.spec->geometry)
+      {
+        current = run (current, step, context);
+        if (step.op.spec->reads != picture::rgb
+            && step.output.model == color_model::rgb)
+          enter_rgb (step, context);
+        result = current;
+      }
+    else if (step.candidate && step.op.spec->preserves_frame ())
       result = candidate (step, context);
-    if (step.op.spec->geometry || step.replaces ())
+    else if (step.op.spec->geometry)
       result = current; // what a mask of a bypassed one can compare
-    cover (step, result ? &*result : nullptr, raster);
+
+    mask_domain frame{ step.change.bounds, image.working,
+                       detail ? &*detail : nullptr };
+    if (step.apply && step.op.spec->blend_geometry)
+      {
+        frame.source = current.bounds ();
+        frame.warp = [&] (const image_buffer &plane)
+          { return run (plane, step, context); };
+        current = window_of (chain, current, window);
+      }
+    cover (step, result ? &*result : nullptr, raster, std::move (frame));
     if (step.apply && !step.replaces ())
       current = context.view || !item.blend_enabled || !item.has_blend ()
                     ? *result

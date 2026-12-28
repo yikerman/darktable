@@ -113,7 +113,11 @@ _projection (const edit &image, std::optional<instance_id> instance,
       if (options.grid != sample_grid{ frame.scale })
         {
           if (options.purpose == render_purpose::export_file)
-            frame.native = frame.bounds;
+            {
+              frame.native = frame.bounds;
+              frame.native_offset
+                  = { options.grid.offset_x, options.grid.offset_y };
+            }
           append (grid_map (frame.bounds, 1, options.grid));
           frame.scale = options.grid.scale;
         }
@@ -131,11 +135,17 @@ _projection (const edit &image, std::optional<instance_id> instance,
         }
       if (const auto change = _change (item, frame, options))
         {
-          if (frame.native)
+          if (frame.native && !operation (item.params.name).preserves_frame ())
             {
               const operation_frame native{ tag<space::input> (*frame.native),
                                             1, frame.facts };
-              frame.native = _change (item, native, options)->bounds;
+              const auto offset = frame.native_offset;
+              const grid_map input (*frame.native, 1,
+                                    { frame.scale, offset.x, offset.y });
+              const auto map = grid_after (
+                  input, *_change (item, native, options), *change);
+              frame.native = map.area;
+              frame.native_offset = { map.grid.offset_x, map.grid.offset_y };
             }
           append (*change);
         }

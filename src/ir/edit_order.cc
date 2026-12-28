@@ -220,7 +220,7 @@ struct checker
         const bool rgb = formats.reads == picture::rgb;
         const bool sensor = spec.sensor_blend && (!original || !rgb);
         const bool supported
-            = (rgb && !spec.geometry && supports_blend (item.mode))
+            = (rgb && spec.preserves_frame () && supports_blend (item.mode))
               || (sensor && item.blend_ev == 0
                   && supports_blend (item.mode, true));
         if (!_unit (item.opacity) || !(std::abs (item.blend_ev) <= 18)

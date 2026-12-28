@@ -32,8 +32,7 @@ image_buffer
 ashift (device_chain &chain, const image_buffer &input,
         const ashift_settings &p, const operation_context &context)
 {
-  const auto warp
-      = resolve_ashift (p, context.frame.bounds, context.frame.scale);
+  const auto warp = sampled_ashift (p, context.frame);
   if (!warp)
     return window_of (chain, input, context.window);
   auto output

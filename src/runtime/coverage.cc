@@ -263,12 +263,19 @@ make_coverage (device_chain &chain, const mask &part,
             return _fill (chain, input, 0);
           throw std::invalid_argument ("missing raster mask");
         }
-      _check_plane (input, *raster);
-      plane = *raster;
+      plane = frame.warp && std::holds_alternative<asset_id> (part.value)
+                  ? frame.warp (*raster)
+                  : *raster;
+      _check_plane (input, *plane);
     }
   else
-    plane = draw_shape (chain, *drawing (part), frame.bounds, input.bounds (),
-                        input.grid ());
+    {
+      plane = draw_shape (chain, *drawing (part), frame.bounds,
+                          frame.warp ? frame.source : input.bounds (),
+                          input.grid ());
+      if (frame.warp)
+        plane = frame.warp (*plane);
+    }
   if (!plane)
     return {};
   return _opacity (chain, refine (*plane, part.refine), part.opacity,

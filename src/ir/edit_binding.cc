@@ -194,8 +194,10 @@ bound_operation::memory (const operation_frame &frame) const
 frame_change
 bound_operation::geometry (const operation_frame &frame) const
 {
-  return spec->geometry ? spec->geometry (settings, frame)
-                        : unchanged (frame.bounds);
+  auto change = spec->geometry ? spec->geometry (settings, frame)
+                               : unchanged (frame.bounds);
+  post (!spec->blend_geometry || next (change.bounds) == frame.bounds);
+  return change;
 }
 
 const char *

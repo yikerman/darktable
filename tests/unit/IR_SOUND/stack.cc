@@ -87,14 +87,15 @@ _pictures ()
                              { return item.params.name == spec->name; });
           const bool linear
               = spec->accepts_rgb && image.input.kind == input_kind::rgb;
-          expected
-              = expected && (linear ? picture::rgb : spec->reads) == now
-                && !op.lacks (image.input)
-                && (enabled || spec->reads == spec->gives)
-                && (opacity == 1 || (now == picture::rgb && !spec->geometry)
-                    || params.name == "highlights"
-                    || params.name == "hotpixels"
-                    || params.name == "rawdenoise");
+          expected = expected && (linear ? picture::rgb : spec->reads) == now
+                     && !op.lacks (image.input)
+                     && (enabled || spec->reads == spec->gives)
+                     && (opacity == 1
+                         || (now == picture::rgb
+                             && (!spec->geometry || params.name == "liquify"))
+                         || params.name == "highlights"
+                         || params.name == "hotpixels"
+                         || params.name == "rawdenoise");
           now = linear ? picture::rgb : spec->gives;
           image.stack.push_back (
               { instance_id{ n + 1 }, params, enabled, {}, opacity });

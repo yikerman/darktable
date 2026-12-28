@@ -177,6 +177,7 @@ struct operation_frame
   bool monochrome = false;
   bool raster = false; // a consumer needs this operation's raster plane
   std::optional<pixel_rect> native{}; // before rounding onto the delivery grid
+  pixel_point native_offset{};        // sampling offset relative to its origin
 };
 
 // what the samples between two operations are. a stack starts with what the
@@ -407,12 +408,13 @@ struct operation_spec : parameter_spec
   std::function<std::optional<analysis_memory> (const typed_settings &,
                                                 const operation_frame &)>
       analysis{};
-  // for an operation whose output has another frame than its input. it states
-  // its needs as well, and never blends. its kernel computes the window in
-  // operation_context::window, and runs on each mask and detail plane too, so
-  // that they follow the photograph. what a mask shows beside it is 0
+  // the kernel computes operation_context::window and runs on coverage
+  // and detail planes too, so that they follow the photograph
   std::function<frame_change (const typed_settings &, const operation_frame &)>
       geometry{};
+  // a warp that guarantees the same RGB frame and includes every output
+  // window in its input support can blend against the undistorted picture
+  bool blend_geometry = false;
   reading_domain reading = reading_domain::none;
   bool uses_target = false;
   // a final sequence of these operations runs on the delivery RGB grid
@@ -435,6 +437,12 @@ struct operation_spec : parameter_spec
   version () const
   {
     return 1 + upgrades.size ();
+  }
+
+  bool
+  preserves_frame () const
+  {
+    return !geometry || blend_geometry;
   }
 
   // a change of the frame that a view can leave out

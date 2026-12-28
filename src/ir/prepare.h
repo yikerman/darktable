@@ -54,7 +54,9 @@ struct prepared_step
   bool
   replaces () const
   {
-    return apply && (op.spec->geometry || op.spec->reads != op.spec->gives);
+    return apply
+           && (!op.spec->preserves_frame ()
+               || op.spec->reads != op.spec->gives);
   }
 
   // whether one sample needs all of the input, so that no part of the frame
@@ -110,6 +112,9 @@ struct prepared_render
 // index in the authored stack. disabled ordinary steps do not end the suffix
 std::size_t output_start (const edit &image, const render_options &options);
 std::size_t resize_start (const edit &image, const render_options &options);
+
+grid_map grid_after (const grid_map &input, const frame_change &native,
+                     const frame_change &sampled);
 
 bool monochrome_sensor (const valid_edit &image);
 sensor_readout read_sensor (const valid_edit &image, const input_facts &facts);

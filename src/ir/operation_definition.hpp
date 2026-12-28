@@ -227,6 +227,7 @@ template <operation_settings T> struct operation_definition
                                               const operation_frame &)
       = nullptr;
   frame_change (*geometry) (const T &, const operation_frame &) = nullptr;
+  bool blend_geometry = false;
   bool (*valid) (const T &) = nullptr;
   bool uses_target = false;
   bool output_effect = false;
@@ -304,6 +305,10 @@ template <operation_settings T> struct operation_definition
          || (spec.reads == picture::mosaic && spec.gives == picture::mosaic
              && !geometry));
     spec.sensor_blend = sensor_blend;
+    pre (!blend_geometry
+         || (geometry && model == color_model::rgb
+             && spec.reads == spec.gives));
+    spec.blend_geometry = blend_geometry;
     spec.writes_raster = writes_raster;
     pre ((spec.reads == picture::rgb) == (model != color_model::none)
          && spec.reads <= spec.gives);

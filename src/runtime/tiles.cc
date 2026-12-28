@@ -182,7 +182,7 @@ struct footprint
           radius += 2;
         wanted = grown (wanted, radius, pixel_rect (step.change.bounds));
         result[i] = wanted;
-        if (step.candidate && (step.apply || !step.op.spec->geometry))
+        if (step.candidate && (step.apply || step.op.spec->preserves_frame ()))
           wanted = step.op.needs (step.frame, tag<space::output> (wanted));
         before_resize (i - 1);
       }

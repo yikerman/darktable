@@ -63,6 +63,8 @@ struct ashift_warp
 
 std::optional<ashift_warp>
 resolve_ashift (const ashift_settings &p, pixel_rect bounds, double scale = 1);
+std::optional<ashift_warp> sampled_ashift (const ashift_settings &p,
+                                           const operation_frame &frame);
 ashift_warp::matrix ashift_matrix (const ashift_settings &p,
                                    pixel_rect bounds);
 pixel_point project_ashift (const ashift_warp::matrix &m, pixel_point p);

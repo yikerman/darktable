@@ -1279,7 +1279,7 @@ struct panel_stack::state : std::enable_shared_from_this<state>
   {
     const auto &spec = operation (item.params.name);
     // earlier edits could blend a sensor operation on an RGB original
-    return !spec.geometry
+    return spec.preserves_frame ()
            && (spec.reads == picture::rgb || item.has_blend ()
                || (spec.sensor_blend
                    && spec.formats (kind).reads == picture::mosaic));

@@ -324,6 +324,7 @@ extern const operation_spec liquify_spec = operation_definition<s>{
   .needs = _needs,
   .memory = _memory,
   .geometry = _geometry,
+  .blend_geometry = true,
   .valid =
       [] (const s &p)
     {

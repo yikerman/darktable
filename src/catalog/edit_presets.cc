@@ -229,7 +229,7 @@ builtin_preset (const operation_spec &spec, const operation_preset &entry)
                            entry.options.enabled };
   if (const auto blend = entry.options.blend)
     result.blend = blend ();
-  else if (spec.reads == picture::rgb && !spec.geometry
+  else if (spec.reads == picture::rgb && spec.preserves_frame ()
            && entry.keys.size () == spec.fields.size ())
     result.blend.emplace ();
   return result;

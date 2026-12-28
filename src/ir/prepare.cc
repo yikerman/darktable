@@ -153,7 +153,6 @@ _dependencies (prepared_stage &stage, const stage_inputs &needed,
       last[id] = i;
       if (!part.enabled)
         continue;
-      step.candidate |= part.reads (guide::candidate);
       if (step.apply && std::holds_alternative<operation_raster> (part.value))
         step.frame.raster = true;
       stage.detail |= part.refine.details != 0;
@@ -198,6 +197,20 @@ _dependencies (prepared_stage &stage, const stage_inputs &needed,
                    });
 }
 
+grid_map
+grid_after (const grid_map &input, const frame_change &native,
+            const frame_change &sampled)
+{
+  // a rounded crop or flip can shift the sampled origin within its native
+  // frame
+  const auto p = input.reverse (sampled.reverse ({ -.5, -.5 }));
+  const auto q = native.forward (tag<space::input> (p));
+  return { native.bounds,
+           1,
+           { input.grid.scale, q.x + .5 - native.bounds.x,
+             q.y + .5 - native.bounds.y } };
+}
+
 static void
 _output (prepared_stage &stage, const render_options &options)
 {
@@ -227,38 +240,29 @@ _output (prepared_stage &stage, const render_options &options)
                               grid_map (from->frame.bounds, 1, options.grid));
   stage.frame.bounds = tag<space::input> (resize.map.bounds ());
   stage.frame.scale = options.grid.scale;
-  const auto grid = options.grid;
-  pixel_point origin{ double (resize.map.area.x), double (resize.map.area.y) };
+  auto map = resize.map;
   for (auto &step : std::ranges::subrange (from, stage.steps.end ()))
     {
       const auto native = std::move (step.change);
       if (options.purpose == render_purpose::export_file)
-        step.frame.native = step.frame.bounds;
+        {
+          step.frame.native = map.area;
+          step.frame.native_offset = { map.grid.offset_x, map.grid.offset_y };
+        }
       step.frame.bounds = stage.frame.bounds;
       step.frame.scale = stage.frame.scale;
       step.change = step.apply ? step.op.geometry (step.frame)
                                : unchanged (step.frame.bounds);
       stage.frame.bounds = next (step.change.bounds);
-      if (step.moves ())
-        {
-          // follow the origin across independently rounded crops and framing
-          const auto p = step.change.reverse ({ -.5, -.5 });
-          const auto q
-              = native.forward ({ origin.x + (p.x + .5) / grid.scale - .5,
-                                  origin.y + (p.y + .5) / grid.scale - .5 });
-          origin = { q.x + .5, q.y + .5 };
-        }
+      if (step.moves () && !step.op.spec->preserves_frame ())
+        map = grid_after (map, native, step.change);
       if (std::ranges::any_of (step.produce,
                                [&] (mask_id id)
                                  {
                                    return std::holds_alternative<asset_id> (
                                        image.masks.at (id).value);
                                  }))
-        step.raster_grid.emplace (
-            native.bounds, 1,
-            sample_grid{ grid.scale,
-                         grid.offset_x + origin.x - native.bounds.x,
-                         grid.offset_y + origin.y - native.bounds.y });
+        step.raster_grid = map;
     }
 }
 

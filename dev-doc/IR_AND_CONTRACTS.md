@@ -41,11 +41,14 @@ the controls follow from that list. The range of a choice is that of its names. 
   vectorized kernel, and with another window these are other samples. Compare with a tolerance relative to the value,
   about 1e-6 of it. Up to 3e-7 was measured for values around one.
 - `memory` states the scratch memory.
-- `geometry` is for an operation whose output has another frame. It returns the new bounds with `forward` and
-  `reverse`. Both are continuous but may bend lines, and `forward(reverse(q)) == q` for every point of the new
-  frame. `source_area()` relies on that. An operation whose `reverse` can fold, such as a strong liquify, states its
-  own `needs`. An operation with geometry does not blend. Its kernel also runs on each mask and detail plane, so that
-  they follow the photograph. A mask is 0 beside it.
+- `geometry` returns the output bounds and the maps `forward` and `reverse`. `source_area()` assumes that
+  `forward(reverse(q)) == q` for every point of the output. A warp that can fold must state its own `needs`.
+  Its kernel moves inherited masks and detail with the photograph, independently of the blend. A mask is 0
+  beside the photograph.
+- Only RGB warps that guarantee the same bounds and include the output window in their input support can
+  declare `blend_geometry`. Liquify blends the warped candidate with the undistorted input at the same pixel.
+  Its own drawings and pinned rasters follow the warp before refinement. Input and candidate guides read
+  the two pictures before blending. Operations that can change dimensions never blend.
 - `view` declares the settings of a diagnostic picture. They never belong to an edit.
 - `uses_target` is set if the result depends on the output.
 - `order` is the default place in the stack, and required. `initial` gives the settings in a new edit from the facts of

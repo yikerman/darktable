@@ -273,7 +273,7 @@ _window (const trial &t, record &seen)
           = std::format ("window {}, needs {} of {}: ", describe (window),
                          describe (needed), describe (t.frame));
       if (!contains (t.frame, needed)
-          || (!t.spec.geometry && !contains (needed, next (window))))
+          || (t.spec.preserves_frame () && !contains (needed, next (window))))
         return where + "impossible needs";
       seen.partial += needed != t.frame;
       const auto part = _part (t, op, *t.input, needed, window);

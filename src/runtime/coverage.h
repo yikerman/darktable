@@ -25,6 +25,9 @@ struct mask_domain
   dt_colorspaces_color_profile_type_t working;
   const image_buffer *detail = nullptr;
   std::function<const image_buffer &(const image_buffer &)> profile{};
+  // drawings and pinned rasters live on the producer's input grid
+  pixel_rect source{};
+  std::function<image_buffer (const image_buffer &)> warp{};
 
   // RGB and HSL refer to the native channels. luminance, Jz and Lab need
   // the current profile (develop/blend.c:231-245)

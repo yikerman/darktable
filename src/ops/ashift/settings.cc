@@ -6,6 +6,7 @@
 */
 
 #include "settings.h"
+#include "core/grid.h"
 #include "ir/operation_definition.hpp"
 #include "runtime/matrix.h"
 #include <algorithm>
@@ -180,6 +181,34 @@ resolve_ashift (const s &p, pixel_rect b, double scale)
                       { b.x + b.width * .5, b.y + b.height * .5 } };
 }
 
+static matrix
+_on_grid (const matrix &m, const grid_map &input, const grid_map &output)
+{
+  const auto a = input.reverse ({}), b = output.forward ({});
+  const double s = 1 / input.grid.scale, t = output.grid.scale;
+  return _product ({ t, 0, b.x, 0, t, b.y, 0, 0, 1 },
+                   _product (m, { s, 0, a.x, 0, s, a.y, 0, 0, 1 }));
+}
+
+std::optional<ashift_warp>
+sampled_ashift (const s &p, const operation_frame &f)
+{
+  if (!f.native)
+    return resolve_ashift (p, f.bounds, f.scale);
+  // rounding the input aspect can move a projective pole into the picture
+  auto warp = resolve_ashift (p, *f.native);
+  if (!warp)
+    return {};
+  const grid_map in (*f.native, 1,
+                     { f.scale, f.native_offset.x, f.native_offset.y });
+  const grid_map out (warp->output, 1, { f.scale });
+  warp->forward = _on_grid (warp->forward, in, out);
+  warp->reverse = _on_grid (warp->reverse, out, in);
+  warp->center = in.forward (warp->center);
+  warp->output = tag<space::output> (out.bounds ());
+  return warp;
+}
+
 frame_change
 ashift_warp::geometry () const
 {
@@ -209,14 +238,14 @@ ashift_warp::geometry () const
 static frame_change
 _geometry (const s &p, const operation_frame &f)
 {
-  const auto warp = resolve_ashift (p, f.bounds, f.scale);
+  const auto warp = sampled_ashift (p, f);
   return warp ? warp->geometry () : unchanged (f.bounds);
 }
 
 static input_area
 _needs (const s &p, const operation_frame &f, output_area window)
 {
-  const auto warp = resolve_ashift (p, f.bounds, f.scale);
+  const auto warp = sampled_ashift (p, f);
   return warp ? source_area (warp->geometry (), f.bounds, window, 3)
               : next (window);
 }
