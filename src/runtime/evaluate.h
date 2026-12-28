@@ -22,6 +22,7 @@ struct render_input
   // before each step and after the last, then the window after the optional
   // resize before output effects. empty for complete frames
   std::vector<pixel_rect> windows{};
+  bool observe = true;
 };
 
 struct evaluated_image
@@ -40,6 +41,18 @@ struct evaluated_image
 operation_context context_of (const prepared_render &plan,
                               const prepared_stage &stage,
                               const prepared_step &step, pixel_rect window);
+
+observation observe_pixels (device_chain &chain, const render_request &request,
+                            const image_buffer &image,
+                            const measurement_request &measurement,
+                            const std::optional<bound_target> &output);
+
+// a prefix stops on the operation grid, before final resizing and delivery
+device_result<image_buffer> evaluate_prefix (const prepared_render &plan,
+                                             const prepared_stage &prefix,
+                                             const render_input &input,
+                                             bool working, backend target,
+                                             const memory_budget &budget);
 
 // all stages in one chain on the device of the plan, the root last. a tile has
 // one stage, with the windows that it needs. the caller owns decoding, and the

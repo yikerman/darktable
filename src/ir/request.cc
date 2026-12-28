@@ -145,6 +145,11 @@ capture_request (const valid_edit &root, const revision_resources &available,
     }
   for (const auto &m : options.measurements)
     {
+      if (m.denoise
+          && (m.kind != measurement_kind::picker
+              || m.space != measurement_space::working))
+        throw std::invalid_argument (
+            "denoising requires a working RGB picker");
       if (m.kind == measurement_kind::range)
         {
           if (!m.before || m.space != measurement_space::working

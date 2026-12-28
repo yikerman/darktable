@@ -227,12 +227,17 @@ std::size_t
 bound_operation::scratch (std::size_t pixels,
                           const operation_frame &frame) const
 {
-  const auto s = memory (frame);
-  if (s.bytes_per_pixel > SIZE_MAX - s.managed_bytes_per_pixel)
+  return memory (frame).bytes (pixels);
+}
+
+std::size_t
+operation_memory::bytes (std::size_t pixels) const
+{
+  if (bytes_per_pixel > SIZE_MAX - managed_bytes_per_pixel)
     throw std::bad_alloc ();
-  const auto per_pixel = s.bytes_per_pixel + s.managed_bytes_per_pixel;
-  if (pixels && per_pixel > (SIZE_MAX - s.fixed_bytes) / pixels)
+  const auto per_pixel = bytes_per_pixel + managed_bytes_per_pixel;
+  if (pixels && per_pixel > (SIZE_MAX - fixed_bytes) / pixels)
     throw std::bad_alloc ();
-  return s.fixed_bytes + per_pixel * pixels;
+  return fixed_bytes + per_pixel * pixels;
 }
 }

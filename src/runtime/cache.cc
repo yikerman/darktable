@@ -366,7 +366,8 @@ render_cache::reuse (const cache_key &key, const render_request &request)
     return {};
   const auto &readings = request.options.measurements;
   for (const auto &m : readings)
-    if (stored->output || m.through || m.space != measurement_space::working
+    if (stored->output || m.through || m.denoise
+        || m.space != measurement_space::working
         || intersection (stored->pixels.bounds (), m.region) != m.region
         || stored->pixels.format ().model != color_model::rgb)
       return {};

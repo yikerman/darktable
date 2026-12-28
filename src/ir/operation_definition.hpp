@@ -219,6 +219,9 @@ template <operation_settings T> struct operation_definition
   input_area (*needs) (const T &, const operation_frame &, output_area window)
       = nullptr;
   operation_memory (*memory) (const T &, const operation_frame &) = nullptr;
+  std::optional<analysis_memory> (*analysis) (const T &,
+                                              const operation_frame &)
+      = nullptr;
   frame_change (*geometry) (const T &, const operation_frame &) = nullptr;
   bool (*valid) (const T &) = nullptr;
   bool uses_target = false;
@@ -313,6 +316,10 @@ template <operation_settings T> struct operation_definition
     if (memory)
       spec.memory =
           [f = memory] (const typed_settings &x, const operation_frame &frame)
+        { return f (x.as<T> (), frame); };
+    if (analysis)
+      spec.analysis = [f = analysis] (const typed_settings &x,
+                                      const operation_frame &frame)
         { return f (x.as<T> (), frame); };
     if (geometry)
       spec.geometry = [f = geometry] (const typed_settings &x,

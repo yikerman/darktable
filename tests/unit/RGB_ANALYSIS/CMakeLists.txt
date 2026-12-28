@@ -1,0 +1,7 @@
+dt_test(RGB_ANALYSIS domains.cc dt_dispatch dt_input_image dt_operations)
+if((DT_RAWSPEED OR DT_LIBRAW) AND EXISTS "${DT_RAW_FIXTURES}/mire1.cr2")
+  add_test(NAME RGB_ANALYSIS_meter COMMAND test_RGB_ANALYSIS meter "${DT_RAW_FIXTURES}/mire1.cr2")
+endif()
+if((DT_RAWSPEED OR DT_LIBRAW) AND EXISTS "${DT_RAW_FIXTURES}/hlrecovery.arw")
+  add_test(NAME RGB_ANALYSIS_wavelets COMMAND test_RGB_ANALYSIS wavelets "${DT_RAW_FIXTURES}/hlrecovery.arw")
+endif()

@@ -12,30 +12,8 @@
 #include "ops/hazeremoval/settings.h"
 #include "runtime/operation.h"
 
-#include <algorithm>
-#include <cmath>
-
 namespace dt::ops
 {
-struct haze_windows
-{
-  int dark, guide;
-
-  static haze_windows
-  at (double scale)
-  {
-    const auto w = std::min (1., scale);
-    return { 2 + int (std::ceil (4 * w)), 3 + int (std::ceil (6 * w)) };
-  }
-};
-
-int
-haze_application_reach (double scale)
-{
-  const auto [dark, guide] = haze_windows::at (scale);
-  return 2 * (dark + guide);
-}
-
 image_buffer
 estimate_haze (device_chain &chain, const image_buffer &input)
 {
@@ -58,6 +36,17 @@ apply_haze (device_chain &chain, const image_buffer &input,
                        params.strength, params.distance);
 }
 
+hazeremoval_settings
+hazeremoval_resolve (device_chain &chain, const image_buffer &input,
+                     const hazeremoval_settings &params,
+                     const operation_context &)
+{
+  auto p = params;
+  p.atmosphere = estimate_haze (chain, input);
+  chain.read_host (*p.atmosphere);
+  return p;
+}
+
 image_buffer
 hazeremoval (device_chain &chain, const image_buffer &input,
              const hazeremoval_settings &params,
@@ -65,6 +54,8 @@ hazeremoval (device_chain &chain, const image_buffer &input,
 {
   if (params.strength == 0)
     return input;
+  if (params.atmosphere)
+    return apply_haze (chain, input, *params.atmosphere, params);
   pre (input.bounds () == pixel_rect (context.frame.bounds));
   return apply_haze (chain, input, estimate_haze (chain, input), params);
 }

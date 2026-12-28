@@ -17,6 +17,11 @@
 
 namespace dt
 {
+// an RGB resolver reads its small result back before returning settings
+static void
+complete (device_chain &, const typed_settings &)
+{
+}
 namespace
 {
 std::size_t
@@ -51,7 +56,8 @@ struct footprint
         const pixel_rect frame = step.change.bounds;
         planes += step.produce.size ();
         whole |= step.measures_input ()
-                 || (step.candidate && step.needs_everything ());
+                 || (step.candidate && !step.op.spec->analysis
+                     && step.needs_everything ());
         reframed += step.moves ();
         for (const auto id : step.produce)
           {
@@ -232,6 +238,224 @@ _copy (const image_buffer &tile, image_buffer &target)
     throw std::runtime_error ("tile assembly failed");
 }
 
+struct tile_job
+{
+  const decoded_image &original;
+  const memory_budget &budget;
+  tile_options &options;
+  std::stop_token stop;
+  tile_stats stats{};
+
+  void
+  count (const device_stats &device, bool output = true)
+  {
+    stats.device_tiles += output && device.target != backend::cpu;
+    stats.submitted += device.submitted;
+    stats.uploaded += device.uploaded;
+    stats.downloaded += device.downloaded;
+    if (device.retry_code)
+      stats.retry_code = device.retry_code;
+  }
+
+  void
+  tiles (const footprint &support, const render_options &settings,
+         const auto &consume) const
+  {
+    const auto region = settings.region;
+    const auto render = [&] (auto &self, pixel_rect tile) -> void
+      {
+        check_canceled (stop);
+        const auto windows = support.windows (tile, settings);
+        const auto source = windows[support.start];
+        memory_budget::claim scratch;
+        auto bytes = support.scratch (windows, tile, settings);
+        if (options.device != backend::cpu)
+          bytes = support.on_device (bytes, original, source);
+        try
+          {
+            scratch = budget.reserve (bytes, stop);
+          }
+        catch (const std::bad_alloc &)
+          {
+            if (tile.width == 1 && tile.height == 1)
+              throw;
+            auto a = tile, b = tile;
+            if (tile.width >= tile.height)
+              {
+                a.width /= 2;
+                b.x += a.width;
+                b.width -= a.width;
+              }
+            else
+              {
+                a.height /= 2;
+                b.y += a.height;
+                b.height -= a.height;
+              }
+            self (self, a);
+            self (self, b);
+            return;
+          }
+        consume (tile, windows, memory_budget (bytes));
+      };
+    for (int y = 0; y < region.height;)
+      {
+        const auto height = std::min (options.height, region.height - y);
+        for (int x = 0; x < region.width;)
+          {
+            const auto width = std::min (options.width, region.width - x);
+            render (render, { region.x + x, region.y + y, width, height });
+            x += width;
+          }
+        y += height;
+      }
+  }
+
+  // stop at the requested side of the instance, even for a selection
+  // outside the displayed region. disabled steps may still require working RGB
+  image_buffer
+  input (const prepared_render &plan, std::size_t i, pixel_rect region,
+         bool before = true,
+         measurement_space space = measurement_space::input_rgb)
+  {
+    auto prefix = plan.stages.back ();
+    const auto &step = prefix.steps[i];
+    const auto format = before ? step.input : step.output;
+    prefix.frame = step.frame;
+    if (!before)
+      prefix.frame.bounds = next (step.change.bounds);
+    const bool working
+        = space != measurement_space::input_rgb
+          || step.index >= prefix.image.working_start ()
+          || (!step.apply && prefix.image.needs_working (step.index));
+    prefix.steps.erase (prefix.steps.begin () + i + !before,
+                        prefix.steps.end ());
+    prefix.output.reset ();
+    prefix.resize.reset ();
+    for (auto &s : prefix.steps)
+      s.reading = reading_domain::none;
+    const footprint support (prefix);
+    const render_options local{ .region = region, .grid = support.grid () };
+    auto pixels = budget.allocate (region, format, local.grid, stop);
+    tiles (support, local,
+           [&] (pixel_rect tile, const auto &windows,
+                const memory_budget &scratch)
+             {
+               const auto result = evaluate_prefix (
+                   plan, prefix, prepare_input (prefix, original, windows),
+                   working, options.device, scratch);
+               count (result.stats, false);
+               stats.max_input_pixels = std::max (
+                   stats.max_input_pixels, _pixels (windows[support.start]));
+               _copy (result.pixels.crop (tile), pixels);
+             });
+    return pixels;
+  }
+
+  // check the peak before allocating the temporary RGB domain. the prefix
+  // tiles release their scratch before the reduction needs its own
+  std::size_t
+  reduction_bytes (std::size_t area, std::size_t host)
+  {
+    const auto peak
+        = operation_memory{ 4 * sizeof (float), host }.bytes (area);
+    if (options.device != backend::cpu)
+      {
+        try
+          {
+            if (peak > SIZE_MAX / 2)
+              throw std::bad_alloc ();
+            const auto held = budget.reserve (2 * peak, stop);
+            return host + peak;
+          }
+        catch (const std::bad_alloc &)
+          {
+            options.device = backend::cpu;
+            stats.retry_code = halide_error_code_out_of_memory;
+          }
+      }
+    const auto held = budget.reserve (peak, stop);
+    return host;
+  }
+
+  void
+  resolve (prepared_render &plan, const decode_admission &admit)
+  {
+    auto &stage = plan.stages.back ();
+    for (std::size_t i = 0; i < stage.steps.size (); ++i)
+      {
+        auto &step = stage.steps[i];
+        const auto &analysis = step.op.spec->analysis;
+        if (!step.candidate || !analysis)
+          continue;
+        const auto cost = analysis (step.op.settings, step.frame);
+        if (!cost)
+          continue;
+        const auto area = _pixels (step.frame.bounds);
+        admit (cost->retained_bytes);
+        const auto bytes = reduction_bytes (area, cost->scratch.bytes (area));
+        const auto pixels = input (plan, i, step.frame.bounds);
+        const auto scratch = budget.reserve (bytes, stop);
+        const auto resolve = resolver_for (step.op.spec->name);
+        const auto context
+            = context_of (plan, stage, step, step.change.bounds);
+        auto result
+            = run_device (options.device, memory_budget (bytes), stop,
+                          [&] (device_chain &chain)
+                            {
+                              return resolve (rgb_domain{ chain, pixels },
+                                              step.op.settings, context);
+                            });
+        count (result.stats, false);
+        step.op.settings = std::move (result.pixels);
+      }
+  }
+
+  observation
+  observe (const prepared_render &plan, std::size_t i,
+           const measurement_request &m)
+  {
+    const auto &step = plan.stages.back ().steps[i];
+    if ((m.before ? step.input : step.output).model != color_model::rgb)
+      throw std::invalid_argument (
+          "measurement requires three color channels");
+    const pixel_rect frame = m.before ? pixel_rect (step.frame.bounds)
+                                      : pixel_rect (step.change.bounds);
+    auto region = m.region;
+    if (m.kind == measurement_kind::range)
+      {
+        if (region == pixel_rect{})
+          region = frame;
+        else if (const auto overlap = intersection (frame, region))
+          region = *overlap;
+        else
+          {
+            auto empty = m;
+            empty.region = {};
+            return {
+              empty, step.input, { step.frame.scale }, measured_range{}
+            };
+          }
+      }
+    else if (!contains (frame, region))
+      throw std::out_of_range ("window outside image");
+    const auto pixels
+        = input (plan, i, m.denoise ? grown (region, 2, frame) : region,
+                 m.before, m.space);
+    // picker_summary has four accumulators per channel and row, range
+    // has one min/max pair per column. chain arrays have their own claims
+    const auto bytes = m.kind == measurement_kind::picker
+                           ? std::size_t (region.height) * 12 * sizeof (float)
+                           : std::size_t (region.width) * 2 * sizeof (float);
+    const auto scratch = budget.reserve (bytes, stop);
+    const auto result = run_device (
+        options.device, budget, stop, [&] (device_chain &chain)
+          { return observe_pixels (chain, *plan.request, pixels, m, {}); });
+    count (result.stats, false);
+    return result.pixels;
+  }
+};
+
 evaluated_image
 _evaluate_tiled (const request_ptr &request, const decoded_image &original,
                  const memory_budget &budget, tile_options options,
@@ -255,7 +479,25 @@ _evaluate_tiled (const request_ptr &request, const decoded_image &original,
         { reductions.push_back (budget.reserve (bytes, stop)); }, stop);
   reductions.clear ();
   const auto &stage = photo.plan.stages.back ();
+  tile_job job{ original, budget, options, stop };
+  auto &stats = job.stats;
   const footprint support (stage);
+  const auto local = [] (const measurement_request &m)
+    {
+      return m.through
+             && (m.kind == measurement_kind::picker
+                 || m.kind == measurement_kind::range)
+             && m.space != measurement_space::delivery
+             && m.space != measurement_space::proof;
+    };
+  const bool whole
+      = options.serial || support.whole || photo.plan.stages.size () != 1
+        || settings.view
+        || (!settings.measurements.empty ()
+            && (stage.output
+                || !std::ranges::all_of (settings.measurements, local)));
+  if (!whole)
+    job.resolve (photo.plan, admit);
   const bool mask = settings.format.role == channel_role::coverage;
   const auto format
       = settings.format.model == color_model::cmyk
@@ -273,7 +515,6 @@ _evaluate_tiled (const request_ptr &request, const decoded_image &original,
   if (settings.detail && original.facts.raw ())
     result.detail = allocate (scalar);
 
-  tile_stats stats;
   const auto collect = [&] (const evaluated_image &part, pixel_rect source)
     {
       check_canceled (stop);
@@ -295,18 +536,7 @@ _evaluate_tiled (const request_ptr &request, const decoded_image &original,
           = std::max (stats.max_input_pixels, _pixels (source));
     };
 
-  const auto count = [&] (const device_stats &device)
-    {
-      stats.device_tiles += device.target != backend::cpu;
-      stats.submitted += device.submitted;
-      stats.uploaded += device.uploaded;
-      stats.downloaded += device.downloaded;
-      if (device.retry_code)
-        stats.retry_code = device.retry_code;
-    };
-
-  if (options.serial || support.whole || photo.plan.stages.size () != 1
-      || !settings.measurements.empty () || settings.view)
+  if (whole)
     {
       // scan-ordered operators, secondary renders and offscreen sampling must
       // complete in their original order. never restart a scan at a tile
@@ -373,7 +603,7 @@ _evaluate_tiled (const request_ptr &request, const decoded_image &original,
         {
           const auto height = std::size_t (m.region.height);
           if (m.kind == measurement_kind::picker)
-            admit (height * 3 * 4 * sizeof (float));
+            admit ((height * 3 * 4 + 9) * sizeof (float));
           else if (m.kind == measurement_kind::range)
             admit (range_bytes (m));
           else
@@ -386,7 +616,7 @@ _evaluate_tiled (const request_ptr &request, const decoded_image &original,
       auto rendered = evaluate_photo (
           photo, memory_budget (photo.plan.device == backend::cpu ? SIZE_MAX
                                                                   : device));
-      count (rendered.stats);
+      job.count (rendered.stats);
       auto &image = rendered.pixels;
       collect (image, support.frames ()[support.start]);
       result.observations = std::move (image.observations);
@@ -406,60 +636,30 @@ _evaluate_tiled (const request_ptr &request, const decoded_image &original,
   else
     {
       photo.plan.device = options.device;
-      const auto render = [&] (auto &self, pixel_rect tile) -> void
+      for (const auto &m : settings.measurements)
         {
-          check_canceled (stop);
-          const auto windows = support.windows (tile, settings);
-          const auto source = windows[support.start];
-          memory_budget::claim scratch;
-          auto bytes = support.scratch (windows, tile, settings);
-          const auto input = [&] (const prepared_stage &s)
-            { return prepare_input (s, original, windows); };
-          if (options.device != backend::cpu)
-            bytes = support.on_device (bytes, original, source);
-          try
-            {
-              scratch = budget.reserve (bytes, stop);
-            }
-          catch (const std::bad_alloc &)
-            {
-              if (tile.width == 1 && tile.height == 1)
-                throw;
-              auto a = tile, b = tile;
-              if (tile.width >= tile.height)
-                {
-                  a.width /= 2;
-                  b.x += a.width;
-                  b.width -= a.width;
-                }
-              else
-                {
-                  a.height /= 2;
-                  b.y += a.height;
-                  b.height -= a.height;
-                }
-              self (self, a);
-              self (self, b);
-              return;
-            }
-          const auto rendered = evaluate (
-              photo.plan, input, tile,
-              memory_budget (options.device == backend::cpu ? SIZE_MAX
-                                                            : bytes));
-          count (rendered.stats);
-          collect (rendered.pixels, source);
-        };
-      for (int y = 0; y < region.height;)
-        {
-          const auto height = std::min (options.height, region.height - y);
-          for (int x = 0; x < region.width;)
-            {
-              const auto width = std::min (options.width, region.width - x);
-              render (render, { region.x + x, region.y + y, width, height });
-              x += width;
-            }
-          y += height;
+          const auto it = std::ranges::find_if (
+              stage.steps, [&] (const auto &step)
+                { return stage.image->stack[step.index].id == m.through; });
+          result.observations.push_back (
+              job.observe (photo.plan, it - stage.steps.begin (), m));
         }
+      job.tiles (support, settings,
+                 [&] (pixel_rect tile, const auto &windows,
+                      const memory_budget &scratch)
+                   {
+                     const auto rendered = evaluate (
+                         photo.plan,
+                         [&] (const prepared_stage &s)
+                           {
+                             auto input = prepare_input (s, original, windows);
+                             input.observe = false;
+                             return input;
+                           },
+                         tile, scratch);
+                     job.count (rendered.stats);
+                     collect (rendered.pixels, windows[support.start]);
+                   });
     }
   check_canceled (stop);
   if (options.stats)

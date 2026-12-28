@@ -47,10 +47,11 @@ _working (device_chain &chain, const render_request &request,
   return working_rgb (request, input);
 }
 
-static observation
-_observe (device_chain &chain, const render_request &request,
-          const image_buffer &image, const measurement_request &measurement,
-          const std::optional<bound_target> &output)
+observation
+observe_pixels (device_chain &chain, const render_request &request,
+                const image_buffer &image,
+                const measurement_request &measurement,
+                const std::optional<bound_target> &output)
 {
   const auto working = request.closure.root->working;
   const auto part = [&]
@@ -63,7 +64,7 @@ _observe (device_chain &chain, const render_request &request,
     case measurement_space::input_rgb:
       return measure (chain, image, measurement);
     case measurement_space::working:
-      if (measurement.kind == measurement_kind::range)
+      if (measurement.kind == measurement_kind::range || measurement.denoise)
         return measure (chain,
                         output ? _working (chain, request, image) : image,
                         measurement, working);
@@ -158,6 +159,8 @@ struct stage_run
   observe (const prepared_step &step, bool before,
            const std::optional<layer_picture> &saved)
   {
+    if (readings.empty ())
+      return;
     for (const auto index : step.measurements)
       if (wanted[index].before == before)
         {
@@ -167,7 +170,7 @@ struct stage_run
                 : camera ? _from_camera (chain, current, *camera, image)
                 : output && saved ? saved->pixels
                                   : current;
-          readings[index] = _observe (chain, request, sample, m, output);
+          readings[index] = observe_pixels (chain, request, sample, m, output);
         }
   }
 
@@ -439,12 +442,13 @@ struct stage_run
     if (current.grid () != options.grid)
       {
         const grid_map map (stage.frame.bounds, 1, options.grid);
-        resize (map, wanted.empty () ? region : map.bounds ());
+        resize (map, readings.empty () ? region : map.bounds ());
       }
     auto plane = options.plane ? planes.at (*options.plane) : std::nullopt;
-    for (std::size_t i = 0; i < wanted.size (); ++i)
+    for (std::size_t i = 0; i < readings.size (); ++i)
       if (!wanted[i].through)
-        readings[i] = _observe (chain, request, current, wanted[i], output);
+        readings[i]
+            = observe_pixels (chain, request, current, wanted[i], output);
     if (options.format.role != channel_role::coverage)
       return { current,
                plane,
@@ -458,6 +462,24 @@ struct stage_run
     return { *plane, plane, detail, std::move (readings), channel };
   }
 };
+
+device_result<image_buffer>
+evaluate_prefix (const prepared_render &plan, const prepared_stage &prefix,
+                 const render_input &input, bool working, backend target,
+                 const memory_budget &budget)
+{
+  return run_device (target, budget, plan.stop,
+                     [&] (device_chain &chain)
+                       {
+                         const layer_pictures layers;
+                         stage_run run{ chain, plan, prefix, layers,
+                                        input.pixels };
+                         run.steps (input);
+                         if (working && run.camera)
+                           run.enter_working ();
+                         return run.current;
+                       });
+}
 
 static void
 complete (device_chain &chain, const evaluated_image &result)
@@ -485,7 +507,7 @@ evaluate (const prepared_render &plan,
               auto input = load (stage);
               stage_run now{ chain, plan, stage, layers,
                              std::move (input.pixels) };
-              if (&stage == &plan.stages.back ())
+              if (input.observe && &stage == &plan.stages.back ())
                 now.readings.resize (now.wanted.size ());
               now.steps (input);
               return now;

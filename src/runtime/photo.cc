@@ -366,10 +366,12 @@ prepare_photo (request_ptr request, const decoded_image &original,
             {
               // histogram_raw keeps a 65536-bin partial per 64-row stripe on
               // CPU
+              constexpr auto bins = 65536 * sizeof (std::uint32_t);
+              if (admit)
+                admit (bins);
               if (analysis)
-                analysis (
-                    (1 + (std::size_t (selected.active.height) + 63) / 64)
-                    * 65536 * sizeof (std::uint32_t));
+                analysis (((std::size_t (selected.active.height) + 63) / 64)
+                          * bins);
               histogram = std::make_shared<const raw_histogram> (
                   analyze_raw (decoded, selected));
               previous = selected;

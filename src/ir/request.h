@@ -115,6 +115,7 @@ struct measurement_request
   bool before = false;
   // an empty region measures the whole input of a range request
   rgb_range_source range = rgb_range_source::all;
+  bool denoise = false;
   bool operator== (const measurement_request &) const = default;
 };
 

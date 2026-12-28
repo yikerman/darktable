@@ -16,6 +16,7 @@
 #include "kernels/histogram_grey.h"
 #include "kernels/histogram_lab.h"
 #include "kernels/histogram_rgb.h"
+#include "kernels/picker_blur.h"
 #include "kernels/picker_summary.h"
 #include "kernels/rgblevels_measure.h"
 #include "kernels/rgblevels_measure_norm.h"
@@ -203,10 +204,19 @@ measure (device_chain &chain, const image_buffer &pixels,
       && pixels.format ().model != color_model::lab
       && pixels.format ().model != color_model::xyz)
     throw std::invalid_argument ("measurement requires three color channels");
-  const auto region = window_of (chain, pixels, request.region);
   if (request.kind == measurement_kind::picker)
-    return { request, pixels.format (), pixels.grid (),
-             _pick (chain, region) };
+    {
+      if (request.denoise && !contains (pixels.bounds (), request.region))
+        throw std::out_of_range ("window outside image");
+      const auto sample
+          = request.denoise
+                ? invoke_image (chain, request.region, pixels.format (),
+                                pixels.grid (), kernels::picker_blur, pixels)
+                : window_of (chain, pixels, request.region);
+      return { request, pixels.format (), pixels.grid (),
+               _pick (chain, sample) };
+    }
+  const auto region = window_of (chain, pixels, request.region);
   return { request, pixels.format (), pixels.grid (),
            _scope (chain, region, request.kind == measurement_kind::waveform,
                    DT_COLORSPACE_NONE) };

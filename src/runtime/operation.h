@@ -13,6 +13,7 @@
 #include "ir/edit_binding.h"
 #include "ir/request.h"
 #include "runtime/device.h"
+#include <variant>
 
 namespace dt
 {
@@ -66,16 +67,22 @@ struct erased_kernel<Function>
   }
 };
 
-// an operation before rgb that measures its complete input puts the result
-// into settings that a window needs no more than itself for. it is declared
-// with RESOLVE and defines
+// a whole-input measurement resolves settings once before applying them to
+// local windows. RESOLVE takes the complete sensor, RGB_RESOLVE also takes
+// the device chain as its first argument
 // NAME_settings NAME_resolve (const image_buffer &complete,
 //                             const NAME_settings &,
 //                             const operation_context &);
 // NAME of the resolved settings on a window equals this window of the whole
 // a HISTOGRAM operation instead uses context.histogram and needs no pixels
+struct rgb_domain
+{
+  device_chain &chain;
+  const image_buffer &pixels;
+};
 using resolver_input
-    = std::optional<std::reference_wrapper<const image_buffer>>;
+    = std::variant<std::monostate, std::reference_wrapper<const image_buffer>,
+                   rgb_domain>;
 using operation_resolver
     = typed_settings (resolver_input, const typed_settings &,
                       const operation_context &);
@@ -89,8 +96,23 @@ struct erased_resolver<Function>
   run (resolver_input complete, const typed_settings &settings,
        const operation_context &context)
   {
+    return typed_settings (Function (
+        std::get<std::reference_wrapper<const image_buffer>> (complete).get (),
+        settings.as<T> (), context));
+  }
+};
+
+template <class T, T (*Function) (device_chain &, const image_buffer &,
+                                  const T &, const operation_context &)>
+struct erased_resolver<Function>
+{
+  static typed_settings
+  run (resolver_input input, const typed_settings &settings,
+       const operation_context &context)
+  {
+    const auto &[chain, pixels] = std::get<rgb_domain> (input);
     return typed_settings (
-        Function (present (complete).get (), settings.as<T> (), context));
+        Function (chain, pixels, settings.as<T> (), context));
   }
 };
 

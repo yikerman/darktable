@@ -280,10 +280,14 @@ _stage (const image_buffer &pixels, backend device)
   const auto result
       = evaluate_tiled (frozen, original, memory_budget (1 << 20),
                         { .stats = &stats, .device = device });
-  _check (result.pixels.bounds () == options.region && stats.whole_frame);
+  _check (result.pixels.bounds () == options.region && !stats.whole_frame);
   _check (stats.device_tiles == (device == backend::cpu ? 0 : 1));
   const auto &reading = result.observations.at (0);
   _check (reading.request.region == patch);
+  const auto whole = evaluate_photo (frozen, original);
+  _check (
+      std::get<measured_range> (reading.values).limits
+      == std::get<measured_range> (whole.observations.at (0).values).limits);
   _check (std::get<measured_range> (reading.values).limits
           == std::pair{ .125f, .75f });
   _check (_near (result.pixels (-4, 5, 0), 4.f));

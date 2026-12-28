@@ -114,38 +114,52 @@ _scales (const operation_frame &frame, float scale)
   return std::min (bounds.width, bounds.height) < (1 << count) ? 0 : count;
 }
 
+struct wavelet_band
+{
+  image_buffer coarse;
+  std::shared_ptr<Halide::Runtime::Buffer<float>> limits;
+};
+
+wavelet_band
+_band (device_chain &chain, const image_buffer &fine, const s &p, int level,
+       int levels)
+{
+  const float variance = std::pow (70.f / 256.f, float (level));
+  auto coarse = invoke_image (chain, fine.bounds (), fine.format (),
+                              fine.grid (), kernels::denoiseprofile_wavelet,
+                              fine, 1 << level, variance);
+  if (p.thresholds)
+    {
+      auto limits = std::make_shared<Halide::Runtime::Buffer<float>> (3);
+      std::ranges::copy ((*p.thresholds)[level], limits->data ());
+      return { std::move (coarse), std::move (limits) };
+    }
+  const auto force = [&] (int channel)
+    {
+      const float f
+          = std::clamp (p.bands[channel][levels - 1 - level], 0.f, 1.f);
+      return 4 * f * f;
+    };
+  const bool separate = p.wavelet_color_mode == denoise_color::rgb;
+  const float all = separate ? 8 * force (0) : 8;
+  auto limits = chain.array<float> ({ 3 });
+  chain.submit (kernels::denoiseprofile_threshold, fine, coarse, variance,
+                all * force (separate ? 1 : 4), all * force (separate ? 2 : 5),
+                all * force (separate ? 3 : 5), limits);
+  return { std::move (coarse), std::move (limits) };
+}
+
 image_buffer
 _wavelets (device_chain &chain, image_buffer fine, const s &p, int levels)
 {
   auto result = fine;
-  const auto limits = chain.array<float> ({ 3 });
   for (int level = 0; level < levels; ++level)
     {
-      auto coarse
-          = chain.allocate (fine.bounds (), fine.format (), fine.grid ());
-      const float variance = std::pow (70.f / 256.f, float (level));
-      chain.submit (kernels::denoiseprofile_wavelet, fine, 1 << level,
-                    variance, coarse);
-      const auto force = [&] (int channel)
-        {
-          const float f
-              = std::clamp (p.bands[channel][levels - 1 - level], 0.f, 1.f);
-          return 4 * f * f;
-        };
-      const bool separate = p.wavelet_color_mode == denoise_color::rgb;
-      const float all = separate ? 8 * force (0) : 8;
-      if (level)
-        chain.reuse (limits);
-      chain.submit (kernels::denoiseprofile_threshold, fine, coarse, variance,
-                    all * force (separate ? 1 : 4),
-                    all * force (separate ? 2 : 5),
-                    all * force (separate ? 3 : 5), limits);
-      auto next
-          = chain.allocate (fine.bounds (), fine.format (), fine.grid ());
-      chain.submit (kernels::denoiseprofile_shrink, fine, coarse, result,
-                    limits, next);
+      auto [coarse, limits] = _band (chain, fine, p, level, levels);
+      result = invoke_image (chain, fine.bounds (), fine.format (),
+                             fine.grid (), kernels::denoiseprofile_shrink,
+                             fine, coarse, result, limits);
       fine = std::move (coarse);
-      result = std::move (next);
     }
   return result;
 }
@@ -172,6 +186,30 @@ _patches (device_chain &chain, const image_buffer &signal, const s &p,
                 output);
   return output;
 }
+}
+
+denoiseprofile_settings
+denoiseprofile_resolve (device_chain &chain, const image_buffer &input,
+                        const s &settings, const operation_context &context)
+{
+  auto p = resolve_denoise (settings, *context.frame.facts);
+  const float scale = float (std::min (1., context.frame.scale));
+  const int levels = _scales (context.frame, scale);
+  std::vector<rgb> thresholds (levels);
+  if (levels)
+    {
+      const stabilization transform (p, context.sensor_gains, scale);
+      auto fine = transform.apply (chain, input);
+      for (int level = 0; level < levels; ++level)
+        {
+          auto [coarse, limits] = _band (chain, fine, p, level, levels);
+          chain.read_host (limits);
+          std::copy_n (limits->data (), 3, thresholds[level].begin ());
+          fine = std::move (coarse);
+        }
+    }
+  p.thresholds = std::move (thresholds);
+  return p;
 }
 
 image_buffer

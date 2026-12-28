@@ -22,9 +22,13 @@ _needs (const s &p, const operation_frame &frame, output_area window)
 {
   if (p.mode == denoise_mode::variance)
     return next (window);
-  // each wavelet threshold uses the energy of the entire band
   if (p.wavelets ())
-    return frame.bounds;
+    {
+      // a five-tap filter at level k reaches 2 * 2^k samples farther
+      if (p.thresholds)
+        return around (window, 2 * ((1 << p.thresholds->size ()) - 1), frame);
+      return frame.bounds;
+    }
   const auto resolved = resolve_denoise (p, *frame.facts);
   int reach = 0;
   for (bool preview : { false, true })
@@ -46,7 +50,7 @@ _memory (const s &p, const operation_frame &frame)
       const std::size_t reduction
           = 3 * sizeof (float)
             * (std::max (frame.bounds.width, frame.bounds.height) + 1);
-      return { .fixed_bytes = 2 * reduction + 3 * sizeof (float),
+      return { .fixed_bytes = 2 * reduction + 7 * 3 * sizeof (float),
                .managed_bytes_per_pixel = p.wavelets () ? 3 * pixel : pixel };
     }
   const denoise_search search (resolve_denoise (p, *frame.facts), frame.scale,
@@ -233,6 +237,17 @@ extern const operation_spec denoiseprofile_spec = operation_definition<s>{
   .fields = _fields (),
   .needs = _needs,
   .memory = _memory,
+  .analysis
+  = [] (const s &p,
+        const operation_frame &frame) -> std::optional<analysis_memory>
+    {
+      if (!p.wavelets ())
+        return {};
+      auto band = _memory (p, frame);
+      // fine and coarse are the only live signals during measurement
+      band.managed_bytes_per_pixel = 2 * 4 * sizeof (float);
+      return analysis_memory{ band, 7 * 3 * sizeof (float) };
+    },
   .valid = _valid,
   .order = 9,
   .presets = { { N_ ("wavelets: chroma only"), _chroma () } },

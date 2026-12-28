@@ -233,28 +233,30 @@ main (int argc, char **argv)
       tile_stats stats;
       const auto whole = evaluate_tiled (request, decoded, budget,
                                          { 13, 11, false, &stats, device });
-      if (!stats.whole_frame || stats.tiles != 1 || stats.retry_code
+      if (stats.whole_frame || stats.tiles <= 1 || stats.retry_code
           || stats.max_input_pixels
-                 != std::size_t (bounds.width) * bounds.height)
+                 >= std::size_t (bounds.width) * bounds.height)
         return 7;
       if (grid.scale == 1)
         _expect (whole.pixels (15, 36),
                  .75 * ground[0] + .25 * original (15, 36));
-      const auto submitted = stats.submitted;
+      const auto oracle = evaluate_photo (request, decoded);
       options.region = { frame.x + 18, frame.y + 12, 8, 7 };
       request = capture_request (saved, resources, options);
       const auto region = evaluate_tiled (request, decoded, budget,
                                           { 4, 4, false, &stats, device });
-      if (!stats.whole_frame || stats.tiles != 1
-          || stats.submitted != submitted
+      if (stats.whole_frame || stats.tiles != 4 || stats.retry_code
           || stats.max_input_pixels
-                 != std::size_t (bounds.width) * bounds.height)
+                 >= std::size_t (bounds.width) * bounds.height)
         return 8;
       const auto [x0, y0, w, h] = options.region;
       for (int y = y0; y < y0 + h; ++y)
         for (int x = x0; x < x0 + w; ++x)
           for (int c = 0; c < 4; ++c)
-            _expect (region.pixels (x, y, c), whole.pixels (x, y, c));
+            {
+              _expect (region.pixels (x, y, c), whole.pixels (x, y, c));
+              _expect (region.pixels (x, y, c), oracle.pixels (x, y, c));
+            }
     }
   // A crop after haze changes the framing. The same crop before haze
   // changes the photograph from which it estimates the atmosphere.

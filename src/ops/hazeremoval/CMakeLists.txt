@@ -1,1 +1,1 @@
-dt_operation(hazeremoval KERNELS haze_channels haze_analysis hazeremoval)
+dt_operation(hazeremoval RGB_RESOLVE KERNELS haze_channels haze_analysis hazeremoval)

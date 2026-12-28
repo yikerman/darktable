@@ -8,6 +8,7 @@
 #pragma once
 
 #include "core/decoded_image.h"
+#include <vector>
 
 namespace dt::ops
 {
@@ -42,6 +43,9 @@ struct denoiseprofile_settings
   std::array<denoise_bands, 6> bands{ neutral_bands, neutral_bands,
                                       neutral_bands, neutral_bands,
                                       neutral_bands, neutral_bands };
+
+  // one complete-domain threshold triple per scale, finest first
+  std::optional<std::vector<std::array<float, 3>>> thresholds{};
 
   bool
   wavelets () const

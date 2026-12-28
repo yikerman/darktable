@@ -200,6 +200,14 @@ struct operation_memory
   std::size_t bytes_per_pixel = 0, fixed_bytes = 0;
   std::size_t managed_bytes_per_pixel
       = 0; // reserved by device_chain on allocation
+
+  std::size_t bytes (std::size_t pixels) const;
+};
+
+struct analysis_memory
+{
+  operation_memory scratch;
+  std::size_t retained_bytes;
 };
 
 using input_area = rect_in<space::input>;
@@ -383,6 +391,10 @@ struct operation_spec : parameter_spec
   std::function<operation_memory (const typed_settings &,
                                   const operation_frame &)>
       memory{};
+  // whole-input reduction before a finite-support RGB application
+  std::function<std::optional<analysis_memory> (const typed_settings &,
+                                                const operation_frame &)>
+      analysis{};
   // for an operation whose output has another frame than its input. it states
   // its needs as well, and never blends. its kernel computes the window in
   // operation_context::window, and runs on each mask and detail plane too, so
