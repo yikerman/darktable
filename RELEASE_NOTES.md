@@ -89,6 +89,26 @@ changes (where available).
 
 ## Other Changes
 
+- Honor the framing ratio recorded by the camera. Keep the crop
+  editable. New perspective corrections follow the camera axes on
+  photos rotated by EXIF.
+
+- Use measured optical black levels when the RAW decoder has no
+  per-site values. The passthrough preset also clears sensor borders
+  and flat field correction.
+
+- Restore opposed highlight reconstruction for linear RAW files and
+  preview demosaic detail, capture sharpening and its effective radius.
+  Keyboard shortcuts follow the choices available for the current
+  sensor.
+
+- Choose installed ICC profiles by name for input, output, proof and
+  export. Working spaces remain linear Rec. 709, linear Rec. 2020 and
+  linear ProPhoto RGB.
+
+- Remember the preferred Retouch repair mode and keep the tools within
+  reach in a narrow sidebar.
+
 - Restore culling layouts, thumbnail information and the darkroom
   filmstrip. The lighttable shows progress while a new preview loads.
   Resizing the window preserves the requested sidebar widths where
