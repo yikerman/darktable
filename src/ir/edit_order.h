@@ -61,6 +61,9 @@ checked (std::expected<T, edit_error> result)
   return *std::move (result);
 }
 
+// index of the first step reading RGB, or stack.size () after reconstruction
+std::size_t first_rgb (const edit &image);
+
 // an edit that keeps every rule, so that nothing after validate_order() has
 // to ask again. it is immutable and cheap to copy
 class valid_edit

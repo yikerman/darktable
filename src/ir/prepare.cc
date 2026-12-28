@@ -38,16 +38,8 @@ output_start (const edit &image, const render_options &options)
 std::size_t
 resize_start (const edit &image, const render_options &options)
 {
-  if (!options.resize_early)
-    return output_start (image, options);
-  const auto first = std::ranges::find_if (
-      image.stack,
-      [&] (const instance &item)
-        {
-          return operation (item.params.name).formats (image.input.kind).reads
-                 == picture::rgb;
-        });
-  return first - image.stack.begin ();
+  return options.resize_early ? first_rgb (image)
+                              : output_start (image, options);
 }
 
 sensor_readout

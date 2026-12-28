@@ -66,17 +66,11 @@ _regions (const decoded_image &input, const pinned_source &source,
     return {};
   auto regions = detect_focus (preview->rgb (), false);
   // the embedded preview is already oriented by the camera decoder
-  const auto first = std::ranges::find_if (
-      root.stack,
-      [&] (const instance &item)
-        {
-          return operation (item.params.name).formats (root.input.kind).reads
-                 == picture::rgb;
-        });
-  if (regions.empty () || first == root.stack.end ())
+  const auto first = first_rgb (root);
+  if (regions.empty () || first == root.stack.size ())
     return regions;
-  const edit_projection project (root, first->id, photo_frame (input),
-                                 options);
+  const edit_projection project (root, root.stack[first].id,
+                                 photo_frame (input), options);
   const auto bounds = options.region;
   const auto map = [&] (double x, double y)
     {

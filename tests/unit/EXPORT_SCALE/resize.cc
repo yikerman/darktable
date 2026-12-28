@@ -240,6 +240,13 @@ _original (const cases::profile &paths, const std::filesystem::path &file,
           engine.render (req, decode_source (req->original (),
                                              decode_quality::camera_preview));
         }));
+  auto reconstructed = *image;
+  reconstructed.stack.resize (first_rgb (reconstructed));
+  const auto raw_only = cases::valid (reconstructed);
+  check (first_rgb (reconstructed) == reconstructed.stack.size ()
+         && raw_only.working_start () == reconstructed.stack.size ());
+  const auto prefix = capture_request (raw_only, resources, options);
+  check (engine.render (prefix, decoded).pixels.bounds () == options.region);
   delivery.high_quality = true;
   const auto hq = capture_request (
       image, resources,

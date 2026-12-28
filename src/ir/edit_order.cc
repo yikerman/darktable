@@ -367,16 +367,26 @@ valid_edit::needs_working (std::size_t index) const
 }
 
 std::size_t
+first_rgb (const edit &image)
+{
+  const auto first = std::ranges::find_if (
+      image.stack,
+      [&] (const instance &item)
+        {
+          return operation (item.params.name).formats (image.input.kind).reads
+                 == picture::rgb;
+        });
+  return first - image.stack.begin ();
+}
+
+std::size_t
 valid_edit::working_start () const
 {
   const auto &image = **this;
   if (image.input.kind == input_kind::rgb)
     return 0;
   const auto ops = operations ();
-  std::size_t first = 0;
-  while (first < ops.size ()
-         && ops[first].spec->formats (image.input.kind).reads != picture::rgb)
-    ++first;
+  const auto first = first_rgb (image);
 
   // only an enabled manual transfer requests a camera RGB prefix. a layer
   // from another photograph or an earlier working-space edit ends it
