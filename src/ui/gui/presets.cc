@@ -29,6 +29,8 @@ const setting<bool> ask_delete_preset{ "plugins/lighttable/preset",
 const setting<int> ashift_autocrop_choice{ "ashift", "autocrop_value",
                                            "",       1,
                                            0,        2 };
+const setting<bool> zoom_step{ "bauhaus", "zoom_step",
+                               N_ ("scale slider step with min/max"), true };
 const setting<bool> per_camera{ "plugins/darkroom/basecurve",
                                 "auto_apply_percamera_presets",
                                 N_ ("auto-apply per camera basecurve presets"),

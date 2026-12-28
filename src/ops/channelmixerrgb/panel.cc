@@ -16,6 +16,7 @@
 #include "ui/dtgtk/paint.hpp"
 #include "ui/gtk_ffi.hpp"
 #include "ui/gui/module_defaults.hpp"
+#include "ui/gui/presets.hpp"
 #include "ui/gui/settings.hpp"
 #include "ui/panels/operation_gui.hpp"
 
@@ -447,6 +448,7 @@ struct controls : std::enable_shared_from_this<controls>
     else
       {
         auto limits = field_limits (spec);
+        limits.zoom_step = get (zoom_step);
         limits.reset = display_value (spec, reset_values.get (key));
         w = bauhaus::slider (
             _ (spec.label), limits, values.get (key),

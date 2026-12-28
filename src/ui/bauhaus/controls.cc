@@ -859,6 +859,15 @@ limits::quantize (double value) const
   return std::round (value * base) / base;
 }
 
+static double
+_reciprocal_step (const limits &bounds, double lo, double hi)
+{
+  if (!bounds.zoom_step)
+    return bounds.reciprocal_step;
+  const double span = 1 / bounds.soft_min - 1 / bounds.soft_max;
+  return bounds.reciprocal_step * std::min (1., (1 / lo - 1 / hi) / span);
+}
+
 double
 limits::stepped (double value, double steps, double lo, double hi,
                  GdkModifierType mods) const
@@ -867,8 +876,17 @@ limits::stepped (double value, double steps, double lo, double hi,
     return value;
   const bool shift = mods & GDK_SHIFT_MASK, ctrl = mods & GDK_CONTROL_MASK;
   const auto distance = steps * (shift ? 10. : ctrl ? .1 : 1.);
-  const auto delta = logarithmic ? value * (std::pow (.97, -distance) - 1)
-                                 : distance * increment (lo, hi);
+  double delta;
+  if (reciprocal_step)
+    {
+      // a large upward step can cross zero in reciprocal space
+      const auto inverse
+          = 1 / value - distance * _reciprocal_step (*this, lo, hi);
+      delta = 1 / std::max (1 / max, inverse) - value;
+    }
+  else
+    delta = logarithmic ? value * (std::pow (.97, -distance) - 1)
+                        : distance * increment (lo, hi);
   auto x
       = quantize (value
                   + std::copysign (std::max (std::abs (delta),
@@ -929,7 +947,10 @@ range (const char *label, limits bounds, std::vector<double> reset,
   if (!std::isfinite (bounds.max - bounds.min) || !std::isfinite (bounds.step)
       || !(bounds.min <= bounds.soft_min && bounds.soft_min < bounds.soft_max
            && bounds.soft_max <= bounds.max)
-      || bounds.step < 0 || bounds.digits > 20)
+      || bounds.step < 0 || bounds.digits > 20
+      || !std::isfinite (bounds.reciprocal_step) || bounds.reciprocal_step < 0
+      || (bounds.reciprocal_step
+          && (bounds.min <= 0 || bounds.step || bounds.logarithmic)))
     throw std::invalid_argument ("invalid slider limits");
   auto state = std::make_shared<control> ();
   state->bounds = bounds;
@@ -1152,6 +1173,8 @@ visible_limits (GtkWidget *widget)
   const auto state = _control (widget);
   auto result = state->bounds;
   const auto [lo, hi] = state->track_limits ();
+  if (result.reciprocal_step)
+    result.reciprocal_step = _reciprocal_step (result, lo, hi);
   result.soft_min = lo;
   result.soft_max = hi;
   return result;

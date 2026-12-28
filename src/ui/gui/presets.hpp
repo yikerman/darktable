@@ -14,7 +14,7 @@
 namespace dt
 {
 extern const setting<int> workflow_choice, ashift_autocrop_choice;
-extern const setting<bool> per_camera;
+extern const setting<bool> per_camera, zoom_step;
 extern const setting<bool> builtins_first, hide_builtins, ask_delete_preset;
 
 void preset_preferences (GtkBox *box, catalog_store &store,

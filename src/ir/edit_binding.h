@@ -152,6 +152,7 @@ struct field_spec
   // the fields of each entry in a list of records. entries hold no lists of
   // records, assets or layers, so all of these are found at the top level
   std::vector<field_spec> record{};
+  double reciprocal_step = 0; // in 1/value for a strictly positive range
 };
 
 // the sensor as interpreted by this edit, including steps before demosaic

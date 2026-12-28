@@ -22,6 +22,8 @@ struct limits
   double soft_min = min, soft_max = max;
   std::string suffix{};
   bool logarithmic = false;
+  double reciprocal_step = 0;
+  bool zoom_step = true;
 
   // zero step follows the displayed range, including after zooming
   double increment (double lo, double hi) const;

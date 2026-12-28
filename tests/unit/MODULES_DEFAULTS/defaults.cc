@@ -26,7 +26,7 @@
 #include "ui/panels/operation_gui.hpp"
 
 #include <algorithm>
-#include <cmath>
+#include <format>
 #include <numeric>
 
 using namespace dt;
@@ -103,6 +103,68 @@ _field (GtkWidget *root, std::string_view name)
 }
 
 void
+_temperature (const panel_context &c, instance_id id, GtkWidget *slider)
+{
+  const auto limits
+      = field_limits (slider_spec (calibration::name, "temperature"));
+  check (limits.stepped (3000, 1, 3000, 7000) == 3009);
+  check (limits.stepped (5000, 1, 4500, 5500) == 5005);
+  check (limits.stepped (5000, 1, 4500, 5500, GDK_CONTROL_MASK) == 5001);
+  check (limits.stepped (6000, 1000, 3000, 7000) == 7000);
+  check (limits.stepped (6000, 1000, 1667, 25000) == 25000);
+  check (limits.stepped (6000, -1000, 1667, 25000) == 1667);
+  auto fixed = limits;
+  fixed.zoom_step = false;
+  check (fixed.stepped (5000, 1, 4500, 5500) == 5025);
+  const auto session = c.editor.id ();
+  auto *window = GTK_WINDOW (gtk_widget_get_root (slider));
+  gtk_window_set_title (window, "dt-temperature");
+  auto *track = bauhaus::track (slider);
+  gtk_test_widget_wait_for_draw (track);
+  graphene_rect_t rect;
+  check (gtk_widget_compute_bounds (track, GTK_WIDGET (window), &rect));
+  const int scale = gtk_widget_get_scale_factor (track);
+  const auto pointer
+      = std::format ("xdotool search --onlyvisible --name ^dt-temperature$ "
+                     "windowfocus --sync %1 mousemove --window %1 {} {} ",
+                     int (scale * (rect.origin.x + rect.size.width / 2)),
+                     int (scale * (rect.origin.y + rect.size.height / 2)));
+  const auto root = c.editor.current ();
+  const auto step = [&] (const char *gesture, float expected)
+    {
+      int status;
+      check (g_spawn_command_line_sync ((pointer + gesture).c_str (), nullptr,
+                                        nullptr, &status, nullptr)
+             && !status);
+      const auto value
+          = [&] { return present (c.find<calibration> (id)).temperature; };
+      const auto until = g_get_monotonic_time () + 2 * G_TIME_SPAN_SECOND;
+      while (value () != expected && g_get_monotonic_time () < until)
+        {
+          g_main_context_iteration (nullptr, false);
+          g_usleep (1000);
+        }
+      check (value () == expected);
+      gtk_test_widget_wait_for_draw (track);
+      check (gtk_spin_button_get_value (bauhaus::entry (slider)) == expected);
+    };
+  step ("click 4", 5028);
+  step ("key Down", 5003);
+  step ("key shift+Up", 5266);
+  step ("key ctrl+Down", 5263);
+  for (int i = 0; i < 4; ++i)
+    check (c.actions.send (session, undo{}) == action_result::changed);
+  check (c.editor.current () == root);
+  const operation_shortcut shortcut{ GDK_KEY_t,     {}, id, calibration::name,
+                                     "temperature", 1 };
+  check (activate_shortcut (std::array{ shortcut }, GDK_KEY_t, {}, c.editor,
+                            c.actions));
+  check (present (c.find<calibration> (id)).temperature == 5028);
+  check (c.actions.send (session, undo{}) == action_result::changed
+         && c.editor.current () == root);
+}
+
+void
 _adaptation (const panel_context &c)
 {
   auto &editor = c.editor;
@@ -122,6 +184,13 @@ _adaptation (const panel_context &c)
                                         std::string_view (calibration::name),
                                         &panel_definition::name)
                          ->build (c, id);
+  auto refresh = c.events.subscribe (
+      [&] (const edit_event &event)
+        {
+          if (const auto *live = std::get_if<live_edit> (&event);
+              live && live->session == editor.id ())
+            panel.refresh (present (c.find (id)));
+        });
   auto *window = GTK_WINDOW (gtk_window_new ());
   gtk_window_set_child (window, panel.widget);
   gtk_window_present (window);
@@ -138,7 +207,6 @@ _adaptation (const panel_context &c)
   send (copy.change);
   const auto conflict = [&] (bool expected)
     {
-      panel.refresh (present (c.find (id)));
       check (bool (module_warning (c, present (c.find (id)))) == expected);
       check (bool (module_warning (c, present (c.find (copy.id))))
              == expected);
@@ -157,8 +225,8 @@ _adaptation (const panel_context &c)
   send (set_enabled{ copy.id, false });
   conflict (false);
   send (replace_settings{ id, calibration{} });
-  panel.refresh (present (c.find (id)));
   check (label () == "D (daylight)");
+  _temperature (c, id, _field (panel.widget, "temperature"));
   bauhaus::reset (GTK_WIDGET (illuminant));
   check (label () == "as shot in camera"
          && c.find<calibration> (id)->illuminant == as_shot);

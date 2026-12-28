@@ -115,6 +115,7 @@ template <class T> struct field
   double soft_min = min, soft_max = max;
   const char *suffix = nullptr;
   bool hidden = false;
+  double reciprocal_step = 0;
 };
 
 namespace detail
@@ -129,10 +130,13 @@ describe (const std::vector<field<T>> &fields)
     {
       pre (!f.value.enumerated || !f.choices.empty ());
       pre (std::abs (f.display_scale) > 0 && f.step >= 0);
+      pre (f.reciprocal_step == 0
+           || (f.reciprocal_step > 0 && f.step == 0 && f.min > 0
+               && f.display_scale > 0 && f.choices.empty ()));
       auto &spec = result.emplace_back (
           f.key, f.label, f.value.write (initial), f.min, f.max, f.step,
           f.digits, f.choices, f.display_scale, f.tooltip, f.soft_min,
-          f.soft_max, f.suffix, f.hidden, f.value.record);
+          f.soft_max, f.suffix, f.hidden, f.value.record, f.reciprocal_step);
       if (!f.choices.empty ())
         {
           spec.min = spec.soft_min = 0;

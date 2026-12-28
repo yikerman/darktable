@@ -6,6 +6,7 @@
 */
 
 #include "ui/gui/shortcuts.hpp"
+#include "ui/gui/presets.hpp"
 #include "ui/gui/view_router.hpp"
 #include "ui/views/darkroom.hpp"
 
@@ -46,8 +47,6 @@ const setting<bool> load_defaults{ "accel", "load_defaults",
                                    true };
 const setting<bool> fallbacks{ "accel", "enable_fallbacks",
                                N_ ("enable fallbacks"), false };
-const setting<bool> zoom_step{ "bauhaus", "zoom_step",
-                               N_ ("scale slider step with min/max"), true };
 const setting<int> midi_port{
   "plugins/midi", "card", N_ ("MIDI card (-1 to disable)"), -1, -1, 255
 };
@@ -764,8 +763,13 @@ controller::dispatch (event next)
                 const auto original = limits;
                 limits = bauhaus::visible_limits (widget);
                 if (!d.settings ().get (zoom_step))
-                  limits.step = original.increment (original.soft_min,
-                                                    original.soft_max);
+                  {
+                    if (original.reciprocal_step)
+                      limits.reciprocal_step = original.reciprocal_step;
+                    else
+                      limits.step = original.increment (original.soft_min,
+                                                        original.soft_max);
+                  }
               }
           control.emplace<edit::scalar> (*spec, std::move (limits));
         }

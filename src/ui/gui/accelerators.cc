@@ -66,7 +66,9 @@ field_limits (const field_spec &field)
            field.digits,
            soft_lo,
            soft_hi,
-           field.suffix ? field.suffix : "" };
+           field.suffix ? field.suffix : "",
+           false,
+           field.reciprocal_step / scale };
 }
 
 static const char *
