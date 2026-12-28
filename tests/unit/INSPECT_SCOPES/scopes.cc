@@ -287,6 +287,10 @@ _markers (darkroom &room, work_queue &queue, instance_id exposure)
 
   g_signal_emit_by_name (button, "clicked");
   wait ();
+  _check (!gtk_widget_get_sensitive (add));
+  g_signal_emit_by_name (button, "clicked");
+  wait ();
+  _check (gtk_widget_get_sensitive (add));
   g_signal_emit_by_name (add, "clicked");
   wait ();
   auto *row = gtk_widget_get_last_child (picker.widget ());
