@@ -345,9 +345,13 @@ main (int argc, char **argv)
   png.output.metadata["artist"] = std::string ("name\0tail", 9);
   if (!_rejected (png))
     return 21;
+  tiff.output.mask_name = std::string ("bad\0name", 8);
+  if (!_rejected (tiff))
+    return 24;
   tiff.output.mask_name = "sky";
   tiff.output.format = export_format::png;
-  if (!_rejected (tiff))
+  if (supports_masks (export_format::png)
+      || supports_masks (export_format::copy) || !_rejected (tiff))
     return 22;
   for (const auto &entry : fs::directory_iterator (paths.output))
     if (entry.path ().filename ().string ().starts_with (".darktable-"))

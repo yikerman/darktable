@@ -490,7 +490,7 @@ derive_images (catalog_store &store, std::span<const original_input> sources,
               const auto job = tiff->prepare (output, request.delivery,
                                               pixels.bounds (), s->depth);
               auto encoded = deliver_pixels (request, { pixels, {} });
-              tiff->write (file.fd, encoded, nullptr, job, stop);
+              job.write (file.fd, encoded, {}, stop);
             }
           recipe += " edit="
                     + ai::digest (pinned_asset (encode_edit (doc.root)).id ());

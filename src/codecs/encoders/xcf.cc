@@ -7,10 +7,6 @@
 
 #include "codecs/encoders/encoder.h"
 #include "codecs/output_tags.h"
-#include "dt_hl_layer_f16_cpu.h"
-#include "dt_hl_layer_f32_cpu.h"
-#include "dt_hl_layer_u16_cpu.h"
-#include "dt_hl_layer_u8_cpu.h"
 
 extern "C"
 {
@@ -67,17 +63,6 @@ _check (int ok)
     throw std::runtime_error ("cannot write XCF");
 }
 
-template <typename T>
-void
-_packed (XCF *file, const image_buffer &image, auto kernel)
-{
-  auto samples = sample_buffer<T>::allocate (image.bounds (), image.format (),
-                                             image.grid ());
-  if (kernel (image.raw (), 0, samples.raw ()))
-    throw std::runtime_error ("XCF sample packing failed");
-  _check (xcf_add_data (file, samples.raw ()->host, samples.channels ()));
-}
-
 // libxcf accepts only a path and ignores fclose errors (libxcf/xcf.c:791-850).
 // reserve space for all tiles in a private memory file. disk writes use the
 // same checked, cancellable descriptor path as the other encoders.
@@ -109,7 +94,7 @@ struct xcf_stream
 };
 
 void
-_write (int fd, const encoded_image &image, const image_buffer *mask,
+_write (int fd, const encoded_image &image, std::span<const mask_layer> masks,
         const encoding_job &job, std::stop_token stop)
 {
   const auto &output = job.output;
@@ -121,14 +106,17 @@ _write (int fd, const encoded_image &image, const image_buffer *mask,
   const auto xmp = job.packets.xmp.empty () ? std::string{}
                                             : "GIMP_XMP_1" + job.packets.xmp;
   const auto tiles = ((r.width + 63u) / 64) * ((r.height + 63u) / 64);
-  const std::size_t data = std::size_t (r.width) * r.height * (4 + bool (mask))
+  const std::size_t data = std::size_t (r.width) * r.height
+                           * (4 + masks.size ())
                            * (sample_bits (image.depth) / 8);
   // XCF v12 stores 64-bit tile pointers but libxcf keeps list offsets in 32
   // bits
-  const auto size
+  auto size
       = data + 4096 + profile.size () + xmp.size () + exif.size ()
-        + (mask ? output.mask_name->size () : 0)
-        + tiles * (1 + bool (mask)) * (compressBound (65536) - 65536 + 8);
+        + tiles * (1 + masks.size ()) * (compressBound (65536) - 65536 + 8);
+  // channel header, hierarchy and list entries (libxcf/xcf.c:523-578,635-655)
+  for (const auto &mask : masks)
+    size += 256 + mask.name.size ();
   if (size > UINT32_MAX)
     throw std::length_error ("XCF exceeds writer limit");
 
@@ -151,7 +139,7 @@ _write (int fd, const encoded_image &image, const image_buffer *mask,
   set (XCF_HEIGHT, std::uint32_t (r.height));
   set (XCF_PRECISION, _precision (image));
   set (XCF_N_LAYERS, 1u);
-  set (XCF_N_CHANNELS, mask ? 1u : 0u);
+  set (XCF_N_CHANNELS, std::uint32_t (masks.size ()));
   set (XCF_OMIT_BASE_ALPHA, 0u);
   set (XCF_PROP, XCF_PROP_COMPRESSION,
        output.compression.value_or (XCF_PROP_COMPRESSION_ZLIB));
@@ -171,51 +159,30 @@ _write (int fd, const encoded_image &image, const image_buffer *mask,
   set (XCF_WIDTH, std::uint32_t (r.width));
   set (XCF_HEIGHT, std::uint32_t (r.height));
   set (XCF_NAME, "image");
-  if (image.depth == precision::f16)
-    _packed<std::uint16_t> (xcf, std::get<image_buffer> (image.pixels),
-                            dt_hl_layer_f16_cpu);
+  const auto add = [&] (const auto &pixels)
+    { _check (xcf_add_data (xcf, pixels.raw ()->host, pixels.channels ())); };
+  const auto pack = [&] (const image_buffer &pixels)
+    { std::visit (add, pack_layer (pixels, image.depth, pixels.format ())); };
+  if (floating_point (image.depth))
+    pack (std::get<image_buffer> (image.pixels));
   else
-    std::visit (
-        [&] (const auto &pixels)
-          {
-            if constexpr (std::is_same_v<std::decay_t<decltype (pixels)>,
-                                         image_buffer>)
-              if (pixels.row_stride () != 4 * r.width)
-                return _packed<float> (xcf, pixels, dt_hl_layer_f32_cpu);
-            _check (xcf_add_data (xcf, pixels.raw ()->host, 4));
-          },
-        image.pixels);
+    std::visit (add, image.pixels);
 
-  if (mask)
+  for (const auto &mask : masks)
     {
       check_canceled (stop);
       _check (xcf_add_channel (xcf));
-      set (XCF_NAME, output.mask_name->c_str ());
+      set (XCF_NAME, mask.name.c_str ());
       set (XCF_PROP, XCF_PROP_VISIBLE, 0u);
-      switch (image.depth)
-        {
-        case precision::u8:
-          _packed<std::uint8_t> (xcf, *mask, dt_hl_layer_u8_cpu);
-          break;
-        case precision::u16:
-          _packed<std::uint16_t> (xcf, *mask, dt_hl_layer_u16_cpu);
-          break;
-        case precision::f16:
-          _packed<std::uint16_t> (xcf, *mask, dt_hl_layer_f16_cpu);
-          break;
-        case precision::f32:
-          _packed<float> (xcf, *mask, dt_hl_layer_f32_cpu);
-          break;
-        default:
-          throw std::invalid_argument ("unsupported XCF mask precision");
-        }
+      pack (mask.pixels);
     }
   _check (xcf_close (file.release ()));
   stream.copy (fd, stop);
 }
 }
 
-extern const encoder xcf_encoder{ _validate,
-                                  _write,
-                                  { .xmp = true, .exif = true } };
+extern const encoder xcf_encoder{ .validate = _validate,
+                                  .encode = _write,
+                                  .metadata = { .xmp = true, .exif = true },
+                                  .mask_name_limit = UINT32_MAX - 1 };
 }

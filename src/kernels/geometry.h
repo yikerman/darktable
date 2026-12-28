@@ -11,17 +11,13 @@
 
 namespace dt
 {
-template <typename Input, typename Output>
+template <typename Output>
 void
-schedule_geometry (const Halide::Target &target, Input &input, Output &output,
-                   Halide::Var x, Halide::Var y, Halide::Var c)
+schedule_interleaved (const Halide::Target &target, Output &output,
+                      Halide::Var x, Halide::Var y, Halide::Var c)
 {
   using namespace Halide;
-  // raster masks and images share the same mapping
-  const Expr channels = output.dim (2).extent ();
-  input.dim (0).set_stride (channels);
-  input.dim (2).set_bounds (0, channels).set_stride (1);
-  output.dim (0).set_stride (channels);
+  output.dim (0).set_stride (output.dim (2).extent ());
   output.dim (2).set_min (0).set_stride (1);
   output.reorder (c, x, y);
   if (target.has_gpu_feature ())
@@ -31,6 +27,18 @@ schedule_geometry (const Halide::Target &target, Input &input, Output &output,
     }
   else
     output.parallel (y);
+}
+
+template <typename Input, typename Output>
+void
+schedule_geometry (const Halide::Target &target, Input &input, Output &output,
+                   Halide::Var x, Halide::Var y, Halide::Var c)
+{
+  // raster masks and images share the same mapping
+  const auto channels = output.dim (2).extent ();
+  input.dim (0).set_stride (channels);
+  input.dim (2).set_bounds (0, channels).set_stride (1);
+  schedule_interleaved (target, output, x, y, c);
 }
 }
 // clang-format off

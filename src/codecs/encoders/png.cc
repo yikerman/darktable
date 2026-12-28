@@ -22,7 +22,7 @@ _validate (const encoding_job &job)
   const auto depth = job.depth;
   if ((job.delivery.model != color_model::rgb
        && job.delivery.model != color_model::xyz)
-      || (depth != precision::u8 && depth != precision::u16) || o.mask_name
+      || (depth != precision::u8 && depth != precision::u16)
       || job.packets.exif.size () > PNG_UINT_31_MAX
       || job.packets.xmp.size () > PNG_UINT_31_MAX
       || job.packets.iptc.size () > PNG_UINT_31_MAX / 3 || o.discard_alpha
@@ -131,7 +131,7 @@ _rows (int fd, const sample_buffer<T> &pixels, const encoded_image &image,
 }
 
 static void
-_write (int fd, const encoded_image &image, const image_buffer *,
+_write (int fd, const encoded_image &image, std::span<const mask_layer>,
         const encoding_job &job, std::stop_token stop)
 {
   std::optional<light_levels> levels;

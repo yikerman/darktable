@@ -21,15 +21,14 @@ _validate (const encoding_job &job)
   const auto &r = job.region;
   if (job.delivery.model != color_model::rgb || job.depth != precision::u8
       || dt_colorspaces_hdr_transfer (job.delivery.settings.type)
-      || o.mask_name || o.webp < webp_hint::automatic
-      || o.webp > webp_hint::graphic || quality < 0 || quality > 100
-      || (lossless != 0 && lossless != 1) || r.width > WEBP_MAX_DIMENSION
-      || r.height > WEBP_MAX_DIMENSION)
+      || o.webp < webp_hint::automatic || o.webp > webp_hint::graphic
+      || quality < 0 || quality > 100 || (lossless != 0 && lossless != 1)
+      || r.width > WEBP_MAX_DIMENSION || r.height > WEBP_MAX_DIMENSION)
     throw std::invalid_argument ("unsupported WebP output");
 }
 
 static void
-_write (int fd, const encoded_image &image, const image_buffer *,
+_write (int fd, const encoded_image &image, std::span<const mask_layer>,
         const encoding_job &job, std::stop_token stop)
 {
   const auto &output = job.output;

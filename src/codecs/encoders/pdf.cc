@@ -28,8 +28,8 @@ _validate (const encoding_job &job)
   const auto p = o.pdf.value_or (pdf_page{});
   const auto depth = job.depth;
   const int compression = o.compression.value_or (6);
-  if ((depth != precision::u8 && depth != precision::u16) || o.mask_name
-      || o.quality || compression < 0 || compression > 9
+  if ((depth != precision::u8 && depth != precision::u16) || o.quality
+      || compression < 0 || compression > 9
       || dt_colorspaces_hdr_transfer (job.delivery.settings.type)
       || !(p.width_points > 0 && p.width_points <= 14400 && p.height_points > 0
            && p.height_points <= 14400 && p.dpi >= 1 && p.dpi <= 5000
@@ -255,7 +255,7 @@ _page (document &doc, double width, double height,
 }
 
 void
-_write (int fd, const encoded_image &image, const image_buffer *,
+_write (int fd, const encoded_image &image, std::span<const mask_layer>,
         const encoding_job &job, std::stop_token stop)
 {
   const auto &output = job.output;

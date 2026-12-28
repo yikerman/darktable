@@ -17,9 +17,9 @@ _validate (const encoding_job &job)
   const auto &output = job.output;
   const auto quality = output.quality.value_or (100);
   const auto effort = output.compression.value_or (7);
-  if (job.delivery.model != color_model::rgb || output.mask_name
-      || output.discard_alpha || quality < 0 || quality > 100 || effort < 1
-      || effort > 10 || output.decoding_speed < 0 || output.decoding_speed > 4
+  if (job.delivery.model != color_model::rgb || output.discard_alpha
+      || quality < 0 || quality > 100 || effort < 1 || effort > 10
+      || output.decoding_speed < 0 || output.decoding_speed > 4
       || (quality == 100 && !output.keep_profile))
     throw std::invalid_argument ("unsupported JPEG XL settings");
 }
@@ -32,7 +32,7 @@ _check (JxlEncoderStatus status)
 }
 
 static void
-_write (int fd, const encoded_image &image, const image_buffer *,
+_write (int fd, const encoded_image &image, std::span<const mask_layer>,
         const encoding_job &job, std::stop_token stop)
 {
   const auto &output = job.output;

@@ -51,7 +51,7 @@ _validate (const encoding_job &job)
 }
 
 static void
-_write (int fd, const encoded_image &image, const image_buffer *,
+_write (int fd, const encoded_image &image, std::span<const mask_layer>,
         const encoding_job &job, std::stop_token stop)
 {
   const auto &output = job.output;

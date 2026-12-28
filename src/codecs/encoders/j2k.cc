@@ -32,8 +32,8 @@ _validate (const encoding_job &job)
       || dt_colorspaces_hdr_transfer (target.settings.type)
       || (depth != precision::u8 && depth != precision::u10
           && depth != precision::u12 && depth != precision::u16)
-      || !o.discard_alpha || o.mask_name || o.compression || quality < 1
-      || quality > 100 || o.cinema < cinema_preset::none
+      || !o.discard_alpha || o.compression || quality < 1 || quality > 100
+      || o.cinema < cinema_preset::none
       || o.cinema > cinema_preset::cinema4k_24
       || job.packets.xmp.size () > UINT32_MAX - 24
       || job.packets.exif.size () > UINT32_MAX - 24
@@ -81,7 +81,7 @@ _metadata (int fd, const metadata_packets &packets, std::stop_token stop)
 }
 
 static void
-_write (int fd, const encoded_image &image, const image_buffer *,
+_write (int fd, const encoded_image &image, std::span<const mask_layer>,
         const encoding_job &job, std::stop_token stop)
 {
   const auto &output = job.output;

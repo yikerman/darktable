@@ -83,6 +83,7 @@ struct metadata_support
 };
 
 metadata_support supported_metadata (export_format format);
+bool supports_masks (export_format format);
 
 struct export_output
 {

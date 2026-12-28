@@ -5,8 +5,10 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "codecs/encoders/encoder.h"
 #include "codecs/input.h"
 #include "ops/exposure/settings.h"
+#include "runtime/delivery.h"
 #include "session/edited_export.h"
 #include "tests/unit/EMBED_METADATA/selection.h"
 #include "tests/unit/INPUT/fixtures.h"
@@ -95,11 +97,150 @@ _full (pinned_export job)
          && pinned_source::read (job.output.path)->id () == before);
 }
 
+static pinned_export
+_layers (pinned_export job, unsigned count = 2)
+{
+  const auto &request = *job.request;
+  const auto &options = request.options;
+  job.output.mask_name.reset ();
+  cases::select_metadata (job.output);
+  const auto format = job.output.format;
+  CHECK (supports_masks (format));
+  const auto encoding = find_encoder (format)->prepare (
+      job.output, request.delivery, options.region, options.depth);
+  constexpr sample_format coverage{ color_model::none,
+                                    channel_role::coverage };
+  const auto plane = [&]
+    {
+      return image_buffer::allocate ({ 0, 0, 6, 3 }, coverage)
+          .crop (options.region);
+    };
+  std::vector<mask_layer> masks{ { "sky_1", plane () },
+                                 { "foreground", plane () } };
+  auto pixels = image_buffer::allocate (
+      options.region, { color_model::rgb, channel_role::alpha });
+  for (int y = 0; y < 3; ++y)
+    for (int x = 0; x < 4; ++x)
+      {
+        for (int c = 0; c < 4; ++c)
+          pixels (x, y, c) = cases::chart[y * 5 + x][c];
+        masks[0].pixels (x, y) = x % 2 ? 0.f : .5f;
+        masks[1].pixels (x, y) = y == 1 ? .5f : 0.f;
+      }
+  const auto image = deliver_pixels (request, { pixels, {} });
+  const auto publish = [&] (std::span<const mask_layer> selected)
+    {
+      return detail::publish_file (
+          job.output.path, {},
+          [&] (int fd) { encoding.write (fd, image, selected, {}); });
+    };
+  const auto invalid = [&] (mask_layer layer)
+    {
+      const std::array wrong{ masks[0], std::move (layer) };
+      try
+        {
+          publish (wrong);
+          CHECK (false);
+        }
+      catch (const std::invalid_argument &)
+        {
+          CHECK (!fs::exists (job.output.path));
+        }
+    };
+  invalid (masks[0]);
+  invalid ({ "", plane () });
+  invalid ({ std::string ("a\0b", 3), plane () });
+  invalid ({ "image", pixels });
+  invalid ({ "small", masks[1].pixels.crop ({ 0, 0, 3, 3 }) });
+  invalid ({ "shifted", image_buffer::allocate (options.region, coverage,
+                                                { 1, .5, 0 }) });
+  if (format == export_format::exr)
+    invalid ({ std::string (254, 'a'), plane () });
+  CHECK (publish (std::span (masks).first (count)).status
+         == file_status::delivered);
+  return job;
+}
+
+template <typename T>
+static void
+_tiff (pinned_export job, T half, T one, T alpha, unsigned count = 2)
+{
+  job.output.compression = 6;
+  _layers (job, count);
+  std::unique_ptr<TIFF, decltype (&TIFFClose)> file (
+      TIFFOpen (job.output.path.c_str (), "r"), TIFFClose);
+  auto *t = file.get ();
+  CHECK (t && TIFFNumberOfDirectories (t) == 1 + count);
+  const auto depth = job.request->options.depth;
+  const auto sample
+      = floating_point (depth) ? SAMPLEFORMAT_IEEEFP : SAMPLEFORMAT_UINT;
+  const std::array names{ "image", "sky_1", "foreground" };
+  for (unsigned i = 0; i <= count; ++i)
+    {
+      CHECK (TIFFSetDirectory (t, i));
+      std::uint32_t width, height;
+      std::uint16_t channels, bits, type, photo, n, *extra;
+      CHECK (TIFFGetField (t, TIFFTAG_IMAGEWIDTH, &width) && width == 4
+             && TIFFGetField (t, TIFFTAG_IMAGELENGTH, &height) && height == 3
+             && TIFFGetField (t, TIFFTAG_SAMPLESPERPIXEL, &channels)
+             && channels == 4 && TIFFGetField (t, TIFFTAG_BITSPERSAMPLE, &bits)
+             && bits == sizeof (T) * 8
+             && TIFFGetField (t, TIFFTAG_SAMPLEFORMAT, &type) && type == sample
+             && TIFFGetField (t, TIFFTAG_PHOTOMETRIC, &photo)
+             && photo == PHOTOMETRIC_RGB
+             && TIFFGetField (t, TIFFTAG_EXTRASAMPLES, &n, &extra) && n == 1
+             && *extra == EXTRASAMPLE_UNASSALPHA);
+      char *name;
+      std::uint16_t page, pages;
+      if (count)
+        CHECK (TIFFGetField (t, TIFFTAG_PAGENUMBER, &page, &pages) && page == i
+               && pages == count + 1
+               && TIFFGetField (t, TIFFTAG_PAGENAME, &name)
+               && std::string_view (name) == names[i]);
+      else
+        CHECK (!TIFFGetField (t, TIFFTAG_PAGENUMBER, &page, &pages));
+      std::array<T, 16> row;
+      if (!i)
+        {
+          std::uint32_t size;
+          const std::uint8_t *data;
+          CHECK (TIFFGetField (t, TIFFTAG_ICCPROFILE, &size, &data)
+                 && pinned_asset ({ data, size }).id ()
+                        == builtin_icc (DT_COLORSPACE_LIN_REC709).id ());
+          CHECK (
+              TIFFGetField (t, TIFFTAG_XMLPACKET, &size, &data)
+              && std::string_view (reinterpret_cast<const char *> (data), size)
+                     .contains ("snow &amp; sky"));
+          CHECK (TIFFReadScanline (t, row.data (), 0) >= 0 && row[3] == alpha
+                 && row[12] == half);
+          std::uint64_t exif;
+          float seconds;
+          CHECK (TIFFGetField (t, TIFFTAG_EXIFIFD, &exif)
+                 && TIFFReadEXIFDirectory (t, exif)
+                 && TIFFGetField (t, EXIFTAG_EXPOSURETIME, &seconds)
+                 && seconds == .004f);
+          continue;
+        }
+      for (int y = 0; y < 3; ++y)
+        {
+          CHECK (TIFFReadScanline (t, row.data (), y) >= 0);
+          for (int x = 0; x < 4; ++x)
+            {
+              const auto value = (i == 1 ? x % 2 == 0 : y == 1) ? half : T{};
+              CHECK (row[4 * x] == value && row[4 * x + 1] == value
+                     && row[4 * x + 2] == value && row[4 * x + 3] == one);
+            }
+        }
+    }
+}
+
 #ifdef DT_TEST_EXR
 static void
 _exr (const pinned_export &job)
 {
-  _save (job);
+  const bool single = job.output.mask_name.has_value ();
+  if (single)
+    _save (job);
   Imf::InputFile file (job.output.path.c_str (), 1);
   const auto &header = file.header ();
   const auto box = header.dataWindow ();
@@ -126,12 +267,22 @@ _exr (const pinned_export &job)
   const auto type
       = job.request->options.depth == precision::f16 ? Imf::HALF : Imf::FLOAT;
   Imf::FrameBuffer frame;
-  float data[5][12]{};
-  const char *names[]{ "R", "G", "B", "A", "sky_1.Y" };
-  for (int i = 0; i < 5; ++i)
+  float data[6][12]{};
+  const char *names[]{ "R", "G", "B", "A", "sky_1.Y", "foreground.Y" };
+  auto channel = header.channels ().begin ();
+  for (auto key : { "A", "B", "G", "R", "foreground.Y", "sky_1.Y" })
+    {
+      if (single && std::string_view (key) == "foreground.Y")
+        continue;
+      CHECK (channel != header.channels ().end ()
+             && std::string_view (channel.name ()) == key);
+      ++channel;
+    }
+  CHECK (channel == header.channels ().end ());
+  for (int i = 0; i < (single ? 5 : 6); ++i)
     {
       CHECK (header.channels ()[names[i]].type
-             == (i == 4 ? Imf::FLOAT : type));
+             == (single && i == 4 ? Imf::FLOAT : type));
       frame.insert (names[i],
                     Imf::Slice (Imf::FLOAT, reinterpret_cast<char *> (data[i]),
                                 sizeof (float), 4 * sizeof (float)));
@@ -143,6 +294,10 @@ _exr (const pinned_export &job)
   CHECK (data[3][0] == .75f && data[3][1] == .375f);
   CHECK (data[4][0] == .5f && data[4][1] == 0 && data[4][4] == .5f
          && data[4][5] == 0);
+  if (!single)
+    for (int i = 0; i < 12; ++i)
+      CHECK (data[4][i] == (i % 2 ? 0.f : .5f)
+             && data[5][i] == (i / 4 == 1 ? .5f : 0.f));
 }
 #endif
 
@@ -195,13 +350,13 @@ struct xcf_reader
 
   std::vector<std::uint8_t>
   object (std::size_t offset, std::size_t end, bool layer, int bytes,
-          bool compressed)
+          bool compressed, std::string_view channel = "sky_1")
   {
     cursor = offset;
     CHECK (number () == 4 && number () == 3);
     if (layer)
       CHECK (number () == 1);
-    CHECK (name () == (layer ? "image" : "sky_1"));
+    CHECK (name () == (layer ? "image" : channel));
     const auto props = properties ();
     CHECK (xcf_reader{ props.at (8) }.number () == unsigned (layer));
     cursor = number (8);
@@ -234,7 +389,8 @@ static std::vector<std::uint8_t>
 _layer (const pinned_export &job, unsigned precision_code, int bytes,
         unsigned half)
 {
-  _save (job);
+  if (job.output.mask_name)
+    _save (job);
   const auto source = pinned_source::read (job.output.path).value ();
   xcf_reader reader{ source.bytes () };
   CHECK (reader.text (14) == std::string_view ("gimp xcf v012\0", 14));
@@ -266,13 +422,28 @@ _layer (const pinned_export &job, unsigned precision_code, int bytes,
   const auto layer = reader.number (8);
   CHECK (reader.number (8) == 0);
   const auto mask = reader.number (8);
+  const auto end
+      = job.output.mask_name ? source.bytes ().size () : reader.number (8);
   CHECK (reader.number (8) == 0);
-  const auto field = reader.object (mask, source.bytes ().size (), false,
-                                    bytes, compressed);
+  if (!job.output.mask_name)
+    {
+      const auto second = reader.object (end, source.bytes ().size (), false,
+                                         bytes, compressed, "foreground");
+      xcf_reader channel{ second };
+      for (int i = 0; i < 12; ++i)
+        CHECK (channel.number (bytes) == (i / 4 == 1 ? half : 0));
+    }
+  const auto field = reader.object (mask, end, false, bytes, compressed);
   xcf_reader coverage{ field };
-  CHECK (coverage.number (bytes) == half && coverage.number (bytes) == 0);
-  coverage.take (2 * bytes);
-  CHECK (coverage.number (bytes) == half && coverage.number (bytes) == 0);
+  if (job.output.mask_name)
+    {
+      CHECK (coverage.number (bytes) == half && coverage.number (bytes) == 0);
+      coverage.take (2 * bytes);
+      CHECK (coverage.number (bytes) == half && coverage.number (bytes) == 0);
+    }
+  else
+    for (int i = 0; i < 12; ++i)
+      CHECK (coverage.number (bytes) == (i % 2 ? 0 : half));
   return reader.object (layer, mask, true, bytes, compressed);
 }
 
@@ -295,7 +466,7 @@ _xcf (const pinned_export &job, unsigned precision_code, int bytes,
 #endif
 
 int
-main ()
+main (int argc, char **argv)
 {
   cases::profile paths;
   const auto original = paths.home / "source.tif";
@@ -329,6 +500,50 @@ main ()
           bind_target ({ target, "", DT_INTENT_PERCEPTUAL, 0, peak }));
     };
 
+  _tiff<std::uint8_t> (job (export_format::tiff, precision::u8, "eight.tif"),
+                       128, 255, 191);
+  _tiff<std::uint16_t> (job (export_format::tiff, precision::u16, "high.tif"),
+                        32768, 65535, 49151);
+  _tiff<std::uint16_t> (job (export_format::tiff, precision::f16, "half.tif"),
+                        0x3800, 0x3c00, 0x3a00);
+  _tiff (job (export_format::tiff, precision::f32, "full.tif"), .5f, 1.f,
+         .75f);
+  _tiff<std::uint8_t> (job (export_format::tiff, precision::u8, "one.tif"),
+                       128, 255, 191, 1);
+  _tiff<std::uint8_t> (job (export_format::tiff, precision::u8, "plain.tif"),
+                       128, 255, 191, 0);
+
+  if (argc > 1)
+    {
+      const auto printer = bind_target (
+          { DT_COLORSPACE_FILE, "printer.icc", DT_INTENT_PERCEPTUAL, 0, 203 },
+          pinned_asset::read (argv[1]));
+      render_options options{ { 0, 0, 4, 3 } };
+      options.depth = precision::u16;
+      options.format = { color_model::cmyk, channel_role::ink };
+      const auto path = paths.output / "inks.tif";
+      _layers (pin_export (root, assets, options, { path }, printer));
+      std::unique_ptr<TIFF, decltype (&TIFFClose)> file (
+          TIFFOpen (path.c_str (), "r"), TIFFClose);
+      auto *t = file.get ();
+      std::uint16_t channels, photo, bits;
+      CHECK (t && TIFFNumberOfDirectories (t) == 3
+             && TIFFGetField (t, TIFFTAG_PHOTOMETRIC, &photo)
+             && photo == PHOTOMETRIC_SEPARATED);
+      for (int page = 1; page <= 2; ++page)
+        {
+          std::array<std::uint16_t, 4> row;
+          CHECK (TIFFReadDirectory (t)
+                 && TIFFGetField (t, TIFFTAG_SAMPLESPERPIXEL, &channels)
+                 && channels == 1
+                 && TIFFGetField (t, TIFFTAG_PHOTOMETRIC, &photo)
+                 && photo == PHOTOMETRIC_MINISBLACK
+                 && TIFFGetField (t, TIFFTAG_BITSPERSAMPLE, &bits)
+                 && bits == 16 && TIFFReadScanline (t, row.data (), 1) >= 0
+                 && row[0] == 32768 && row[1] == (page == 1 ? 0 : 32768));
+        }
+    }
+
   auto exr = job (export_format::exr, precision::f32, "full.exr");
   const auto xcf = job (export_format::xcf, precision::f32, "full.xcf",
                         DT_COLORSPACE_LIN_REC709, 406);
@@ -336,6 +551,8 @@ main ()
   CHECK (format_available (export_format::exr));
   cases::select_metadata (exr.output);
   _exr (exr);
+  _exr (_layers (job (export_format::exr, precision::f16, "layers16.exr")));
+  _exr (_layers (job (export_format::exr, precision::f32, "layers32.exr")));
   _exr (job (export_format::exr, precision::f16, "half.exr"));
   for (auto type : { DT_COLORSPACE_LIN_REC2020, DT_COLORSPACE_PROPHOTO_RGB })
     {
@@ -370,6 +587,10 @@ main ()
   CHECK (format_available (export_format::xcf));
   CHECK (_rejected (job (export_format::xcf, precision::u16, "linear.xcf",
                          DT_COLORSPACE_LIN_REC709, 406)));
+  _xcf (_layers (job (export_format::xcf, precision::u16, "layers16.xcf")),
+        200, 2, 20480, 49151, 32768);
+  _xcf (_layers (job (export_format::xcf, precision::f32, "layers32.xcf")),
+        600, 4, 0x3ea00000, 0x3f400000, 0x3f000000);
   _xcf (xcf, 600, 4, 0x3ea00000, 0x3f400000, 0x3f000000);
   _xcf (job (export_format::xcf, precision::f16, "half.xcf",
              DT_COLORSPACE_LIN_REC709, 406),

@@ -12,14 +12,13 @@
 #include "runtime/dispatch.h"
 #include "runtime/photo.h"
 
-#include <algorithm>
 #include <fcntl.h>
-#include <glib.h>
 #include <glib/gi18n.h>
 #include <unistd.h>
 
 #include <cerrno>
 #include <system_error>
+#include <vector>
 
 namespace dt
 {
@@ -47,16 +46,6 @@ struct temporary
 
   temporary (const temporary &) = delete;
 };
-
-bool
-_text (const std::string &value)
-{
-  if (!g_utf8_validate (value.data (), value.size (), nullptr))
-    return false;
-  return std::ranges::none_of (
-      value, [] (unsigned char c)
-        { return c < 0x20 && c != '\n' && c != '\r' && c != '\t'; });
-}
 
 std::optional<encoding_job>
 _check (const pinned_export &job)
@@ -107,9 +96,7 @@ _check (const pinned_export &job)
       || !options.unframed.empty () || options.format != format
       || (ink && (out.discard_alpha || !ink_depth)))
     throw std::invalid_argument ("unsupported file delivery");
-  if (out.mask_name
-      && (!options.plane || out.mask_name->empty ()
-          || !_text (*out.mask_name)))
+  if (out.mask_name && !options.plane)
     throw std::invalid_argument (
         "a named mask requires a selected coverage plane");
   const auto &target = request.delivery.settings;
@@ -150,9 +137,10 @@ _encode (int fd, const encoding_job &encoding, const pinned_export &job,
                        : xyz_encoding::icc_d50;
   const auto result = deliver_pixels (request, evaluated, xyz);
   check_canceled (stop);
-  encoding.codec.write (fd, result,
-                        job.output.mask_name ? &*evaluated.plane : nullptr,
-                        encoding, stop);
+  std::vector<mask_layer> masks;
+  if (job.output.mask_name)
+    masks.push_back ({ *job.output.mask_name, *evaluated.plane });
+  encoding.write (fd, result, masks, stop);
 }
 }
 

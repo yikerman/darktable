@@ -54,7 +54,7 @@ _validate (const encoding_job &job)
   if ((target.model != color_model::rgb && target.model != color_model::xyz)
       || job.depth != precision::u8
       || dt_colorspaces_hdr_transfer (target.settings.type) || !o.discard_alpha
-      || o.mask_name || o.compression || quality < 1 || quality > 100
+      || o.compression || quality < 1 || quality > 100
       || r.width > JPEG_MAX_DIMENSION || r.height > JPEG_MAX_DIMENSION)
     throw std::invalid_argument ("unsupported JPEG output");
   const auto &packets = job.packets;
@@ -75,7 +75,7 @@ struct jpeg_error
 };
 
 static void
-_write (int fd, const encoded_image &image, const image_buffer *,
+_write (int fd, const encoded_image &image, std::span<const mask_layer>,
         const encoding_job &job, std::stop_token stop)
 {
   const auto &output = job.output;

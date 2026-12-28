@@ -7,7 +7,6 @@
 
 #include "codecs/encoders/encoder.h"
 #include "codecs/output_tags.h"
-#include "dt_hl_layer_f16_cpu.h"
 
 #include <exiv2/exiv2.hpp>
 #include <glib/gi18n.h>
@@ -35,7 +34,8 @@ _validate (const encoding_job &job)
 template <typename T>
 static void
 _page (TIFF *t, const sample_buffer<T> &pixels, precision depth,
-       const pinned_asset *icc, const encoding_job &job, std::stop_token stop)
+       const pinned_asset *icc, const encoding_job &job, std::stop_token stop,
+       std::span<const mask_layer> masks, std::size_t page)
 {
   const auto &output = job.output;
   const auto tag = [&] (ttag_t id, auto... args)
@@ -65,12 +65,17 @@ _page (TIFF *t, const sample_buffer<T> &pixels, precision depth,
       tag (TIFFTAG_COMPRESSION, COMPRESSION_ADOBE_DEFLATE);
       tag (TIFFTAG_ZIPQUALITY, *output.compression);
     }
-  if (output.mask_name)
+  if (!masks.empty ())
     {
       tag (TIFFTAG_SUBFILETYPE, FILETYPE_PAGE);
-      tag (TIFFTAG_PAGENUMBER, icc ? 0 : 1, 2);
+      tag (TIFFTAG_PAGENUMBER, int (page), int (masks.size () + 1));
+      if (page || !output.mask_name)
+        tag (TIFFTAG_PAGENAME,
+             page ? masks[page - 1].name.c_str () : _ ("image"));
     }
-  if (icc)
+  if (pixels.channels () == 1)
+    tag (TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISBLACK);
+  else
     {
       const bool inks = pixels.format ().role == channel_role::ink;
       tag (TIFFTAG_PHOTOMETRIC,
@@ -82,6 +87,9 @@ _page (TIFF *t, const sample_buffer<T> &pixels, precision depth,
           std::uint16_t alpha = EXTRASAMPLE_UNASSALPHA;
           tag (TIFFTAG_EXTRASAMPLES, 1, &alpha);
         }
+    }
+  if (icc)
+    {
       tag (TIFFTAG_ICCPROFILE, std::uint32_t (icc->bytes ().size ()),
            icc->bytes ().data ());
       tag (TIFFTAG_SOFTWARE, "darktable");
@@ -100,13 +108,6 @@ _page (TIFF *t, const sample_buffer<T> &pixels, precision depth,
       };
       for (const auto &[key, value] : output.metadata)
         tag (fields.at (key), value.c_str ());
-    }
-  else
-    {
-      // coverage is a scalar, independent of color transforms and image
-      // quantization
-      tag (TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISBLACK);
-      tag (TIFFTAG_PAGENAME, output.mask_name->c_str ());
     }
   for (int y = 0; y < r.height; ++y)
     {
@@ -157,44 +158,87 @@ _merge (int fd, const encoding_job &job, std::stop_token stop)
     throw std::system_error (errno, std::generic_category ());
 }
 
-static void
-_write (int fd, const encoded_image &image, const image_buffer *mask,
-        const encoding_job &job, std::stop_token stop)
+static auto
+_open (int fd, const char *mode)
 {
   const int copy = dup (fd);
   if (copy < 0)
     throw std::system_error (errno, std::generic_category ());
   std::unique_ptr<TIFF, decltype (&TIFFClose)> file (
-      TIFFFdOpen (copy, "output", "w"), TIFFClose);
+      TIFFFdOpen (copy, "output", mode), TIFFClose);
   if (!file)
     {
       close (copy);
       throw std::runtime_error ("cannot open TIFF");
     }
+  return file;
+}
+
+static void
+_write (int fd, const encoded_image &image, std::span<const mask_layer> masks,
+        const encoding_job &job, std::stop_token stop)
+{
+  if (masks.size () >= UINT16_MAX)
+    throw std::length_error (_ ("too many TIFF pages"));
+  auto file = _open (fd, "w");
   const auto icc = embedded_icc (image);
   const auto page = [&] (const auto &pixels)
-    { _page (file.get (), pixels, image.depth, &icc, job, stop); };
+    { _page (file.get (), pixels, image.depth, &icc, job, stop, masks, 0); };
   if (image.depth == precision::f16)
     {
       const auto &pixels = std::get<image_buffer> (image.pixels);
-      auto half = sample_buffer<std::uint16_t>::allocate (
-          pixels.bounds (), pixels.format (), pixels.grid ());
-      if (dt_hl_layer_f16_cpu (pixels.raw (), 0, half.raw ()))
-        throw std::runtime_error ("TIFF sample packing failed");
-      page (half);
+      std::visit (page, pack_layer (pixels, image.depth, pixels.format ()));
     }
   else
     std::visit (page, image.pixels);
-  if (mask)
-    _page (file.get (), *mask, precision::f32, nullptr, job, stop);
-  if (!TIFFFlush (file.get ()))
-    throw std::runtime_error ("cannot finish TIFF");
-  file.reset ();
+
+  const auto finish = [&]
+    {
+      if (!TIFFFlush (file.get ()))
+        throw std::runtime_error ("cannot finish TIFF");
+      file.reset ();
+    };
+  // append pages after Exiv2 rewrites the main directory (tiff.c:356)
   if (!job.packets.exif.empty ())
-    _merge (fd, job, stop);
+    {
+      finish ();
+      _merge (fd, job, stop);
+      if (masks.empty ())
+        return;
+      if (lseek (fd, 0, SEEK_SET) < 0)
+        throw std::system_error (errno, std::generic_category ());
+      file = _open (fd, "a");
+    }
+  for (std::size_t i = 0; i < masks.size (); ++i)
+    {
+      check_canceled (stop);
+      const auto &plane = masks[i].pixels;
+      if (job.output.mask_name)
+        _page (file.get (), plane, precision::f32, nullptr, job, stop, masks,
+               i + 1);
+      else
+        {
+          // match RGBA pages for GIMP without treating coverage as ink
+          const auto format
+              = job.delivery.model == color_model::cmyk
+                    ? plane.format ()
+                    : sample_format{ color_model::rgb, channel_role::alpha };
+          std::visit (
+              [&] (const auto &pixels)
+                {
+                  _page (file.get (), pixels, image.depth, nullptr, job, stop,
+                         masks, i + 1);
+                },
+              pack_layer (plane, image.depth, format));
+        }
+    }
+  finish ();
 }
 
 extern const encoder tiff_encoder{
-  _validate, _write, { .xmp = true, .exif = true, .iptc = true }
+  .validate = _validate,
+  .encode = _write,
+  .metadata = { .xmp = true, .exif = true, .iptc = true },
+  .mask_name_limit = UINT32_MAX - 1
 };
 }

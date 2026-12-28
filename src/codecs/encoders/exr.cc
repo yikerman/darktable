@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <climits>
 #include <system_error>
+#include <vector>
 
 namespace dt
 {
@@ -35,8 +36,7 @@ _validate (const encoding_job &job)
   if (!job.delivery.linear_rgb || !floating_point (job.depth)
       || job.packets.exif.size () > INT_MAX - 4
       || job.packets.xmp.size () > INT_MAX || o.discard_alpha || o.quality
-      || compression < 0 || compression >= Imf::NUM_COMPRESSION_METHODS
-      || (o.mask_name && o.mask_name->size () + 2 > Imf::Name::MAX_LENGTH))
+      || compression < 0 || compression >= Imf::NUM_COMPRESSION_METHODS)
     throw std::invalid_argument ("unsupported EXR output");
 }
 
@@ -123,7 +123,7 @@ _primaries (const encoded_image &image)
 
 template <typename T>
 void
-_encode (int fd, const encoded_image &image, const image_buffer *mask,
+_encode (int fd, const encoded_image &image, std::span<const mask_layer> masks,
          const encoding_job &job, std::stop_token stop, auto kernel)
 {
   const auto &output = job.output;
@@ -167,14 +167,25 @@ _encode (int fd, const encoded_image &image, const image_buffer *mask,
                                 4 * sizeof (T),
                                 pixels.row_stride () * sizeof (T)));
     }
-  if (mask)
+  std::vector<coded_pixels> layers;
+  const bool half = type == Imf::HALF && !output.mask_name;
+  const auto channel = half ? Imf::HALF : Imf::FLOAT;
+  const auto stride = half ? sizeof (std::uint16_t) : sizeof (float);
+  for (const auto &mask : masks)
     {
-      const auto name = *output.mask_name + ".Y";
-      header.channels ().insert (name, Imf::Channel (Imf::FLOAT, 1, 1, true));
-      frame.insert (
-          name, Imf::Slice (
-                    Imf::FLOAT, reinterpret_cast<char *> (mask->raw ()->host),
-                    sizeof (float), mask->row_stride () * sizeof (float)));
+      check_canceled (stop);
+      const auto name = mask.name + ".Y";
+      header.channels ().insert (name, Imf::Channel (channel, 1, 1, true));
+      auto *data = mask.pixels.raw ();
+      if (half)
+        {
+          auto &packed = layers.emplace_back (
+              pack_layer (mask.pixels, image.depth, mask.pixels.format ()));
+          data = std::get<sample_buffer<std::uint16_t>> (packed).raw ();
+        }
+      frame.insert (name,
+                    Imf::Slice (channel, reinterpret_cast<char *> (data->host),
+                                stride, data->dim[1].stride * stride));
     }
 
   exr_stream stream (fd);
@@ -192,17 +203,19 @@ _encode (int fd, const encoded_image &image, const image_buffer *mask,
 }
 
 void
-_write (int fd, const encoded_image &image, const image_buffer *mask,
+_write (int fd, const encoded_image &image, std::span<const mask_layer> masks,
         const encoding_job &job, std::stop_token stop)
 {
   if (image.depth == precision::f16)
-    _encode<std::uint16_t> (fd, image, mask, job, stop, dt_hl_layer_f16_cpu);
+    _encode<std::uint16_t> (fd, image, masks, job, stop, dt_hl_layer_f16_cpu);
   else
-    _encode<float> (fd, image, mask, job, stop, dt_hl_layer_f32_cpu);
+    _encode<float> (fd, image, masks, job, stop, dt_hl_layer_f32_cpu);
 }
 }
 
-extern const encoder exr_encoder{ _validate,
-                                  _write,
-                                  { .xmp = true, .exif = true } };
+extern const encoder exr_encoder{ .validate = _validate,
+                                  .encode = _write,
+                                  .metadata = { .xmp = true, .exif = true },
+                                  .mask_name_limit
+                                  = Imf::Name::MAX_LENGTH - 2 };
 }

@@ -16,7 +16,8 @@ target_link_libraries(dt_output_tags PUBLIC dt_buffer dt_target PRIVATE dt_input
 
 add_library(dt_encoders STATIC encoders/encoder.cc encoders/metadata.cc export_metadata.cc)
 target_link_libraries(dt_encoders PUBLIC dt_buffer dt_target dt_queue PRIVATE dt_output_tags dt_geo PkgConfig::GLIB PkgConfig::EXIV2
-  dt_hl_pq_light_u8_cpu dt_hl_pq_light_u16_cpu dt_hl_pq_light_f32_cpu)
+  dt_hl_pq_light_u8_cpu dt_hl_pq_light_u16_cpu dt_hl_pq_light_f32_cpu
+  dt_hl_layer_u8_cpu dt_hl_layer_u16_cpu dt_hl_layer_f16_cpu dt_hl_layer_f32_cpu)
 
 # decoders/NAME.cc with its const decoder NAME_decoder. the lowest priority asks first,
 # because specific camera containers can share a TIFF signature
@@ -40,7 +41,7 @@ dt_decoder(qoi 10)
 dt_decoder(rgbe 10 dt_hl_unpack_rgbe_cpu)
 dt_decoder(tiff 30 TIFF::TIFF)
 
-dt_encoder(tiff TIFF::TIFF dt_hl_layer_f16_cpu)
+dt_encoder(tiff TIFF::TIFF)
 dt_encoder(png PNG::PNG)
 dt_encoder(jpeg JPEG::JPEG)
 dt_encoder(ppm dt_hl_ppm_rgb_cpu)
