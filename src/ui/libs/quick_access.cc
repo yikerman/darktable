@@ -24,16 +24,29 @@ quick_access (std::span<const exposure_target> targets, edit_session &editor,
 }
 
 GtkWidget *
-module_field (GtkWidget *root, std::string_view key)
+module_field (GtkWidget *root, std::string_view key, field_lookup lookup)
 {
-  if (!root)
+  if (!root
+      || (lookup != field_lookup::any
+          && (!gtk_widget_get_visible (root)
+              || !gtk_widget_is_sensitive (root))))
     return nullptr;
   if (const auto *field = gtk::attached<field_address> (root);
       field && field->key == key)
     return root;
+  // a collapsed expander unparents its child without disabling the controls
+  if (GTK_IS_EXPANDER (root))
+    {
+      auto *section = GTK_EXPANDER (root);
+      auto *field
+          = module_field (gtk_expander_get_child (section), key, lookup);
+      if (field && lookup == field_lookup::reveal)
+        gtk_expander_set_expanded (section, true);
+      return field;
+    }
   for (auto *child = gtk_widget_get_first_child (root); child;
        child = gtk_widget_get_next_sibling (child))
-    if (auto *field = module_field (child, key))
+    if (auto *field = module_field (child, key, lookup))
       return field;
   return nullptr;
 }

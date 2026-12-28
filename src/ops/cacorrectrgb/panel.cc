@@ -20,26 +20,17 @@ cacorrectrgb_panel (const panel_context &context, instance_id id)
 {
   using settings = cacorrectrgb_settings;
   typed_panel<settings> controls (context, id);
-  const auto describe = [id] (GtkWidget *widget, const field_spec &field)
-    {
-      gtk_widget_set_tooltip_text (widget, _ (field.tooltip));
-      gtk::attach<field_address> (widget, id, field.key);
-    };
   const auto choose = [&] (const char *key, auto member)
     {
       const auto &field = slider_spec (settings::name, key);
       std::vector<bauhaus::option> options;
       for (const auto *choice : field.choices)
         options.push_back ({ int (options.size ()), _ (choice) });
-      describe (controls.choose (_ (field.label), member, options,
-                                 std::get<std::int32_t> (field.initial)),
-                field);
+      controls.choose (key, member, options);
     };
   choose ("guide_channel", &settings::guide_channel);
-  auto *radius = controls.slider ("radius", &settings::radius);
-  describe (radius, slider_spec (settings::name, "radius"));
+  controls.slider ("radius", &settings::radius);
   auto *strength = controls.slider ("strength", &settings::strength);
-  describe (strength, slider_spec (settings::name, "strength"));
   choose ("mode", &settings::mode);
 
   const auto &field = slider_spec (settings::name, "refine_manifolds");
@@ -57,7 +48,8 @@ cacorrectrgb_panel (const panel_context &context, instance_id id)
   gtk_widget_set_can_target (widget, false);
   gtk_widget_set_hexpand (widget, true);
   gtk_box_append (GTK_BOX (row), widget);
-  describe (row, field);
+  gtk_widget_set_tooltip_text (row, _ (field.tooltip));
+  gtk::attach<field_address> (row, id, field.key);
   gtk::attach<field_address> (widget, id, field.key);
   auto panel = controls.content (
       [check] (const settings &p)

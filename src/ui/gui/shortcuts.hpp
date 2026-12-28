@@ -22,6 +22,8 @@ using inputs::kind;
 using inputs::phase;
 
 const field_spec *field (const shortcut_target &target);
+// includes saved fields with a custom control instead of a generated one
+const field_spec *parameter (const shortcut_target &target);
 std::vector<shortcut_effect> effects_for (const shortcut_target &target);
 void import_bindings (desk &d, GtkWidget *receiver, const std::string &text,
                       std::function<void ()> saved = {});

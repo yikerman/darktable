@@ -10,6 +10,7 @@
 #include "ui/gui/desktop/input.h"
 
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -75,6 +76,7 @@ GtkWidget *track (GtkWidget *control);
 GtkSpinButton *entry (GtkWidget *control);
 void open_editor (GtkWidget *control);
 limits visible_limits (GtkWidget *control);
+bool is_slider (GtkWidget *widget);
 
 // return false if there is no matching automatic preset for this field
 void set_preset (GtkWidget *control, std::function<bool ()> apply);
@@ -86,6 +88,17 @@ struct option
   std::string label;
 };
 
+struct selection
+{
+  std::span<const int> ids;
+  unsigned selected, reset;
+
+  int stepped (double steps) const;
+};
+
+// the option IDs are borrowed until the chooser changes
+std::optional<selection> offered (GtkWidget *widget);
+void open_chooser (GtkWidget *chooser);
 GtkWidget *chooser (const char *label, const std::vector<option> &options,
                     int selected, std::function<void (int)> changed,
                     std::optional<int> reset = {});

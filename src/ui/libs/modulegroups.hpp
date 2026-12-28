@@ -265,6 +265,16 @@ private:
   void sync ();
 };
 
+enum class field_lookup
+{
+  any,
+  active,
+  reveal
+};
+
+GtkWidget *module_field (GtkWidget *root, std::string_view key,
+                         field_lookup lookup = field_lookup::any);
+
 class panel_stack
 {
 public:
@@ -282,7 +292,10 @@ public:
   panel_stack (const panel_stack &) = delete;
 
   GtkWidget *control (instance_id id) const;
-  GtkWidget *field (instance_id id, std::string_view key) const;
+  GtkWidget *field (instance_id id, std::string_view key,
+                    field_lookup lookup = field_lookup::any) const;
+  // prepare a dormant panel without showing it or adding a history entry
+  std::optional<instance_id> prepare (std::string_view operation);
   std::optional<instance_id> focused () const;
   bool expanded (instance_id id) const;
   void publish (const operation_readings &readings,

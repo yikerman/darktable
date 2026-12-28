@@ -1853,14 +1853,34 @@ panel_stack::panel_stack (GtkBox *parent, catalog_store &store,
 panel_stack::~panel_stack () { binding->detach (); }
 
 GtkWidget *
-panel_stack::field (instance_id id, std::string_view key) const
+panel_stack::field (instance_id id, std::string_view key,
+                    field_lookup lookup) const
 {
   const auto *r = binding->find (id);
   if (!r)
     return nullptr;
-  if (auto *field = module_field (r->content.widget, key))
+  if (auto *field = module_field (r->content.widget, key, lookup))
     return field;
-  return module_field (r->quick.widget, key);
+  return module_field (r->quick.widget, key, lookup);
+}
+
+std::optional<instance_id>
+panel_stack::prepare (std::string_view operation)
+{
+  auto &s = *binding;
+  const auto def
+      = std::ranges::find (s.definitions, operation, &panel_definition::name);
+  if (def == s.definitions.end () || !s.groups)
+    return {};
+  const auto size = s.rows.size ();
+  s.ensure (*def);
+  if (size != s.rows.size ())
+    s.arrange ();
+  const auto it = std::ranges::find (s.rows, &*def, &row::definition);
+  if (it == s.rows.end ())
+    return {};
+  s.populate (*it);
+  return it->id;
 }
 
 std::optional<instance_id>

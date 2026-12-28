@@ -1202,6 +1202,12 @@ visible_limits (GtkWidget *widget)
   return result;
 }
 
+bool
+is_slider (GtkWidget *widget)
+{
+  return gtk::attached<owner> (widget);
+}
+
 void
 set_change (GtkWidget *widget, change changed)
 {
@@ -1262,6 +1268,35 @@ reset (GtkWidget *widget)
                                 gtk::attached<choices> (widget)->reset);
   else
     _control (widget)->restore ();
+}
+
+int
+selection::stepped (double steps) const
+{
+  const auto position = std::clamp (selected + std::round (steps), 0.,
+                                    double (ids.size () - 1));
+  return ids[std::size_t (position)];
+}
+
+std::optional<selection>
+offered (GtkWidget *widget)
+{
+  if (const auto *state = gtk::attached<choices> (widget))
+    return selection{ state->ids,
+                      gtk_drop_down_get_selected (GTK_DROP_DOWN (widget)),
+                      state->reset };
+  return {};
+}
+
+void
+open_chooser (GtkWidget *widget)
+{
+  auto *popup = GTK_POPOVER (_child (widget, GTK_TYPE_POPOVER));
+  if (gtk_widget_get_mapped (GTK_WIDGET (popup)))
+    return;
+  gtk_widget_grab_focus (widget);
+  gtk_popover_set_offset (popup, 0, -gtk_widget_get_height (widget));
+  gtk_popover_popup (popup);
 }
 
 GtkWidget *
@@ -1442,10 +1477,8 @@ chooser (const char *label, const std::vector<option> &options, int selected,
             _reset (target.get (), p.modifiers);
             return true;
           } });
-  auto show = [drop, button, popup, &click] (const pointer_sample *point)
+  auto show = [drop, button, &click] (const pointer_sample *point)
     {
-      gtk_widget_grab_focus (drop);
-      gtk_popover_set_offset (popup, 0, -gtk_widget_get_height (drop));
       click = {};
       if (point)
         {
@@ -1465,7 +1498,7 @@ chooser (const char *label, const std::vector<option> &options, int selected,
                             nullptr);
             }
         }
-      gtk_popover_popup (popup);
+      open_chooser (drop);
     };
   bind_input (button,
               { .drag =

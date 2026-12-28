@@ -1,0 +1,6 @@
+if(BUILD_DESKTOP)
+  dt_gtk_test(CHOICE_ACTIONS choices.cc TIFF::TIFF)
+  dt_desktop(test_CHOICE_ACTIONS)
+  dt_gtk_run(CHOICE_ACTIONS_2X env GDK_SCALE=2 $<TARGET_FILE:test_CHOICE_ACTIONS>)
+  set_tests_properties(CHOICE_ACTIONS CHOICE_ACTIONS_2X PROPERTIES TIMEOUT 60)
+endif()

@@ -38,7 +38,7 @@ effects_for (const shortcut_target &target)
     return { focus, toggle, reset };
   if (const auto *element = graph_element::find (target))
     return { element->effects.begin (), element->effects.end () };
-  const auto *spec = field (target);
+  const auto *spec = parameter (target);
   if (!spec)
     return {};
   if (std::holds_alternative<bool> (spec->initial))

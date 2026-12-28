@@ -70,8 +70,11 @@ template <class T> class typed_panel
   GtkWidget *primary = nullptr;
 
   GtkWidget *
-  append (GtkWidget *widget)
+  append (GtkWidget *widget, const field_spec &spec)
   {
+    gtk::attach<field_address> (widget, owner->id, spec.key);
+    if (spec.tooltip)
+      gtk_widget_set_tooltip_text (widget, _ (spec.tooltip));
     if (!primary)
       primary = widget;
     gtk_box_append (box, widget);
@@ -87,28 +90,38 @@ public:
 
   template <typename V>
   GtkWidget *
-  choose (const char *label, V T::*field,
+  choose (std::string_view key, V T::*field,
           const std::vector<bauhaus::option> &options,
-          std::optional<int> reset = {})
+          std::optional<int> reset = {}, std::function<void (T &)> adjust = {})
   {
+    const auto &spec = slider_spec (T::name, key);
+    auto change = [field, adjust = std::move (adjust)] (const settings &params,
+                                                        int value) -> settings
+      {
+        auto p = params.as<T> ();
+        p.*field = V (value);
+        if (adjust)
+          adjust (p);
+        return p;
+      };
     auto *w = bauhaus::chooser (
-        label, options, int (present (owner->current ()).*field),
-        [weak = std::weak_ptr (owner), field] (int value)
+        _ (spec.label), options, int (present (owner->current ()).*field),
+        [weak = std::weak_ptr (owner), change] (int value)
           {
             auto s = weak.lock ();
-            const auto now = s && s->attached ? s->current () : std::nullopt;
+            const auto *now
+                = s && s->attached ? s->context.find (s->id) : nullptr;
             if (!now)
               return;
-            auto params = *now;
-            params.*field = V (value);
             s->context.actions.send (
                 s->context.editor.id (),
-                replace_settings{ s->id, std::move (params) });
+                replace_settings{ s->id, change (now->params, value) });
           },
-        reset);
+        reset.value_or (int (T{}.*field)));
+    gtk::attach<choice_change> (w, std::move (change));
     owner->refresh.emplace_back (
         [field, w] (const T &p) { bauhaus::set_choice (w, int (p.*field)); });
-    return append (w);
+    return append (w, spec);
   }
 
   template <typename V>
@@ -140,7 +153,7 @@ public:
     owner->refresh.emplace_back (
         [field, w, &spec] (const T &p)
           { bauhaus::set_value (w, display_value (spec, p.*field)); });
-    return append (w);
+    return append (w, spec);
   }
 
   panel_content

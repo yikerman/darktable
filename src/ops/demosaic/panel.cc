@@ -129,7 +129,7 @@ _bind_switch (GtkWidget *row, GtkWidget *widget, const panel_context &context,
                 .capture = true });
 }
 
-struct controls : std::enable_shared_from_this<controls>
+struct controls
 {
   panel_context context;
   instance_id id;
@@ -142,44 +142,11 @@ struct controls : std::enable_shared_from_this<controls>
   std::function<void ()> cancel{};
   std::shared_ptr<const valid_edit> pending{};
   bool rendering = false;
-  bool bound = true;
 
   controls (const panel_context &c, instance_id id)
       : context (c), id (id), kind (c.editor.current ()->input.kind),
         last (present (c.find<s> (id)))
   {
-  }
-
-  GtkWidget *
-  method (reconstruction reset)
-  {
-    const auto &field = slider_spec (s::name, "method");
-    auto options = _choices (field);
-    std::erase_if (options, [this] (const bauhaus::option &o)
-                     { return !s{ reconstruction (o.id) }.valid (kind); });
-    if (kind == input_kind::monochrome)
-      options.front ().label = _ ("Monochrome");
-    auto *widget = bauhaus::chooser (
-        _ (field.label), options, int (last.method),
-        [weak = weak_from_this ()] (int value)
-          {
-            auto self = weak.lock ();
-            if (!self || !self->bound)
-              return;
-            auto &c = self->context;
-            if (auto p = c.find<s> (self->id))
-              {
-                p->method = reconstruction (value);
-                if (p->method == reconstruction::fdc && c.preferences)
-                  p->fdc_iso = c.preferences->get (crossover);
-                c.actions.send (c.editor.id (),
-                                replace_settings{ self->id, *p });
-              }
-          },
-        int (reset));
-    gtk::attach<field_address> (widget, id, field.key);
-    gtk_widget_set_tooltip_text (widget, _method_hint (kind));
-    return widget;
   }
 
   void
@@ -334,31 +301,33 @@ struct controls : std::enable_shared_from_this<controls>
 panel_content
 _build (const panel_context &context, instance_id id, bool quick)
 {
-  auto state = std::make_shared<controls> (context, id);
   const auto defaults = module_defaults (context, s::name, id).as<s> ();
-  auto *method = state->method (defaults.method);
-  if (quick)
-    return {
-      method, [state] { state->bound = false; },
-      [method] (const instance &item)
-        { bauhaus::set_choice (method, int (item.params.as<s> ().method)); },
-      method
-    };
+  const auto kind = context.editor.current ()->input.kind;
   typed_panel<s> panel (context, id);
+  auto options = _choices (slider_spec (s::name, "method"));
+  std::erase_if (options, [kind] (const bauhaus::option &o)
+                   { return !s{ reconstruction (o.id) }.valid (kind); });
+  if (kind == input_kind::monochrome)
+    options.front ().label = _ ("Monochrome");
+  auto *method
+      = panel.choose ("method", &s::method, options, int (defaults.method),
+                      [prefs = context.preferences] (s &p)
+                        {
+                          if (p.method == reconstruction::fdc && prefs)
+                            p.fdc_iso = prefs->get (crossover);
+                        });
+  gtk_widget_set_tooltip_text (method, _method_hint (kind));
+  if (quick)
+    return panel.content ();
+
+  auto state = std::make_shared<controls> (context, id);
   const auto choice = [&] (const char *key, auto member)
     {
-      const auto &field = slider_spec (s::name, key);
-      auto *w = panel.choose (_ (field.label), member, _choices (field),
-                              int (defaults.*member));
-      gtk::attach<field_address> (w, id, key);
-      return w;
+      return panel.choose (key, member, _choices (slider_spec (s::name, key)),
+                           int (defaults.*member));
     };
   const auto slider = [&] (const char *key, auto member)
-    {
-      auto *w = panel.slider (key, member, defaults.*member);
-      gtk::attach<field_address> (w, id, key);
-      return w;
-    };
+    { return panel.slider (key, member, defaults.*member); };
   auto *dual = slider ("dual_threshold", &s::dual_threshold);
   auto *threshold = slider ("median", &s::median);
   auto *refine = choice ("refine", &s::refine);
@@ -439,7 +408,6 @@ _build (const panel_context &context, instance_id id, bool quick)
       [=] (const s &p)
         {
           state->changed (p);
-          bauhaus::set_choice (method, int (p.method));
           const bool capture = p.supports_capture (state->kind);
           const bool color = capture && !p.passthrough ();
           gtk_widget_set_visible (dual, p.dual ());
@@ -460,7 +428,6 @@ _build (const panel_context &context, instance_id id, bool quick)
   gtk_box_set_spacing (box, 0);
   gtk_widget_set_margin_start (content.widget, 4);
   gtk_widget_set_margin_end (content.widget, 4);
-  gtk_box_prepend (box, method);
   auto *title = gtk_label_new (_ ("capture sharpen controls"));
   gtk_label_set_ellipsize (GTK_LABEL (title), PANGO_ELLIPSIZE_END);
   gtk_widget_set_margin_top (title, 4);
@@ -468,12 +435,10 @@ _build (const panel_context &context, instance_id id, bool quick)
   auto *line = gtk_separator_new (GTK_ORIENTATION_HORIZONTAL);
   gtk_box_insert_child_after (box, line, title);
   gtk_box_insert_child_after (box, row, line);
-  content.primary = method;
   content.unbind = [state, row, sharpen, unbind = std::move (content.unbind)]
     {
       unbind_input (row);
       unbind_input (sharpen);
-      state->bound = false;
       state->links.clear ();
       state->stop ();
       unbind ();

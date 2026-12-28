@@ -8,6 +8,7 @@
 #pragma once
 
 #include "ui/panels/imageop_gui.hpp"
+#include <functional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -25,6 +26,9 @@ struct field_address
   instance_id id;
   std::string key;
 };
+
+// a choice can set other fields in the same edit
+using choice_change = std::function<settings (const settings &, int)>;
 
 struct exposure_target
 {

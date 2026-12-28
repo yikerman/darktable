@@ -19,9 +19,16 @@ namespace dt
 const field_spec *
 shortcuts::field (const shortcut_target &target)
 {
+  const auto *spec = parameter (target);
+  return spec && !spec->hidden ? spec : nullptr;
+}
+
+const field_spec *
+shortcuts::parameter (const shortcut_target &target)
+{
   if (const auto *op = find_operation (target.operation))
     for (const auto &spec : op->fields)
-      if (!spec.hidden && spec.key == target.name
+      if (spec.key == target.name
           && (std::holds_alternative<float> (spec.initial)
               || std::holds_alternative<std::int32_t> (spec.initial)
               || std::holds_alternative<bool> (spec.initial)))

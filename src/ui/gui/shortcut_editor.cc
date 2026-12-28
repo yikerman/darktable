@@ -8,6 +8,7 @@
 #include "ui/gui/preferences_dialogs.hpp"
 #include "ui/gui/shortcuts.hpp"
 #include "ui/gui/view_router.hpp"
+#include "ui/views/darkroom.hpp"
 
 #include <algorithm>
 #include <array>
@@ -340,8 +341,18 @@ struct editor : std::enable_shared_from_this<editor>
         for (const auto &spec : op->fields)
           {
             shortcut_target t{ spec.key, op->name, shortcut_effect::edit };
-            if (!field (t))
+            if (!parameter (t))
               continue;
+            if (spec.hidden
+                && (!requested || requested->operation != t.operation
+                    || requested->name != t.name))
+              {
+                const auto id = resolve (d, t);
+                if (!id
+                    || !d.editor ()->panels ()->field (*id, t.name,
+                                                       field_lookup::active))
+                  continue;
+              }
             if (std::holds_alternative<bool> (spec.initial))
               t.effect = shortcut_effect::toggle;
             add (items, t,

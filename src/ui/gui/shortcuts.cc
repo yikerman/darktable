@@ -152,15 +152,19 @@ resolve (desk &d, const shortcut_target &target)
 std::optional<shortcut_target>
 pointed (desk &d, GtkWidget *w)
 {
-  for (; w; w = gtk_widget_get_parent (w))
+  GtkWidget *child = nullptr;
+  for (; w; child = w, w = gtk_widget_get_parent (w))
     {
       if (auto *action = gtk::attached<shortcut_target> (w))
         return *action;
       const auto *address = gtk::attached<field_address> (w);
       if (!address || !d.editor ())
         continue;
+      if (child && bauhaus::is_slider (w)
+          && child != gtk_widget_get_first_child (w))
+        return {};
       auto image = d.editor ()->current ();
-      if (!image)
+      if (!image || gtk_widget_get_root (w) != GTK_ROOT (d.window ()))
         return {};
       const auto root = image->document.editor.current ();
       const auto *item = image->document.editor.control (address->id);
@@ -176,10 +180,15 @@ pointed (desk &d, GtkWidget *w)
       else if (address->key.empty ())
         result.effect = GTK_IS_CHECK_BUTTON (w) ? shortcut_effect::toggle
                                                 : shortcut_effect::focus;
-      else if (const auto spec = field (result))
-        result.effect = std::holds_alternative<bool> (spec->initial)
-                            ? shortcut_effect::toggle
-                            : shortcut_effect::edit;
+      else if (const auto spec = parameter (result))
+        {
+          if (!d.editor ()->panels ()->field (item->id, address->key,
+                                              field_lookup::active))
+            return {};
+          result.effect = std::holds_alternative<bool> (spec->initial)
+                              ? shortcut_effect::toggle
+                              : shortcut_effect::edit;
+        }
       else
         return {};
       if (d.settings ().get (relative) && resolve (d, result) != item->id)
@@ -233,10 +242,10 @@ struct controller::edit
   control target;
   std::shared_ptr<bound_image> image;
   edit_session::snapshot base;
-  std::optional<instance_id> id;
+  instance_id id;
   settings params;
   std::optional<gesture> token{};
-  bool changed = false;
+  bool moved = false;
 
   bool
   current (desk &d) const
@@ -246,7 +255,8 @@ struct controller::edit
       return false;
     return d.editor () && d.editor ()->current () == image
            && image->document.editor.accepted () == base
-           && image->document.editor.dragging () == token;
+           && image->document.editor.dragging () == token
+           && image->document.editor.control (id);
   }
 
   double
@@ -275,27 +285,25 @@ struct controller::edit
   void
   apply (std::optional<float> authored = {})
   {
-    changed = true;
-    if (!id)
-      return;
     auto &editor = image->document.editor;
     auto &actions = image->actions;
     const auto exposure = _exposure (binding.target);
     if (!token)
-      token = actions.begin (editor.id (), *id, exposure);
+      token = actions.begin (editor.id (), id, exposure);
     if (!token)
       return;
     if (exposure)
       actions.send (editor.id (),
-                    set_exposure{ *id, *exposure, present (authored), token });
+                    set_exposure{ id, *exposure, present (authored), token });
     else
-      actions.send (editor.id (), replace_settings{ *id, params, token });
-    params = present (find_instance (*editor.current (), *id)).params;
+      actions.send (editor.id (), replace_settings{ id, params, token });
+    params = present (editor.control (id)).params;
   }
 
   void
   adjust (desk &d, double amount, unsigned mods)
   {
+    moved = true;
     if (const auto *area = std::get_if<graph> (&target))
       {
         auto &control = *gtk::attached<graph_control> (area->get ());
@@ -304,8 +312,7 @@ struct controller::edit
           return;
         const auto message
             = control.adjust (params, action, amount * action.speed);
-        const auto &item = present (
-            find_instance (*image->document.editor.current (), *id));
+        const auto &item = present (image->document.editor.control (id));
         if (item.params != params)
           apply ();
         d.report (std::format ("{} / {} : {}",
@@ -314,8 +321,13 @@ struct controller::edit
         return;
       }
     const auto &[spec, limits] = std::get<scalar> (target);
+    auto *widget
+        = d.editor ()->panels ()->field (id, spec.key, field_lookup::active);
+    if (!widget)
+      return;
+    const auto menu = bauhaus::offered (widget);
     using enum shortcut_effect;
-    double x = value ();
+    double x = menu ? menu->ids[menu->selected] : value ();
     const double speed = binding.target.speed;
     const auto lo = std::min (limits.soft_min, x),
                hi = std::max (limits.soft_max, x);
@@ -327,24 +339,23 @@ struct controller::edit
       case up:
       case edit:
       case activate:
-        if (!spec.choices.empty ())
-          x = std::clamp (x + std::round (speed * amount), 0.,
-                          double (spec.choices.size () - 1));
+        if (menu)
+          x = menu->stepped (speed * amount);
         else
           x = limits.stepped (x, speed * amount, lo, hi,
                               GdkModifierType (mods));
         break;
       case reset:
-        x = limits.reset;
+        x = menu ? menu->ids[menu->reset] : limits.reset;
         break;
       case top:
-        x = hi;
+        x = menu ? menu->ids.back () : hi;
         break;
       case bottom:
-        x = lo;
+        x = menu ? menu->ids.front () : lo;
         break;
       case set:
-        x = std::clamp (speed, limits.min, limits.max);
+        x = menu ? speed : std::clamp (speed, limits.min, limits.max);
         break;
       case toggle:
         x = !x;
@@ -364,6 +375,18 @@ struct controller::edit
       case left:
         broken_contract ("not a field shortcut");
       }
+    if (menu)
+      {
+        if (x == menu->ids[menu->selected]
+            || !std::ranges::contains (menu->ids, x))
+          return;
+        if (const auto *change = gtk::attached<choice_change> (widget))
+          {
+            params = (*change) (params, int (x));
+            apply (x);
+            return;
+          }
+      }
     this->set (x);
   }
 
@@ -374,10 +397,6 @@ struct controller::edit
     if (token)
       image->actions.send (image->document.editor.id (),
                            end_drag{ *token, cancel });
-    // an untouched or canceled dormant operation has no history entry
-    else if (!id && !cancel && changed
-             && params != d.editor ()->new_settings (params.name))
-      d.editor ()->add_operation (params);
   }
 };
 
@@ -421,31 +440,20 @@ controller::open (std::shared_ptr<edit> request)
     return;
   auto *room = d.editor ();
   const auto &[spec, limits] = std::get<edit::scalar> (request->target);
-  if (request->id && room->panels ())
+  auto *control
+      = room->panels ()->field (request->id, spec.key, field_lookup::active);
+  if (!control)
+    return;
+  if (bauhaus::offered (control))
     {
-      auto *control = room->panels ()->field (*request->id, spec.key);
-      if (control && GTK_IS_DROP_DOWN (control))
+      if (!gtk_widget_get_mapped (control))
         {
-          room->panels ()->focus (*request->id);
-          gtk_widget_activate (control);
-          return;
+          room->panels ()->focus (request->id);
+          control = room->panels ()->field (request->id, spec.key,
+                                            field_lookup::reveal);
         }
-    }
-  if (!spec.choices.empty ())
-    {
-      std::vector<menu_action> list;
-      for (const auto *choice : spec.choices)
-        list.push_back ({ _ (choice), [weak = weak_from_this (), request,
-                                       index = list.size ()]
-                            {
-                              if (auto self = weak.lock ();
-                                  self && request->current (self->d))
-                                {
-                                  request->set (double (index));
-                                  request->finish (self->d, false);
-                                }
-                            } });
-      popup_menu (room->widget (), std::move (list));
+      if (control)
+        bauhaus::open_chooser (control);
       return;
     }
   interrupt ();
@@ -648,7 +656,7 @@ controller::dispatch (event next)
         return false;
       if (_typing (d))
         finish (true);
-      else if (!editing->changed
+      else if (!editing->moved
                && editing->binding.target.effect == shortcut_effect::edit)
         open (std::exchange (editing, {}));
       else
@@ -686,7 +694,7 @@ controller::dispatch (event next)
         if (auto base = actions.lookup (simple, d.view ()))
           {
             const auto extra = input.modifiers & optional;
-            if (field (base->target))
+            if (parameter (base->target))
               mods = extra;
             else if (const auto *element = graph_element::find (base->target);
                      !element || !element->fallback (base->target, extra))
@@ -725,7 +733,7 @@ controller::dispatch (event next)
     return false;
   if (!editing)
     {
-      const auto id = resolve (d, target);
+      auto id = resolve (d, target);
       if (!id && target.instance)
         return false;
       const auto base = image->document.editor.accepted ();
@@ -761,40 +769,51 @@ controller::dispatch (event next)
                          ? panels->reset (*id)
                          : panels->focus (*id));
         }
+      auto *panels = room->panels ();
+      if (!panels)
+        return false;
       edit::control control;
-      if (const auto *spec = field (target))
+      if (const auto *spec = parameter (target))
         {
+          if (!id)
+            id = panels->prepare (target.operation);
+          if (!id)
+            return false;
+          auto *widget
+              = panels->field (*id, target.name, field_lookup::active);
+          if (!widget)
+            return false;
           auto limits = field_limits (*spec);
-          if (id && room->panels () && spec->choices.empty ()
-              && !std::holds_alternative<bool> (spec->initial))
-            if (auto *widget = room->panels ()->field (*id, target.name))
-              {
-                const auto original = limits;
-                limits = bauhaus::visible_limits (widget);
-                if (!d.settings ().get (zoom_step))
-                  {
-                    if (original.reciprocal_step)
-                      limits.reciprocal_step = original.reciprocal_step;
-                    else
-                      limits.step = original.increment (original.soft_min,
-                                                        original.soft_max);
-                  }
-              }
+          if (bauhaus::is_slider (widget))
+            {
+              const auto original = limits;
+              limits = bauhaus::visible_limits (widget);
+              if (!d.settings ().get (zoom_step))
+                {
+                  if (original.reciprocal_step)
+                    limits.reciprocal_step = original.reciprocal_step;
+                  else
+                    limits.step = original.increment (original.soft_min,
+                                                      original.soft_max);
+                }
+            }
+          else if (!bauhaus::offered (widget)
+                   && !std::holds_alternative<bool> (spec->initial))
+            return false;
           control.emplace<edit::scalar> (*spec, std::move (limits));
         }
       else
         {
-          if (!id || !room->panels ())
+          if (!id)
             return false;
-          auto *graph = room->panels ()->field (*id, "graph");
+          auto *graph = panels->field (*id, "graph");
           if (!graph || !gtk::attached<graph_control> (graph))
             return false;
           control.emplace<edit::graph> (graph);
         }
-      auto params = id ? present (find_instance (*base, *id)).params
-                       : room->new_settings (target.operation);
+      auto params = present (image->document.editor.control (*id)).params;
       editing = std::make_shared<edit> (*hit, std::move (control), image, base,
-                                        id, std::move (params));
+                                        *id, std::move (params));
     }
   const auto current = editing;
   if (!current->current (d))
