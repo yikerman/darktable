@@ -89,6 +89,17 @@ changes (where available).
 
 ## Other Changes
 
+- Adjust exposure over the photo with the tone equalizer. Inspect
+  the selected colors in color zones and the color equalizer, and
+  resize an area sample by dragging a corner.
+
+- Profile and validate a color chart in color calibration. Double-click
+  to fit the chart to the preview. The report includes patch errors
+  and suggestions for exposure and black level.
+
+- Fix a GPU error in profiled denoise when a block extends beyond
+  the right or bottom edge of the image.
+
 - Choose module groups and quick access controls in the darkroom.
   Search for an inactive module or open it with a shortcut. Its
   first adjustment adds a single history entry.
