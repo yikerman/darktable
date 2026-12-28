@@ -452,10 +452,28 @@ public:
   }
 };
 
-class Encode : public Generator<Encode>
+class Guide : public Generator<Guide>
 {
 public:
   Input<Buffer<float, 3>> image{ "image" };
+  Output<Buffer<uint8_t, 3>> codes{ "codes" };
+  void
+  generate ()
+  {
+    Var x, y, c;
+    _rgba (image);
+    _rgba (codes);
+    Expr v = clamp (image (x, y, c), 0.f, 1.f);
+    codes (x, y, c)
+        = saturating_cast<uint8_t> (round (255.f * dt::encode_srgb (v)));
+    codes.reorder (c, x, y).unroll (c).parallel (y);
+  }
+};
+
+class Encode : public Generator<Encode>
+{
+public:
+  Input<Buffer<uint8_t, 3>> image{ "image" };
   Input<float> scale{ "scale" };
   Input<bool> sam{ "sam" };
   Output<Buffer<float, 3>> tensor{ "tensor" };
@@ -471,9 +489,7 @@ public:
             return image.dim (axis).min ()
                    + clamp (p, 0, image.dim (axis).extent () - 1);
           };
-        return round (255.f
-                      * dt::encode_srgb (clamp (
-                          image (site (i, 0), site (j, 1), c), 0.f, 1.f)));
+        return cast<float> (image (site (i, 0), site (j, 1), c));
       };
     Expr value
         = _linear ((x + .5f) / scale - .5f, (y + .5f) / scale - .5f, fetch);
@@ -494,35 +510,140 @@ class Decode : public Generator<Decode>
 {
 public:
   Input<Buffer<float, 2>> mask{ "mask" };
+  Input<Buffer<uint8_t, 3>> guide{ "guide" };
   Input<float> scale{ "scale" };
   Input<bool> sam{ "sam" };
   Output<Buffer<float, 3>> coverage{ "coverage" };
-  Var x, y, c;
   void
   generate ()
   {
-    auto fetch = [&] (Expr i, Expr j)
+    Var x, y, c;
+    _rgba (guide);
+    Func luma;
+    const auto channel = [&] (int k) { return cast<int> (guide (x, y, k)); };
+    luma (x, y)
+        = (54 * channel (0) + 183 * channel (1) + 19 * channel (2)) >> 8;
+    auto sample = [&] (Expr pixel, int axis)
+      { return (pixel - guide.dim (axis).min () + .5f) * scale - .5f; };
+    const Expr u = sample (x, 0), v = sample (y, 1);
+    const Expr left = floor (u), top = floor (v);
+    auto corner = [&] (Expr p, int axis)
       {
-        auto site = [&] (Expr p, int axis)
-          {
-            return clamp (
-                p, 0,
-                clamp (cast<int> (coverage.dim (axis).extent () * scale + .5f),
-                       1, mask.dim (axis).extent ())
-                    - 1);
-          };
-        return mask (site (i, 0), site (j, 1));
+        Expr n = cast<int> (guide.dim (axis).extent () * scale + .5f);
+        return clamp (cast<int> (p), 0,
+                      clamp (n, 1, mask.dim (axis).extent ()) - 1);
       };
-    Expr value
-        = _linear ((x - coverage.dim (0).min () + .5f) * scale - .5f,
-                   (y - coverage.dim (1).min () + .5f) * scale - .5f, fetch);
+    auto inverse = [&] (Expr p, int axis)
+      {
+        return guide.dim (axis).min ()
+               + clamp (cast<int> ((p + .5f) / scale), 0,
+                        guide.dim (axis).extent () - 1);
+      };
+    // map each source corner back to the guide for the range weight
+    Expr total = 0.f, mass = 0.f, linear = 0.f;
+    for (int j = 0; j < 2; ++j)
+      for (int i = 0; i < 2; ++i)
+        {
+          const Expr sx = corner (left + i, 0), sy = corner (top + j, 1);
+          const Expr d
+              = (luma (x, y) - luma (inverse (sx, 0), inverse (sy, 1)))
+                / 25.5f;
+          const Expr spatial = (i ? u - left : 1.f - (u - left))
+                               * (j ? v - top : 1.f - (v - top));
+          const Expr weight = spatial * exp (-.5f * d * d);
+          linear += spatial * mask (sx, sy);
+          total += weight * mask (sx, sy);
+          mass += weight;
+        }
+    const Expr value = select (mass > 1.e-6f, total / mass, linear);
     coverage (x, y, c)
         = select (sam, 1.f / (1.f + exp (-value)), clamp (value, 0.f, 1.f));
-  }
-  void
-  schedule ()
-  {
+    luma.compute_root ().parallel (y).vectorize (x, 8,
+                                                 TailStrategy::GuardWithIf);
     coverage.parallel (y).vectorize (x, 8, TailStrategy::GuardWithIf);
+  }
+};
+
+class Classify : public Generator<Classify>
+{
+public:
+  Input<Buffer<float, 3>> mask{ "mask" };
+  Input<Buffer<float, 3>> before{ "before" };
+  Input<float> threshold{ "threshold" };
+  Output<Buffer<int32_t, 2>> labels{ "labels" };
+  Output<Buffer<int32_t, 1>> summary{ "summary" };
+  void
+  generate ()
+  {
+    Var x, y;
+    const Expr p = mask (x + mask.dim (0).min (), y + mask.dim (1).min (), 0);
+    // a tie is interior for the distance transform but not a component seed
+    labels (x, y)
+        = select (p > threshold, 3, p == threshold, 2, p > .05f, 1, 0);
+    const Expr w = mask.dim (0).extent (), h = mask.dim (1).extent ();
+    RDom r (0, w, 0, h);
+    const Expr a = labels (r.x, r.y) == 3;
+    const Expr b
+        = before (r.x + mask.dim (0).min (), r.y + mask.dim (1).min (), 0)
+          > threshold;
+    Func stats;
+    stats () = Tuple (w, h, -1, -1, 0, 0);
+    stats () = Tuple (min (stats ()[0], select (a, r.x, w)),
+                      min (stats ()[1], select (a, r.y, h)),
+                      max (stats ()[2], select (a, r.x, -1)),
+                      max (stats ()[3], select (a, r.y, -1)),
+                      stats ()[4] + cast<int> (a && b),
+                      stats ()[5] + cast<int> (a || b));
+    Var k;
+    summary (k) = mux (k, { stats ()[0], stats ()[1], stats ()[2], stats ()[3],
+                            stats ()[4], stats ()[5] });
+    stats.compute_root ();
+    labels.compute_root ().parallel (y).vectorize (x, 8,
+                                                   TailStrategy::GuardWithIf);
+    summary.bound (k, 0, 6).unroll (k);
+  }
+};
+
+class Keep : public Generator<Keep>
+{
+public:
+  Input<Buffer<float, 3>> mask{ "mask" };
+  Input<Buffer<int32_t, 2>> labels{ "labels" };
+  Input<Buffer<uint8_t, 1>> keep{ "keep" };
+  Output<Buffer<float, 3>> coverage{ "coverage" };
+  void
+  generate ()
+  {
+    Var x, y, c;
+    const Expr id = labels (x - mask.dim (0).min (), y - mask.dim (1).min ());
+    coverage (x, y, c) = select (
+        keep (clamp (id, 0, keep.dim (0).max ())) != 0, mask (x, y, c), 0.f);
+    coverage.parallel (y).vectorize (x, 8, TailStrategy::GuardWithIf);
+  }
+};
+
+class Native : public Generator<Native>
+{
+public:
+  Input<Buffer<float, 3>> coverage{ "coverage" };
+  Output<Buffer<float, 3>> output{ "output" };
+  void
+  generate ()
+  {
+    Var x, y, c;
+    const auto src = BoundaryConditions::repeat_edge (coverage);
+    auto coordinate = [&] (Expr v, int axis)
+      {
+        return (v - output.dim (axis).min () + .5f)
+                   * coverage.dim (axis).extent ()
+                   / output.dim (axis).extent ()
+               - .5f + coverage.dim (axis).min ();
+      };
+    output (x, y, c)
+        = clamp (_linear (coordinate (x, 0), coordinate (y, 1),
+                          [&] (Expr i, Expr j) { return src (i, j, c); }),
+                 0.f, 1.f);
+    output.parallel (y).vectorize (x, 8, TailStrategy::GuardWithIf);
   }
 };
 }
@@ -536,6 +657,10 @@ HALIDE_REGISTER_GENERATOR (LinearUnpack, dt_ai_linear_unpack)
 HALIDE_REGISTER_GENERATOR (BayerPack, dt_ai_bayer_pack)
 HALIDE_REGISTER_GENERATOR (BayerUnpack, dt_ai_bayer_unpack)
 HALIDE_REGISTER_GENERATOR (Thumbnail, dt_ai_thumbnail)
+HALIDE_REGISTER_GENERATOR (Guide, dt_ai_guide)
+HALIDE_REGISTER_GENERATOR (Classify, dt_ai_classify)
+HALIDE_REGISTER_GENERATOR (Keep, dt_ai_keep)
+HALIDE_REGISTER_GENERATOR (Native, dt_ai_native)
 HALIDE_REGISTER_GENERATOR (Encode, dt_ai_encode)
 HALIDE_REGISTER_GENERATOR (Decode, dt_ai_decode)
 

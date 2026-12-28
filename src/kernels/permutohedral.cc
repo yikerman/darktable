@@ -169,7 +169,8 @@ public:
   }
 };
 
-template <int D> class Splat : public Generator<Splat<D>>
+template <int D, int Channels = D - 1>
+class Splat : public Generator<Splat<D, Channels>>
 {
 public:
   GeneratorInput<Buffer<float, 3>> input{ "input" };
@@ -181,22 +182,22 @@ public:
   generate ()
   {
     Var c, v;
-    if constexpr (D == 5)
+    if constexpr (Channels == 4)
       dt::interleaved_rgba (input);
     RDom r (0, D + 1, input.dim (0).min (), input.dim (0).extent (),
             input.dim (1).min (), input.dim (1).extent ());
     const Expr index
         = clamp (vertices (r.x, r.y, r.z), 0, values.dim (1).extent () - 1);
     values (c, v) = 0.f;
-    const Expr sample = input (r.y, r.z, D == 3 ? Expr (0) : Expr (c));
+    const Expr sample = input (r.y, r.z, Channels == 2 ? Expr (0) : Expr (c));
     values (c, index)
-        += weights (r.x, r.y, r.z) * select (c == D - 2, 1.f, sample);
-    values.bound (c, 0, D - 1).vectorize (c);
+        += weights (r.x, r.y, r.z) * select (c == Channels - 1, 1.f, sample);
+    values.bound (c, 0, Channels).vectorize (c);
     values.update ().reorder (c, r.x, r.y, r.z).vectorize (c);
   }
 };
 
-template <int D> class Blur : public Generator<Blur<D>>
+template <int Channels> class Blur : public Generator<Blur<Channels>>
 {
 public:
   GeneratorInput<Buffer<float, 2>> values{ "values" };
@@ -210,7 +211,7 @@ public:
     const Func src = BoundaryConditions::constant_exterior (values, 0.f);
     output (c, v) = .25f * src (c, neighbors (0, v)) + .5f * values (c, v)
                     + .25f * src (c, neighbors (1, v));
-    output.bound (c, 0, D - 1).vectorize (c);
+    output.bound (c, 0, Channels).vectorize (c);
     if (this->get_target ().has_gpu_feature ())
       {
         Var vi;
@@ -221,7 +222,7 @@ public:
   }
 };
 
-template <int D> struct Slice
+template <int D, int Channels = D - 1> struct Slice
 {
   GeneratorInput<Buffer<float, 2>> values{ "values" };
   GeneratorInput<Buffer<int32_t, 3>> vertices{ "vertices" };
@@ -236,7 +237,7 @@ template <int D> struct Slice
         const Expr v
             = clamp (vertices (k, x, y), 0, values.dim (1).extent () - 1);
         value += weights (k, x, y) * values (c, v);
-        mass += weights (k, x, y) * values (D - 2, v);
+        mass += weights (k, x, y) * values (Channels - 1, v);
       }
     return value / mass;
   }
@@ -257,12 +258,81 @@ public:
     dt::schedule_rgba (get_target (), input, output, x, y, c);
   }
 };
+
+template <int D> class MaskProject : public Generator<MaskProject<D>>
+{
+public:
+  GeneratorInput<Buffer<uint8_t, 3>> guide{ "guide" };
+  GeneratorInput<float> color{ "color" };
+  Project<D> project;
+
+  void
+  generate ()
+  {
+    Var x, y;
+    dt::interleaved_rgba (guide);
+    std::array<Expr, D> p;
+    p[0] = (x - guide.dim (0).min ()) * .2f;
+    p[1] = (y - guide.dim (1).min ()) * .2f;
+    if constexpr (D == 5)
+      for (int c = 0; c < 3; ++c)
+        p[2 + c] = guide (x, y, c) * color;
+    project (this->get_target (), x, y, p);
+  }
+};
+
+template <int D> class MaskSlice : public Generator<MaskSlice<D>>
+{
+public:
+  Slice<D, 2> base;
+  GeneratorOutput<Buffer<float, 3>> output{ "output" };
+
+  void
+  generate ()
+  {
+    Var x, y, c;
+    output (x, y, c) = base (x, y, 0);
+    output.parallel (y).vectorize (x, 8, TailStrategy::GuardWithIf);
+  }
+};
+
+class Posterior : public Generator<Posterior>
+{
+public:
+  Input<Buffer<float, 3>> prior{ "prior" }, spatial{ "spatial" },
+      bilateral{ "bilateral" };
+  Input<float> weight{ "weight" };
+  Output<Buffer<float, 3>> output{ "output" };
+
+  void
+  generate ()
+  {
+    Var x, y, c;
+    const Expr p = clamp (prior (x, y, c), 1.e-6f, 1.f - 1.e-6f);
+    const Expr energy = log (p / (1.f - p))
+                        + 3.f * (2.f * spatial (x, y, c) - 1.f)
+                        + weight * (2.f * bilateral (x, y, c) - 1.f);
+    output (x, y, c) = 1.f / (1.f + exp (-energy));
+    output.parallel (y).vectorize (x, 8, TailStrategy::GuardWithIf);
+  }
+};
+
+using SpatialSplat = Splat<2, 2>;
+using ColorSplat = Splat<5, 2>;
 }
 
+HALIDE_REGISTER_GENERATOR (MaskProject<2>, dt_object_spatial)
+HALIDE_REGISTER_GENERATOR (MaskProject<5>, dt_object_bilateral)
+HALIDE_REGISTER_GENERATOR (SpatialSplat, dt_object_spatial_splat)
+HALIDE_REGISTER_GENERATOR (ColorSplat, dt_object_bilateral_splat)
+HALIDE_REGISTER_GENERATOR (Blur<2>, dt_object_blur)
+HALIDE_REGISTER_GENERATOR (MaskSlice<2>, dt_object_spatial_slice)
+HALIDE_REGISTER_GENERATOR (MaskSlice<5>, dt_object_bilateral_slice)
+HALIDE_REGISTER_GENERATOR (Posterior, dt_object_posterior)
 HALIDE_REGISTER_GENERATOR (BilateralDirect, dt_bilateral_direct)
 HALIDE_REGISTER_GENERATOR (BilateralProject, dt_permutohedral_project)
 HALIDE_REGISTER_GENERATOR (Splat<5>, dt_permutohedral_splat)
-HALIDE_REGISTER_GENERATOR (Blur<5>, dt_permutohedral_blur)
+HALIDE_REGISTER_GENERATOR (Blur<4>, dt_permutohedral_blur)
 HALIDE_REGISTER_GENERATOR (BilateralSlice, dt_permutohedral_slice)
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py

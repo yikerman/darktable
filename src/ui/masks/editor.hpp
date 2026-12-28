@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include "codecs/ai/segmentation.hpp"
 #include "runtime/dispatch.h"
 #include "session/edit_switch.h"
 #include "ui/bauhaus/controls.h"
@@ -165,17 +166,33 @@ private:
     std::optional<row> at;
     pinned_asset asset;
   };
-  struct object_result
+  struct object_input
   {
     valid_edit root;
     instance_id id;
+    interpolation_filters filters;
+    ai::preferences config;
+    std::optional<cache_key> prefix;
+    pixel_rect native;
+    int resolution;
+    ai::segmentation encoding;
+  };
+  std::optional<object_input> encoded;
+  struct object_result
+  {
+    object_input input;
     std::optional<row> at;
-    std::variant<pinned_asset, std::vector<masks::contour>> value;
+    std::size_t points;
+    std::optional<image_buffer> coverage{};
+    std::variant<std::monostate, pinned_asset, std::vector<masks::contour>>
+        value{};
   };
   struct selection
   {
     std::vector<std::pair<mask_point, bool>> points;
     std::optional<job<object_result>> pending;
+    std::optional<image_buffer> coverage;
+    bool again = false;
     std::optional<row> selected;
     std::optional<asset_id> transient;
     bool apply = false;
