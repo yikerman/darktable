@@ -1481,6 +1481,8 @@ struct panel_stack::state : std::enable_shared_from_this<state>
       }
     if (r.quick.widget)
       gtk_box_append (quick, r.quick.widget);
+    if (hooks.blend && r.blend && r.content.widget)
+      hooks.blend (GTK_BOX (gtk_widget_get_parent (r.heading)), r.body, id);
   }
 
   void
@@ -1573,9 +1575,6 @@ struct panel_stack::state : std::enable_shared_from_this<state>
             auto *header = GTK_BOX (gtk_widget_get_parent (r->heading));
             if (hooks.header)
               hooks.header (header, r->id);
-            if (hooks.blend && r->blend && r->content.widget
-                && !module_unavailable (context, item.params.name))
-              hooks.blend (header, r->body, r->id);
           }
         place (r->module (), operation (item.params.name).order);
       }

@@ -21,7 +21,7 @@
 namespace dt
 {
 std::optional<edit_projection>
-project_control (const canvas_frame &frame, const panel_context &context,
+project_control (const canvas_frame &frame, const edit_session &editor,
                  instance_id id)
 {
   if (auto view = frame.project (id))
@@ -29,7 +29,7 @@ project_control (const canvas_frame &frame, const panel_context &context,
 
   // place a dormant control in the stack being shown, even during its
   // first gesture when a preview may already have enabled the operation
-  const auto *item = context.find (id);
+  const auto *item = editor.control (id);
   if (!item || !frame.original)
     return {};
   const auto &request = *frame.image->request;
@@ -39,6 +39,13 @@ project_control (const canvas_frame &frame, const panel_context &context,
     return {};
   return edit_projection (**draft, id, photo_frame (*frame.original),
                           request.options);
+}
+
+std::optional<edit_projection>
+project_control (const canvas_frame &frame, const panel_context &context,
+                 instance_id id)
+{
+  return project_control (frame, context.editor, id);
 }
 
 namespace

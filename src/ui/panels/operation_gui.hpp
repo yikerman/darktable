@@ -12,6 +12,9 @@
 namespace dt
 {
 std::optional<edit_projection> project_control (const canvas_frame &frame,
+                                                const edit_session &editor,
+                                                instance_id id);
+std::optional<edit_projection> project_control (const canvas_frame &frame,
                                                 const panel_context &context,
                                                 instance_id id);
 void append_operation_panels (std::vector<panel_definition> &panels);

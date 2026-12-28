@@ -14,6 +14,7 @@
 #include "ui/dtgtk/paint.hpp"
 #include "ui/gui/desktop/transfer.h"
 #include "ui/masks/outline.hpp"
+#include "ui/panels/operation_gui.hpp"
 
 #include <cmath>
 #include <glib/gi18n.h>
@@ -262,16 +263,15 @@ mask_editor::attach (GtkBox *header, GtkBox *parent, instance_id id)
       = [&] (GtkBox *box, const char *icon, const char *label, action run)
     {
       auto *w = _icon (box, icon, label);
-      h.links.push_back (
-          gtk::connect (w, "clicked",
-                        [this, id, run = std::move (run)]
-                          {
-                            if (find_instance (*editor.current (), id))
-                              {
-                                activate (id);
-                                run ();
-                              }
-                          }));
+      h.links.push_back (gtk::connect (w, "clicked",
+                                       [this, id, run = std::move (run)]
+                                         {
+                                           if (editor.control (id))
+                                             {
+                                               activate (id);
+                                               run ();
+                                             }
+                                         }));
       return w;
     };
   h.indicator = button (header, "changes-prevent-symbolic", _ ("unlock mask"),
@@ -292,16 +292,15 @@ mask_editor::attach (GtkBox *header, GtkBox *parent, instance_id id)
                              send (std::move (off));
                            }
                        });
-  bind_input (h.toggle,
-              { .secondary
-                = [this, weak = gtk::weak (h.toggle),
-                   life = std::weak_ptr (h.lifetime), id] (pointer_sample)
-                  {
-                    if (life.expired ())
-                      return;
-                    activate (id);
-                    options (weak.get ());
-                  } });
+  bind_input (h.toggle, { .secondary = [this, weak = gtk::weak (h.toggle),
+                                        life = std::weak_ptr (h.lifetime),
+                                        id] (pointer_sample)
+                            {
+                              if (life.expired () || !editor.control (id))
+                                return;
+                              activate (id);
+                              options (weak.get ());
+                            } });
   _space (bar);
   const auto overlay_toggle = [this]
     {
@@ -358,16 +357,15 @@ mask_editor::attach (GtkBox *header, GtkBox *parent, instance_id id)
   for (auto *part : { header, parent })
     {
       auto *controller = gtk_event_controller_focus_new ();
-      h.links.push_back (
-          gtk::connect (controller, "enter",
-                        [this, id]
-                          {
-                            if (find_instance (*editor.current (), id))
-                              activate (id);
-                          }));
+      h.links.push_back (gtk::connect (controller, "enter",
+                                       [this, id]
+                                         {
+                                           if (editor.control (id))
+                                             activate (id);
+                                         }));
       gtk_widget_add_controller (GTK_WIDGET (part), controller);
     }
-  if (!target)
+  if (!target && find_instance (*editor.current (), id))
     target = id;
   update ();
 }
@@ -375,7 +373,7 @@ mask_editor::attach (GtkBox *header, GtkBox *parent, instance_id id)
 const instance *
 mask_editor::item () const
 {
-  return target ? find_instance (*editor.current (), *target) : nullptr;
+  return target ? editor.control (*target) : nullptr;
 }
 
 bool
@@ -392,7 +390,12 @@ mask_editor::enable_mask (bool display)
       tree t (*doc, *op, last_id);
       if (!op->coverage)
         focus_one (default_group (t));
-      return send (std::move (t.change));
+      if (!send (std::move (t.change)))
+        return false;
+      if (position == masks::placement::embedded && !expanded && preferences
+          && !preferences->get (masks::folded))
+        fold (false);
+      return true;
     }
   return !display || op->enabled || send (set_enabled{ op->id, true });
 }
@@ -428,7 +431,7 @@ bool
 mask_editor::change (std::function<void (tree &)> modify)
 {
   const auto doc = editor.accepted ();
-  const auto *op = target ? find_instance (*doc, *target) : nullptr;
+  const auto *op = item ();
   // a row is an occurrence in the snapshot that built its controls.
   // an undo can replace that snapshot before the queued refresh runs
   if (!op || op->mask_locked || editor.dragging () != token || !binding
@@ -672,12 +675,12 @@ mask_editor::refresh ()
         expanded = false;
       relocate ();
     }
-  for (const auto &op : doc->stack)
+  for (const auto &[id, h] : headers)
     {
-      const auto it = headers.find (op.id);
-      if (it == headers.end () || !it->second.body)
+      const auto *control = editor.control (id);
+      if (!control || !h.body)
         continue;
-      const auto &h = it->second;
+      const auto &op = *control;
       gtk_widget_set_visible (h.indicator, op.mask_locked);
       _pressed (h.lock, op.mask_locked);
       const bool on = mask_active (op);
@@ -792,7 +795,22 @@ mask_editor::blending (const instance &op)
   auto *bar = _box (body);
   const auto set
       = [this] (float opacity, dt_develop_blend_mode_t mode, float gain)
-    { send (set_blend{ *target, opacity, mode, gain, token }); };
+    {
+      const auto *op = item ();
+      if (!op)
+        return;
+      // the first blend adjustment also installs the chosen mask layout
+      const bool fresh = !op->coverage && !op->mask_locked;
+      const bool start = fresh && !token;
+      if (start && !begin ())
+        return;
+      const bool ok
+          = (!fresh
+             || change ([this] (tree &t) { focus_one (default_group (t)); }))
+            && send (set_blend{ *target, opacity, mode, gain, token });
+      if (start)
+        end (!ok);
+    };
   std::vector<bauhaus::option> choices;
   const bool raw = _sensor (op, *editor.current ());
   using modes = std::span<const blend_option>;
@@ -1143,6 +1161,8 @@ mask_editor::toolbar (GtkBox *box)
                   if (p.modifiers == GDK_SHIFT_MASK)
                     {
                       const channel_view next{ *target, guide::input, c };
+                      if (channel != next && !enable_mask (true))
+                        return true;
                       channel = channel == next ? std::nullopt
                                                 : std::optional (next);
                       take_canvas ();
@@ -1277,7 +1297,8 @@ mask_editor::take_canvas ()
             if (mode == tool::path)
               {
                 if (!path.knots.empty ())
-                  if (const auto stage = frame.project (*target))
+                  if (const auto stage
+                      = project_control (frame, editor, *target))
                     masks::include_handles (limits, path, *stage,
                                             frame.map.bounds);
                 return;
@@ -1353,7 +1374,7 @@ mask_editor::drag (drag_phase phase, pointer_sample p,
   if (phase == drag_phase::begin)
     {
       resizing.cancel ();
-      const auto stage = frame.project (*target);
+      const auto stage = project_control (frame, editor, *target);
       if (!stage)
         return false;
       const masks::coordinates view{ *stage, frame.map };
@@ -1679,7 +1700,7 @@ mask_editor::draw (GtkSnapshot *snapshot, const canvas_frame &frame)
     draw_object (cr, frame);
   else if (mode == tool::path)
     {
-      const auto where = frame.project (*target);
+      const auto where = project_control (frame, editor, *target);
       if (where && !path.knots.empty ())
         {
           for (const auto &k : path.knots)
@@ -1961,7 +1982,10 @@ void
 mask_editor::sources (GtkWidget *receiver)
 {
   std::vector<menu_action> choices;
-  const auto doc = editor.current ();
+  const auto proposed = editor.with_instance (*target);
+  if (!proposed)
+    return;
+  const auto &doc = *proposed;
   // a vectorized path belongs to its producer even before it is used
   std::map<instance_id, std::set<mask_id>> shapes;
   for (const auto &[id, part] : doc->masks)
@@ -2064,9 +2088,12 @@ mask_editor::external (GtkWidget *receiver)
         {
           if (life.expired () || reply.paths.empty ())
             return;
-          const auto bounds = edit_projection (*editor.current (), *target,
-                                               photo_frame (*original))
-                                  .bounds;
+          const auto proposed = editor.with_instance (*target);
+          if (!proposed)
+            return;
+          const auto bounds
+              = edit_projection (**proposed, *target, photo_frame (*original))
+                    .bounds;
           _cancel_job (imported);
           imported = workers.submit (
               [bounds, file = reply.paths.front (), root = editor.current (),

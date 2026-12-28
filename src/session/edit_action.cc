@@ -319,7 +319,7 @@ edit_actions::apply (const edit_command &command)
 
   if (const auto *change = std::get_if<set_masks> (&command))
     {
-      auto *item = find (change->target);
+      auto *item = control (change->target);
       if (!item || item->mask_locked || !allows (change->drag, change->target))
         return edit_result::rejected;
       std::optional<std::set<mask_id>> linked;

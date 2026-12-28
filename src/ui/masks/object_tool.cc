@@ -12,6 +12,7 @@
 #include "ui/gui/preferences_ai.hpp"
 #include "ui/masks/editor.hpp"
 #include "ui/masks/outline.hpp"
+#include "ui/panels/operation_gui.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -218,7 +219,7 @@ mask_editor::clear_object ()
 void
 mask_editor::object_point (pointer_sample p, const canvas_frame &frame)
 {
-  auto where = frame.project (*target);
+  auto where = project_control (frame, editor, *target);
   if (!where || !claim || !binding || *binding != editor.accepted ())
     return;
   if ((p.modifiers & GDK_SHIFT_MASK) && (p.modifiers & GDK_CONTROL_MASK))
@@ -252,15 +253,19 @@ mask_editor::analyze_object ()
       if (auto old = std::exchange (object.transient, {}))
         image->document.resources.assets.erase (*old);
     }
+  const auto proposed = editor.with_instance (*target);
+  if (!proposed)
+    return;
   object.again = false;
   claim->redraw ();
   gtk_label_set_text (error, _ ("object mask: analyzing image..."));
   gtk_widget_set_visible (GTK_WIDGET (error), true);
   object.pending = workers.submit (
-      [root = editor.accepted (), id = *target, points = object.points,
-       cached = std::exchange (encoded, {}), plane = object.coverage,
-       at = focus, doc = image->document.resources, source = original,
-       render = engine, config = neural::preferences (*preferences),
+      [root = editor.accepted (), draft = *proposed, id = *target,
+       points = object.points, cached = std::exchange (encoded, {}),
+       plane = object.coverage, at = focus, doc = image->document.resources,
+       source = original, render = engine,
+       config = neural::preferences (*preferences),
        filters = preferred_filters (*preferences),
        limit = preferences->get (resolution),
        iterations = preferences->get (passes),
@@ -283,7 +288,7 @@ mask_editor::analyze_object ()
                                     ai::active_model (config, "mask"));
           if (!reusable || cached->root != root)
             {
-              const auto request = _before (root, id, doc, *source, filters);
+              const auto request = _before (draft, id, doc, *source, filters);
               const auto prefix
                   = request
                         ? std::optional{ make_cache_key (*request, *source) }
@@ -472,7 +477,7 @@ mask_editor::object_scroll (pointer_sample p, double delta)
 void
 mask_editor::draw_object (cairo_t *cr, const canvas_frame &frame)
 {
-  auto where = frame.project (*target);
+  auto where = project_control (frame, editor, *target);
   if (!where)
     return;
   masks::coordinates coords{ *where, frame.map };
