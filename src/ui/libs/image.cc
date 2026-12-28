@@ -5,6 +5,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "ui/libs/image.hpp"
 #include "catalog/photo_groups.h"
 #include "session/jobs/library_jobs.hpp"
 #include "ui/bauhaus/controls.h"
@@ -16,6 +17,10 @@
 
 namespace dt
 {
+const setting<bool> ask_delete{ "storage", "ask_before_delete",
+                                N_ ("ask before deleting images from disk"),
+                                true };
+
 namespace
 {
 namespace fs = std::filesystem;
@@ -25,9 +30,6 @@ const setting<bool> ask_remove{
   "storage", "ask_before_remove",
   N_ ("ask before removing images from the library"), true
 };
-const setting<bool> ask_delete{ "storage", "ask_before_delete",
-                                N_ ("ask before deleting images from disk"),
-                                true };
 const setting<bool> trash{ "storage", "send_to_trash",
                            N_ ("try to use trash when deleting images"),
                            true };

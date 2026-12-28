@@ -132,6 +132,8 @@ public:
   std::optional<std::size_t> position (version_id id) const;
   std::string filename (version_id id) const;
   bool focus (browse_cell cell);
+  // a known catalog version, even if the current collection hides it
+  void focus_edit (version_id id);
   bool step (int delta, browse_mode mode = browse_mode::collection);
   bool activate (browse_cell cell);
   bool hover (std::optional<browse_cell> cell);

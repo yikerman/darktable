@@ -114,6 +114,14 @@ public:
   {
     return !requested () && shown ? shown->edit : nullptr;
   }
+  decoded_originals::original
+  displayed_original () const
+  {
+    const auto frame = primary.view ? primary.view->accepted () : nullptr;
+    return current () && frame
+               ? shown->originals.find (*frame->request->closure.root)
+               : nullptr;
+  }
   std::optional<pixel_rect> processed_bounds (version_id id) const;
   GtkWindow *window (bool secondary = false) const;
   GtkWidget *canvas (bool secondary = false) const;

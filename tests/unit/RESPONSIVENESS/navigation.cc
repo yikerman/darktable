@@ -200,16 +200,26 @@ _click (GtkApplication *app, const profile &paths, version_id a, version_id b,
   wait ([&] { return !d.busy (); });
   const auto image = d.editor ()->current ();
   auto &editor = image->document.editor;
+  send ("windowfocus --sync windowsize %1 1240 930");
+  wait (
+      [&]
+        {
+          return gtk_widget_get_height (GTK_WIDGET (d.window ())) >= 900
+                 && !d.busy ();
+        });
   auto *track = bauhaus::track (
       d.editor ()->exposure_slider (editor.current ()->stack.front ().id));
   gtk_test_widget_wait_for_draw (track);
   graphene_rect_t bounds;
   check (gtk_widget_compute_bounds (track, GTK_WIDGET (d.window ()), &bounds));
   const auto scale = gtk_widget_get_scale_factor (track);
-  send (std::format (
-      "mousemove --window %1 {} {} click 1",
-      int ((bounds.origin.x + bounds.size.width * (close ? .35 : .7)) * scale),
-      int ((bounds.origin.y + bounds.size.height / 2) * scale)));
+  const auto x = bounds.origin.x + bounds.size.width * (close ? .35 : .7);
+  const auto y = bounds.origin.y + bounds.size.height / 2;
+  auto *hit
+      = gtk_widget_pick (GTK_WIDGET (d.window ()), x, y, GTK_PICK_DEFAULT);
+  check (hit && (hit == track || gtk_widget_is_ancestor (hit, track)));
+  send (std::format ("mousemove --window %1 {} {} click 1", int (x * scale),
+                     int (y * scale)));
   wait (
       [&]
         {

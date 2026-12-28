@@ -454,6 +454,7 @@ darkroom::resume_saving ()
   if (current () && !modules)
     bind_panels ();
   plan_save ();
+  progress ();
 }
 
 void
@@ -474,7 +475,12 @@ darkroom::leave (std::function<void (std::string)> done)
     }
   begin_save ();
   if (images.durable ())
-    return std::exchange (depart, {}) ({});
+    {
+      // a continuation can stay in this editor. the save wakeup may have
+      // carried a frame completion that poll has not consumed yet
+      progress ();
+      return std::exchange (depart, {}) ({});
+    }
 }
 
 void

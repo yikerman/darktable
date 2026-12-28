@@ -494,8 +494,8 @@ struct editing : std::enable_shared_from_this<editing>
   focus (version_id id)
   {
     auto &browse = owner.browse ();
-    if (browse.edit_target () != id && browse.position (id))
-      browse.focus ({ browse.generation (), id });
+    if (browse.edit_target () != id && find_version (owner.store (), id))
+      browse.focus_edit (id);
   }
 
   // the editor has settled on a photograph, or failed to open one

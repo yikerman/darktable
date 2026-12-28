@@ -217,6 +217,20 @@ browse_session::focus (browse_cell cell)
   return true;
 }
 
+void
+browse_session::focus_edit (version_id id)
+{
+  if (edit_target () == id || focus ({ serial, id }))
+    return;
+  // keep the filmstrip and the next step anchored at the last visible row
+  const auto slot = filtered ? filtered->slot
+                    : active ? positions.at (*active)
+                             : 0;
+  filtered = former_row{ id, slot };
+  if (notify)
+    notify ();
+}
+
 bool
 browse_session::step (int delta, browse_mode mode)
 {
