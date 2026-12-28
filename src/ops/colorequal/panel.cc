@@ -567,6 +567,8 @@ colorequal_panel (const panel_context &context, instance_id id)
                    "the control sliders\nalt+scroll to change page"));
   gtk_widget_set_focusable (p->graph, true);
   gtk_box_append (box, p->graph);
+  gtk::attach<field_address> (p->book, id, "page");
+  gtk::attach<field_address> (p->graph, id, "graph");
 
   const auto move = [&] (GtkBox *target, const char *key)
     {

@@ -9,6 +9,7 @@
 
 #include "ui/gtk_ffi.hpp"
 #include "ui/gui/settings.hpp"
+#include <span>
 
 namespace dt
 {
@@ -56,4 +57,9 @@ module_header add_module_header (GtkWidget *heading, GtkWidget *menu,
                                  std::function<void ()> rename,
                                  std::function<void (std::string)> accept);
 void scroll_to_header (GtkWidget *heading);
+GtkWidget *module_field (GtkWidget *root, std::string_view key);
+struct panel_content;
+panel_content project_fields (GtkWidget *root,
+                              std::span<const std::string> keys);
+
 }

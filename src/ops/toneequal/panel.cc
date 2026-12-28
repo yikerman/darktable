@@ -479,6 +479,7 @@ toneequal_panel (const panel_context &context, instance_id id)
                              [state] (const paint_context &ctx)
                                { state->paint (ctx); });
   state->area = area;
+  gtk::attach<field_address> (area, id, "graph");
   gtk_widget_set_focusable (area, true);
   gtk_widget_set_tooltip_text (area, _ ("double-click to reset the curve"));
   gtk_widget_set_vexpand (area, true);

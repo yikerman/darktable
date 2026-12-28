@@ -52,6 +52,7 @@ struct row
   GtkBox *body = nullptr;
   bool overlay = false, live = false;
   std::optional<module_header> header{};
+  std::vector<std::string> controls{};
   GtkWidget *
   module () const
   {
@@ -371,13 +372,13 @@ struct panel_stack::state : std::enable_shared_from_this<state>
     cancel_dialog (r.menu);
     if (r.header)
       cancel_dialog (r.header->instances);
-    if (r.content.unbind)
-      r.content.unbind ();
     if (r.quick.unbind)
       r.quick.unbind ();
-    gtk_box_remove (modules, r.module ());
-    if (r.quick.widget)
+    if (r.content.unbind)
+      r.content.unbind ();
+    if (r.quick.widget && !groups)
       gtk_box_remove (quick, r.quick.widget);
+    gtk_box_remove (modules, r.module ());
   }
 
   void
@@ -521,7 +522,7 @@ struct panel_stack::state : std::enable_shared_from_this<state>
     if (!r)
       return false;
     show (panel_page::modules);
-    if (groups && !gtk_widget_get_visible (r->module ()))
+    if (groups && (groups->quick () || !gtk_widget_get_visible (r->module ())))
       {
         groups->reveal (r->definition->name);
         r = find (id);
@@ -1264,6 +1265,11 @@ struct panel_stack::state : std::enable_shared_from_this<state>
                 auto *r = s.find (id);
                 if (!r)
                   return;
+                if (s.groups && s.groups->quick ())
+                  {
+                    s.focus (id);
+                    return;
+                  }
                 const bool open = gtk_toggle_button_get_active (
                     GTK_TOGGLE_BUTTON (r->heading));
                 if (s.groups)
@@ -1388,16 +1394,45 @@ struct panel_stack::state : std::enable_shared_from_this<state>
   }
 
   void
+  project (row &r, const std::vector<std::string> &keys)
+  {
+    if (r.controls == keys)
+      return;
+    if (r.quick.widget)
+      {
+        r.quick.unbind ();
+        gtk_box_remove (GTK_BOX (r.module ()), r.quick.widget);
+        r.quick = {};
+      }
+    r.controls = keys;
+    if (!keys.empty ())
+      {
+        populate (r);
+        r.quick = project_fields (r.content.widget, keys);
+        gtk_box_append (GTK_BOX (r.module ()), r.quick.widget);
+      }
+    gtk_widget_set_visible (
+        GTK_WIDGET (r.body),
+        keys.empty ()
+            && gtk_toggle_button_get_active (GTK_TOGGLE_BUTTON (r.heading)));
+  }
+
+  void
   arrange ()
   {
     const auto root = context.editor.current ();
     const bool compact = groups && groups->quick ();
+    std::map<std::string, std::vector<std::string>, std::less<>> controls;
     if (groups)
       {
-        gtk_widget_set_visible (GTK_WIDGET (quick), compact);
-        gtk_widget_set_visible (GTK_WIDGET (modules), !compact);
+        gtk_widget_set_visible (GTK_WIDGET (quick), false);
+        if (compact)
+          for (const auto &control : hooks.layouts->active ().controls)
+            if (control.label ())
+              controls[control.operation].push_back (control.key);
         for (const auto &def : definitions)
-          if (groups->visible (def.name, false, false))
+          if (groups->visible (def.name, false, false)
+              || controls.contains (def.name))
             ensure (def);
       }
     struct position
@@ -1459,10 +1494,20 @@ struct panel_stack::state : std::enable_shared_from_this<state>
         const auto &item = present (context.find (r.id));
         if (!r.live)
           pending (item.params.name, r.module ());
-        const bool shown = !groups
+        if (groups)
+          {
+            const auto choice = controls.find (item.params.name);
+            const auto last = std::ranges::find_if (
+                root->stack | std::views::reverse, [&] (const instance &other)
+                  { return other.params.name == item.params.name; });
+            const bool chosen = choice != controls.end ()
+                                && (!r.live || last->id == item.id);
+            project (r, chosen ? choice->second : std::vector<std::string>{});
+          }
+        const bool shown = !groups || !r.controls.empty ()
                            || groups->visible (item.params.name, item.enabled,
                                                r.live, item.name);
-        if (!shown && selected == r.id)
+        if ((!shown || compact) && selected == r.id)
           select ({});
         gtk_widget_set_visible (r.module (), shown);
       }
@@ -1652,19 +1697,9 @@ panel_stack::field (instance_id id, std::string_view key) const
   const auto *r = binding->find (id);
   if (!r)
     return nullptr;
-  const auto find = [&] (this const auto &self, GtkWidget *w) -> GtkWidget *
-    {
-      if (!w)
-        return nullptr;
-      if (const auto *field = gtk::attached<field_address> (w))
-        return field->key == key ? w : nullptr;
-      for (auto *child = gtk_widget_get_first_child (w); child;
-           child = gtk_widget_get_next_sibling (child))
-        if (auto *field = self (child))
-          return field;
-      return nullptr;
-    };
-  return find (r->content.widget);
+  if (auto *field = module_field (r->content.widget, key))
+    return field;
+  return module_field (r->quick.widget, key);
 }
 
 std::optional<instance_id>

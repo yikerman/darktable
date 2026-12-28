@@ -1,1 +1,6 @@
 dt_test(MODULES_DORMANT dormant.cc dt_action dt_operation_specs)
+if(BUILD_DESKTOP)
+  dt_gtk_test(MODULES host.cc TIFF::TIFF)
+  dt_desktop(test_MODULES)
+  dt_gtk_run(MODULES_2X env GDK_SCALE=2 $<TARGET_FILE:test_MODULES>)
+endif()

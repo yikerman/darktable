@@ -656,6 +656,7 @@ struct controls : std::enable_shared_from_this<controls>
                              sample::black, _ ("pick the black point")));
     slider (main, "dynamic_range_scaling");
     auto *tune = _box (main, GTK_ORIENTATION_HORIZONTAL);
+    gtk::attach<field_address> (tune, id, "auto_tune");
     auto *title = gtk_label_new (_ ("auto tune levels"));
     gtk_label_set_xalign (GTK_LABEL (title), 0);
     gtk_widget_set_hexpand (title, true);
