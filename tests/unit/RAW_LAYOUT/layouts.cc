@@ -5,6 +5,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "codecs/decoders/decoder.h"
 #include "codecs/input.h"
 #include "fixtures.h"
 #include "ir/edit_codec.h"
@@ -29,6 +30,11 @@
 #include <string_view>
 
 using namespace dt;
+
+namespace dt
+{
+extern const decoder rawspeed_decoder;
+}
 
 static void
 _check (bool value, std::source_location at = std::source_location::current ())
@@ -78,6 +84,61 @@ static std::array<float, 4>
 _absolute (std::array<float, 4> black)
 {
   return { black[3], black[2], black[1], black[0] };
+}
+
+static void
+_site_levels (const std::filesystem::path &path, bool masked)
+{
+  using namespace cases;
+  const auto supplied = _absolute (integer_black);
+  const auto signal = [&] (int x, int y)
+    {
+      if (!masked || x >= 2)
+        return sensor_signal (x, y);
+      // center of the integer code bin in the two masked columns
+      const auto base = supplied[x + 2 * (y % 2)];
+      const float dark = y % 2 ? 120 : 80;
+      return (dark + .5f - base) / (integer_white - base);
+    };
+  // the crop and EXIF rotation leave the four sensor sites in place
+  write_sensor (
+      path, { input_kind::bayer, 16, false, 6 }, signal,
+      [&] (TIFF *t)
+        {
+          constexpr std::array<std::uint32_t, 4> active{ 0, 2, sensor_height,
+                                                         sensor_width };
+          constexpr std::array<float, 2> origin{ 1, 1 }, size{ 87, 81 };
+          TIFFSetField (t, TIFFTAG_ACTIVEAREA, active.data ());
+          TIFFSetField (t, TIFFTAG_DEFAULTCROPORIGIN, origin.data ());
+          TIFFSetField (t, TIFFTAG_DEFAULTCROPSIZE, size.data ());
+          if (masked)
+            {
+              constexpr std::array<std::uint32_t, 4> margin{ 0, 0,
+                                                             sensor_height,
+                                                             2 };
+              TIFFUnsetField (t, TIFFTAG_BLACKLEVEL);
+              TIFFUnsetField (t, TIFFTAG_BLACKLEVELREPEATDIM);
+              TIFFSetField (t, TIFFTAG_MASKEDAREAS, 4, margin.data ());
+            }
+          else
+            TIFFSetField (t, TIFFTAG_BLACKLEVEL, 4, supplied.data ());
+        });
+  const auto file = present (pinned_source::read (path));
+  // bypass the TIFF reader for this uncompressed DNG
+  const auto decoded = rawspeed_decoder.read ({ file, {}, {}, {} });
+  const auto &f = decoded.facts;
+  const auto expected
+      = masked ? std::array{ 80.f, 80.f, 120.f, 120.f } : supplied;
+  _check (f.backend == raw_backend::rawspeed && f.exif_orientation == 6
+          && f.active == pixel_rect{ 3, 1, 87, 81 } && f.black == expected);
+  const auto normalized = cases::normalized (decoded);
+  for (int y : { 1, 2 })
+    for (int x : { 3, 4 })
+      {
+        const auto base = expected[x % 2 + 2 * (y % 2)];
+        _close (normalized (x, y),
+                (decoded.raw () (x, y) - base) / (integer_white - base));
+      }
 }
 
 struct photograph
@@ -552,6 +613,9 @@ main (int argc, char **argv)
       return 0;
     }
   const auto path = paths.home / "sensor.dng";
+  if (DT_TEST_RAWSPEED)
+    for (bool masked : { false, true })
+      _site_levels (path, masked);
   _monochrome (path, device);
   _floating (path, device);
   _four_color (path, device);

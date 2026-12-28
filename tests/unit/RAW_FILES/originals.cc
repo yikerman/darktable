@@ -5,8 +5,10 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "codecs/decoders/raw.h"
 #include "codecs/input.h"
 #include "ops/demosaic/settings.h"
+#include "runtime/analysis.h"
 #include "runtime/photo.h"
 #include "runtime/tiles.h"
 #include "tests/unit/INPUT/fixtures.h"
@@ -38,6 +40,37 @@ static bool
 _near (float actual, float expected)
 {
   return std::abs (actual - expected) < .00001f;
+}
+
+static bool
+_canon_levels (const decoded_image &decoded, raw_backend backend)
+{
+  // mire1.cr2, RawSpeed 504d603b following imageio_rawspeed.cc:248-261
+  // at 568e41788a, and an independent LibRaw unpack
+  const bool rawspeed = backend == raw_backend::rawspeed;
+  const auto black = rawspeed ? std::array{ 1030.f, 1030.f, 1026.f, 1026.f }
+                              : std::array{ 1015.f, 1016.f, 1015.f, 1015.f };
+  const float white = rawspeed ? 13600 : 16224;
+  const auto &f = decoded.facts;
+  if (f.backend != backend || f.black != black || f.white != white)
+    return false;
+  constexpr std::array codes{ 2814, 4825, 4707, 3991 };
+  const auto normalized = cases::normalized (decoded);
+  for (int i = 0; i < 4; ++i)
+    {
+      const int x = 100 + i % 2, y = 100 + i / 2;
+      if (decoded.raw () (x, y) != codes[i]
+          || !_near (normalized (x, y),
+                     (codes[i] - black[i]) / (white - black[i])))
+        return false;
+    }
+  const auto histogram = analyze_raw (decoded);
+  const float mean = rawspeed ? 1028 : 1015;
+  // the lower median of the active codes in an independent unpack
+  const float ev = -2 - std::log2 ((2535 - mean) / (white - mean));
+  return histogram.black == mean && histogram.white == white
+         && histogram.domain == f.active
+         && _near (deflicker_ev (histogram, 50, -2), ev);
 }
 
 static int
@@ -84,14 +117,16 @@ _camera (const std::filesystem::path &dir)
   if (reserved < decoded.raw ().raw ()->size_in_bytes ()
       || decoded.raw ().bounds () != f.full)
     return 13;
-  if (f.white != (DT_TEST_RAWSPEED ? 13600.f : 16224.f)
-      || f.black[0] != (DT_TEST_RAWSPEED ? 1021.f : 1015.f))
+  if (!_canon_levels (decoded, backend))
     return 14;
-  // direct, independent RawSpeed and LibRaw unpacks agree at these four sites
-  const auto &plane = decoded.raw ();
-  if (plane (100, 100) != 2814 || plane (101, 100) != 4825
-      || plane (100, 101) != 4707 || plane (101, 101) != 3991)
+#if DT_TEST_RAWSPEED && DT_TEST_LIBRAW
+  input_facts libraw{};
+  libraw.decoder = image_decoder::bayer;
+  if (!_canon_levels (
+          decode_libraw ({ canon, decode_quality::full, {}, {} }, libraw),
+          raw_backend::libraw))
     return 15;
+#endif
   const auto preview = decode_source (canon, decode_quality::camera_preview);
   if (preview.source != canon.id ()
       || preview.facts.decoder != image_decoder::camera_jpeg
@@ -99,10 +134,6 @@ _camera (const std::filesystem::path &dir)
       || preview.rgb ().bounds () != pixel_rect{ 0, 0, 1936, 1288 })
     return 16;
 
-  const auto normalized = cases::normalized (decoded);
-  if (!_near (normalized (100, 100),
-              (2814.f - f.black[0]) / (f.white - f.black[0])))
-    return 23;
   auto root = initial_edit (decoded);
   const auto &neutral = decoded.facts.as_shot_neutral.value ();
   if (!_near (1 / neutral[0], 2166.f / 1024)
@@ -119,7 +150,7 @@ _camera (const std::filesystem::path &dir)
   for (int c = 0; c < 3; ++c)
     if (!std::isfinite (result.pixels (70, 82, c)))
       return 18;
-  if (plane (100, 100) != 2814)
+  if (decoded.raw () (100, 100) != 2814)
     return 19;
 
   // the ARW has a TIFF signature and an RGB preview ahead of the raw subimage

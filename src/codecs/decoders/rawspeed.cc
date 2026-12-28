@@ -334,10 +334,10 @@ _sensor (const decode_context &ctx, rawspeed::RawDecoder &decoder,
   if (!raw->whitePoint)
     throw std::invalid_argument ("missing sensor white point");
   f.white = *raw->whitePoint;
-  if (raw->blackLevelSeparate)
-    std::ranges::copy (raw->blackLevelSeparateStorage, f.black.begin ());
-  else
-    f.black.fill (raw->blackLevel);
+  if (!raw->blackLevelSeparate)
+    raw->calculateBlackAreas ();
+  std::ranges::copy (*raw->blackLevelSeparate->getAsArray1DRef (),
+                     f.black.begin ());
 
   const auto cell = raw->cfa.getSize ();
   const bool mono = !linear && (!raw->isCFA || (cell.x == 1 && cell.y == 1));
