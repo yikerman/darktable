@@ -596,8 +596,10 @@ _edit (GtkWidget *button, desk &d, const panel_presets &presets,
        const std::string &value)
 {
   auto *box = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 8));
+  const auto suggested
+      = presets.fallbacks.contains (last) ? last : _ ("new preset");
   auto *entry = recipe_entry (box, _ ("preset name"),
-                              original.empty () ? _ ("new preset") : original);
+                              original.empty () ? suggested : original);
   auto *dialog = recipe_dialog (
       button, _ ("edit preset"), box, _ ("save"),
       [=, &d, &last]
@@ -632,19 +634,28 @@ void
 _presets (GtkWidget *button, desk &d, const panel_presets &presets,
           std::string &last, std::vector<menu_action> &entries)
 {
-  const auto current = presets.capture ();
+  const bool can_store = !presets.can_store || presets.can_store ();
+  const auto current = can_store ? presets.capture () : std::string{};
   const auto personal = saved_settings (d.store (), presets.kind);
+  auto available = personal;
+  available.insert (presets.fallbacks.begin (), presets.fallbacks.end ());
   std::string active;
   auto append = [&] (bool builtin)
     {
-      const auto &values = builtin ? presets.builtins : personal;
+      const auto &values = builtin ? presets.builtins : available;
       if (values.empty () || (builtin && d.settings ().get (hide_defaults)))
         return;
       const auto start = entries.size ();
       for (const auto &[name, value] : values)
         {
-          if (value == current)
-            active = builtin ? "" : name;
+          const bool selected = can_store && value == current;
+          if (selected)
+            {
+              if (builtin)
+                active.clear ();
+              else if (personal.contains (name))
+                active = name;
+            }
           entries.push_back (
               { name,
                 [apply = presets.apply, name, value, builtin, &last]
@@ -653,7 +664,7 @@ _presets (GtkWidget *button, desk &d, const panel_presets &presets,
                     if (!builtin)
                       last = name;
                   },
-                value == current });
+                selected });
         }
       sort_presets (std::span (entries).subspan (start));
       entries[start].section = true;
@@ -688,7 +699,7 @@ _presets (GtkWidget *button, desk &d, const panel_presets &presets,
     };
   if (presets.manage)
     entries.push_back ({ _ ("manage presets..."), presets.manage, {}, true });
-  else
+  else if (can_store)
     {
       entries.push_back (
           { active.empty () ? _ ("store new preset...")

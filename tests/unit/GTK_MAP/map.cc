@@ -212,8 +212,24 @@ main ()
         < 1e-6);
     _send (move (64, 49) + " click 4");
     _wait ([&] { return map.viewport ().zoom > before.zoom; });
+    const auto zoomed = map.viewport ();
+    const auto centered = zoomed.project (zoomed.center);
     gtk_window_set_default_size (window, 630, 450);
-    _wait ([&] { return map.viewport ().width != before.width; });
+    _wait (
+        [&]
+          {
+            const auto resized = map.viewport ();
+            return resized.width > zoomed.width
+                   && resized.height > zoomed.height
+                   && resized.width == gtk_widget_get_width (canvas)
+                   && resized.height == gtk_widget_get_height (canvas);
+          });
+    const auto resized = map.viewport ();
+    const auto shifted = resized.project (zoomed.center);
+    _check (resized.center == zoomed.center && resized.zoom == zoomed.zoom
+            && shifted.x - centered.x == (resized.width - zoomed.width) * .5
+            && shifted.y - centered.y
+                   == (resized.height - zoomed.height) * .5);
     _check (geo::read_photos (store) == original);
 
     auto click = [&] (const char *name)

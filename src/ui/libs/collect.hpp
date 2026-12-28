@@ -9,10 +9,29 @@
 
 #include "ui/bauhaus/controls.h"
 #include "ui/gui/view_router.hpp"
+#include <glib/gi18n.h>
 
 namespace dt::collections
 {
 using property = collection_property;
+
+inline const setting<int> history_depth{
+  "plugins/lighttable/collect",
+  "history_max",
+  N_ ("number of collections to be stored"),
+  10,
+  1,
+  50
+};
+
+inline const setting<int> folder_levels{
+  "lighttable",
+  "show_folder_levels",
+  N_ ("number of folder levels to show in lists"),
+  1,
+  1,
+  5
+};
 
 // a row can outlive its binding. a pending query may also have removed the row
 template <class Panel>
@@ -55,12 +74,14 @@ struct controller
                 history_part part = history_part::collection);
   void restore ();
   void remember (const browse_query &before);
+  void keep_history ();
   bool refresh (bool saved);
 };
 
 std::shared_ptr<controller> session (desk &d);
 browse_query defaults ();
 std::string caption (const collection_test &test);
+std::string roll_name (const std::string &path, int levels);
 std::string sort_name (browse_sort key);
 std::vector<bauhaus::option> properties ();
 GtkWidget *button (GtkBox *box, const char *text, std::function<void ()> run);
@@ -68,7 +89,6 @@ GtkBox *line (GtkBox *parent);
 void clear (GtkBox *box);
 void film_menu (desk &d, GtkWidget *anchor, const std::string &folder,
                 bool recursive);
-void presets (desk &d, GtkWidget *anchor);
 void reset_filters (browse_query &q,
                     std::optional<collection_test> preset = {});
 panel_instance filters (desk &d, bool toolbar);

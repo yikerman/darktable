@@ -334,4 +334,20 @@ main ()
   check (remove_roll (db, events, read_roll (db, moved)));
   check (fs::exists (moved / "a.jpg") && fs::exists (moved / "z_%.jpg")
          && run ({}) == ids{ f });
+
+  const auto g = add (sibling / "g.jpg");
+  change_facts (db, events, std::array{ f },
+                { .tags = { { "Trips|Boat", true }, { "House", true } } });
+  change_facts (db, events, std::array{ g },
+                { .tags = { { "trips|boat", true }, { "house", true } } });
+  test ({ p::tag, op::equal, "Trips|Boat", {}, "sensitive" }, { f });
+  test ({ p::tag, op::equal, "Trips|Boat", {}, "insensitive" }, { f, g });
+  test ({ p::tag, op::subtree, "Trips", {}, "sensitive" }, { f });
+  test ({ p::tag, op::subtree, "Trips", {}, "insensitive" }, { f, g });
+  test ({ p::tag, op::descendants, "Trips", {}, "sensitive" }, { f });
+  test ({ p::tag, op::pattern, "Tr%", {}, "sensitive" }, { f });
+  test ({ p::tag, op::equal, "Trips|Boat" }, { f });
+  check (count_values (db, {}, p::tag, "insensitive")
+         == collection_counts{ { "house", 2 }, { "trips|boat", 2 } });
+  check (count_values (db, {}, p::tag, "sensitive").size () == 4);
 }

@@ -57,7 +57,7 @@ _sort (browse_query &to, const browse_query &from)
 }
 
 std::string
-_label (const browse_query &q, history_part part)
+_label (const browse_query &q, history_part part, int levels)
 {
   std::string label;
   const auto append = [&] (const std::string &value)
@@ -71,7 +71,10 @@ _label (const browse_query &q, history_part part)
       for (const auto &rule : list)
         if (const auto *t = std::get_if<collection_test> (&rule.condition);
             t && !rule.disabled && !rule_text (*t).empty ())
-          append (caption (*t) + " " + rule_text (*t));
+          append (caption (*t) + " "
+                  + (t->property == property::film_roll
+                         ? roll_name (rule_text (*t), levels)
+                         : rule_text (*t)));
     };
   if (part == history_part::collection)
     rules (q.rules);
@@ -102,7 +105,7 @@ _encode (std::span<const visit> visits)
 }
 
 std::vector<visit>
-_decode (const std::string &text)
+_decode (const std::string &text, std::size_t maximum = 10)
 {
   std::istringstream in (text);
   std::vector<visit> visits;
@@ -110,7 +113,8 @@ _decode (const std::string &text)
     {
       version_id id{};
       std::string query;
-      if (visits.size () >= 10 || !(in >> id.value >> std::quoted (query)))
+      if (visits.size () >= maximum
+          || !(in >> id.value >> std::quoted (query)))
         throw std::invalid_argument ("invalid collection history");
       auto &v = visits.emplace_back (decode_collection (query), std::nullopt);
       if (id.value)
@@ -127,7 +131,11 @@ controller::restore ()
     { return owner.settings ().text (name, catalog_key); };
   const auto saved = read ("collections");
   owner.filter (saved.empty () ? defaults () : decode_collection (saved));
-  owner.browse ().restore_history (_decode (read ("collections/history")));
+  owner.browse ().restore_history (
+      _decode (read ("collections/history"), history_depth.maximum));
+  if (owner.browse ().history ().size ()
+      > std::size_t (owner.settings ().get (history_depth)))
+    keep_history ();
   prior_filters = _decode (read ("collections/filters"));
   prior_sorts = _decode (read ("collections/sorts"));
 }
@@ -139,7 +147,7 @@ controller::remember (const browse_query &before)
   const auto save = [&] (const char *name, const std::string &value)
     { owner.settings ().set_text (name, catalog_key, value); };
   save ("collections", encode_collection (after));
-  save ("collections/history", _encode (owner.browse ().history ()));
+  keep_history ();
   const auto keep = [&] (const char *name, std::vector<visit> &visits,
                          browse_query last, const browse_query &next)
     {
@@ -161,15 +169,34 @@ controller::remember (const browse_query &before)
 }
 
 void
+controller::keep_history ()
+{
+  auto &browse = owner.browse ();
+  auto visits = browse.history ();
+  const auto maximum = std::size_t (owner.settings ().get (history_depth));
+  if (visits.size () > maximum)
+    {
+      browse.restore_history ({ visits.begin (), visits.begin () + maximum });
+      visits = browse.history ();
+    }
+  owner.settings ().set_text ("collections/history", catalog_key,
+                              _encode (visits));
+}
+
+void
 controller::history (GtkWidget *anchor, history_part part)
 {
   std::vector<menu_action> menu;
   const auto history
-      = part == history_part::collection ? owner.browse ().history ()
+      = part == history_part::collection
+            ? owner.browse ().history ().first (std::min (
+                  owner.browse ().history ().size (),
+                  std::size_t (owner.settings ().get (history_depth))))
         : part == history_part::sort ? std::span<const visit> (prior_sorts)
                                      : std::span<const visit> (prior_filters);
+  const auto levels = owner.settings ().get (folder_levels);
   for (const auto &item : history)
-    menu.push_back ({ _label (item.query, part), [this, item, part]
+    menu.push_back ({ _label (item.query, part, levels), [this, item, part]
                         {
                           if (part == history_part::collection)
                             {
@@ -186,8 +213,13 @@ controller::history (GtkWidget *anchor, history_part part)
                             q.filters = item.query.filters;
                           apply (std::move (q));
                         } });
-  menu.push_back (
-      { _ ("presets"), [this, anchor] { presets (owner, anchor); } });
+  menu.push_back ({ _ ("presets"), [this, anchor, part]
+                      {
+                        owner.panels ().menu (part == history_part::collection
+                                                  ? "collect"
+                                                  : "filtering",
+                                              anchor);
+                      } });
   popup_menu (anchor, std::move (menu));
 }
 
@@ -210,88 +242,6 @@ reset_filters (browse_query &q, std::optional<collection_test> preset)
       }
   if (preset)
     q.filters.push_back ({ std::move (*preset) });
-}
-
-void
-presets (desk &d, GtkWidget *anchor)
-{
-  std::vector<menu_action> menu;
-  menu.push_back ({ _ ("initial setting"), [&d]
-                      {
-                        auto q = session (d)->current ();
-                        using enum property;
-                        q.filters.clear ();
-                        for (auto p : { rating_range, color, search })
-                          q.filters.push_back ({ collection_test{ p },
-                                                 rule_join::intersect, false,
-                                                 true });
-                        q.sort = browse_sort::capture_time;
-                        q.descending = false;
-                        q.then.clear ();
-                        q.previous.reset ();
-                        session (d)->apply (std::move (q));
-                      } });
-  const auto preset = [&] (const char *name, property field, const char *value)
-    {
-      menu.push_back ({ name, [&d, field, value]
-                          {
-                            auto q = session (d)->current ();
-                            reset_filters (q, parse_rule (field, value));
-                            if (field == property::imported
-                                || field == property::time)
-                              {
-                                q.sort = field == property::imported
-                                             ? browse_sort::imported
-                                             : browse_sort::capture_time;
-                                q.descending = false;
-                                q.then.clear ();
-                                q.previous.reset ();
-                              }
-                            session (d)->apply (std::move (q));
-                          } });
-    };
-  preset (_ ("square"), property::aspect_ratio, "[1;1]");
-  preset (_ ("landscape"), property::aspect_ratio, ">=1.01");
-  preset (_ ("portrait"), property::aspect_ratio, "<=0.99");
-  const auto day = "[-0000:00:01 00:00:00;now]",
-             month = "[-0000:00:30 00:00:00;now]";
-  preset (_ ("imported: last 24h"), property::imported, day);
-  preset (_ ("imported: last 30 days"), property::imported, month);
-  preset (_ ("taken: last 24h"), property::time, day);
-  preset (_ ("taken: last 30 days"), property::time, month);
-  for (const auto &[name, value] : saved_settings (d.store (), "collections"))
-    menu.push_back ({ name, [&d, value]
-                        { session (d)->apply (decode_collection (value)); } });
-  menu.push_back (
-      { _ ("store new preset..."), [&d, anchor]
-          {
-            auto *popup = GTK_POPOVER (gtk_popover_new ());
-            gtk_widget_set_parent (GTK_WIDGET (popup), anchor);
-            auto *box = GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 4));
-            gtk_popover_set_child (popup, GTK_WIDGET (box));
-            auto *entry = gtk_entry_new ();
-            gtk_entry_set_placeholder_text (GTK_ENTRY (entry),
-                                            _ ("preset name"));
-            gtk_box_append (box, entry);
-            auto save = [weak = std::weak_ptr (session (d)), entry, popup,
-                         q = encode_collection (session (d)->current ())]
-              {
-                const std::string name
-                    = gtk_editable_get_text (GTK_EDITABLE (entry));
-                if (auto s = weak.lock (); s && !name.empty ())
-                  {
-                    save_setting (s->owner.store (), "collections", name, q);
-                    gtk_popover_popdown (popup);
-                  }
-              };
-            button (box, _ ("save"), save);
-            gtk::on (entry, "activate", save);
-            gtk::on (popup, "closed",
-                     [popup] { gtk_widget_unparent (GTK_WIDGET (popup)); });
-            gtk_popover_popup (popup);
-            gtk_widget_grab_focus (entry);
-          } });
-  popup_menu (anchor, std::move (menu));
 }
 
 std::vector<action_spec>

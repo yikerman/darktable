@@ -29,7 +29,7 @@ browse_session::accept (browse_query next, std::vector<browse_row> rows,
       std::erase_if (recent, [&] (const visit &v)
                        { return v.query == query || v.query == next; });
       recent.insert (recent.begin (), { query, active });
-      if (recent.size () > 10)
+      if (recent.size () > 50)
         recent.pop_back ();
     }
   ++revision;

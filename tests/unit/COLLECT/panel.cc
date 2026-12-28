@@ -8,6 +8,7 @@
 #include "catalog/revision.h"
 #include "tests/unit/DESK/steps.h"
 #include "tests/unit/INPUT/fixtures.h"
+#include "tests/unit/RECIPES/menu.h"
 #include "tests/unit/support/gtk_x11.h"
 #include "tests/unit/support/profile.h"
 #include "ui/libs/collect.hpp"
@@ -298,8 +299,18 @@ main ()
         = parse_rule (collection_property::color, "0");
     s->apply (landscape);
     wait ([&] { return !s->loading; });
-    collections::presets (d, filters);
-    choose (filters, 2);
+    const auto preset = [&] (GtkWidget *anchor, const char *label)
+      {
+        auto *menu = cases::find (anchor,
+                                  [] (GtkWidget *w)
+                                    {
+                                      return GTK_IS_POPOVER_MENU (w)
+                                             && gtk_widget_get_mapped (w);
+                                    });
+        check (menu && activate_preset (GTK_POPOVER (menu), label));
+      };
+    d.panels ().menu ("filter", filters);
+    preset (filters, "landscape");
     wait ([&] { return !s->loading; });
     const auto &after = browse.filter ().filters;
     check (after.size () == 4 && after[3].pinned);
@@ -312,7 +323,7 @@ main ()
     auto *actions = gtk_widget_get_last_child (header);
     check (GTK_IS_BUTTON (actions));
     g_signal_emit_by_name (actions, "clicked");
-    choose (header, 0);
+    preset (header, "reset");
     wait ([&] { return !s->loading; });
     check (browse.filter ().filters.size () == 4
            && browse.filter ().filters[3].pinned);

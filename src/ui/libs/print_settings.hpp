@@ -29,8 +29,6 @@ enum class action
   print,
   cancel,
   apply,
-  store,
-  forget,
   reset
 };
 
@@ -56,24 +54,22 @@ public:
   }
   bool orient (bool landscape);
 
-  // a preset also keeps the areas of the page, but no photos
   void save ();
-  void store_preset (const std::vector<box> &areas);
-  void apply_preset (std::vector<box> &areas);
-  void forget_preset ();
+  std::string capture_preset (const std::vector<box> &areas);
+  void apply_preset (const std::string &value, std::vector<box> &areas);
+  std::map<std::string, std::string> legacy_presets () const;
   void reset ();
   void availability (bool ready, bool service, bool searching, bool active,
                      bool busy, bool proof_ready);
 
 private:
-  GtkWidget *discover, *submit, *proof, *cancel, *settings, *editing, *recall,
-      *forget;
+  GtkWidget *discover, *submit, *proof, *cancel, *settings, *editing;
   GtkDropDown *queue, *paper, *medium, *orientation, *unit, *style, *align,
-      *intent, *bits, *preset;
+      *intent, *bits;
   GtkCheckButton *lock, *grid, *snap, *append, *fill, *bpc, *simulate, *force;
   GtkSpinButton *dpi, *pitch;
   std::array<GtkSpinButton *, 4> margin, bounds;
-  GtkEntry *profile, *title, *name;
+  GtkEntry *profile, *title;
   std::unique_ptr<files::profile_fields> output;
   bool updating = true;
   unsigned current_unit = 0;
@@ -88,7 +84,6 @@ private:
   std::unique_ptr<GKeyFile, decltype (&g_key_file_unref)> file{
     g_key_file_new (), g_key_file_unref
   };
-  std::vector<std::string> presets;
 
   void change (GtkWidget *field);
   void changed (GtkWidget *field, const char *signal);
@@ -96,8 +91,13 @@ private:
   void choose_printer ();
   void remember_printer ();
   void select_printer ();
-  void exchange (const std::string &group, bool write);
-  void list_presets (const std::string &selected = {});
+  enum class setting_io
+  {
+    read,
+    save,
+    capture
+  };
+  void exchange (GKeyFile *file, setting_io mode);
   void units (unsigned index);
 };
 }

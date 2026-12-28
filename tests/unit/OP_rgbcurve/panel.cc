@@ -276,7 +276,9 @@ main ()
             || values () != preset ("rgbcurve", choice))
           return 21;
       }
-    if (!panels.reset (id) || *editor.current () != *original
+    auto reset = *original;
+    reset.stack.front ().name = operation ("rgbcurve").presets.back ().label;
+    if (!panels.reset (id) || *editor.current () != reset
         || gtk_widget_get_visible (tabs) || selected (method) != 2)
       return 22;
     const auto file = paths.home / "calibration.csv";

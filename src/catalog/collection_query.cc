@@ -347,6 +347,38 @@ struct query_plan
   }
 
   std::string
+  compare_tag (const collection_test &test)
+  {
+    constexpr std::string_view field = "t.name";
+    if (test.key == "insensitive")
+      return compare (test, std::string (field) + " COLLATE NOCASE");
+    if (test.key != "sensitive")
+      return compare (test, std::string (field));
+    if (test.op == contains)
+      return "instr(t.name," + bind (test.value) + ")>0";
+
+    if (test.op == subtree || test.op == descendants || test.op == pattern)
+      {
+        auto prefix = test.value;
+        if (test.op == pattern)
+          {
+            if (!prefix.ends_with ('%'))
+              return std::string (field) + "=" + bind (std::move (prefix));
+            prefix.pop_back ();
+          }
+        else
+          prefix += '|';
+        const auto head = bind (std::move (prefix));
+        auto descendants = "substr(t.name,1,length(" + head + "))=" + head;
+        if (test.op == subtree)
+          return std::string (field) + "=" + bind (test.value) + " OR "
+                 + descendants;
+        return descendants;
+      }
+    return compare (test, std::string (field));
+  }
+
+  std::string
   condition (const collection_test &test)
   {
     const auto p = test.property;
@@ -461,7 +493,10 @@ struct query_plan
           wanted.op = equal;
         auto expr = "EXISTS(SELECT 1 FROM " + from;
         if (test.op != missing && test.op != present)
-          expr += " AND (" + compare (wanted, _field (p, {})) + ")";
+          expr += " AND ("
+                  + (p == property::tag ? compare_tag (wanted)
+                                        : compare (wanted, _field (p, {})))
+                  + ")";
         return std::string (test.op == different || test.op == missing ? "NOT "
                                                                        : "")
                + expr + ")";
@@ -745,6 +780,8 @@ count_values (catalog_store &store, const browse_query &query,
   const int index
       = property == collection_property::aspect_ratio
             ? fields.column ("round(" + _aspect () + ",2)")
+        : property == collection_property::tag && key == "insensitive"
+            ? fields.column ("lower(t.name)")
         : special < 0
             ? fields.column (
                   _field (property, property == collection_property::metadata

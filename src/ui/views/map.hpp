@@ -10,6 +10,7 @@
 #include "session/catalog_history.hpp"
 #include "session/map_settings.hpp"
 #include "ui/dtgtk/thumbtable.hpp"
+#include "ui/libs/utility.hpp"
 
 namespace dt
 {
@@ -26,6 +27,7 @@ public:
 
   GtkWidget *widget () const;
   GtkWidget *canvas () const;
+  panel_instance location_panel () const;
   geo::viewport viewport () const;
   void refresh ();
   void set_loader (thumb_table::loader load);

@@ -7,9 +7,12 @@
 
 #include "ui/libs/collect.hpp"
 #include "ui/gui/metadata_tags.hpp"
+#include "ui/gui/preferences.hpp"
+#include "ui/gui/preferences_dialogs.hpp"
 #include <algorithm>
 #include <format>
 #include <glib/gi18n.h>
+#include <ranges>
 
 namespace dt::collections
 {
@@ -19,6 +22,57 @@ const setting<bool> single{
   "plugins/lighttable/collect", "single-click",
   N_ ("use single-click in the collections module")
 };
+
+enum roll_order
+{
+  import_time,
+  folder_name,
+  display_name
+};
+const setting<int> filmroll_order{
+  "plugins/collect",
+  "filmroll_sort",
+  N_ ("sort film rolls by"),
+  import_time,
+  import_time,
+  display_name,
+  { { import_time, N_ ("import time"), "import time" },
+    { folder_name, N_ ("folder name"), "folder name" },
+    { display_name, N_ ("display name"), "display name" } }
+};
+
+const setting<bool> uncategorized_hidden{
+  "plugins/lighttable/tagging", "no_uncategorized",
+  N_ ("do not set the 'uncategorized' entry for tags")
+};
+const setting<int> tag_case{ "plugins/lighttable/tagging",
+                             "case_sensitivity",
+                             N_ ("tags case sensitivity"),
+                             0,
+                             0,
+                             1,
+                             { { 0, N_ ("insensitive"), "insensitive" },
+                               { 1, N_ ("sensitive"), "sensitive" } } };
+
+std::string
+_tag_case (const settings_store &settings)
+{
+  return std::string (tag_case.choices.at (settings.get (tag_case)).key);
+}
+
+void
+_set_tag_case (std::vector<collection_rule> &rules, const std::string &mode)
+{
+  for (auto &rule : rules)
+    if (auto *test = std::get_if<collection_test> (&rule.condition))
+      {
+        if (test->property == property::tag)
+          test->key = mode;
+      }
+    else
+      _set_tag_case (std::get<std::vector<collection_rule>> (rule.condition),
+                     mode);
+}
 
 constexpr std::array names{ N_ ("film roll"),
                             N_ ("folder"),
@@ -74,12 +128,12 @@ _choice (const collection_test &test)
 }
 
 std::string
-_display (property p, const std::string &value)
+_display (property p, const std::string &value, int levels)
 {
   if (value.empty ())
     return p == property::tag ? _ ("not tagged") : _ ("not defined");
   if (p == property::film_roll)
-    return std::filesystem::path (value).filename ().string ();
+    return roll_name (value, levels);
   if (p == property::color)
     {
       constexpr std::array labels{ N_ ("red"), N_ ("yellow"), N_ ("green"),
@@ -91,6 +145,20 @@ _display (property p, const std::string &value)
       return _ (spec->label);
   return value;
 }
+}
+
+std::string
+roll_name (const std::string &path, int levels)
+{
+  auto start = path.size ();
+  for (int i = 0; i < levels; ++i)
+    {
+      const auto separator = path.rfind ('/', start - 1);
+      if (separator == path.npos || separator == 0)
+        return path;
+      start = separator;
+    }
+  return path.substr (start + 1);
 }
 
 std::vector<bauhaus::option>
@@ -107,7 +175,9 @@ properties ()
 std::string
 caption (const collection_test &test)
 {
-  return test.key.empty () ? _ (names.at (int (test.property))) : test.key;
+  return test.property == property::metadata && !test.key.empty ()
+             ? test.key
+             : _ (names.at (int (test.property)));
 }
 
 GtkWidget *
@@ -263,6 +333,45 @@ controller::refresh (bool saved)
 
 namespace
 {
+struct list_preferences
+{
+  bool millis = false, hide_uncategorized = false;
+  int levels = 1, order = import_time;
+  std::string matching;
+  bool operator== (const list_preferences &) const = default;
+};
+
+struct collection_values
+{
+  collection_counts counts;
+  std::vector<std::string> ordered_rolls;
+};
+
+collection_values
+_values (catalog_store &db, browse_query q, const collection_test &test,
+         const list_preferences &prefs)
+{
+  if (test.property != property::film_roll || prefs.order != import_time)
+    return { count_values (db, q, test.property,
+                           test.property == property::tag ? prefs.matching
+                                                          : test.key),
+             {} };
+  q.sort = browse_sort::imported;
+  q.descending = false;
+  q.then = { { browse_sort::id } };
+  q.previous.reset ();
+  collection_values result;
+  for (const auto &row : collect (db, q, decode_edit))
+    {
+      auto path = row.path.parent_path ().string ();
+      auto [entry, first] = result.counts.try_emplace (path, 0);
+      ++entry->second;
+      if (first)
+        result.ordered_rolls.push_back (std::move (path));
+    }
+  return result;
+}
+
 struct panel : std::enable_shared_from_this<panel>
 {
   std::shared_ptr<controller> state;
@@ -271,7 +380,7 @@ struct panel : std::enable_shared_from_this<panel>
   GtkBox *fields = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 2));
   GtkListBox *list = GTK_LIST_BOX (gtk_list_box_new ());
   GtkWidget *back = nullptr, *next = nullptr;
-  std::optional<job<collection_counts>> pending;
+  std::optional<job<collection_values>> pending;
   gtk::wakeup ready{ [this] { show (); } };
   std::uint64_t generation = 0;
   std::size_t active = 0;
@@ -292,9 +401,10 @@ struct panel : std::enable_shared_from_this<panel>
   }
   std::string pivot;
   browse_query shown;
-  bool millis = false;
+  list_preferences prefs;
+  bool collapsed_uncategorized = false;
   std::set<std::string> collapsed;
-  collection_counts counts;
+  collection_values values;
   explicit panel (desk &d) : state (session (d)), owner (d)
   {
     gtk_widget_set_margin_start (GTK_WIDGET (box), 10);
@@ -362,12 +472,12 @@ struct panel : std::enable_shared_from_this<panel>
     if (pending)
       pending->cancel ();
     pending = owner.workers ().submit (
-        [file = owner.store ().file (), q = std::move (q),
-         t] (std::stop_token stop)
+        [file = owner.store ().file (), q = std::move (q), t,
+         preferences = prefs] (std::stop_token stop)
           {
             check_canceled (stop);
             auto db = catalog_store::read_only (file);
-            return count_values (db, q, t.property, t.key);
+            return _values (db, q, t, preferences);
           },
         ready.remote ());
   }
@@ -377,7 +487,7 @@ struct panel : std::enable_shared_from_this<panel>
     auto done = take_finished (pending);
     if (!done || generation != owner.browse ().generation ())
       return;
-    counts = done->get ();
+    values = done->get ();
     render ();
   }
 
@@ -394,6 +504,8 @@ struct panel : std::enable_shared_from_this<panel>
     t.op = path.empty () ? comparison::missing : comparison::equal;
     t.value = path;
     t.upper.clear ();
+    if (p == property::tag)
+      t.key = prefs.matching;
     if (parent
         && (p == property::folder || p == property::tag
             || p == property::geotagging))
@@ -432,9 +544,9 @@ struct panel : std::enable_shared_from_this<panel>
                                   : 0;
     collection_counts nodes;
     std::set<std::string> parents;
-    for (auto [text, count] : counts)
+    for (auto [text, count] : values.counts)
       {
-        auto path = (date && !millis && text.size () > 19)
+        auto path = (date && !prefs.millis && text.size () > 19)
                         ? text.substr (0, 19)
                         : text;
         nodes[path] += count;
@@ -452,17 +564,18 @@ struct panel : std::enable_shared_from_this<panel>
         auto self = panel ();
         return self && self->list_version == version ? self : nullptr;
       };
-    for (const auto &[path, count] : nodes)
+    const auto make_row = [&] (const std::string &path, bool uncategorized)
       {
         if (separator
             && std::ranges::any_of (
                 collapsed, [&] (const auto &parent)
                   { return path.starts_with (parent + separator); }))
-          continue;
+          return;
         auto *box = GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 2));
         const auto depth
             = separator ? std::ranges::count (path, separator) : 0;
-        gtk_widget_set_margin_start (GTK_WIDGET (box), int (depth) * 10);
+        gtk_widget_set_margin_start (GTK_WIDGET (box),
+                                     (int (depth) + int (uncategorized)) * 10);
         const bool parent = parents.contains (path);
         if (parent)
           button (box, collapsed.contains (path) ? ">" : "v",
@@ -475,11 +588,11 @@ struct panel : std::enable_shared_from_this<panel>
                           self->render ();
                         }
                     });
-        auto label = _display (p, path);
+        auto label = _display (p, path, prefs.levels);
         if (depth && !date)
           label = path.substr (path.rfind (separator) + 1);
-        auto *text
-            = gtk_label_new (std::format ("{} ({})", label, count).c_str ());
+        auto *text = gtk_label_new (
+            std::format ("{} ({})", label, nodes.at (path)).c_str ());
         gtk_label_set_xalign (GTK_LABEL (text), 0);
         gtk_label_set_ellipsize (GTK_LABEL (text), PANGO_ELLIPSIZE_MIDDLE);
         gtk_widget_set_hexpand (text, true);
@@ -487,7 +600,9 @@ struct panel : std::enable_shared_from_this<panel>
         gtk_list_box_append (list, GTK_WIDGET (box));
         auto *row = gtk_widget_get_parent (GTK_WIDGET (box));
         gtk_widget_set_tooltip_text (row, path.c_str ());
-        if (path == t.value)
+        if (path == t.value
+            || (p == property::tag && prefs.matching == "insensitive"
+                && g_ascii_strcasecmp (path.c_str (), t.value.c_str ()) == 0))
           gtk_list_box_select_row (list, GTK_LIST_BOX_ROW (row));
         auto select = [bound, path, parent] (pointer_sample point)
           {
@@ -530,8 +645,59 @@ struct panel : std::enable_shared_from_this<panel>
                     select (point);
                   return false;
                 } });
-      }
+      };
+
+    auto paths = values.ordered_rolls;
+    if (paths.empty ())
+      for (const auto &[path, count] : nodes)
+        paths.push_back (path);
+    if (p == property::film_roll && prefs.order != import_time)
+      std::ranges::stable_sort (
+          paths,
+          [&] (const std::string &a, const std::string &b)
+            {
+              if (prefs.order == display_name)
+                return g_ascii_strcasecmp (
+                           roll_name (a, prefs.levels).c_str (),
+                           roll_name (b, prefs.levels).c_str ())
+                       < 0;
+              return g_ascii_strcasecmp (a.c_str (), b.c_str ()) < 0;
+            });
+    const auto loose = [&] (const std::string &path)
+      {
+        return p == property::tag && !prefs.hide_uncategorized
+               && !path.empty () && !path.contains ('|')
+               && !parents.contains (path);
+      };
+    bool have_group = false;
+    for (const auto &path : paths)
+      if (!loose (path))
+        make_row (path, false);
+      else if (!have_group)
+        {
+          have_group = true;
+          auto *group = GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 2));
+          button (group, collapsed_uncategorized ? ">" : "v",
+                  [bound]
+                    {
+                      if (auto self = bound ())
+                        {
+                          self->collapsed_uncategorized
+                              = !self->collapsed_uncategorized;
+                          self->render ();
+                        }
+                    });
+          gtk_box_append (group, gtk_label_new (_ ("uncategorized")));
+          gtk_list_box_append (list, GTK_WIDGET (group));
+          gtk_list_box_row_set_selectable (
+              GTK_LIST_BOX_ROW (gtk_widget_get_parent (GTK_WIDGET (group))),
+              false);
+          if (!collapsed_uncategorized)
+            for (const auto &tag : paths | std::views::filter (loose))
+              make_row (tag, true);
+        }
   }
+
   void
   menu (GtkWidget *anchor, std::size_t index)
   {
@@ -582,7 +748,8 @@ struct panel : std::enable_shared_from_this<panel>
     actions.push_back ({ _ ("presets"), [bound]
                            {
                              if (auto self = bound ())
-                               presets (self->owner, GTK_WIDGET (self->box));
+                               self->owner.panels ().menu (
+                                   "collect", GTK_WIDGET (self->box));
                            } });
     popup_menu (anchor, std::move (actions));
   }
@@ -593,11 +760,16 @@ struct panel : std::enable_shared_from_this<panel>
     const auto &browse = owner.browse ();
     gtk_widget_set_sensitive (back, !browse.history ().empty ());
     gtk_widget_set_sensitive (next, !state->forward.empty ());
-    if (generation == browse.generation ()
-        && millis == owner.settings ().get (labels::show_milliseconds))
+    const auto &settings = owner.settings ();
+    const list_preferences next{ settings.get (labels::show_milliseconds),
+                                 settings.get (uncategorized_hidden),
+                                 settings.get (folder_levels),
+                                 settings.get (filmroll_order),
+                                 _tag_case (settings) };
+    if (generation == browse.generation () && prefs == next)
       return;
     generation = browse.generation ();
-    millis = owner.settings ().get (labels::show_milliseconds);
+    prefs = next;
     auto q = browse.filter ();
     if (q.rules.empty ())
       q.rules = defaults ().rules;
@@ -656,7 +828,9 @@ struct panel : std::enable_shared_from_this<panel>
                              t = parse_rule (
                                  t.property,
                                  gtk_editable_get_text (GTK_EDITABLE (entry)),
-                                 t.key);
+                                 t.property == property::tag
+                                     ? self->prefs.matching
+                                     : t.key);
                              self->focus = i;
                              self->state->apply (std::move (q));
                            }
@@ -689,6 +863,82 @@ struct panel : std::enable_shared_from_this<panel>
   }
 };
 
+constexpr std::string_view rules_preset = "rules ";
+
+panel_presets
+_presets (const std::shared_ptr<controller> &state)
+{
+  return {
+    .kind = "collections",
+    .capture =
+        [state]
+      {
+        const auto &q = state->current ();
+        const auto legacy = encode_collection (q);
+        for (const auto &[name, value] :
+             saved_settings (state->owner.store (), "collections"))
+          if (value == legacy)
+            return legacy;
+        return std::string (rules_preset)
+               + encode_collection ({ .rules = q.rules });
+      },
+    .apply =
+        [state] (const std::string &value)
+      {
+        std::string_view text = value;
+        if (!text.starts_with (rules_preset))
+          {
+            state->apply (decode_collection (text));
+            return;
+          }
+        auto q = state->current ();
+        q.rules = decode_collection (text.substr (rules_preset.size ())).rules;
+        _set_tag_case (q.rules, _tag_case (state->owner.settings ()));
+        if (std::ranges::any_of (
+                q.rules,
+                [] (const collection_rule &rule)
+                  {
+                    const auto *t
+                        = std::get_if<collection_test> (&rule.condition);
+                    return t && t->property == property::rating;
+                  }))
+          for (auto &rule : q.filters)
+            if (auto *t = std::get_if<collection_test> (&rule.condition))
+              *t = parse_rule (t->property, "", t->key);
+        state->apply (std::move (q));
+      }
+  };
+}
+
+void
+_preferences (desk &d)
+{
+  files::form form (d.window (), _ ("collections settings"));
+  auto save = edit_settings (form.body,
+                             { &history_depth, &folder_levels, &filmroll_order,
+                               &tag_case, &uncategorized_hidden, &single,
+                               &labels::show_milliseconds },
+                             d.settings ());
+  form.accept (_ ("save"),
+               [&d, save]
+                 {
+                   const auto &settings = d.settings ();
+                   const auto previous_case = _tag_case (settings);
+                   d.change_settings (save);
+                   auto state = session (d);
+                   state->keep_history ();
+                   const auto mode = _tag_case (settings);
+                   if (mode != previous_case)
+                     {
+                       auto q = state->current ();
+                       _set_tag_case (q.rules, mode);
+                       if (q != state->current ())
+                         state->apply (std::move (q), d.browse ().anchor (),
+                                       true);
+                     }
+                 });
+}
+
 panel_instance
 _build (desk &d)
 {
@@ -700,7 +950,8 @@ _build (desk &d)
                auto q = s->current ();
                q.rules = defaults ().rules;
                s->apply (std::move (q));
-             } };
+             },
+           _presets (p->state) };
 }
 }
 }
@@ -717,7 +968,8 @@ extern const part collect{
         .position = 10,
         .build = _build,
         .expanded = false,
-        .help = "module-reference/utility-modules/shared/collections/" },
+        .help = "module-reference/utility-modules/shared/collections/",
+        .preferences = _preferences },
       { .name = "filtering",
         .label = N_ ("collection filters"),
         .views = { "lighttable", "map", "print" },

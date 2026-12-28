@@ -8,7 +8,7 @@
 #include "ui/libs/print_settings.hpp"
 
 #include <algorithm>
-#include <format>
+#include <cmath>
 #include <glib/gi18n.h>
 
 namespace dt::printing
@@ -37,11 +37,11 @@ _path ()
 }
 
 std::string
-_group_name (const std::string &preset)
+_preset_value (GKeyFile *file)
 {
-  // group names exclude brackets and control characters
-  g_autofree char *safe = g_uri_escape_string (preset.c_str (), " ", true);
-  return prefix + std::string (safe);
+  gsize size = 0;
+  g_autofree char *data = g_key_file_to_data (file, &size, nullptr);
+  return { data, size };
 }
 
 std::string
@@ -188,16 +188,6 @@ controls::controls (GtkBox *root, std::vector<std::string> names,
   style = files::choice (color, _ ("print style"), choices, 0);
   append = files::toggle (color, _ ("append style to the edit"), true);
 
-  auto *saved = files::group (GTK_BOX (settings), _ ("presets"));
-  preset = files::choice (saved, _ ("preset"), {}, 0);
-  row = GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6));
-  gtk_box_append (saved, GTK_WIDGET (row));
-  recall = button (row, _ ("apply preset"), action::apply);
-  forget = button (row, _ ("delete preset"), action::forget);
-  button (row, _ ("reset"), action::reset);
-  name = files::text (saved, _ ("preset name"), {});
-  button (saved, _ ("save preset"), action::store);
-
   units (0);
   if (std::filesystem::exists (_path ()))
     {
@@ -206,8 +196,7 @@ controls::controls (GtkBox *root, std::vector<std::string> names,
                                       G_KEY_FILE_NONE, &error))
         g_warning ("cannot read print settings - %s", error->message);
     }
-  exchange (current, false);
-  list_presets ();
+  exchange (file.get (), setting_io::read);
   for (auto *c : { queue, paper, medium, orientation, unit, align, intent,
                    bits, style, output->type, output->intent })
     changed (GTK_WIDGET (c), "notify::selected");
@@ -336,10 +325,10 @@ controls::select_printer ()
 }
 
 void
-controls::exchange (const std::string &group, bool write)
+controls::exchange (GKeyFile *f, setting_io mode)
 {
-  auto *f = file.get ();
-  const auto *g = group.c_str ();
+  const bool write = mode != setting_io::read;
+  const auto *g = current;
   const auto known = [&] (const char *key)
     { return g_key_file_has_key (f, g, key, nullptr); };
   const auto text = [&] (const char *key, std::string &value)
@@ -364,14 +353,16 @@ controls::exchange (const std::string &group, bool write)
   const auto pick = [&] (const char *key, GtkDropDown *w, int initial)
     {
       const auto value = integer (key, files::read (w), initial);
-      if (value >= 0
+      if (!write && value >= 0
           && unsigned (value)
                  < g_list_model_get_n_items (gtk_drop_down_get_model (w)))
         gtk_drop_down_set_selected (w, value);
     };
   const auto flag = [&] (const char *key, GtkCheckButton *w, bool initial)
     {
-      gtk_check_button_set_active (w, integer (key, files::read (w), initial));
+      const auto value = integer (key, files::read (w), initial);
+      if (!write)
+        gtk_check_button_set_active (w, value);
     };
   const auto length = [&] (const char *key, GtkSpinButton *w, double initial)
     {
@@ -385,15 +376,20 @@ controls::exchange (const std::string &group, bool write)
                    / mm[current_unit]);
     };
 
-  pick ("unit", unit, 0);
-  if (!write)
-    units (files::read (unit));
+  if (mode == setting_io::save || (!write && known ("unit")))
+    {
+      pick ("unit", unit, 0);
+      if (!write)
+        units (files::read (unit));
+    }
   pick ("orientation", orientation, 0);
-  flag ("link_margins", lock, true);
+  if (mode == setting_io::save || (!write && known ("link_margins")))
+    flag ("link_margins", lock, true);
   const char *sides[]{ "top", "right", "bottom", "left" };
   for (int i = 0; i < 4; ++i)
     length (sides[i], margin[i], 17);
-  length ("grid", pitch, 10);
+  if (mode == setting_io::save || (!write && known ("grid")))
+    length ("grid", pitch, 10);
   flag ("force_orientation", force, false);
 
   auto icc = files::read (profile);
@@ -430,8 +426,12 @@ controls::exchange (const std::string &group, bool write)
   const auto i = files::read (style);
   std::string applied = i ? styles.at (i - 1) : "";
   text ("style", applied);
-  const auto index = _find (styles, applied, styles.size ());
-  gtk_drop_down_set_selected (style, index < styles.size () ? index + 1 : 0);
+  if (!write)
+    {
+      const auto index = _find (styles, applied, styles.size ());
+      gtk_drop_down_set_selected (style,
+                                  index < styles.size () ? index + 1 : 0);
+    }
   flag ("append_style", append, true);
   text ("printer", wanted.printer);
   text ("paper", wanted.paper);
@@ -441,93 +441,94 @@ controls::exchange (const std::string &group, bool write)
 }
 
 void
-controls::list_presets (const std::string &selected)
-{
-  presets.clear ();
-  g_auto (GStrv) groups = g_key_file_get_groups (file.get (), nullptr);
-  for (auto **g = groups; *g; ++g)
-    if (g_str_has_prefix (*g, prefix))
-      {
-        g_autofree char *label
-            = g_uri_unescape_string (*g + sizeof prefix - 1, nullptr);
-        if (label)
-          presets.push_back (label);
-      }
-  std::ranges::sort (presets);
-  _choices (preset, presets);
-  gtk_drop_down_set_selected (preset, _find (presets, selected));
-  for (auto *w : { recall, forget })
-    gtk_widget_set_sensitive (w, !presets.empty ());
-}
-
-void
 controls::save ()
 {
-  exchange (current, true);
+  exchange (file.get (), setting_io::save);
   std::filesystem::create_directories (_path ().parent_path ());
   g_autoptr (GError) error = nullptr;
   if (!g_key_file_save_to_file (file.get (), _path ().c_str (), &error))
     throw std::runtime_error (error->message);
 }
 
-void
-controls::store_preset (const std::vector<box> &areas)
+std::map<std::string, std::string>
+controls::legacy_presets () const
 {
-  const auto label = files::read (name);
-  if (label.empty ())
-    throw std::invalid_argument (_ ("enter a preset name"));
-  const auto group = _group_name (label);
-  exchange (group, true);
+  std::map<std::string, std::string> result;
+  g_auto (GStrv) groups = g_key_file_get_groups (file.get (), nullptr);
+  for (auto **group = groups; *group; ++group)
+    if (g_str_has_prefix (*group, prefix))
+      {
+        g_autofree char *label
+            = g_uri_unescape_string (*group + sizeof prefix - 1, nullptr);
+        if (!label || !*label)
+          continue;
+        g_autoptr (GKeyFile) preset = g_key_file_new ();
+        g_auto (GStrv) keys
+            = g_key_file_get_keys (file.get (), *group, nullptr, nullptr);
+        for (auto **key = keys; *key; ++key)
+          {
+            g_autofree char *value
+                = g_key_file_get_value (file.get (), *group, *key, nullptr);
+            g_key_file_set_value (preset, current, *key, value);
+          }
+        if (!g_key_file_has_key (preset, current, "areas", nullptr))
+          g_key_file_set_value (preset, current, "areas", "");
+        result.emplace (label, _preset_value (preset));
+      }
+  return result;
+}
+
+std::string
+controls::capture_preset (const std::vector<box> &areas)
+{
+  g_autoptr (GKeyFile) preset = g_key_file_new ();
+  exchange (preset, setting_io::capture);
   std::vector<double> values;
   for (const auto &[version, a, anchor, crop] : areas)
     values.insert (values.end (), { a.x, a.y, a.width, a.height,
                                     double (anchor), double (crop) });
-  g_key_file_set_double_list (file.get (), group.c_str (), "areas",
-                              values.data (), values.size ());
-  save ();
-  list_presets (label);
+  if (values.empty ())
+    g_key_file_set_value (preset, current, "areas", "");
+  else
+    g_key_file_set_double_list (preset, current, "areas", values.data (),
+                                values.size ());
+  return _preset_value (preset);
 }
 
 void
-controls::apply_preset (std::vector<box> &areas)
+controls::apply_preset (const std::string &value, std::vector<box> &areas)
 {
-  const auto i = files::read (preset);
-  if (i >= presets.size ())
-    return;
-  const auto group = _group_name (presets[i]);
+  g_autoptr (GKeyFile) preset = g_key_file_new ();
   gsize count = 0;
-  g_autofree double *values = g_key_file_get_double_list (
-      file.get (), group.c_str (), "areas", &count, nullptr);
+  if (!g_key_file_load_from_data (preset, value.data (), value.size (),
+                                  G_KEY_FILE_NONE, nullptr))
+    throw std::invalid_argument (_ ("invalid print preset"));
+  g_autoptr (GError) error = nullptr;
+  g_autofree double *values
+      = g_key_file_get_double_list (preset, current, "areas", &count, &error);
+  if (error || count % 6)
+    throw std::invalid_argument (_ ("invalid print preset"));
+
   std::vector<box> next;
-  for (std::size_t k = 0; k + 6 <= count; k += 6)
+  for (std::size_t k = 0; k < count; k += 6)
     {
       const auto *v = values + k;
-      box area{ {},
-                { v[0], v[1], v[2], v[3] },
-                alignment (std::clamp (int (v[4]), 0, 8)),
-                v[5] != 0 };
+      if (!std::isfinite (v[4]) || v[4] < 0 || v[4] > 8
+          || v[4] != std::trunc (v[4]) || (v[5] != 0 && v[5] != 1))
+        throw std::invalid_argument (_ ("invalid print preset"));
+      box area{
+        {}, { v[0], v[1], v[2], v[3] }, alignment (int (v[4])), v[5] != 0
+      };
       physical ({ 1, 1, { 0, 0, 1, 1 }, false }, area.area);
       if (next.size () < areas.size ())
         area.version = areas[next.size ()].version;
       next.push_back (std::move (area));
     }
   updating = true;
-  exchange (group, false);
+  exchange (preset, setting_io::read);
   sensitivity ();
   updating = false;
   areas = std::move (next);
-}
-
-void
-controls::forget_preset ()
-{
-  const auto i = files::read (preset);
-  if (i >= presets.size ())
-    return;
-  g_key_file_remove_group (file.get (), _group_name (presets[i]).c_str (),
-                           nullptr);
-  save ();
-  list_presets ();
 }
 
 void
@@ -535,7 +536,9 @@ controls::reset ()
 {
   const auto destination = wanted;
   updating = true;
-  exchange ("", false);
+  g_autoptr (GKeyFile) defaults = g_key_file_new ();
+  g_key_file_set_double (defaults, current, "grid", 10);
+  exchange (defaults, setting_io::read);
   wanted = destination;
   select_printer ();
   sensitivity ();

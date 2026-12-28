@@ -34,7 +34,8 @@ _click (desk &d, version_id id, bool group, const std::string &gesture)
   const auto scale = gtk_widget_get_scale_factor (tile);
   const auto x
       = group ? std::min (box.size.width, 252.f) - 6 : box.size.width * .4;
-  const auto y = group ? 6 : box.size.height * .5;
+  // the rating strip can cross the center of a short comparison tile
+  const auto y = group ? 6 : std::min (40.f, box.size.height * .25f);
   send (std::format ("mousemove --window %1 {} {} {}",
                      int ((box.origin.x + x) * scale),
                      int ((box.origin.y + y) * scale), gesture));
@@ -288,8 +289,10 @@ main (int argc, char **argv)
           check (b.select (cell (last), selection_mode::extend));
           check (d.run ("culling/dynamic"));
           settle ();
+          const auto rating = read_facts (d.store (), c).rating;
           _click (d, c, false, "click 1");
           check (d.targets ().versions == std::vector{ c });
+          check (read_facts (d.store (), c).rating == rating);
           tag ("chosen");
           for (const auto id : { a, second, c, last })
             check (read_facts (d.store (), id).tags.contains ("chosen")

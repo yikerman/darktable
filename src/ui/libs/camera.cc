@@ -206,7 +206,8 @@ handoff_part (printing::service printers, camera::provider cameras)
           .views = { "print" },
           .side = panel_side::right,
           .position = 10,
-          .build = tools,
+          .build = [] (desk &d)
+            { return *gtk::attached<panel_instance> (d.view_tools ()); },
           .expanded = false,
           .help = "module-reference/utility-modules/print/print-settings/" },
         { .name = "camera",

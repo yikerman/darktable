@@ -9,6 +9,8 @@
 #include "tests/unit/INPUT/fixtures.h"
 #include "tests/unit/support/press.h"
 #include "tests/unit/support/profile.h"
+#include "ui/gtk_ffi.hpp"
+#include "ui/libs/utility.hpp"
 #include "ui/views/print.hpp"
 
 #include <atomic>
@@ -273,19 +275,23 @@ main ()
       [&] { return near (width, 25.8) && near (height, 25.8 * 21.1 / 33.8); });
   settle ();
   _check (browse.select (page.cell (1)));
-  gtk_editable_set_text (GTK_EDITABLE (field ("preset name")),
-                         "two [columns]");
-  click ("save preset");
+  const auto &preset = gtk::attached<panel_instance> (view->tools ())->presets;
+  const auto value = preset.capture ();
   gtk_spin_button_set_value (GTK_SPIN_BUTTON (field ("top margin")), 5);
   click ("clear");
   _wait ([&] { return !view->busy (); });
-  click ("apply preset");
+  const auto empty = preset.capture ();
+  preset.apply (value);
   _wait ([&] { return !view->busy (); });
   _check (std::abs (gtk_spin_button_get_value (
                         GTK_SPIN_BUTTON (field ("top margin")))
                     - 17)
           < .01);
   _check (std::abs (gtk_spin_button_get_value (left) - before) < .01);
+  _check (preset.capture () == value);
+  preset.apply (empty);
+  _wait ([&] { return !view->busy (); });
+  _check (preset.capture () == empty);
   click ("use selection");
   settle ();
   click ("add photo");

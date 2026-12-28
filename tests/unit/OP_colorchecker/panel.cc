@@ -230,7 +230,10 @@ main ()
                               operation ("colorchecker").presets.at (i - 1)))
           return 17;
       }
-    if (!panels.reset (id) || *editor.current () != *original)
+    auto reset = *original;
+    reset.stack.front ().name
+        = operation ("colorchecker").presets.at (7).label;
+    if (!panels.reset (id) || *editor.current () != reset)
       return 18;
 
     const auto file = paths.home / "calibration.csv";

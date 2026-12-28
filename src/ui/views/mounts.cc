@@ -36,12 +36,16 @@ _map (desk &d)
       d.store (), d.events (), d.browse (), d.workers (), d.thumbnails (),
       d.history (), *_geotagging (d),
       [&d] { d.panels ().reveal ("geotagging"); });
+  auto location = view->location_panel ();
+  auto *tools = location.widget;
+  gtk::attach<panel_instance> (tools, std::move (location));
   return { .widget = view->widget (),
            .owner = view,
            .update = [s = _geotagging (d)] { s->refresh (); },
            .display
            = [&d, v = view.get ()] { v->set_loader (d.thumbnails ()); },
-           .busy = [v = view.get ()] { return v->busy (); } };
+           .busy = [v = view.get ()] { return v->busy (); },
+           .tools = tools };
 }
 
 namespace parts
@@ -61,7 +65,16 @@ extern const part map{
                                    [s] { s->reset (); } };
           },
         .expanded = false,
-        .help = "module-reference/utility-modules/shared/geotagging/" } },
+        .help = "module-reference/utility-modules/shared/geotagging/" },
+      { .name = "location",
+        .label = N_ ("find location"),
+        .views = { "map" },
+        .side = panel_side::right,
+        .position = 999,
+        .build = [] (desk &d)
+          { return *gtk::attached<panel_instance> (d.view_tools ()); },
+        .expanded = false,
+        .help = "module-reference/utility-modules/map/find-location/" } },
   .views = { { "map",
                N_ ("map"),
                20,

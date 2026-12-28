@@ -11,6 +11,7 @@
 #include "ui/gui/desktop/input.h"
 #include "ui/gui/presenter.hpp"
 #include "ui/libs/print_settings.hpp"
+#include "ui/libs/utility.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -194,6 +195,32 @@ struct print_view::state : std::enable_shared_from_this<state>
               s->command (a);
           },
         host.has_value ());
+    gtk::attach<panel_instance> (
+        side.get (),
+        panel_instance{
+            .widget = GTK_WIDGET (side.get ()),
+            .reset =
+                [weak = weak_from_this ()]
+              {
+                if (auto s = weak.lock (); s && s->mapped)
+                  s->command (action::reset);
+              },
+            .presets
+            = { .kind = "print",
+                .capture =
+                    [weak = weak_from_this ()]
+                  {
+                    if (auto s = weak.lock ())
+                      return s->controls->capture_preset (s->boxes);
+                    return std::string{};
+                  },
+                .apply =
+                    [weak = weak_from_this ()] (const std::string &value)
+                  {
+                    if (auto s = weak.lock (); s && s->mapped)
+                      s->command (action::apply, value);
+                  },
+                .fallbacks = controls->legacy_presets () } });
     if (host)
       controls->destinations (std::move (host->devices));
     const auto answer = [&] (const char *label, handoff_status outcome)
@@ -679,7 +706,7 @@ struct print_view::state : std::enable_shared_from_this<state>
   }
 
   void
-  command (action what)
+  command (action what, const std::string &preset = {})
   {
     try
       {
@@ -740,16 +767,10 @@ struct print_view::state : std::enable_shared_from_this<state>
             boxes.push_back ({ {}, { .25, .25, .5, .5 } });
             break;
           case action::apply:
-            controls->apply_preset (boxes);
+            controls->apply_preset (preset, boxes);
             selected = 0;
             follow = false;
             break;
-          case action::store:
-            controls->store_preset (boxes);
-            return;
-          case action::forget:
-            controls->forget_preset ();
-            return;
           case action::reset:
             controls->reset ();
             boxes.resize (std::min<std::size_t> (boxes.size (), 1));

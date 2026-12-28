@@ -22,6 +22,8 @@ struct panel_presets
   std::function<void (const std::string &)> apply;
   std::map<std::string, std::string> builtins{};
   std::function<void ()> manage{};
+  std::function<bool ()> can_store{};
+  std::map<std::string, std::string> fallbacks{};
 };
 
 // built on first expansion or menu use, dropped before the view is left

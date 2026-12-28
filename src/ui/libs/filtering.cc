@@ -481,7 +481,7 @@ struct filtering : std::enable_shared_from_this<filtering>
                      [bound, pref]
                        {
                          if (auto self = bound ())
-                           presets (self->state->owner, pref);
+                           self->state->owner.panels ().menu ("filter", pref);
                        });
             gtk_box_append (box, gtk_label_new (_ ("filter")));
           }
@@ -659,6 +659,90 @@ struct filtering : std::enable_shared_from_this<filtering>
               .c_str ());
   }
 };
+
+constexpr std::string_view filters_only = "filters-only ";
+constexpr std::string_view filters_and_sort = "filters-and-sort ";
+
+panel_presets
+_presets (const std::shared_ptr<controller> &state)
+{
+  using enum property;
+  browse_query initial{
+    .sort = browse_sort::capture_time,
+    .filters
+    = { { collection_test{ rating_range }, rule_join::intersect, false, true },
+        { collection_test{ color }, rule_join::intersect, false, true },
+        { collection_test{ search }, rule_join::intersect, false, true } }
+  };
+  std::map<std::string, std::string> builtins{
+    { _ ("initial setting"), encode_collection (initial) }
+  };
+  const auto add = [&] (const char *name, property field, const char *value,
+                        std::optional<browse_sort> sort = {})
+    {
+      const browse_query q{ .sort = sort.value_or (browse_sort::id),
+                            .filters = { { parse_rule (field, value) } } };
+      builtins.emplace (name,
+                        std::string (sort ? filters_and_sort : filters_only)
+                            + encode_collection (q));
+    };
+  add (_ ("square"), aspect_ratio, "[1;1]");
+  add (_ ("landscape"), aspect_ratio, ">=1.01");
+  add (_ ("portrait"), aspect_ratio, "<=0.99");
+  constexpr auto last_day = "[-0000:00:01 00:00:00;now]";
+  constexpr auto last_month = "[-0000:00:30 00:00:00;now]";
+  add (_ ("imported: last 24h"), imported, last_day, browse_sort::imported);
+  add (_ ("imported: last 30 days"), imported, last_month,
+       browse_sort::imported);
+  add (_ ("taken: last 24h"), time, last_day, browse_sort::capture_time);
+  add (_ ("taken: last 30 days"), time, last_month, browse_sort::capture_time);
+  return { .kind = "filtering",
+           .capture =
+               [state]
+             {
+               const auto &q = state->current ();
+               return encode_collection ({ .sort = q.sort,
+                                           .descending = q.descending,
+                                           .filters = q.filters,
+                                           .then = q.then,
+                                           .seed = q.seed,
+                                           .previous = q.previous });
+             },
+           .apply =
+               [state] (const std::string &value)
+             {
+               std::string_view text = value;
+               const bool keep_sort = text.starts_with (filters_only);
+               const bool keep_pins
+                   = keep_sort || text.starts_with (filters_and_sort);
+               if (keep_pins)
+                 text.remove_prefix (
+                     (keep_sort ? filters_only : filters_and_sort).size ());
+               auto preset = decode_collection (text);
+               auto q = state->current ();
+               if (keep_pins)
+                 {
+                   if (preset.filters.size () != 1
+                       || !std::holds_alternative<collection_test> (
+                           preset.filters.front ().condition))
+                     throw std::invalid_argument ("invalid filter preset");
+                   reset_filters (q, std::get<collection_test> (std::move (
+                                         preset.filters.front ().condition)));
+                 }
+               else
+                 q.filters = std::move (preset.filters);
+               if (!keep_sort)
+                 {
+                   q.sort = preset.sort;
+                   q.descending = preset.descending;
+                   q.then = std::move (preset.then);
+                   q.seed = preset.seed;
+                   q.previous = preset.previous;
+                 }
+               state->apply (std::move (q));
+             },
+           .builtins = std::move (builtins) };
+}
 }
 
 std::string
@@ -692,6 +776,7 @@ filters (desk &d, bool toolbar)
                q.previous.reset ();
                q.descending = false;
                state->apply (std::move (q));
-             } };
+             },
+           _presets (f->state) };
 }
 }

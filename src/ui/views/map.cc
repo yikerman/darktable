@@ -188,6 +188,7 @@ struct map_view::state : std::enable_shared_from_this<state>
   std::optional<gesture_state> drag;
   std::optional<geo::region> draft;
   std::optional<point> pin;
+  std::optional<geo::place> location;
   catalog_history &history;
   geo::tile_layer source;
   pictures<geo::tile_id, std::string> tiles;
@@ -202,6 +203,7 @@ struct map_view::state : std::enable_shared_from_this<state>
   gtk::connections links;
   bool mapped = false, initial = true;
   GtkWidget *root, *canvas;
+  gtk::owned<GtkWidget> location_panel;
   GtkBox *places;
   GtkLabel *status;
   GtkDropDown *mode, *style, *regions;
@@ -306,8 +308,14 @@ struct map_view::state : std::enable_shared_from_this<state>
             message (error.what ());
           }
       };
-    finish (search, [this] (const std::vector<geo::place> &found)
-              { show_results (found); });
+    finish (search,
+            [this] (const std::vector<geo::place> &found)
+              {
+                show_results (found);
+                message (found.empty ()
+                             ? _ ("no matching places")
+                             : _ ("search results from OpenStreetMap"));
+              });
     auto fail = [this] (const char *error) { message (error); };
     tiles.collect (_decode, fail);
     thumbs.collect (
@@ -604,39 +612,93 @@ struct map_view::state : std::enable_shared_from_this<state>
   }
 
   void
-  show_results (const std::vector<geo::place> &found)
+  clear_search ()
   {
+    if (search)
+      search->cancel ();
+    search.reset ();
+    location.reset ();
+    if (draft && !draft->name.empty ())
+      draft.reset ();
     _clear (places);
+  }
+
+  void
+  select_place (const geo::place &entry)
+  {
+    location = entry;
+    draft.reset ();
+    pin.reset ();
+    if (entry.outline.size () >= 3
+        && entry.outline.size () <= std::size_t (files::read (nodes)))
+      {
+        draft = geo::region{ entry.name, geo::shape::polygon, entry.outline };
+        view.fit (entry.outline);
+      }
+    else
+      view.fit (std::array{ entry.center });
+    gtk_editable_set_text (GTK_EDITABLE (region_name), entry.name.c_str ());
+    update ();
+  }
+
+  void
+  show_results (std::span<const geo::place> found)
+  {
     for (const auto &entry : found)
       {
+        const auto coordinates = geo::encode (entry.center);
+        const auto caption = entry.name == coordinates
+                                 ? coordinates
+                                 : entry.name + "\n" + coordinates;
         auto *control = files::button (
-            places, entry.name.c_str (),
-            action (
-                [entry] (state &s)
-                  {
-                    s.pin = entry.center;
-                    s.draft.reset ();
-                    if (entry.outline.size () >= 3
-                        && entry.outline.size ()
-                               <= std::size_t (files::read (s.nodes)))
-                      {
-                        s.draft = geo::region{ entry.name, geo::shape::polygon,
-                                               entry.outline };
-                        s.view.fit (entry.outline);
-                      }
-                    else
-                      s.view.fit (std::array{ entry.center });
-                    gtk_editable_set_text (GTK_EDITABLE (s.region_name),
-                                           entry.name.c_str ());
-                    s.update ();
-                  }));
+            places, caption.c_str (),
+            action ([entry] (state &s) { s.select_place (entry); }));
         auto *label = GTK_LABEL (gtk_button_get_child (GTK_BUTTON (control)));
+        gtk_label_set_xalign (label, 0);
         gtk_label_set_max_width_chars (label, 30);
         gtk_label_set_ellipsize (label, PANGO_ELLIPSIZE_END);
         gtk_widget_set_tooltip_text (control, entry.name.c_str ());
       }
-    message (found.empty () ? _ ("no matching places")
-                            : _ ("search results from OpenStreetMap"));
+    if (found.size () == 1)
+      select_place (found.front ());
+  }
+
+  std::string
+  capture_location () const
+  {
+    if (!location)
+      return {};
+    GVariantBuilder points;
+    g_variant_builder_init (&points, G_VARIANT_TYPE ("as"));
+    for (const auto point : location->outline)
+      g_variant_builder_add (&points, "s", geo::encode (point).c_str ());
+    g_autoptr (GVariant) value = g_variant_ref_sink (
+        g_variant_new ("(ssas)", location->name.c_str (),
+                       geo::encode (location->center).c_str (), &points));
+    g_autofree char *text = g_variant_print (value, false);
+    return text;
+  }
+
+  void
+  apply_location (const std::string &text)
+  {
+    g_autoptr (GVariant) value
+        = g_variant_parse (G_VARIANT_TYPE ("(ssas)"), text.data (),
+                           text.data () + text.size (), nullptr, nullptr);
+    if (!value)
+      throw std::invalid_argument (_ ("invalid location preset"));
+    const char *name, *center;
+    g_autoptr (GVariantIter) points = nullptr;
+    g_variant_get (value, "(&s&sas)", &name, &center, &points);
+    geo::place entry{ name, geo::parse_point (center), {} };
+    const char *point;
+    while (g_variant_iter_next (points, "&s", &point))
+      entry.outline.push_back (geo::parse_point (point));
+
+    clear_search ();
+    gtk_editable_set_text (GTK_EDITABLE (query), "");
+    show_results (std::span (&entry, 1));
+    message ({});
   }
 
   void
@@ -645,16 +707,15 @@ struct map_view::state : std::enable_shared_from_this<state>
     const auto name = files::read (query);
     if (name.empty ())
       return;
-    if (search)
-      search->cancel ();
-    search.reset ();
-    _clear (places);
+    clear_search ();
+    point center;
     try
       {
-        pin = geo::parse_point (name);
+        center = geo::parse_point (name);
       }
     catch (const std::invalid_argument &)
       {
+        update ();
         if (!files::read (network))
           throw std::invalid_argument (
               _ ("enter latitude, longitude or enable online search"));
@@ -670,8 +731,9 @@ struct map_view::state : std::enable_shared_from_this<state>
           throw std::runtime_error (_ ("cannot start place search"));
         return;
       }
-    view.center = *pin;
-    update ();
+    show_results (
+        std::array{ geo::place{ geo::encode (center), center, {} } });
+    message ({});
   }
 
   geo::saved_region
@@ -720,16 +782,7 @@ struct map_view::state : std::enable_shared_from_this<state>
     button (bar, _ ("fit selection"), [] (state &s) { s.fit (true); });
     button (bar, _ ("zoom in"), [] (state &s) { s.zoom (1); });
     button (bar, _ ("zoom out"), [] (state &s) { s.zoom (-1); });
-    query = files::text (box, _ ("latitude, longitude"), {});
-    gtk_entry_set_placeholder_text (query, _ ("or place name"));
     bar = _row (box);
-    button (bar, _ ("find"), [] (state &s) { s.find (); });
-    button (bar, _ ("set coordinates"),
-            [] (state &s)
-              {
-                s.place (s.browse.freeze (),
-                         geo::parse_point (files::read (s.query)));
-              });
     button (bar, _ ("clear GPS"),
             [] (state &s)
               {
@@ -737,8 +790,6 @@ struct map_view::state : std::enable_shared_from_this<state>
                           [] (geo::observation &o) { o.gps.reset (); });
               });
     button (bar, _ ("undo"), [] (state &s) { s.restore (false); });
-    places = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 3));
-    gtk_box_append (box, GTK_WIDGET (places));
     button (box, _ ("place selection at map center"),
             [] (state &s) { s.place (s.browse.freeze (), s.view.center); });
 
@@ -802,8 +853,30 @@ struct map_view::state : std::enable_shared_from_this<state>
               {
                 s.draft.reset ();
                 s.pin.reset ();
+                s.location.reset ();
                 s.update ();
               });
+  }
+
+  void
+  location_controls ()
+  {
+    location_panel = gtk::hold (gtk_box_new (GTK_ORIENTATION_VERTICAL, 3));
+    auto *box = GTK_BOX (location_panel.get ());
+    query = files::text (box, _ ("latitude, longitude"), {});
+    gtk_entry_set_placeholder_text (query, _ ("or place name"));
+    auto find_place = action ([] (state &s) { s.find (); });
+    links.push_back (gtk::connect (query, "activate", find_place));
+    auto *bar = _row (box);
+    button (bar, _ ("find"), [] (state &s) { s.find (); });
+    button (bar, _ ("set coordinates"),
+            [] (state &s)
+              {
+                s.place (s.browse.freeze (),
+                         geo::parse_point (files::read (s.query)));
+              });
+    places = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 3));
+    gtk_box_append (box, GTK_WIDGET (places));
   }
 
   void
@@ -917,6 +990,7 @@ struct map_view::state : std::enable_shared_from_this<state>
       {
         draft.reset ();
         pin.reset ();
+        location.reset ();
         tagging.hide_preview ();
         gtk_drop_down_set_selected (mode, unsigned (tool::navigate));
       }
@@ -1065,6 +1139,7 @@ struct map_view::state : std::enable_shared_from_this<state>
           });
     strip->filmstrip (7);
     gtk_box_append (GTK_BOX (root), strip->widget ());
+    location_controls ();
     map_controls (panel);
     settings (panel);
     bind ();
@@ -1181,9 +1256,9 @@ struct map_view::state : std::enable_shared_from_this<state>
     cairo_set_source_rgb (cr, .92, .86, .36);
     if (draft && (draft->name.empty () || files::read (outlines)))
       outline (cr, *draft);
-    if (pin)
+    if (pin || location)
       {
-        const auto xy = view.project (*pin);
+        const auto xy = view.project (pin ? *pin : location->center);
         cairo_arc (cr, xy.x, xy.y, 7, 0, 2 * std::numbers::pi);
         cairo_stroke (cr);
       }
@@ -1286,6 +1361,41 @@ map_view::widget () const
 {
   return data->root;
 }
+panel_instance
+map_view::location_panel () const
+{
+  const auto weak = std::weak_ptr (data);
+  return { .widget = data->location_panel.get (),
+           .reset = data->action (
+               [] (state &s)
+                 {
+                   s.clear_search ();
+                   gtk_editable_set_text (GTK_EDITABLE (s.query), "");
+                   s.message ({});
+                   s.update ();
+                 }),
+           .presets = { .kind = "location",
+                        .capture =
+                            [weak]
+                          {
+                            if (auto s = weak.lock ())
+                              return s->capture_location ();
+                            return std::string{};
+                          },
+                        .apply =
+                            [weak] (const std::string &text)
+                          {
+                            if (auto s = weak.lock ())
+                              s->apply_location (text);
+                          },
+                        .can_store =
+                            [weak]
+                          {
+                            const auto s = weak.lock ();
+                            return s && s->location.has_value ();
+                          } } };
+}
+
 GtkWidget *
 map_view::canvas () const
 {
