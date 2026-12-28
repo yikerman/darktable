@@ -171,6 +171,11 @@ struct controls
     const auto *entry = context.find (id);
     if (!entry || !gtk_toggle_button_get_active (masks[mask - 1]))
       return close ();
+    if (context.may_display_mask
+        && !context.may_display_mask (
+            id,
+            _ ("cannot display masks when the blending mask is displayed")))
+      return close ();
     if (!entry->enabled
         && context.actions.send (context.editor.id (), set_enabled{ id, true })
                == action_result::rejected)

@@ -1257,6 +1257,7 @@ panel_stack::panel_stack (GtkBox *parent, catalog_store &store,
     };
   binding->context.preferences = hooks.preferences;
   binding->context.harmony = hooks.harmony;
+  binding->context.may_display_mask = std::move (hooks.may_display_mask);
   binding->context.redraw_canvas = std::move (hooks.redraw_canvas);
   binding->context.pick = std::move (pick);
   binding->context.pick_area = std::move (pick_area);

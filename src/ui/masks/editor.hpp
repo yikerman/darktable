@@ -33,6 +33,12 @@ public:
   ~mask_editor ();
   mask_editor (const mask_editor &) = delete;
 
+  bool
+  displaying (instance_id id) const
+  {
+    return target == id && (overlay || channel);
+  }
+
   void attach (GtkBox *header, GtkBox *body, instance_id id);
   void place (GtkBox *page, GtkBox *stage = nullptr,
               GtkOverlay *surface = nullptr, std::function<void ()> hide = {});

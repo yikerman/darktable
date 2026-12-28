@@ -163,6 +163,11 @@ struct panel : std::enable_shared_from_this<panel>
     const auto *item = context.find (id);
     if (!item || (view && view->band == band))
       return stop ();
+    if (context.may_display_mask
+        && !context.may_display_mask (
+            id,
+            _ ("cannot display masks when the blending mask is displayed")))
+      return stop ();
     if (!item->enabled
         && context.actions.send (context.editor.id (), set_enabled{ id, true })
                == action_result::rejected)

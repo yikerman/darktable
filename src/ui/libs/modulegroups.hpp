@@ -104,6 +104,7 @@ struct panel_context
   const ops::harmony_panel_services *harmony = nullptr;
 
   std::function<void ()> redraw_canvas{};
+  std::function<bool (instance_id, const char *)> may_display_mask{};
   graph_sizing graph (const setting<int> &height) const;
   graph_sizing graph (instance_id id) const;
   bool linear_histogram () const;
@@ -190,6 +191,7 @@ struct module_hooks
   std::function<void ()> request_readings{};
   std::function<void ()> redraw_canvas{};
   const ops::harmony_panel_services *harmony = nullptr;
+  decltype (panel_context::may_display_mask) may_display_mask{};
   module_layouts *layouts = nullptr;
   std::function<void (GtkWidget *)> layout_menu{};
   std::function<void (const std::string &)> report{};

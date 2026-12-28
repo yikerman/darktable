@@ -759,6 +759,13 @@ darkroom::bind_panels ()
       primary.canvas.get (), image, events, store, workers,
       shown->originals.first (), primary.view, execution,
       [this] { modules->show (panel_page::masks); }, host.preferences);
+  hooks.may_display_mask = [this] (instance_id id, const char *notice)
+    {
+      if (!masks->displaying (id))
+        return true;
+      report (notice);
+      return false;
+    };
   hooks.blend = [this] (GtkBox *header, GtkBox *body, instance_id id)
     { masks->attach (header, body, id); };
   modules = std::make_unique<panel_stack> (

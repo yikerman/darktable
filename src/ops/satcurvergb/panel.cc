@@ -300,6 +300,11 @@ struct controls : std::enable_shared_from_this<controls>
         claim.reset ();
         return;
       }
+    if (context.may_display_mask
+        && !context.may_display_mask (
+            id, _ ("cannot display saturation masks while the blending mask "
+                   "is displayed")))
+      return close ();
     if (!item->enabled
         && context.actions.send (context.editor.id (), set_enabled{ id, true })
                == action_result::rejected)
