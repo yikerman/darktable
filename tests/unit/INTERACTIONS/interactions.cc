@@ -29,6 +29,23 @@ _at (desk &d, GtkWidget *widget)
   gtk_test_widget_wait_for_draw (widget);
   graphene_rect_t r;
   check (gtk_widget_compute_bounds (widget, GTK_WIDGET (d.window ()), &r));
+  if (auto *pane = gtk_widget_get_ancestor (widget, GTK_TYPE_SCROLLED_WINDOW))
+    {
+      graphene_rect_t box;
+      check (gtk_widget_compute_bounds (pane, GTK_WIDGET (d.window ()), &box));
+      if (!graphene_rect_contains_rect (&box, &r))
+        {
+          auto *scroll = gtk_scrolled_window_get_vadjustment (
+              GTK_SCROLLED_WINDOW (pane));
+          gtk_adjustment_set_value (
+              scroll, gtk_adjustment_get_value (scroll) + r.origin.y
+                          - box.origin.y
+                          - .5 * (box.size.height - r.size.height));
+          gtk_test_widget_wait_for_draw (widget);
+          check (gtk_widget_compute_bounds (widget, GTK_WIDGET (d.window ()),
+                                            &r));
+        }
+    }
   const auto scale = gtk_widget_get_scale_factor (widget);
   return std::format ("mousemove --window %1 {} {} ",
                       int ((r.origin.x + r.size.width / 2) * scale),

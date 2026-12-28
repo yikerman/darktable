@@ -1198,6 +1198,8 @@ panel_stack::panel_stack (GtkBox *parent, catalog_store &store,
       return panel && panel->attached && panel->automatic (id, key);
     };
   binding->context.preferences = hooks.preferences;
+  binding->context.harmony = hooks.harmony;
+  binding->context.redraw_canvas = std::move (hooks.redraw_canvas);
   binding->context.pick = std::move (pick);
   binding->context.pick_area = std::move (pick_area);
   binding->context.sample = std::move (hooks.sample);
@@ -1286,6 +1288,15 @@ void
 panel_stack::publish (const operation_readings &readings)
 {
   binding->publish (readings);
+}
+
+void
+panel_stack::samples (std::span<const picker_values> working,
+                      std::span<const picker_values> lab)
+{
+  for (const auto &r : binding->rows)
+    if (r.content.samples)
+      r.content.samples (working, lab);
 }
 
 void

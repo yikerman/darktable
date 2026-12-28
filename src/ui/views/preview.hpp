@@ -12,6 +12,9 @@
 
 namespace dt
 {
+inline const setting<bool> peaking{ "lighttable", "focus_peaking",
+                                    N_ ("toggle focus peaking"), false };
+
 inline const setting<bool> center_strip{
   "filmstrip/ui", "auto_scroll",
   N_ ("auto-scroll filmstrip to center on selected image"), true

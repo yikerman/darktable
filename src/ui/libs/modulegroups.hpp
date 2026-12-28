@@ -16,6 +16,10 @@
 
 namespace dt
 {
+namespace ops
+{
+struct harmony_panel_services;
+}
 struct color_panel;
 class work_queue;
 class settings_store;
@@ -94,7 +98,9 @@ struct panel_context
   std::function<bool (instance_id, const std::string &)> automatic{};
 
   panel_layers layers{};
+  const ops::harmony_panel_services *harmony = nullptr;
 
+  std::function<void ()> redraw_canvas{};
   graph_sizing graph (const setting<int> &height) const;
   graph_sizing graph (instance_id id) const;
   bool linear_histogram () const;
@@ -136,6 +142,9 @@ struct panel_content
   std::function<void (const scope_counts *)> input_histogram{};
   std::function<void (const typed_settings *)> reading{};
   std::function<void (double)> zoom{};
+  std::function<void (std::span<const picker_values>,
+                      std::span<const picker_values>)>
+      samples{};
 };
 
 void draw_input_histogram (const paint_context &ctx,
@@ -174,6 +183,8 @@ struct module_hooks
   decltype (panel_layers::current) current_photo{};
   decltype (panel_layers::monitor) monitor{};
   std::function<void ()> request_readings{};
+  std::function<void ()> redraw_canvas{};
+  const ops::harmony_panel_services *harmony = nullptr;
 };
 
 class panel_stack
@@ -198,6 +209,8 @@ public:
   bool expanded (instance_id id) const;
   void publish (const operation_readings &readings);
   void zoom (double scale);
+  void samples (std::span<const picker_values> working,
+                std::span<const picker_values> lab);
   GtkBox *mask_tools () const;
   void show (panel_page page);
   // move the pages out of the tabs, by panel_page. reveal then answers show

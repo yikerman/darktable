@@ -33,17 +33,20 @@ struct sample
   double low, mean, high, output = 0;
 
   void
-  draw (const paint_context &ctx) const
+  draw (const paint_context &ctx, bool local = true) const
   {
     auto *cr = ctx.cr;
-    cairo_set_source_rgba (cr, .7, .5, .5, .33);
+    cairo_set_source_rgba (cr, local ? .7 : .5, local ? .5 : .7, .5,
+                           local ? .33 : .15);
     cairo_rectangle (cr, ctx.width * low, 0, ctx.width * (high - low),
                      ctx.height);
     cairo_fill (cr);
-    cairo_set_source_rgba (cr, .9, .7, .7, .5);
+    cairo_set_source_rgba (cr, local ? .9 : .5, .7, local ? .7 : .5, .5);
     cairo_move_to (cr, ctx.width * mean, 0);
     cairo_line_to (cr, ctx.width * mean, ctx.height);
     cairo_stroke (cr);
+    if (!local)
+      return;
     cairo_set_source_rgb (cr, .1, .1, .1);
     cairo_set_font_size (cr, .052 * ctx.width);
     cairo_move_to (cr, .02 * ctx.width, .06 * ctx.height);
@@ -66,6 +69,7 @@ struct panel : std::enable_shared_from_this<panel>
   bool bound = true, updating = false;
   std::optional<gesture> drag{};
   std::optional<sample> reading{};
+  std::vector<picker_values> live{};
   std::optional<scope_counts> histogram{};
   gtk::connections links{};
   std::optional<job<s>> loading{};
@@ -169,10 +173,35 @@ struct panel : std::enable_shared_from_this<panel>
                            ctx, *histogram, context.linear_histogram (),
                            linked ? std::nullopt
                                   : std::optional (int (channel)));
+                     if (const auto current = context.find<s> (id))
+                       for (const auto &v : live)
+                         position (*current, v).draw (ctx, false);
                      if (reading)
                        reading->draw (ctx);
                    } });
     updating = false;
+  }
+
+  sample
+  position (const s &p, const picker_values &v,
+            const picker_values *output = nullptr) const
+  {
+    const auto &m
+        = working_profile (context.editor.current ()->working).to_xyz;
+    const auto convert = [&] (const auto &rgb)
+      {
+        float value;
+        Halide::Runtime::Buffer<float, 1> result (&value, 1);
+        const int component
+            = p.mode == rgbcurve_mode::linked ? 3 : int (channel);
+        if (dt_hl_rgbcurve_sample_cpu (rgb[0], rgb[1], rgb[2], m[1], m[4],
+                                       m[7], component,
+                                       p.compensate_middle_grey, result))
+          throw std::runtime_error (_ ("could not measure the curve sample"));
+        return value;
+      };
+    return { convert (v.minimum), convert (v.mean), convert (v.maximum),
+             output ? convert (output->mean) : 0 };
   }
 
   void
@@ -181,27 +210,13 @@ struct panel : std::enable_shared_from_this<panel>
     const auto p = context.find<s> (id);
     if (!p)
       return;
-    const auto &m
-        = working_profile (context.editor.current ()->working).to_xyz;
-    const auto convert = [&] (const auto &rgb)
-      {
-        float value;
-        Halide::Runtime::Buffer<float, 1> result (&value, 1);
-        const int component
-            = p->mode == rgbcurve_mode::linked ? 3 : int (channel);
-        if (dt_hl_rgbcurve_sample_cpu (rgb[0], rgb[1], rgb[2], m[1], m[4],
-                                       m[7], component,
-                                       p->compensate_middle_grey, result))
-          throw std::runtime_error (_ ("could not measure the curve sample"));
-        return value;
-      };
     const auto &v = result.input;
     const auto mods = result.modifiers;
     const double increment = mods == GDK_CONTROL_MASK ? .05
                              : mods == GDK_SHIFT_MASK ? -.05
                                                       : 0.;
-    const sample value{ convert (v.minimum), convert (v.mean),
-                        convert (v.maximum) };
+    const auto value
+        = position (*p, v, make ? nullptr : &result.output.value ());
     if (make)
       change (
           [&] (s &next)
@@ -213,8 +228,7 @@ struct panel : std::enable_shared_from_this<panel>
       {
         reading = { std::clamp (value.low, 0., 1.),
                     std::clamp (value.mean, 0., 1.),
-                    std::clamp (value.high, 0., 1.),
-                    convert (present (result.output).mean) };
+                    std::clamp (value.high, 0., 1.), value.output };
         refresh (*p);
       }
   }
@@ -457,6 +471,14 @@ rgbcurve_panel (const panel_context &context, instance_id id)
              {
                state->histogram
                    = value ? std::optional (*value) : std::nullopt;
+               gtk_widget_queue_draw (state->area);
+             },
+           {},
+           {},
+           [state] (std::span<const picker_values> working,
+                    std::span<const picker_values>)
+             {
+               state->live.assign (working.begin (), working.end ());
                gtk_widget_queue_draw (state->area);
              } };
 }

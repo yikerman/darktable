@@ -42,15 +42,15 @@ dt_device_kernels(dt_analysis picker_blur picker_summary histogram_grey histogra
 add_library(dt_frame STATIC frame_output.cc delivery.cc)
 target_link_libraries(dt_frame PUBLIC dt_prepare dt_point PRIVATE dt_input_image dt_output_tags PkgConfig::LCMS2
   dt_hl_mask_display_cpu dt_hl_mask_range_cpu dt_hl_frame_rgb_cpu dt_hl_hdr_to_hdr_cpu dt_hl_gamut_flags_cpu dt_hl_restore_alpha_cpu
-  dt_hl_ink_fraction_cpu dt_hl_pack_u8_cpu dt_hl_pack_u16_cpu)
+  dt_hl_device_summary_cpu dt_hl_gamut_plane_cpu dt_hl_gamut_warning_cpu dt_hl_ink_fraction_cpu dt_hl_pack_u8_cpu dt_hl_pack_u16_cpu)
 
 # runs the kernel of a registered operation. dt_operations provides them
 add_library(dt_operation_runner STATIC operation.cc)
 target_link_libraries(dt_operation_runner PUBLIC dt_fields dt_device dt_target dt_grid)
 
-add_library(dt_cpu STATIC evaluate.cc photo.cc)
+add_library(dt_cpu STATIC evaluate.cc photo.cc warnings.cc)
 target_link_libraries(dt_cpu PUBLIC dt_prepare dt_point dt_cover dt_operation_runner dt_analysis dt_spatial dt_frame
-  PRIVATE dt_input_image dt_material dt_camera_profile)
+  PRIVATE dt_input_image dt_material dt_camera_profile dt_hl_raw_warning_cpu)
 dt_device_kernels(dt_cpu scharr sensor_codes)
 
 add_library(dt_tiles STATIC tiles.cc)

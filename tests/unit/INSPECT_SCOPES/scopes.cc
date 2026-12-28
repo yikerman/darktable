@@ -1,0 +1,344 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    SPDX-License-Identifier: GPL-3.0-or-later
+*/
+
+#include "ui/libs/scopes.hpp"
+#include "dt_hl_scope_average_cpu.h"
+#include "dt_hl_scope_coordinates_cpu.h"
+#include "dt_hl_scope_wave_cpu.h"
+#include "dt_hl_vectorscope_cpu.h"
+#include "ops/colorharmonizer/panel.hpp"
+#include "runtime/photo.h"
+#include "tests/unit/INPUT/fixtures.h"
+#include "tests/unit/support/profile.h"
+#include "ui/gui/workspace.hpp"
+#include "ui/views/darkroom.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <format>
+#include <source_location>
+
+using namespace dt;
+using namespace dt::ops;
+using Halide::Runtime::Buffer;
+
+static void
+_check (bool success,
+        std::source_location where = std::source_location::current ())
+{
+  if (!success)
+    g_error ("scope check failed at %u", where.line ());
+}
+
+static void
+_grid ()
+{
+  dt_color_target_t target{ DT_COLORSPACE_SRGB, "",
+                            DT_INTENT_RELATIVE_COLORIMETRIC, 0, 203 };
+  _check (scope_grid (target).empty ());
+  target.peak = 1000;
+  for (const auto type : { DT_COLORSPACE_PQ_P3, DT_COLORSPACE_PQ_REC2020 })
+    {
+      target.type = type;
+      const auto grid = scope_grid (target);
+      _check (grid.size () == 6);
+      for (const auto &line : grid)
+        {
+          // invert ST 2084 independently of the forward transfer used by the
+          // scope
+          const double p = std::pow (line.position, 32. / 2523);
+          const double nits
+              = 1e4
+                * std::pow ((p - 3424. / 4096)
+                                / (2413. / 128 - 2392. / 128 * p),
+                            16384. / 2610);
+          const int expected = line.peak ? 1000 : std::stoi (line.label);
+          _check (std::abs (nits - expected) < expected * .00025);
+          _check (line.white == (expected == 203));
+          g_print ("%s at %.6f\n", line.label.c_str (), line.position);
+        }
+      _check (grid.back ().peak && grid.back ().label == "peak 1000");
+      _check (grid[3].white && grid[3].label == "203 nits");
+    }
+  for (const auto type : { DT_COLORSPACE_HLG_P3, DT_COLORSPACE_HLG_REC2020 })
+    {
+      target.type = type;
+      auto grid = scope_grid (target);
+      _check (grid.size () == 3);
+      for (int i = 0; i < 3; ++i)
+        {
+          _check (grid[i].position == (i + 1) * .25
+                  && grid[i].label == std::format ("{}%", 25 * (i + 1)));
+          _check (grid[i].white == (i == 2) && !grid[i].peak);
+        }
+    }
+}
+
+static void
+_patches ()
+{
+  constexpr sample_format format{ color_model::rgb, channel_role::padding };
+  auto input = image_buffer::allocate ({ 8, -1, 4, 2 }, format);
+  for (int x = 0; x < 4; ++x)
+    for (int y = 0; y < 2; ++y)
+      for (int c = 0; c < 4; ++c)
+        input (x + 8, y - 1, c) = c == x / 2 ? float (1 - y) : 0.f;
+  auto means = image_buffer::allocate ({ 0, 0, 2, 1 }, format);
+  _check (!dt_hl_scope_average_cpu (input.raw (), means.raw ()));
+  for (int c = 0; c < 3; ++c)
+    for (int i = 0; i < 2; ++i)
+      _check (means (i, 0, c) == (i == c ? .5f : 0.f));
+  const auto &m = working_profile (DT_COLORSPACE_LIN_REC709).to_xyz;
+  Buffer<float, 3> xy (2, 1, 2);
+  Buffer<float, 1> hues (7);
+  hues.fill (0);
+  hues (2) = .472217f;
+  const auto project = [&] (int type)
+    {
+      _check (!dt_hl_scope_coordinates_cpu (
+          means.raw (), hues.raw_buffer (), type, m[0], m[1], m[2], m[3], m[4],
+          m[5], m[6], m[7], m[8], xy.raw_buffer ()));
+    };
+  project (0);
+  for (int i = 0; i < 2; ++i)
+    {
+      const double X = m[3 * i] * .5, Y = m[3 * i + 1] * .5,
+                   Z = m[3 * i + 2] * .5;
+      const double L = 116 * std::cbrt (Y) - 16;
+      const double x = X / (X + Y + Z), y = Y / (X + Y + Z),
+                   d = -2 * x + 12 * y + 3;
+      _check (std::abs (xy (i, 0, 0) - 13 * L * (4 * x / d - .209159146))
+              < .001);
+      _check (std::abs (xy (i, 0, 1) - 13 * L * (9 * y / d - .488075321))
+              < .001);
+      g_print ("patch %d Luv %.6f %.6f\n", i, xy (i, 0, 0), xy (i, 0, 1));
+    }
+  project (1);
+  _check (xy (0, 0, 0) > 0 && xy (0, 0, 1) > 0 && xy (1, 0, 0) < 0
+          && xy (1, 0, 1) > 0);
+  project (2);
+  _check (std::abs (xy (0, 0, 0) - .005) < 1e-7 && xy (0, 0, 1) == 0);
+  _check (std::abs (xy (1, 0, 0) + .004924) < 1e-6
+          && std::abs (xy (1, 0, 1) - .000868) < 1e-6);
+  Buffer<uint8_t, 2> graph (384, 384);
+  _check (!dt_hl_vectorscope_cpu (xy.raw_buffer (), .01f, 1.f, 0,
+                                  graph.raw_buffer ()));
+  _check (graph (287, 191) > 250 && graph (97, 208) > 250);
+  for (int vertical : { 0, 1 })
+    for (float top : { 1.f, 8.f / 9 })
+      {
+        Buffer<uint8_t, 3> wave (vertical ? 160 : 4, vertical ? 2 : 160, 3);
+        _check (!dt_hl_scope_wave_cpu (input.raw (), 1, vertical, top,
+                                       wave.raw_buffer ()));
+        const int white = top == 1 ? 159 : 142;
+        _check (wave (vertical ? white : 0, vertical ? 0 : white, 0) > 250);
+        _check (wave (vertical ? white : 2, vertical ? 0 : white, 1) > 250);
+        _check (wave (vertical ? white : 2, vertical ? 1 : white, 0) == 0);
+      }
+}
+
+static void
+_wait (auto ready,
+       std::source_location site = std::source_location::current ())
+{
+  const auto deadline = g_get_monotonic_time () + 8 * G_TIME_SPAN_SECOND;
+  while (!ready () && g_get_monotonic_time () < deadline)
+    {
+      while (g_main_context_iteration (nullptr, false))
+        {
+        }
+      g_usleep (1000);
+    }
+  _check (ready (), site);
+}
+
+static void
+_send (std::string sequence)
+{
+  int status = 0;
+  g_print ("%s\n", sequence.c_str ());
+  _check (g_spawn_command_line_sync (
+              ("xdotool search --onlyvisible --name ^dt-scope$ " + sequence)
+                  .c_str (),
+              nullptr, nullptr, &status, nullptr)
+          && !status);
+}
+
+int
+main ()
+{
+  cases::profile paths;
+  _grid ();
+  _patches ();
+  auto *app = gtk_application_new ("org.darktable.test.scopes",
+                                   G_APPLICATION_NON_UNIQUE);
+  _check (g_application_register (G_APPLICATION (app), nullptr, nullptr));
+  work_queue queue{ 2 };
+  edit_events events;
+  catalog_store store (paths.database);
+  const auto file = paths.output / "chart.tif";
+  cases::write_chart (file);
+  const auto id = import_source (store, events, file);
+  auto *window = open_window (app, "dt-editor");
+  gtk_window_set_default_size (window, 580, 400);
+  {
+    darkroom room (app, store, events, queue, window);
+    room.set_panels ({});
+    _check (room.open (id));
+    _wait ([&] { return !room.busy (); });
+    _check (room.error ().empty ());
+    auto image = room.current ();
+    auto &editor = image->document.editor;
+    room.add_exposure ();
+    _check (room.add_operation (colorharmonizer_settings{}));
+    _wait ([&] { return !room.busy (); });
+    const auto original = editor.current ();
+    const auto find = [&] (std::string_view name)
+      {
+        const auto it
+            = std::ranges::find_if (original->stack, [&] (const instance &item)
+                                      { return item.params.name == name; });
+        _check (it != original->stack.end ());
+        return it->id;
+      };
+    const auto exposure = find ("exposure"),
+               harmonizer = find ("colorharmonizer");
+
+    constexpr std::array options{
+      "off",    "picker",      "histogram", "waveform",
+      "parade", "vectorscope", "split",     static_cast<const char *> (nullptr)
+    };
+    auto selector = gtk::hold (
+        GTK_DROP_DOWN (gtk_drop_down_new_from_strings (options.data ())));
+    gtk_drop_down_set_selected (selector.get (), 2);
+    work_queue graphs;
+    scopes display (room, nullptr, graphs, selector.get ());
+    auto *host = open_window (app, "dt-scope");
+    gtk_window_set_decorated (host, false);
+    gtk_window_set_default_size (host, 320, 180);
+    gtk_window_set_child (host, display.widget ());
+    gtk_window_present (host);
+    gtk_test_widget_wait_for_draw (display.widget ());
+    const auto view = room.view ();
+    const auto frame = view->accepted ();
+    auto pixels = std::make_shared<render_frame> (*frame->frame);
+    const auto decoded
+        = decode_original (*original, image->document.resources);
+    const auto output = render_dispatch ().render (frame->request, decoded);
+    pixels->scope = scope_image{ delivery_channels (*frame->request, output),
+                                 frame->request->delivery };
+    _check (view->accept (view->request (frame->request), pixels));
+    display.refresh ();
+    const auto x = gtk_widget_get_width (display.widget ())
+                   * gtk_widget_get_scale_factor (display.widget ());
+    const auto y = gtk_widget_get_height (display.widget ())
+                   * gtk_widget_get_scale_factor (display.widget ()) / 2;
+    const auto point = [&] (int a)
+      { return std::format ("mousemove --window %1 {} {} ", a, y); };
+    const auto n = editor.revisions ().size ();
+    _send (point (x / 2) + "mousedown 1 " + point (x / 2 + x / 10)
+           + "sleep .04 " + point (x / 2 + x / 5) + "mouseup 1");
+    _wait ([&] { return editor.revisions ().size () > n; });
+    _check (editor.revisions ().size () == n + 1 && !editor.dragging ());
+    const auto current = present (find_instance (*editor.current (), exposure))
+                             .params.as<exposure_settings> ();
+    const auto before = present (find_instance (*original, exposure))
+                            .params.as<exposure_settings> ();
+    _check (std::abs ((current.ev - before.ev) - 1.4f) < .002f
+            && current.black == before.black);
+    room.history (false);
+    _check (editor.current () == original);
+    _wait ([&] { return !room.busy (); });
+
+    _send (point (x / 10) + "mousedown 1 " + point (x / 5));
+    _wait ([&]
+             { return editor.dragging () && editor.current () != original; });
+    const auto black = present (find_instance (*editor.current (), exposure))
+                           .params.as<exposure_settings> ();
+    _check (std::abs (black.black - before.black + .02f) < .0001f
+            && black.ev == before.ev);
+    gtk_widget_set_visible (display.widget (), false);
+    _send ("mouseup 1");
+    _check (!editor.dragging () && editor.current () == original);
+    gtk_widget_set_visible (display.widget (), true);
+    _wait ([&] { return !room.busy (); });
+
+    for (const unsigned selection : { 3, 4, 5, 6 })
+      {
+        gtk_drop_down_set_selected (selector.get (), selection);
+        _check (view->accept (view->request (frame->request), pixels));
+        display.refresh ();
+        if (selection == 5)
+          {
+            display.samples ({ { 1.f, 0.f, 0.f }, { 0.f, 1.f, 0.f } });
+            gtk_widget_set_visible (display.widget (), false);
+            gtk_widget_set_visible (display.widget (), true);
+          }
+        present (graphs.submit ([] (std::stop_token) {})).get ();
+        gtk_test_widget_wait_for_draw (display.widget ());
+      }
+
+    panel_context context{ editor, image->actions, events, {}, 0 };
+    context.harmony = display.services ();
+    auto panel = colorharmonizer_panel (context, harmonizer);
+    auto body = gtk::hold (panel.widget);
+    auto updates = events.subscribe (
+        [&] (const edit_event &event)
+          {
+            if (const auto *change = std::get_if<live_edit> (&event))
+              panel.refresh (
+                  present (find_instance (*change->root, harmonizer)));
+          });
+    _check (room.panels ()->focus (harmonizer));
+    auto guide = [&]
+      { return std::get<wheel_rule> (display.services ()->read_guide ()); };
+    _check (gtk_drop_down_get_selected (selector.get ()) == 6);
+    _check (guide () == wheel_rule{ harmony_rule::complementary, 228 });
+    gtk_drop_down_set_selected (GTK_DROP_DOWN (panel.primary),
+                                unsigned (harmony_rule::square));
+    _check (guide ().rule == harmony_rule::square);
+    _send (point (3 * x / 4) + "click 5");
+    _wait ([&] { return guide ().rotation == 240; });
+    const auto after
+        = present (context.find<colorharmonizer_settings> (harmonizer));
+    _check (std::abs (after.anchor_hue - harmony_to_ucs (240.f / 360))
+            < .0001f);
+    _check (room.panels ()->focus (exposure));
+    const auto edit = editor.current ();
+    _send (point (3 * x / 4) + "click 5");
+    _wait ([&] { return guide ().rotation == 255; });
+    _check (editor.current () == edit);
+    auto *sync_row = gtk_widget_get_first_child (panel.widget);
+    while (
+        sync_row
+        && !(GTK_IS_BOX (sync_row)
+             && GTK_IS_CHECK_BUTTON (gtk_widget_get_first_child (sync_row))))
+      sync_row = gtk_widget_get_next_sibling (sync_row);
+    _check (sync_row);
+    auto *sync = GTK_CHECK_BUTTON (gtk_widget_get_first_child (sync_row));
+    gtk_check_button_set_active (sync, false);
+    display.services ()->write_guide (wheel_rule{ harmony_rule::dyad, 90 });
+    g_signal_emit_by_name (gtk_widget_get_last_child (sync_row), "clicked");
+    const auto imported
+        = present (context.find<colorharmonizer_settings> (harmonizer));
+    _check (imported.rule == harmony_rule::dyad
+            && gtk_drop_down_get_selected (selector.get ()) == 5);
+    _check (std::abs (imported.anchor_hue - harmony_to_ucs (.25f)) < .0001f);
+    panel.unbind ();
+    gtk_window_destroy (host);
+    bool left = false;
+    room.leave (
+        [&] (std::string error)
+          {
+            _check (error.empty ());
+            left = true;
+          });
+    _wait ([&] { return left; });
+  }
+  gtk_window_destroy (window);
+  g_object_unref (app);
+}

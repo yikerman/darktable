@@ -21,6 +21,8 @@
 namespace dt
 {
 class desk;
+class scopes;
+class screen_picker;
 void proof_in_darkroom (desk &d, version_id id, const bound_target &printer,
                         bool override_output);
 class mask_editor;
@@ -144,6 +146,11 @@ public:
                   const std::string &name = {});
   void assess_second (bool enabled);
   void toggle_second ();
+  GtkWidget *color_picker ();
+  void configure_inspection ();
+  void set_warnings (std::optional<gamut_warning> gamut,
+                     std::optional<raw_warning> raw);
+  void set_peaking (bool enabled);
   void configure_masks ();
   void mask_sides (bool left, bool right);
   void add_exposure ();
@@ -190,6 +197,12 @@ private:
     std::optional<edit_session::snapshot> reference{};
     decoded_originals::original input{}; // of the last request
     bool waiting = false;                // for another one
+    pixel_rect native{};
+    sample_grid grid{};
+    gtk::source rescale{};
+    std::optional<job<image_buffer>> peaking{};
+    std::shared_ptr<const render_frame> texture{};
+    void retire ();
   };
 
   catalog_store &store;
@@ -213,6 +226,12 @@ private:
   GtkLabel *status = nullptr;
   GtkLabel *sample;
   GtkWidget *apply_sample;
+  friend class screen_picker;
+  std::unique_ptr<dt::scopes> graphs;
+  std::unique_ptr<screen_picker> samples;
+  std::optional<gamut_warning> gamut{};
+  std::optional<raw_warning> raw{};
+  bool peaking = false;
   GtkWidget *scope;
   GtkDropDown *mode;
   std::optional<exposure_suggestion> suggestion;
@@ -240,6 +259,10 @@ private:
   std::unique_ptr<mask_editor> masks;
   std::array<bool, 2> sides{ true, true };
   GtkLabel *loading;
+  GtkLabel *information;
+  std::optional<job<std::string>> info{};
+  void update_information ();
+  void draw_overlays (GtkSnapshot *snapshot, const canvas_frame &frame);
   std::string filename;
   int attempts = 0;
   gtk::source retry;
@@ -264,6 +287,7 @@ private:
   void load_failed (const std::string &reason);
   void save_failed (std::string reason);
   void refresh_readings ();
+  void update_texture (screen &s);
   void select_scope ();
   void arm (picker_control control, prepare_sample prepare);
   void measure_sample (GdkModifierType modifiers = {});

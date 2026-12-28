@@ -133,6 +133,7 @@ struct stage_run
   coverage_planes planes{};
   std::optional<image_buffer> channel{};
   std::optional<bound_target> output{};
+  std::optional<image_buffer> gamut{};
 
   const render_request &request = *plan.request;
   const std::vector<measurement_request> &wanted
@@ -208,6 +209,8 @@ struct stage_run
       detail = run (*detail, step, context);
     if (channel)
       channel = run (*channel, step, context);
+    if (gamut)
+      gamut = run (*gamut, step, context);
     if (step.op.spec->reads != picture::rgb
         && step.output.model == color_model::rgb)
       enter_rgb (step, context);
@@ -418,6 +421,7 @@ struct stage_run
                                          ? stage.resize->bounds ()
                                          : input.windows.back ());
             chain.read_host (current);
+            gamut = output_gamut (request, current);
             current = output_rgb (request, current);
             output = request.delivery;
           }
@@ -456,7 +460,8 @@ struct stage_run
                std::move (readings),
                channel,
                output,
-               std::move (results) };
+               std::move (results),
+               gamut };
     if (!plane)
       throw std::invalid_argument ("requested coverage is inactive");
     return { *plane, plane, detail, std::move (readings), channel };
@@ -488,6 +493,7 @@ complete (device_chain &chain, const evaluated_image &result)
   complete (chain, result.plane);
   complete (chain, result.detail);
   complete (chain, result.channel);
+  complete (chain, result.gamut);
 }
 
 device_result<evaluated_image>
@@ -524,7 +530,8 @@ evaluate (const prepared_render &plan,
         });
   auto &image = result.pixels;
   image.pixels = image.pixels.crop (region);
-  for (auto *plane : { &image.plane, &image.detail, &image.channel })
+  for (auto *plane :
+       { &image.plane, &image.detail, &image.channel, &image.gamut })
     if (*plane)
       *plane = (*plane)->crop (region);
   return result;

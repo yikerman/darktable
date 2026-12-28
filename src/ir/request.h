@@ -129,6 +129,20 @@ struct channel_view
 
 using operation_readings = std::map<instance_id, typed_settings>;
 
+struct gamut_warning
+{
+  int colorscheme = 1;
+  float lower = -12.69f, upper = 99.99f; // EV below white and percent of peak
+  bool operator== (const gamut_warning &) const = default;
+};
+
+struct raw_warning
+{
+  int mode = 0, colorscheme = 0;
+  float threshold = 1;
+  bool operator== (const raw_warning &) const = default;
+};
+
 struct render_options
 {
   pixel_rect region;
@@ -153,6 +167,9 @@ struct render_options
   bool false_color = true;
   interpolation_filters filters{};
   std::set<instance_id> readings{};
+  std::optional<gamut_warning> gamut{};
+  std::optional<raw_warning> raw{};
+  bool scope = false;
 };
 
 // show the frame at the input of an instance: leave out every change of frame
@@ -166,6 +183,12 @@ struct render_request
   render_options options;
 
   const pinned_source &original () const;
+  bool
+  warns_output () const
+  {
+    return options.gamut && !delivery.linear_rgb
+           && delivery.model != color_model::xyz;
+  }
 };
 
 // a view owns its request_id separately. reusing a render never authorizes a

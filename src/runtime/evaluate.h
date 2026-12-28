@@ -36,6 +36,8 @@ struct evaluated_image
   // Rec.2020
   std::optional<bound_target> output{};
   operation_readings readings{};
+  // clipping before encoding is irrecoverable after output effects
+  std::optional<image_buffer> gamut{};
 };
 
 operation_context context_of (const prepared_render &plan,

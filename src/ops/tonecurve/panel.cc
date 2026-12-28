@@ -33,6 +33,7 @@ struct panel
   gtk::connections links{};
   std::optional<gesture> editing{};
   std::optional<picked_colors> sample{};
+  std::vector<picker_values> live{};
   std::optional<scope_counts> histogram{};
   std::shared_ptr<const edit_session::snapshot> pending{};
   bool attached = true;
@@ -71,7 +72,7 @@ struct panel
       draw_input_histogram (ctx, *histogram, context.linear_histogram (),
                             channel, true, channel ? 0 : base);
     const auto *item = context.find (id);
-    if (!sample || !item || !item->enabled)
+    if (!item || !item->enabled)
       return;
     const auto position = [&] (float value)
       {
@@ -82,17 +83,26 @@ struct panel
                       ? t
                       : std::log1p (base * t) / std::log1p (base));
       };
-    const auto left = position (sample->input.minimum[channel]);
-    const auto mean = position (sample->input.mean[channel]);
-    cairo_set_source_rgba (cr, .7, .5, .5, .35);
-    cairo_rectangle (cr, left, 0,
-                     position (sample->input.maximum[channel]) - left, h);
-    cairo_fill (cr);
-    cairo_set_source_rgba (cr, .9, .7, .7, .5);
-    cairo_set_line_width (cr, 3);
-    cairo_move_to (cr, mean, 0);
-    cairo_line_to (cr, mean, h);
-    cairo_stroke (cr);
+    const auto mark = [&] (const picker_values &value, bool local)
+      {
+        const auto left = position (value.minimum[channel]);
+        const auto mean = position (value.mean[channel]);
+        cairo_set_source_rgba (cr, local ? .7 : .5, local ? .5 : .7, .5,
+                               local ? .35 : .15);
+        cairo_rectangle (cr, left, 0, position (value.maximum[channel]) - left,
+                         h);
+        cairo_fill (cr);
+        cairo_set_source_rgba (cr, local ? .9 : .5, .7, local ? .7 : .5, .5);
+        cairo_set_line_width (cr, 3);
+        cairo_move_to (cr, mean, 0);
+        cairo_line_to (cr, mean, h);
+        cairo_stroke (cr);
+      };
+    for (const auto &v : live)
+      mark (v, false);
+    if (!sample)
+      return;
+    mark (sample->input, true);
     cairo_set_source_rgb (cr, .95, .95, .95);
     cairo_set_font_size (cr, .05 * w);
     cairo_move_to (cr, .02 * w, .08 * h);
@@ -326,6 +336,12 @@ tonecurve_panel (const panel_context &context, instance_id id)
   fields.input_histogram = [state] (const scope_counts *value)
     {
       state->histogram = value ? std::optional (*value) : std::nullopt;
+      gtk_widget_queue_draw (state->graph);
+    };
+  fields.samples = [state] (std::span<const picker_values>,
+                            std::span<const picker_values> lab)
+    {
+      state->live.assign (lab.begin (), lab.end ());
       gtk_widget_queue_draw (state->graph);
     };
   return fields;

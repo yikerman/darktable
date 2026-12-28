@@ -7,12 +7,17 @@
 
 #include "ui/views/darkroom.hpp"
 #include "catalog/edit_presets.h"
+#include "catalog/variables.hpp"
 #include "ops/highlights/settings.h"
+#include "runtime/focus.h"
 #include "runtime/photo.h"
 #include "ui/dtgtk/paint.hpp"
+#include "ui/gui/guides.hpp"
 #include "ui/gui/settings.hpp"
 #include "ui/gui/workspace.hpp"
+#include "ui/libs/scopes.hpp"
 #include "ui/masks/editor.hpp"
+#include "ui/views/inspection.hpp"
 #include <cmath>
 
 #include <algorithm>
@@ -94,6 +99,13 @@ darkroom::darkroom (editor_host place, catalog_store &store,
   gtk_widget_set_can_target (proof_label, false);
   gtk_widget_set_visible (proof_label, false);
   gtk_overlay_add_overlay (center.get (), proof_label);
+  information = GTK_LABEL (gtk_label_new (nullptr));
+  gtk_label_set_ellipsize (information, PANGO_ELLIPSIZE_END);
+  auto *info_widget = GTK_WIDGET (information);
+  gtk_widget_set_can_target (info_widget, false);
+  gtk_widget_set_visible (info_widget, false);
+  gtk_widget_add_css_class (info_widget, "osd");
+  gtk_overlay_add_overlay (center.get (), info_widget);
   loading = GTK_LABEL (gtk_label_new (nullptr));
   gtk_label_set_ellipsize (loading, PANGO_ELLIPSIZE_MIDDLE);
   gtk_label_set_justify (loading, GTK_JUSTIFY_CENTER);
@@ -110,12 +122,17 @@ darkroom::darkroom (editor_host place, catalog_store &store,
   gtk_overlay_add_overlay (center.get (), GTK_WIDGET (loading));
   gtk_widget_set_vexpand (widget (), true);
   definitions.assign (editor_panels ().begin (), editor_panels ().end ());
-  const char *items[]{ _ ("scopes off"), _ ("color picker"), _ ("histogram"),
-                       _ ("waveform"), nullptr };
+  const char *items[]{ _ ("scopes off"), _ ("color picker"),
+                       _ ("histogram"),  _ ("waveform"),
+                       _ ("RGB parade"), _ ("vectorscope"),
+                       _ ("split"),      nullptr };
   mode = GTK_DROP_DOWN (gtk_drop_down_new_from_strings (items));
   gtk_accessible_update_property (
       GTK_ACCESSIBLE (mode), GTK_ACCESSIBLE_PROPERTY_LABEL, _ ("scopes"), -1);
   gtk_box_append (controls.get (), GTK_WIDGET (mode));
+  gtk_widget_set_visible (GTK_WIDGET (mode), false);
+  gtk_drop_down_set_selected (
+      mode, host.preferences ? host.preferences->get (inspection::mode) : 3);
   links.push_back (
       gtk::connect (mode, "notify::selected", [this] { select_scope (); }));
   sample = GTK_LABEL (gtk_label_new (nullptr));
@@ -131,46 +148,19 @@ darkroom::darkroom (editor_host place, catalog_store &store,
                         if (action && shown)
                           action->accept (*primary.view, *shown->edit);
                       }));
-  scope = drawing_area (
-      _ ("RGB scope"), 140, 104,
-      [this] (const paint_context &ctx)
-        {
-          if (!primary.view)
-            return;
-          const auto result = primary.view->accepted ();
-          if (!result || result->frame->observations.empty ())
-            return;
-          const auto *counts = std::get_if<scope_counts> (
-              &result->frame->observations.front ().values);
-          if (!counts)
-            return;
-          const auto maximum = *std::ranges::max_element (counts->values ());
-          if (!maximum)
-            return;
-          cairo_set_line_width (ctx.cr, 1);
-          for (int c = 0; c < 3; ++c)
-            {
-              cairo_set_source_rgba (ctx.cr, c == 0, c == 1, c == 2, .85);
-              for (int x = 0; x < counts->columns; ++x)
-                for (int bin = 0; bin < counts->bins; ++bin)
-                  {
-                    const double n = counts->at (c, bin, x);
-                    if (counts->columns == 1)
-                      cairo_line_to (ctx.cr, bin * (ctx.width - 1.) / 255.,
-                                     (ctx.height - 1.) * (1 - n / maximum));
-                    else if (n)
-                      cairo_rectangle (
-                          ctx.cr, x * double (ctx.width) / counts->columns,
-                          (255 - bin) * (ctx.height - 1.) / 255., 1, 1);
-                  }
-              if (counts->columns == 1)
-                cairo_stroke (ctx.cr);
-              else
-                cairo_fill (ctx.cr);
-            }
-        });
-  gtk_widget_set_visible (scope, false);
+  graphs
+      = std::make_unique<dt::scopes> (*this, host.preferences, workers, mode);
+  scope = graphs->widget ();
   gtk_box_append (controls.get (), scope);
+  for (const auto *event : { "map", "unmap" })
+    links.push_back (
+        gtk::connect (scope, event,
+                      [this]
+                        {
+                          if (shown && primary.canvas
+                              && gtk_widget_get_mapped (primary.canvas.get ()))
+                            request (primary);
+                        }));
   auto *adder = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 3);
   auto *names = g_list_store_new (GTK_TYPE_STRING_OBJECT);
   for (const auto *spec : operations ())
@@ -224,6 +214,8 @@ darkroom::darkroom (editor_host place, catalog_store &store,
       gtk::connect (host.window, "notify::focus-widget",
                     [this]
                       {
+                        if (primary.canvas)
+                          gtk_widget_queue_draw (primary.canvas.get ());
                         if (picker && modules)
                           if (const auto id = modules->focused ();
                               id && id != picker->measurement.through)
@@ -320,8 +312,12 @@ void
 darkroom::disconnect ()
 {
   listener.reset ();
+  if (info)
+    info->cancel ();
+  info.reset ();
   panel_request = {};
   links.clear ();
+  samples.reset ();
   sampling.reset ();
   clear_sample ();
   save_timer = {};
@@ -331,7 +327,10 @@ darkroom::disconnect ()
   modules.reset ();
   for (auto *s : { &primary, &second })
     if (s->canvas)
-      unbind_canvas (s->canvas.get ());
+      {
+        s->retire ();
+        unbind_canvas (s->canvas.get ());
+      }
   shown.reset ();
   primary.display.reset ();
   second.display.reset ();
@@ -489,6 +488,10 @@ darkroom::open (version_id version, const std::string &name,
   if (!loading_screen && host.report)
     host.report (name);
   gtk_widget_set_visible (proof_label, false);
+  gtk_widget_set_visible (GTK_WIDGET (information), false);
+  if (info)
+    info->cancel ();
+  info.reset ();
   sampling.reset ();
   clear_sample ();
   suggestion.reset ();
@@ -499,8 +502,13 @@ darkroom::open (version_id version, const std::string &name,
   modules.reset ();
   for (auto *s : { &primary, &second })
     if (s->canvas)
-      unbind_canvas (s->canvas.get (), s == &primary && !loading_screen);
-  gtk_widget_queue_draw (scope);
+      {
+        s->retire ();
+        unbind_canvas (s->canvas.get (), s == &primary && !loading_screen);
+      }
+  graphs->refresh ();
+  if (samples)
+    samples->retire ();
   return true;
 }
 
@@ -543,6 +551,8 @@ darkroom::bind (screen &s)
       s.canvas = image_canvas (&s == &second ? _ ("second preview")
                                              : _ ("photograph"),
                                s.view, original, refresh);
+      links.push_back (
+          gtk::connect (s.canvas.get (), "unmap", [&s] { s.retire (); }));
       if (&s == &second)
         {
           gtk_window_set_child (s.window.get (), s.canvas.get ());
@@ -554,6 +564,8 @@ darkroom::bind (screen &s)
           links.push_back (gtk::connect (s.canvas.get (), "unmap",
                                          [this]
                                            {
+                                             if (samples)
+                                               samples->retire ();
                                              clear_sample ();
                                              panel_request = {};
                                              if (modules)
@@ -569,6 +581,28 @@ darkroom::bind (screen &s)
                                            }));
         }
     }
+  if (&s == &primary)
+    dt::canvas_overlay (s.canvas.get (), [this] (GtkSnapshot *snapshot,
+                                                 const canvas_frame &frame)
+                          { draw_overlays (snapshot, frame); });
+  configure_inspection ();
+  on_canvas_scale (
+      s.canvas.get (),
+      [this, &s] (double scale)
+        {
+          if (&s == &primary && modules)
+            modules->zoom (scale);
+          if (s.native.width
+              && canvas_grid (s.canvas.get (), s.native) != s.grid)
+            s.rescale = gtk::idle (
+                [this, &s]
+                  {
+                    if (s.canvas && gtk_widget_get_mapped (s.canvas.get ()))
+                      request (s);
+                  });
+          else
+            s.rescale = {};
+        });
   s.readings.clear ();
   if (&s == &primary)
     select_scope ();
@@ -670,6 +704,9 @@ darkroom::bind_panels ()
     last_id = std::max (last_id, item.id.value);
   auto hooks = host.modules;
   hooks.preferences = host.preferences;
+  hooks.harmony = graphs->services ();
+  hooks.redraw_canvas
+      = [this] { gtk_widget_queue_draw (primary.canvas.get ()); };
   hooks.request_readings = [this]
     {
       // changing focus can move directly between two modules
@@ -721,12 +758,7 @@ darkroom::bind_panels ()
     modules->place (
         { pages[0].get (), pages[1].get (), pages[2].get (), pages[3].get () },
         host.reveal ? host.reveal : [] (panel_page) {});
-  on_canvas_scale (primary.canvas.get (),
-                   [this] (double scale)
-                     {
-                       if (modules)
-                         modules->zoom (scale);
-                     });
+  modules->zoom (canvas_magnification (primary.canvas.get ()).scale);
   masks->place (modules->mask_tools (), stage.get (), center.get (),
                 host.hide_masks);
   masks->sides (sides[0], sides[1]);
@@ -740,6 +772,175 @@ darkroom::mask_sides (bool left, bool right)
     masks->sides (left, right);
 }
 
+void
+darkroom::set_warnings (std::optional<gamut_warning> next,
+                        std::optional<raw_warning> sensor)
+{
+  if (gamut == next && raw == sensor)
+    return;
+  gamut = next;
+  raw = sensor;
+  if (primary.view)
+    request (primary);
+}
+
+void
+darkroom::screen::retire ()
+{
+  rescale = {};
+  if (peaking)
+    peaking->cancel ();
+  peaking.reset ();
+  texture.reset ();
+}
+
+void
+darkroom::set_peaking (bool enabled)
+{
+  if (peaking == enabled)
+    return;
+  peaking = enabled;
+  for (auto *s : { &primary, &second })
+    update_texture (*s);
+}
+
+void
+darkroom::update_texture (screen &s)
+{
+  s.retire ();
+  const auto accepted = s.view ? s.view->accepted () : nullptr;
+  if (!accepted || !s.view->current (accepted->id) || !s.canvas
+      || !gtk_widget_get_mapped (s.canvas.get ()))
+    return;
+  s.texture = accepted->frame;
+  if (s.texture->warnings)
+    {
+      auto display = *s.texture;
+      if (display.target ().linear_rgb && !display.monitor_codes)
+        display.pixels = *display.warnings;
+      else
+        display.monitor_codes = display.warnings;
+      s.texture = std::make_shared<const render_frame> (std::move (display));
+    }
+  set_display_texture (s.canvas.get (), s.texture);
+  if (peaking)
+    s.peaking = workers.submit (
+        [frame = s.texture] (std::stop_token stop)
+          {
+            check_canceled (stop);
+            return focus_peaking (frame->monitor_codes ? *frame->monitor_codes
+                                                       : frame->pixels,
+                                  frame->monitor_codes.has_value ());
+          },
+        progress.remote ());
+}
+
+GtkWidget *
+darkroom::color_picker ()
+{
+  if (!samples)
+    samples
+        = std::make_unique<screen_picker> (*this, workers, host.preferences);
+  return samples->widget ();
+}
+
+void
+darkroom::draw_overlays (GtkSnapshot *snapshot, const canvas_frame &frame)
+{
+  if (samples)
+    samples->draw (snapshot, frame);
+  const auto *settings = host.preferences;
+  if (!settings)
+    return;
+  const auto &root = *frame.image->request->closure.root;
+  for (const auto id : frame.image->request->options.unframed)
+    if (present (find_instance (root, id)).params.name == "crop")
+      return;
+  bool show = settings->get (show_guides);
+  if (modules)
+    if (auto id = modules->focused ())
+      if (const auto *item = find_instance (root, *id); item)
+        {
+          if (item->params.name == "borders")
+            show |= settings->get (borders_guides);
+          if (item->params.name == "crop")
+            show |= settings->get (crop_guides);
+        }
+  if (!show)
+    return;
+  const auto &map = frame.map;
+  const auto area = GRAPHENE_RECT_INIT (
+      0, 0, float (gtk_widget_get_width (primary.canvas.get ())),
+      float (gtk_widget_get_height (primary.canvas.get ())));
+  auto *cr = gtk_snapshot_append_cairo (snapshot, &area);
+  draw_guides (cr, current_guides (*settings), map.origin.x, map.origin.y,
+               map.bounds.width * map.scale, map.bounds.height * map.scale,
+               current_guide_color (*settings));
+  cairo_destroy (cr);
+}
+
+void
+darkroom::update_information ()
+{
+  if (info)
+    info->cancel ();
+  info.reset ();
+  auto *label = GTK_WIDGET (information);
+  gtk_widget_set_visible (label, false);
+  if (!host.preferences || !shown || images.requested ())
+    return;
+  const auto where = host.preferences->get (inspection::info_position);
+  const auto pattern = host.preferences->get (inspection::info_pattern);
+  if (where == 4 || pattern.empty ())
+    return;
+  gtk_widget_set_halign (label, where == 0   ? GTK_ALIGN_START
+                                : where == 1 ? GTK_ALIGN_END
+                                             : GTK_ALIGN_CENTER);
+  gtk_widget_set_valign (label, where == 3 ? GTK_ALIGN_END : GTK_ALIGN_START);
+  info = workers.submit (
+      [pattern, path = store.file (),
+       version = shown->edit->document.version ().id] (std::stop_token stop)
+        {
+          check_canceled (stop);
+          auto db = catalog_store::read_only (path);
+          const auto data
+              = capture_variables (db, version, { .local_categories = true });
+          return expand_variables (pattern, data, variable_context::text);
+        },
+      progress.remote ());
+}
+
+void
+darkroom::configure_inspection ()
+{
+  const auto *prefs = host.preferences;
+  const auto read = [prefs] (const auto &setting)
+    { return prefs ? prefs->get (setting) : setting.initial; };
+  using namespace inspection;
+  update_information ();
+  if (prefs)
+    set_warnings (read (inspection::gamut)
+                      ? std::optional (gamut_warning{ read (scheme),
+                                                      float (read (lower)),
+                                                      float (read (upper)) })
+                      : std::nullopt,
+                  read (sensor) ? std::optional (raw_warning{
+                                      read (raw_mode), read (raw_scheme),
+                                      float (read (inspection::threshold)) })
+                                : std::nullopt);
+  for (auto *s : { &primary, &second })
+    if (s->canvas)
+      {
+        configure_canvas (s->canvas.get (),
+                          { s == &primary ? read (inspection::margin) : 0,
+                            read (inspection::border),
+                            read (inspection::white),
+                            read (inspection::cycle) });
+        set_assessment (s->canvas.get (), s == &primary
+                                              ? read (inspection::assess)
+                                              : second_assessment);
+      }
+}
 void
 darkroom::configure_masks ()
 {
@@ -1037,10 +1238,7 @@ darkroom::measure_sample (GdkModifierType modifiers)
   const auto bounds = photo_bounds (*root, *input, options);
   // only observations are retained, the requested output need not span the
   // image
-  options.region = measurement.region != pixel_rect{}
-                           && contains (bounds, measurement.region)
-                       ? measurement.region
-                       : pixel_rect{ bounds.x, bounds.y, 1, 1 };
+  options.region = { bounds.x, bounds.y, 1, 1 };
   options.measurements.push_back (measurement);
   if (current->paired)
     {
@@ -1162,6 +1360,8 @@ darkroom::select_scope ()
   clear_sample ();
   const auto selected = gtk_drop_down_get_selected (mode);
   gtk_widget_set_visible (scope, selected >= 2);
+  gtk_widget_set_visible (GTK_WIDGET (mode), selected < 2);
+  gtk_widget_set_visible (GTK_WIDGET (sample), selected == 1);
   gtk_label_set_text (sample,
                       selected == 1 ? _ ("click the image to sample") : "");
   gtk_widget_set_visible (apply_sample, false);
@@ -1171,13 +1371,9 @@ darkroom::select_scope ()
     take_canvas ();
   else
     sampling.reset ();
-  if (selected < 2)
-    observe ({});
-  else
-    observe ({ { selected == 2 ? measurement_kind::histogram
-                               : measurement_kind::waveform,
-                 measurement_space::delivery,
-                 photo_frame (shown->source ()).bounds } });
+  if (selected >= 2 && host.preferences)
+    host.preferences->set (inspection::mode, int (selected));
+  observe ({});
 }
 
 void
@@ -1231,7 +1427,9 @@ darkroom::pick (drag_phase phase, pointer_sample p, const canvas_frame &frame)
 void
 darkroom::refresh_readings ()
 {
-  gtk_widget_queue_draw (scope);
+  graphs->refresh ();
+  if (samples)
+    samples->refresh ();
   const auto result = primary.view->accepted ();
   const bool active = result->frame->display->proof.has_value ();
   if (active)
@@ -1297,12 +1495,15 @@ darkroom::request (screen &s)
   if (!shown || images.requested () || !s.window
       || !gtk_widget_get_visible (GTK_WIDGET (s.window.get ())))
     return;
+  s.retire ();
   try
     {
       const auto &doc = shown->edit->document;
       const auto root = s.reference.value_or (doc.editor.current ());
       if (&s == &primary)
         {
+          if (samples)
+            samples->retire ();
           suggestion.reset ();
           gtk_widget_set_visible (apply_sample, false);
           if (modules)
@@ -1324,6 +1525,10 @@ darkroom::request (screen &s)
       if (&s == &primary)
         {
           adjust_view (s.canvas.get (), options);
+          options.scope = gtk_widget_get_mapped (scope)
+                          || (samples && samples->wanted ());
+          options.gamut = gamut;
+          options.raw = raw;
           const auto focused = modules ? modules->focused () : std::nullopt;
           for (const auto &item : root->stack)
             {
@@ -1339,7 +1544,14 @@ darkroom::request (screen &s)
                 break;
             }
         }
-      options.region = photo_bounds (*root, *s.input, options);
+      // derive the grid from the original extent, independent of rounding in
+      // the last preview
+      s.native = photo_bounds (*root, *s.input, options);
+      s.grid = canvas_grid (s.canvas.get (), s.native);
+      options.grid = s.grid;
+      options.region = s.grid.scale == 1
+                           ? s.native
+                           : photo_bounds (*root, *s.input, options);
       for (auto &reading : s.readings)
         if (reading.kind == measurement_kind::histogram
             || reading.kind == measurement_kind::waveform)
@@ -1396,10 +1608,12 @@ darkroom::decode_missing ()
 bool
 darkroom::busy () const
 {
-  return (picker && (picker->pending || picker->waiting)) || panel_request
-         || images.requested () || images.saving () || depart
+  return (samples && samples->busy ()) || primary.rescale || second.rescale
+         || info || (picker && (picker->pending || picker->waiting))
+         || panel_request || images.requested () || images.saving () || depart
          || (modules && modules->loading_recipe ())
          || (masks && masks->busy ()) || (shown && shown->originals.busy ())
+         || primary.peaking || second.peaking
          || (primary.view && primary.view->busy ())
          || (second.view && second.view->busy ());
 }
@@ -1510,6 +1724,19 @@ darkroom::poll ()
       restore ();
     }
 
+  if (auto done = take_finished (info))
+    {
+      try
+        {
+          const auto text = done->get ();
+          gtk_label_set_text (information, text.c_str ());
+          gtk_widget_set_visible (GTK_WIDGET (information), !text.empty ());
+        }
+      catch (const std::exception &e)
+        {
+          report (e.what ());
+        }
+    }
   if (picker && picker->pending)
     finish_sample ();
   bool arrived = false;
@@ -1530,6 +1757,23 @@ darkroom::poll ()
       request (*s);
 
   for (auto *s : { &primary, &second })
+    if (auto result = take_finished (s->peaking))
+      {
+        try
+          {
+            auto display = *s->texture;
+            (display.monitor_codes ? *display.monitor_codes : display.pixels)
+                = result->get ();
+            s->texture
+                = std::make_shared<const render_frame> (std::move (display));
+            set_display_texture (s->canvas.get (), s->texture);
+          }
+        catch (const std::exception &error)
+          {
+            report (error.what ());
+          }
+      }
+  for (auto *s : { &primary, &second })
     if (s->view && s->view->busy ())
       {
         try
@@ -1543,11 +1787,12 @@ darkroom::poll ()
                             = engine->render (request, *input, stop);
                         check_canceled (stop);
                         return std::make_shared<const render_frame> (
-                            make_frame (*request, image));
+                            make_frame (*request, image, input.get (), stop));
                       },
                     progress.remote ()))
               {
                 present_canvas (s->canvas.get ());
+                update_texture (*s);
                 if (s == &primary)
                   {
                     show_loading ({});

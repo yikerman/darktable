@@ -49,6 +49,7 @@ struct canvas_state
   std::shared_ptr<render_view> view;
   std::shared_ptr<const view_frame> displayed;
   gtk::owned<GdkTexture> texture{}, retained{};
+  std::shared_ptr<const render_frame> presented{};
   graphene_rect_t retained_area{};
   std::shared_ptr<const decoded_image> original{};
   std::function<void ()> refresh;
@@ -62,15 +63,20 @@ struct canvas_state
   std::optional<grab> held; // the drag the owner took
   std::unique_ptr<wayland_layer>
       layer; // while mapped, where the compositor converts
-  bool assessment = false;
+  bool assessment = false, bypass = false;
+  canvas_options options{};
+  std::function<void ()> moved{};
+  std::function<void (GtkSnapshot *, const canvas_frame &)> overlay{};
   double
   border (double width, double height) const
   {
-    return assessment ? std::floor (.2 * std::min (width, height)) : 0;
+    const double size = std::min (width, height);
+    return assessment ? std::floor (options.border * size)
+                      : std::min (double (options.margin), (size - 1) * .5);
   }
 
   bool panning = false;
-  double zoom = 1;
+  canvas_zoom zoom{};
   pixel_point pan{}, initial{}, start{};
 
   ~canvas_state () { hide (); }
@@ -89,6 +95,7 @@ struct canvas_state
       view->hide ();
     if (layer)
       layer->hide ();
+    presented.reset ();
     displayed.reset ();
     texture.reset ();
   }
@@ -239,17 +246,30 @@ _snapshot (GtkWidget *widget, GtkSnapshot *snapshot)
       graphene_rect_inset (&area, border, border);
       if (graphene_rect_intersection (&area, &rect, &visible))
         {
-          graphene_rect_inset (&visible, -.4f * border, -.4f * border);
+          graphene_rect_inset (&visible, -state.options.white * border,
+                               -state.options.white * border);
           gtk_snapshot_append_color (snapshot, &white, &visible);
         }
       gtk_snapshot_push_clip (snapshot, &area);
     }
+  else if (state.options.margin)
+    {
+      const auto w = gtk_widget_get_width (widget),
+                 h = gtk_widget_get_height (widget);
+      const float margin = state.border (w, h);
+      graphene_rect_t area;
+      graphene_rect_init (&area, margin, margin, w - 2 * margin,
+                          h - 2 * margin);
+      gtk_snapshot_push_clip (snapshot, &area);
+    }
   if (!state.layer
-      || !state.layer->draw (snapshot, state.texture.get (),
-                             *state.displayed->frame, rect))
+      || !state.layer->draw (snapshot, state.texture.get (), *state.presented,
+                             rect))
     gtk_snapshot_append_texture (snapshot, state.texture.get (), &rect);
-  if (state.assessment)
+  if (state.assessment || state.options.margin)
     gtk_snapshot_pop (snapshot);
+  if (state.overlay)
+    state.overlay (snapshot, { *map, state.displayed, state.original });
   if (const auto tool = state.tool (); tool->overlay)
     tool->overlay (snapshot, { *map, state.displayed, state.original });
 }
@@ -260,6 +280,8 @@ _dispose (GObject *object)
   auto &state = _state (GTK_WIDGET (object));
   state.refresh = {};
   state.scale_changed = {};
+  state.moved = {};
+  state.overlay = {};
   if (state.owner)
     state.owner->end ();
 }
@@ -267,6 +289,8 @@ _dispose (GObject *object)
 static void
 _scale_changed (GtkWidget *widget)
 {
+  if (const auto &moved = _state (widget).moved)
+    moved ();
   if (const auto &notify = _state (widget).scale_changed)
     if (const auto map = canvas_mapping (widget))
       notify (map->scale * map->grid.scale
@@ -298,6 +322,8 @@ dt_canvas_init (DtCanvas *canvas)
 {
   auto *widget = GTK_WIDGET (canvas);
   gtk::attach<canvas_state> (widget);
+  gtk::on (widget, "notify::scale-factor",
+           [widget] { _scale_changed (widget); });
   gtk_widget_set_overflow (widget, GTK_OVERFLOW_HIDDEN);
   gtk_widget_set_focusable (widget, true);
   gtk_widget_set_hexpand (widget, true);
@@ -320,6 +346,44 @@ dt_canvas_init (DtCanvas *canvas)
 }
 }
 
+static double
+_factor (GtkWidget *canvas, pixel_rect bounds, sample_grid grid)
+{
+  const auto &state = _state (canvas);
+  const double w = gtk_widget_get_width (canvas),
+               h = gtk_widget_get_height (canvas);
+  const auto border = state.border (w, h);
+  const double sx = (w - 2 * border) / bounds.width,
+               sy = (h - 2 * border) / bounds.height;
+  double factor = std::min (sx, sy);
+  switch (state.zoom.mode)
+    {
+    case zoom_mode::fit:
+      break;
+    case zoom_mode::small:
+      factor *= .5;
+      break;
+    case zoom_mode::fill:
+      factor = std::max (sx, sy);
+      break;
+    case zoom_mode::fixed:
+      factor = state.zoom.scale
+               / (grid.scale * gtk_widget_get_scale_factor (canvas));
+      break;
+    }
+  return factor;
+}
+
+sample_grid
+canvas_grid (GtkWidget *canvas, pixel_rect native)
+{
+  if (!gtk_widget_get_width (canvas) || !gtk_widget_get_height (canvas))
+    return {};
+  const auto device
+      = _factor (canvas, native, {}) * gtk_widget_get_scale_factor (canvas);
+  return { std::min (1., device) };
+}
+
 std::optional<canvas_transform>
 canvas_mapping (GtkWidget *canvas)
 {
@@ -330,12 +394,16 @@ canvas_mapping (GtkWidget *canvas)
     return {};
   const auto &pixels = state.displayed->frame->pixels;
   const auto bounds = pixels.bounds ();
-  const auto border = state.border (w, h);
-  const double factor = state.zoom
-                        * std::min ((w - 2 * border) / bounds.width,
-                                    (h - 2 * border) / bounds.height);
-  const pixel_point origin{ (w - factor * bounds.width) * .5 + state.pan.x,
-                            (h - factor * bounds.height) * .5 + state.pan.y };
+  double factor = _factor (canvas, bounds, pixels.grid ());
+  const auto device = gtk_widget_get_scale_factor (canvas);
+  const bool exact = std::abs (factor * device - 1) < 1e-8;
+  if (exact)
+    factor = 1. / device;
+  pixel_point origin{ (w - factor * bounds.width) * .5 + state.pan.x,
+                      (h - factor * bounds.height) * .5 + state.pan.y };
+  if (exact)
+    origin = { std::round (origin.x * device) / device,
+               std::round (origin.y * device) / device };
   return canvas_transform{ bounds, pixels.grid (), origin, factor };
 }
 
@@ -352,40 +420,196 @@ pan_canvas (GtkWidget *canvas, double dx, double dy)
   auto &state = _state (canvas);
   state.pan.x += dx;
   state.pan.y += dy;
+  if (state.moved)
+    state.moved ();
   gtk_widget_queue_draw (canvas);
 }
 
 void
-zoom_canvas (GtkWidget *canvas, pixel_point anchor, double factor)
+canvas_overlay (GtkWidget *canvas,
+                std::function<void (GtkSnapshot *, const canvas_frame &)> draw)
 {
-  const auto before = canvas_mapping (canvas);
-  if (!before)
-    return;
+  _state (canvas).overlay = std::move (draw);
+  gtk_widget_queue_draw (canvas);
+}
+
+void
+set_display_texture (GtkWidget *canvas,
+                     std::shared_ptr<const render_frame> frame)
+{
   auto &state = _state (canvas);
-  state.zoom = std::clamp (state.zoom * factor, .125, 256.);
-  const auto after = canvas_mapping (canvas);
-  if (!after)
+  if (state.presented == frame)
     return;
-  const auto moved = after->forward (before->reverse (anchor));
-  pan_canvas (canvas, anchor.x - moved.x, anchor.y - moved.y);
+  state.texture.reset (frame_texture (*frame));
+  state.presented = std::move (frame);
+  gtk_widget_queue_draw (canvas);
+}
+
+void
+on_canvas_move (GtkWidget *canvas, std::function<void ()> callback)
+{
+  _state (canvas).moved = std::move (callback);
+}
+
+void
+configure_canvas (GtkWidget *canvas, canvas_options options)
+{
+  _state (canvas).options = options;
   _scale_changed (canvas);
+  gtk_widget_queue_draw (canvas);
 }
 
 void
 set_assessment (GtkWidget *canvas, bool enabled)
 {
   _state (canvas).assessment = enabled;
+  _scale_changed (canvas);
+  gtk_widget_queue_draw (canvas);
+}
+
+void
+bypass_canvas (GtkWidget *canvas, bool bypass)
+{
+  _state (canvas).bypass = bypass;
+}
+
+canvas_zoom
+canvas_magnification (GtkWidget *canvas)
+{
+  auto zoom = _state (canvas).zoom;
+  if (const auto map = canvas_mapping (canvas))
+    zoom.scale
+        = map->scale * map->grid.scale * gtk_widget_get_scale_factor (canvas);
+  return zoom;
+}
+
+void
+set_magnification (GtkWidget *canvas, canvas_zoom zoom,
+                   std::optional<pixel_point> anchor)
+{
+  auto &state = _state (canvas);
+  const auto before = canvas_mapping (canvas);
+  state.zoom = zoom;
+  if (zoom.mode == zoom_mode::fit || zoom.mode == zoom_mode::small)
+    state.pan = {};
+  else if (before)
+    {
+      const auto fixed = anchor.value_or (
+          pixel_point{ gtk_widget_get_width (canvas) * .5,
+                       gtk_widget_get_height (canvas) * .5 });
+      const auto after = canvas_mapping (canvas);
+      const auto moved = after->forward (before->reverse (fixed));
+      state.pan.x += fixed.x - moved.x;
+      state.pan.y += fixed.y - moved.y;
+    }
+  _scale_changed (canvas);
   gtk_widget_queue_draw (canvas);
 }
 
 void
 fit_canvas (GtkWidget *canvas)
 {
-  auto &state = _state (canvas);
-  state.pan = {};
-  state.zoom = 1;
-  _scale_changed (canvas);
-  gtk_widget_queue_draw (canvas);
+  set_magnification (canvas, {});
+}
+
+void
+zoom_canvas (GtkWidget *canvas, pixel_point anchor, double factor)
+{
+  const auto z = canvas_magnification (canvas);
+  set_magnification (
+      canvas,
+      { zoom_mode::fixed, std::clamp (z.scale * factor, 1e-6, 65536.) },
+      anchor);
+}
+
+namespace
+{
+struct viewport
+{
+  double width, height, fit;
+  explicit viewport (GtkWidget *canvas)
+  {
+    const double w = gtk_widget_get_width (canvas),
+                 h = gtk_widget_get_height (canvas);
+    const auto border = _state (canvas).border (w, h);
+    width = w - 2 * border;
+    height = h - 2 * border;
+    const auto &image = _state (canvas).displayed->frame->pixels;
+    fit = std::min (width / image.bounds ().width,
+                    height / image.bounds ().height)
+          * image.grid ().scale * gtk_widget_get_scale_factor (canvas);
+  }
+  double
+  constrain (double old, double value, bool locked) const
+  {
+    const double floor = std::min (.5 * fit, 1.);
+    if (!locked)
+      return std::clamp (value, floor, 16.);
+    const double low = fit <= 2 && old >= fit ? fit : floor;
+    const double high = old > 2                ? 16.
+                        : fit > 2              ? fit
+                        : (old > 1 || fit > 1) ? 2.
+                                               : 1.;
+    return std::clamp (value, low, high);
+  }
+};
+}
+
+void
+scroll_canvas (GtkWidget *canvas, bool up, bool constrained,
+               std::optional<pixel_point> anchor)
+{
+  if (!canvas_mapping (canvas))
+    return;
+  const viewport frame (canvas);
+  const double old = canvas_magnification (canvas).scale;
+  const double step = (up ? old >= 2 : old > 2) ? 2. : 1.1;
+  auto value = up ? old * step : old / step;
+  for (double stop : { frame.fit <= 2 ? frame.fit : 0., 1., 2. })
+    if ((value - stop) * (old - stop) < 0)
+      {
+        value = stop;
+        break;
+      }
+  value = frame.constrain (old, value, constrained);
+  set_magnification (
+      canvas,
+      { value == frame.fit ? zoom_mode::fit : zoom_mode::fixed, value },
+      anchor);
+}
+
+void
+pinch_canvas (GtkWidget *canvas, pixel_point anchor, double factor,
+              bool constrained)
+{
+  if (!canvas_mapping (canvas))
+    return;
+  const auto old = canvas_magnification (canvas).scale;
+  set_magnification (canvas,
+                     { zoom_mode::fixed, viewport (canvas).constrain (
+                                             old, old * factor, constrained) },
+                     anchor);
+}
+
+void
+move_canvas (GtkWidget *canvas, double horizontal, double vertical)
+{
+  if (!canvas_mapping (canvas))
+    return;
+  const viewport frame (canvas);
+  pan_canvas (canvas, -horizontal * frame.width, -vertical * frame.height);
+}
+
+void
+position_canvas (GtkWidget *canvas, pixel_point fraction)
+{
+  const auto map = canvas_mapping (canvas);
+  if (!map)
+    return;
+  const auto &pan = _state (canvas).pan;
+  pan_canvas (canvas,
+              (.5 - fraction.x) * map->bounds.width * map->scale - pan.x,
+              (.5 - fraction.y) * map->bounds.height * map->scale - pan.y);
 }
 
 void
@@ -491,7 +715,7 @@ present_canvas (GtkWidget *canvas)
   if (!current || current == state.displayed
       || !state.view->current (current->id))
     return false;
-  state.texture.reset (frame_texture (*current->frame));
+  set_display_texture (canvas, current->frame);
   state.retained.reset ();
   state.displayed = std::move (current);
   _scale_changed (canvas);
@@ -511,7 +735,7 @@ _drag (GtkWidget *canvas, drag_phase phase, pointer_sample point)
       const bool primary = point.button == GDK_BUTTON_PRIMARY;
       if (primary || drag)
         gtk_widget_grab_focus (canvas);
-      if (frame && drag && drag (phase, point, *frame))
+      if (!s.bypass && frame && drag && drag (phase, point, *frame))
         {
           if (s.tool () == tool)
             s.held.emplace (point, *frame);
@@ -564,6 +788,8 @@ unbind_canvas (GtkWidget *canvas, bool retain)
   auto &state = _state (canvas);
   state.refresh = {};
   state.scale_changed = {};
+  state.moved = {};
+  state.overlay = {};
   if (state.owner)
     state.owner->end ();
   unbind_input (canvas);
@@ -613,17 +839,41 @@ bind_canvas (GtkWidget *canvas, std::shared_ptr<render_view> view,
           {
             const auto tool = _state (canvas).tool ();
             if (const auto frame = _frame (canvas);
-                frame && tool->scroll && tool->scroll (point, dx, dy, *frame))
+                !_state (canvas).bypass && frame && tool->scroll
+                && tool->scroll (point, dx, dy, *frame))
               return true;
             if (_state (canvas).held)
               return true;
-            const double step
-                = point.unit == GDK_SCROLL_UNIT_WHEEL ? .25 : .01;
-            zoom_canvas (canvas, { point.x, point.y }, std::exp2 (-dy * step));
+            const bool constrained = !(point.modifiers & GDK_CONTROL_MASK);
+            if (point.unit == GDK_SCROLL_UNIT_WHEEL)
+              scroll_canvas (canvas, dy < 0, constrained,
+                             pixel_point{ point.x, point.y });
+            else
+              pinch_canvas (canvas, { point.x, point.y },
+                            std::exp2 (-dy * .01), constrained);
             return true;
           },
-        .drag_secondary = [canvas]
-          { return bool (_state (canvas).tool ()->secondary_drag); } });
+        .middle =
+            [canvas] (pointer_sample p)
+          {
+            const auto z = canvas_magnification (canvas);
+            const bool cycle = _state (canvas).options.cycle
+                               || (p.modifiers & GDK_CONTROL_MASK);
+            if (z.scale >= 2 || (z.scale >= 1 && !cycle))
+              fit_canvas (canvas);
+            else
+              set_magnification (canvas,
+                                 { zoom_mode::fixed, z.scale >= 1 ? 2. : 1. },
+                                 pixel_point{ p.x, p.y });
+          },
+        .drag_secondary
+        = [canvas] { return bool (_state (canvas).tool ()->secondary_drag); },
+        .pinch =
+            [canvas] (pointer_sample p, double factor)
+          {
+            pinch_canvas (canvas, { p.x, p.y }, factor,
+                          !(p.modifiers & GDK_CONTROL_MASK));
+          } });
 }
 
 GtkWidget *

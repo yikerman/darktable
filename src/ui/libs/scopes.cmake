@@ -1,0 +1,3 @@
+target_sources(dt_darkroom PRIVATE libs/scopes.cc)
+target_link_libraries(dt_darkroom PRIVATE dt_curve dt_hl_scope_wave_cpu dt_hl_scope_average_cpu
+  dt_hl_scope_ring_cpu dt_hl_scope_coordinates_cpu dt_hl_vectorscope_cpu dt_hl_hdr_to_hdr_cpu)

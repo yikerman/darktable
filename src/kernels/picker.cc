@@ -20,6 +20,28 @@ namespace
 using namespace Halide;
 using dt::RGB;
 
+class PickerLabels : public Generator<PickerLabels>
+{
+public:
+  Input<Buffer<float, 2>> statistics{ "statistics" };
+  Output<Buffer<float, 2>> labels{ "labels" };
+  void
+  generate ()
+  {
+    Var channel, index;
+    const RGB rgb{ statistics (0, index), statistics (1, index),
+                   statistics (2, index) };
+    const RGB lab{ statistics (3, index), statistics (4, index),
+                   statistics (5, index) };
+    const auto hsl = dt::blend_hsl (rgb), hsv = dt::rgb_to_hsv (rgb),
+               lch = dt::blend_lch (lab);
+    labels (channel, index) = mux (
+        channel, { hsl[0] * 360, hsl[1] * 100, hsl[2] * 100, hsv[0] * 360,
+                   hsv[1] * 100, hsv[2] * 100, lch[0], lch[1], lch[2] * 360 });
+    labels.bound (channel, 0, 9).bound (index, 0, 3).unroll (channel);
+  }
+};
+
 class PickerBlur : public Generator<PickerBlur>
 {
 public:
@@ -42,6 +64,10 @@ public:
 
 struct Values
 {
+};
+struct Device
+{
+  GeneratorInput<int> channels{ "channels" };
 };
 struct Hsl
 {
@@ -86,7 +112,9 @@ template <typename Space, bool Summary = false>
 class Picker : public Generator<Picker<Space, Summary>>
 {
 public:
-  GeneratorInput<Buffer<float, 3>> input{ "input" };
+  static constexpr bool device = std::is_same_v<Space, Device>;
+  using Sample = std::conditional_t<device, uint16_t, float>;
+  GeneratorInput<Buffer<Sample, 3>> input{ "input" };
   GeneratorInput<int> left{ "left" }, width{ "width" };
   Space space;
   GeneratorOutput<Buffer<float, Summary ? 2 : 3>> output{ "output" };
@@ -108,6 +136,9 @@ public:
         dt::interleaved_rgba (input);
         if constexpr (std::is_same_v<Space, Values>)
           value = input (x, y, c);
+        else if constexpr (device)
+          value = select (c < space.channels,
+                          cast<float> (input (x, y, c)) / 65535.f, 0.f);
         else
           {
             const RGB v = space (
@@ -127,7 +158,8 @@ public:
                         row (c, y)[3] + select (valid, 1.f, 0.f));
     if constexpr (Summary)
       {
-        // straight RGB or Lab observations exclude the alpha or padding lane
+        // CMYK needs K. RGB and Lab observations exclude the padding lane
+        constexpr int channels = device ? 4 : 3;
         RDom lines (input.dim (1).min (), input.dim (1).extent ());
         Func total;
         total (c) = Tuple (0.f, FLT_MAX, -FLT_MAX);
@@ -137,12 +169,12 @@ public:
         const Expr mean
             = total (c)[0] / cast<float> (width * input.dim (1).extent ());
         output (c, k) = mux (k, { mean, total (c)[1], total (c)[2] });
-        output.dim (0).set_bounds (0, 3);
+        output.dim (0).set_bounds (0, channels);
         output.dim (1).set_bounds (0, 3);
-        output.bound (c, 0, 3).bound (k, 0, 3).unroll (c).unroll (k);
-        row.compute_root ().bound (c, 0, 3).unroll (c);
+        output.bound (c, 0, channels).bound (k, 0, 3).unroll (c).unroll (k);
+        row.compute_root ().bound (c, 0, channels).unroll (c);
         row.update ().reorder (c, x, y).unroll (c);
-        total.compute_root ().bound (c, 0, 3).unroll (c);
+        total.compute_root ().bound (c, 0, channels).unroll (c);
         total.update ().reorder (c, lines).unroll (c);
         if (this->get_target ().has_gpu_feature ())
           {
@@ -182,6 +214,9 @@ public:
 }
 
 using PickerSummary = Picker<Values, true>;
+using DeviceSummary = Picker<Device, true>;
+HALIDE_REGISTER_GENERATOR (PickerLabels, dt_picker_labels)
+HALIDE_REGISTER_GENERATOR (DeviceSummary, dt_device_summary)
 HALIDE_REGISTER_GENERATOR (PickerSummary, dt_picker_summary)
 HALIDE_REGISTER_GENERATOR (PickerBlur, dt_picker_blur)
 HALIDE_REGISTER_GENERATOR (Picker<Values>, dt_picker_values)

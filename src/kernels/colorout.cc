@@ -14,17 +14,17 @@ using namespace Halide;
 using dt::RGB;
 
 // display masks and warnings are side outputs. never alias the fourth sample.
-class GamutFlags : public Generator<GamutFlags>
+template <typename T> class GamutFlags : public Generator<GamutFlags<T>>
 {
 public:
-  Input<Buffer<float, 3>> input{ "input" }, roundtrip{ "roundtrip" };
+  GeneratorInput<Buffer<float, 3>> input{ "input" }, roundtrip{ "roundtrip" };
   // whether both are Lab, before and after a trip through an ICC profile.
   // otherwise the input is linear light of the target
-  Input<int> lab{ "lab" }, transfer{ "transfer" };
+  GeneratorInput<int> lab{ "lab" }, transfer{ "transfer" };
   // channels, or L of Lab
-  Input<float> lower{ "lower" }, high{ "high" };
-  Input<float> tolerance{ "tolerance" }, black{ "black" };
-  Output<Buffer<uint8_t, 3>> flags{ "flags" };
+  GeneratorInput<float> lower{ "lower" }, high{ "high" };
+  GeneratorInput<float> tolerance{ "tolerance" }, black{ "black" };
+  GeneratorOutput<Buffer<T, 3>> flags{ "flags" };
 
   // what the transfer function would clip, with the codes of gamut_flag
   Expr
@@ -54,20 +54,21 @@ public:
     // relative Lab round-trip threshold from common/color_output.c:28-31
     const Expr icc
         = select (v[0] > high, 1, v[0] <= lower, 2, error <= 25.f, 0, 3);
-    flags (x, y, c) = cast<uint8_t> (select (lab != 0, icc, fit (v)));
+    flags (x, y, c) = cast<T> (select (lab != 0, icc, fit (v)));
     dt::interleaved_rgba (input);
     dt::interleaved_rgba (roundtrip);
     flags.dim (2).set_bounds (0, 1).set_stride (1);
     flags.bound (c, 0, 1).reorder (c, x, y).unroll (c);
-    if (get_target ().has_gpu_feature ())
+    if (this->get_target ().has_gpu_feature ())
       {
         Var xi, yi;
         flags.gpu_tile (x, y, xi, yi, 16, 16, TailStrategy::GuardWithIf);
       }
     else
       flags
-          .vectorize (x, get_target ().natural_vector_size<float> (),
-                      TailStrategy::GuardWithIf)
+          .vectorize (
+              x, this->get_target ().template natural_vector_size<float> (),
+              TailStrategy::GuardWithIf)
           .parallel (y);
     flags.specialize (lab != 0);
   }
@@ -107,7 +108,8 @@ public:
 
 }
 
-HALIDE_REGISTER_GENERATOR (GamutFlags, dt_gamut_flags)
+HALIDE_REGISTER_GENERATOR (GamutFlags<uint8_t>, dt_gamut_flags)
+HALIDE_REGISTER_GENERATOR (GamutFlags<float>, dt_gamut_plane)
 HALIDE_REGISTER_GENERATOR (RestoreAlpha, dt_restore_alpha)
 HALIDE_REGISTER_GENERATOR (InkFraction, dt_ink_fraction)
 // clang-format off

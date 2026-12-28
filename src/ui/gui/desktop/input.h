@@ -49,6 +49,7 @@ struct input_handlers
   std::function<bool (GdkEvent *)> event{};
   // choose the drag handler over the click handler on a secondary press
   std::function<bool ()> drag_secondary{};
+  std::function<void (pointer_sample, double factor)> pinch{};
 };
 
 // one binding per widget. callbacks capture their action target by value.

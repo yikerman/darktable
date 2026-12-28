@@ -102,7 +102,7 @@ main ()
   const auto b = duplicate_version (store, events, a);
   auto *host = open_window (app, "dt-editor");
   gtk_window_set_decorated (host, false);
-  gtk_window_set_default_size (host, 575, 370);
+  gtk_window_set_default_size (host, 575, 720);
   {
     darkroom room (app, store, events, queue, host);
     const auto settle = [&]
@@ -149,8 +149,10 @@ main ()
     _wait ([&] { return gtk_window_is_active (host); });
     auto *canvas = room.canvas ();
     gtk_test_widget_wait_for_draw (canvas);
+    // this 5x3 chart already fits at more than the 1600% wheel limit
+    set_magnification (canvas, { zoom_mode::fixed, 1. });
     const auto before = canvas_mapping (canvas).value ();
-    _send (_move (canvas, .5) + " click 4");
+    _send (_move (canvas, .5) + " keydown ctrl click 4 keyup ctrl");
     _wait ([&] { return canvas_mapping (canvas)->scale > before.scale; });
     const auto zoom = canvas_mapping (canvas).value ();
     _send (_move (canvas, .5) + " mousedown 1");

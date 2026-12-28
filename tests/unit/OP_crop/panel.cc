@@ -11,6 +11,7 @@
 #include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 #include "tests/unit/support/render.h"
+#include "ui/gui/guides.hpp"
 #include "ui/views/darkroom.hpp"
 
 #include <cmath>
@@ -297,17 +298,7 @@ main ()
     drag ("", { 22, 15 }, { 12, 25 });
     _check (area () == pixel_rect{ 12, 0, 22, 30 });
 
-    // guides are a matter of the view
     const auto plain = editor.current ();
-    auto *guides = gtk_widget_get_last_child (ui.panel);
-    for (guint i = 0; i < g_list_model_get_n_items (
-                          gtk_drop_down_get_model (GTK_DROP_DOWN (guides)));
-         ++i)
-      {
-        gtk_drop_down_set_selected (GTK_DROP_DOWN (guides), i);
-        gtk_test_widget_wait_for_draw (canvas);
-      }
-    _check (editor.current () == plain);
 
     // escape first cancels a drag and then ends the tool
     _send (at (20, 15) + "mousedown 1");
@@ -348,11 +339,13 @@ main ()
         = std::make_shared<const decoded_image> (cases::rgb_original (
             {}, image_buffer::allocate (
                     input, { color_model::rgb, channel_role::alpha })));
+    settings_store preferences (paths.config / "guides.ini");
     const panel_context context{ .editor = editor,
                                  .actions = actions,
                                  .events = events,
                                  .facts = {},
-                                 .original = original };
+                                 .original = original,
+                                 .preferences = &preferences };
     const auto definition = std::ranges::find (
         editor_panels (), std::string_view ("crop"), &panel_definition::name);
     const auto direct = definition->build (context, frame),
@@ -360,12 +353,21 @@ main ()
     g_object_ref_sink (direct.widget);
     g_object_ref_sink (quick.widget);
     _check (!gtk_widget_get_sensitive (widgets (direct.primary).tool));
+    const auto before_guides = editor.current ();
+    auto *guide_row = gtk_widget_get_last_child (direct.widget);
+    auto *guide_toggle
+        = GTK_CHECK_BUTTON (gtk_widget_get_first_child (guide_row));
+    gtk_check_button_set_active (guide_toggle, true);
+    _check (preferences.get (crop_guides)
+            && editor.current () == before_guides);
     gtk_drop_down_set_selected (GTK_DROP_DOWN (quick.primary), 0);
     _check (crop ().aspect == crop_aspect::free);
     undone ();
     const auto last = editor.current ();
     quick.unbind ();
     direct.unbind ();
+    gtk_check_button_set_active (guide_toggle, false);
+    _check (preferences.get (crop_guides));
     const widgets stale (direct.primary);
     stale.type ("7:3");
     g_signal_emit_by_name (stale.turn, "clicked");

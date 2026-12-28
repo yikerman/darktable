@@ -13,6 +13,7 @@
 #include "ui/masks/options.hpp"
 #include "ui/panels/color_boundary.hpp"
 #include "ui/views/darkroom.hpp"
+#include "ui/views/preview.hpp"
 
 #include <algorithm>
 #include <format>
@@ -474,6 +475,7 @@ struct editing : std::enable_shared_from_this<editing>
             .hide_masks = [&d] { d.panels ().show ("masks", false); } },
         d.store (), d.events (), d.workers (), d.engine ());
     room->set_monitor (d.monitor ());
+    room->set_peaking (d.settings ().get (peaking));
     room->assess_second (d.settings ().get (assessment));
     if (d.settings ().get (last_visible))
       room->toggle_second ();
@@ -666,7 +668,9 @@ extern const part darkroom{
       _edit ("fit", N_ ("fit"), { { GDK_KEY_3, GDK_ALT_MASK } }, 70,
              [] (dt::darkroom &r)
                {
-                 if (auto *canvas = r.canvas ())
+                 auto *secondary = r.window (true);
+                 if (auto *canvas = r.canvas (
+                         secondary && gtk_window_is_active (secondary)))
                    fit_canvas (canvas);
                }),
       { "next",

@@ -23,6 +23,7 @@ struct binding
   gtk::connections links;
   GtkGesture *active = nullptr;
   bool second_press = false;
+  double pinch = 1;
   pointer_sample start{}, last{}, cursor{};
 
   bool
@@ -390,6 +391,31 @@ bind_input (GtkWidget *widget, input_handlers handlers)
       link (gesture, "pressed",
             [widget] (GtkGestureClick *from, int, double x, double y)
               { _button (from, x, y, _binding (widget)); });
+      add (gesture);
+    }
+  if (state->handlers.pinch)
+    {
+      auto *gesture = gtk_gesture_zoom_new ();
+      link (gesture, "begin",
+            [widget] (GtkGesture *from)
+              {
+                const auto state = _binding (widget);
+                state->cancel ();
+                state->pinch = 1;
+                gtk_gesture_set_state (from, GTK_EVENT_SEQUENCE_CLAIMED);
+              });
+      link (gesture, "scale-changed",
+            [widget] (GtkGestureZoom *from, double scale)
+              {
+                const auto state = _binding (widget);
+                double x, y;
+                if (scale > 0
+                    && gtk_gesture_get_bounding_box_center (GTK_GESTURE (from),
+                                                            &x, &y))
+                  state->handlers.pinch (
+                      _sample (GTK_EVENT_CONTROLLER (from), x, y),
+                      scale / std::exchange (state->pinch, scale));
+              });
       add (gesture);
     }
   if (state->handlers.scroll)

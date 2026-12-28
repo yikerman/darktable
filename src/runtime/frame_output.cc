@@ -12,8 +12,11 @@
 #include "runtime/device.h"
 #include "runtime/point.h"
 
+#include "dt_hl_device_summary_cpu.h"
 #include "dt_hl_frame_rgb_cpu.h"
 #include "dt_hl_gamut_flags_cpu.h"
+#include "dt_hl_gamut_plane_cpu.h"
+#include "dt_hl_gamut_warning_cpu.h"
 #include "dt_hl_hdr_to_hdr_cpu.h"
 #include "dt_hl_ink_fraction_cpu.h"
 #include "dt_hl_mask_display_cpu.h"
@@ -182,6 +185,31 @@ _decode_rgb (const image_buffer &input, const bound_target &target,
   return space == destination ? light : _convert (light, space, destination);
 }
 
+std::optional<device_values>
+pick_device (const scope_image &samples, pixel_rect region)
+{
+  if (!samples.device)
+    return {};
+  const auto pixels = samples.device->crop (region);
+  const int channels = pixels.format ().model == color_model::cmyk ? 4 : 3;
+  Halide::Runtime::Buffer<float, 2> table (4, 3);
+  if (dt_hl_device_summary_cpu (pixels.raw (), region.x, region.width,
+                                channels, table.raw_buffer ()))
+    throw std::runtime_error ("device sample failed");
+  return device_values{
+    channels,
+    { table (0, 0), table (1, 0), table (2, 0), table (3, 0) },
+    { table (0, 1), table (1, 1), table (2, 1), table (3, 1) },
+    { table (0, 2), table (1, 2), table (2, 2), table (3, 2) }
+  };
+}
+
+image_buffer
+scope_linear (const scope_image &samples, profile_type destination)
+{
+  return _decode_rgb (samples.codes, samples.target, destination);
+}
+
 image_buffer
 working_rgb (const render_request &request, const image_buffer &output)
 {
@@ -226,6 +254,23 @@ _linearize (cmsHPROFILE profile)
       throw std::invalid_argument ("cannot linearize display profile");
 }
 
+image_buffer
+scope_primaries (const scope_image &samples)
+{
+  const auto &target = samples.target;
+  if (target.linear_rgb)
+    return samples.codes;
+  if (const auto space = _linear (target); space != DT_COLORSPACE_NONE)
+    return scope_linear (samples, space);
+  const auto profile = output_icc (target).value ();
+  const auto source = icc::open (profile);
+  const auto light = icc::open (profile);
+  _linearize (light.get ());
+  return icc::transform<float> (
+      samples.codes, samples.codes.format (), source.get (), TYPE_RGBA_FLT,
+      light.get (), TYPE_RGBA_FLT, INTENT_RELATIVE_COLORIMETRIC, false);
+}
+
 static unsigned
 _format (const bound_target &target)
 {
@@ -252,12 +297,137 @@ _words (const image_buffer &channels)
   return words;
 }
 
+enum class gamut_check
+{
+  profile,
+  output,
+  device
+};
+
+template <typename T>
+static sample_buffer<T>
+_flags (const image_buffer &input, profile_type working,
+        const bound_target &target, float lower, float upper,
+        gamut_check check, auto kernel)
+{
+  const bool proof = check == gamut_check::device;
+  const bool rgb
+      = check == gamut_check::profile
+            ? _linear (target) != DT_COLORSPACE_NONE
+            : target.model == color_model::rgb
+                  && (!proof || target.device == device_kind::matrix_display);
+  const auto matrix = rgb ? delivery_primaries (target) : std::nullopt;
+  const auto transfer
+      = proof ? DT_HDR_NONE
+              : dt_colorspaces_hdr_transfer (target.settings.type);
+  float tolerance = 8.f / 65536, black = 1e-6f;
+  float high = upper;
+  auto wanted = input, made = input;
+  if (matrix)
+    {
+      if (check == gamut_check::output)
+        {
+          // relative ICC precision and absolute Lab noise,
+          // iop/colorout.c:781-813
+          const auto &m = matrix->from_xyz;
+          float rows = 0;
+          for (int c = 0; c < 3; ++c)
+            rows = std::max (rows, std::abs (m[c]) + std::abs (m[c + 3])
+                                       + std::abs (m[c + 6]));
+          tolerance = rows / 65536.f;
+          black = rows * (27.f / 24389.f) / 262144.f;
+        }
+      const float most
+          = proof ? target.settings.peak / DT_HDR_REFERENCE_WHITE_NITS
+            : transfer == DT_HDR_PQ ? DT_HDR_PQ_PEAK_SCALE
+                                    : 1.f;
+      high = most * (upper == 1 ? 1.f + tolerance : upper);
+      if (_linear (target) != working)
+        wanted = _convert (
+            input, input.format (),
+            matrix_between (output_primaries (working), *matrix), 0, 0);
+    }
+  else
+    {
+      wanted = on_host ([&] (device_chain &chain)
+                          { return rgb_to_lab (chain, input, working); });
+      const auto profile = icc::open (output_icc (target).value ());
+      const icc::profile_handle lab (cmsCreateLab4Profile (nullptr),
+                                     cmsCloseProfile);
+      if (!lab)
+        throw std::runtime_error ("cannot create Lab profile");
+      const bool ink = target.model == color_model::cmyk;
+      const auto format = _format (target);
+      const auto codes = icc::transform<std::uint16_t> (
+          wanted, ink ? _inks : input.format (), lab.get (), TYPE_LabA_FLT,
+          profile.get (), format, INTENT_RELATIVE_COLORIMETRIC, false);
+      made = icc::transform<float> (codes, wanted.format (), profile.get (),
+                                    format, lab.get (), TYPE_LabA_FLT,
+                                    INTENT_RELATIVE_COLORIMETRIC, false);
+      const auto lightness = [] (float y)
+        {
+          const cmsCIEXYZ xyz{ 0, y, 0 };
+          cmsCIELab value;
+          cmsXYZ2Lab (cmsD50_XYZ (), &value, &xyz);
+          return float (value.L);
+        };
+      lower = lightness (lower);
+      high = lightness (upper == 1 ? 1.001f : upper);
+    }
+  auto flags = sample_buffer<T>::allocate (
+      input.bounds (), { color_model::none, channel_role::gamut },
+      input.grid ());
+  if (kernel (wanted.raw (), made.raw (), !matrix, transfer, lower, high,
+              tolerance, black, flags.raw ()))
+    throw std::runtime_error ("gamut check failed");
+  return flags;
+}
+
+sample_buffer<std::uint8_t>
+gamut_flags (const image_buffer &input, profile_type working,
+             const bound_target &target, float lower, float upper)
+{
+  if (input.format ().model != color_model::rgb
+      || !(lower >= 0 && upper <= 1 && lower < upper))
+    throw std::invalid_argument ("invalid gamut check");
+  return _flags<std::uint8_t> (input, working, target, lower, upper,
+                               gamut_check::profile, dt_hl_gamut_flags_cpu);
+}
+
+static image_buffer
+_warning_plane (const image_buffer &input, profile_type working,
+                const bound_target &target, const gamut_warning &warning,
+                gamut_check check)
+{
+  return _flags<float> (input, working, target, std::exp2 (warning.lower),
+                        warning.upper / 100.f, check, dt_hl_gamut_plane_cpu);
+}
+
+std::optional<image_buffer>
+output_gamut (const render_request &request, const image_buffer &working)
+{
+  if (!request.warns_output ())
+    return {};
+  return _warning_plane (working, request.closure.root->working,
+                         request.delivery, *request.options.gamut,
+                         gamut_check::output);
+}
+
+struct proof_readout
+{
+  bool scope;
+  const gamut_warning *warning;
+  std::optional<image_buffer> gamut{};
+  std::optional<image_buffer> relative{};
+  std::optional<sample_buffer<std::uint16_t>> device{};
+};
+
 // the device consumes bounded delivery codes, including already separated ink,
 // before a return to light (common/color_output.c:395-412,476-486)
 static sample_buffer<std::uint16_t>
 _to_device (const image_buffer &input, cmsHPROFILE linear,
             const bound_target &delivery, const bound_target &target,
-            cmsHPROFILE device, bool encoded)
+            cmsHPROFILE device, bool encoded, proof_readout &readout)
 {
   const auto space = _linear (delivery);
   const auto transfer = dt_colorspaces_hdr_transfer (delivery.settings.type);
@@ -273,6 +443,26 @@ _to_device (const image_buffer &input, cmsHPROFILE linear,
         return _separate (input, linear, delivery, source.get ());
       return _words (_encode (input, space, delivery));
     }();
+  if (readout.scope && delivery.model == color_model::cmyk)
+    readout.device = codes;
+  if (readout.warning)
+    {
+      // compare the delivered light to the device before its conversion
+      const auto light = [&]
+        {
+          if (encoded)
+            return _decode_rgb (input, delivery, DT_COLORSPACE_LIN_REC2020);
+          if (space != DT_COLORSPACE_NONE)
+            return _convert (input, space, DT_COLORSPACE_LIN_REC2020);
+          if (delivery.linear_rgb)
+            return input;
+          return icc::transform<float> (
+              codes, input.format (), source.get (), _format (delivery),
+              linear, TYPE_RGBA_FLT, INTENT_RELATIVE_COLORIMETRIC, false);
+        }();
+      readout.gamut = _warning_plane (light, DT_COLORSPACE_LIN_REC2020, target,
+                                      *readout.warning, gamut_check::device);
+    }
   return icc::transform<std::uint16_t> (
       codes, target.model == color_model::cmyk ? _inks : input.format (),
       source.get (), _format (delivery), device, _format (target),
@@ -283,8 +473,8 @@ _to_device (const image_buffer &input, cmsHPROFILE linear,
 // alpha is restored separately after the return through the profile.
 static image_buffer
 _proof (const image_buffer &input, const bound_target &target, bool paper,
-        bool simulated_display, const bound_target *delivery = nullptr,
-        bool encoded = false)
+        bool simulated_display, proof_readout &readout,
+        const bound_target *delivery = nullptr, bool encoded = false)
 {
   const auto device = icc::open (output_icc (target).value ());
   const auto linear = icc::open (linear_icc (DT_COLORSPACE_LIN_REC2020));
@@ -295,10 +485,14 @@ _proof (const image_buffer &input, const bound_target &target, bool paper,
   if (target.device == device_kind::matrix_display
       && (target.linear_rgb || simulated_display))
     {
+      if (simulated_display && readout.warning)
+        readout.gamut
+            = _warning_plane (readout.relative ? *readout.relative : input,
+                              DT_COLORSPACE_LIN_REC2020, target,
+                              *readout.warning, gamut_check::device);
+      readout.relative.reset ();
       if (!target.linear_rgb)
-        {
-          _linearize (device.get ());
-        }
+        _linearize (device.get ());
       auto light = icc::transform<float> (
           input, input.format (), linear.get (), TYPE_RGBA_FLT, device.get (),
           TYPE_RGBA_FLT, t.intent, t.bpc);
@@ -313,19 +507,70 @@ _proof (const image_buffer &input, const bound_target &target, bool paper,
   const auto format = _format (target);
   const auto sent
       = delivery  ? _to_device (input, linear.get (), *delivery, target,
-                                device.get (), encoded)
+                                device.get (), encoded, readout)
         : encoded ? _words (input)
                   : _separate (input, linear.get (), target, device.get ());
-  auto seen = icc::transform<float> (sent, input.format (), device.get (),
-                                     format, linear.get (), TYPE_RGBA_FLT,
-                                     paper ? INTENT_ABSOLUTE_COLORIMETRIC
-                                           : INTENT_RELATIVE_COLORIMETRIC,
-                                     !paper);
-  auto result = image_buffer::allocate (input.bounds (), input.format (),
-                                        input.grid ());
-  if (dt_hl_restore_alpha_cpu (seen.raw (), input.raw (), result.raw ()))
-    throw std::runtime_error ("cannot restore alpha after proof");
-  return result;
+  // readouts retain the real black of the medium, independently of paper
+  if (readout.scope && target.device == device_kind::printer)
+    readout.device = sent;
+  const auto light = [&] (bool absolute, bool bpc)
+    {
+      const auto seen
+          = icc::transform<float> (sent, input.format (), device.get (),
+                                   format, linear.get (), TYPE_RGBA_FLT,
+                                   absolute ? INTENT_ABSOLUTE_COLORIMETRIC
+                                            : INTENT_RELATIVE_COLORIMETRIC,
+                                   bpc);
+      auto result = image_buffer::allocate (input.bounds (), input.format (),
+                                            input.grid ());
+      if (dt_hl_restore_alpha_cpu (seen.raw (), input.raw (), result.raw ()))
+        throw std::runtime_error ("cannot restore alpha after proof");
+      return result;
+    };
+  if (readout.scope || (readout.warning && !delivery))
+    readout.relative = light (false, false);
+  return light (paper, !paper);
+}
+
+static scope_image
+_scope (const image_buffer &light, profile_type encoding,
+        const bound_target &delivery)
+{
+  static const auto srgb
+      = bind_target ({ DT_COLORSPACE_SRGB, "", DT_INTENT_RELATIVE_COLORIMETRIC,
+                       0, DT_HDR_REFERENCE_WHITE_NITS });
+  const auto &target
+      = delivery.model == color_model::rgb && delivery_primaries (delivery)
+            ? delivery
+            : srgb;
+  const auto space = _linear (target);
+  if (space == DT_COLORSPACE_NONE)
+    {
+      const auto rgb
+          = encoding == DT_COLORSPACE_LIN_REC2020
+                ? light
+                : _convert (light, encoding, DT_COLORSPACE_LIN_REC2020);
+      return { _encode (rgb, DT_COLORSPACE_LIN_REC2020, target), target };
+    }
+  const auto rgb
+      = space == encoding ? light : _convert (light, encoding, space);
+  return { _encode (rgb, space, target), target };
+}
+
+static image_buffer
+_mark (const render_frame &frame, int scheme,
+       const std::optional<image_buffer> &delivery,
+       const std::optional<image_buffer> &device)
+{
+  const auto codes = encode_frame (frame);
+  auto painted = image_buffer::allocate (codes.bounds (), codes.format (),
+                                         codes.grid ());
+  const auto &base = delivery ? *delivery : *device;
+  const auto &extra = device ? *device : base;
+  if (dt_hl_gamut_warning_cpu (codes.raw (), base.raw (), extra.raw (), scheme,
+                               painted.raw ()))
+    throw std::runtime_error ("gamut warning failed");
+  return painted;
 }
 
 render_frame
@@ -333,7 +578,8 @@ make_frame (const render_request &request, const evaluated_image &image)
 {
   _check_output (request, image);
   // non-RGB files are presented through linear Rec.2020 (colorout.c:897-905)
-  const auto &display = request.options.display;
+  const auto &options = request.options;
+  const auto &display = options.display;
   const auto &view = request.options.view;
   if (display && view && view->monitor_codes
       && view->id == request.options.through)
@@ -376,8 +622,17 @@ make_frame (const render_request &request, const evaluated_image &image)
   const auto linear = _linear (delivery);
   const auto transfer = dt_colorspaces_hdr_transfer (delivery.settings.type);
   const bool direct = encoded && convert_device && !transfer;
+  const bool overlay = options.show_mask && image.plane;
+  const bool warn = options.gamut && !overlay && !image.channel;
+  proof_readout readout{ options.scope,
+                         warn && display->proof ? &*options.gamut : nullptr };
+  std::optional<scope_image> scope;
   if (encoded)
     {
+      if (options.scope && !display->proof
+          && request.delivery.model == color_model::rgb
+          && delivery.device == device_kind::matrix_display)
+        scope = scope_image{ pixels, delivery };
       if (linear != DT_COLORSPACE_NONE)
         encoding = linear;
       if (!direct)
@@ -386,19 +641,24 @@ make_frame (const render_request &request, const evaluated_image &image)
             pixels
                 = _proof (pixels, delivery,
                           display->paper && (!display->proof || same_medium),
-                          false, nullptr, true);
+                          false, readout, nullptr, true);
           else
             pixels = _decode_rgb (pixels, delivery, encoding);
           if (same_medium && delivery.linear_rgb)
-            pixels = _proof (pixels, *display->proof, display->paper, true);
+            pixels = _proof (pixels, *display->proof, display->paper, true,
+                             readout);
         }
     }
   else if (linear != DT_COLORSPACE_NONE)
     {
       convert (linear, transfer || delivery.linear_rgb ? 0.f : 1.f);
       if (display && transfer)
-        pixels = _hdr (_hdr (pixels, DT_HDR_NONE, transfer), transfer,
-                       DT_HDR_NONE);
+        {
+          auto codes = _hdr (pixels, DT_HDR_NONE, transfer);
+          if (options.scope && !display->proof)
+            scope = scope_image{ codes, delivery };
+          pixels = _hdr (codes, transfer, DT_HDR_NONE);
+        }
     }
   else
     {
@@ -413,7 +673,7 @@ make_frame (const render_request &request, const evaluated_image &image)
           const bool shared_light = same_medium && delivery.linear_rgb;
           pixels = _proof (pixels, shared_light ? *display->proof : delivery,
                            display->paper && (!display->proof || same_medium),
-                           shared_light);
+                           shared_light, readout);
         }
     }
 
@@ -425,7 +685,7 @@ make_frame (const render_request &request, const evaluated_image &image)
       if (convert_device)
         {
           pixels = _proof (pixels, *display->proof, display->paper, true,
-                           &delivery, direct);
+                           readout, &delivery, direct);
           encoding = DT_COLORSPACE_LIN_REC2020;
         }
       else if (const auto &proof = display->proof; proof && !same_medium)
@@ -435,13 +695,18 @@ make_frame (const render_request &request, const evaluated_image &image)
             {
               if (encoding != DT_COLORSPACE_LIN_REC2020)
                 convert (DT_COLORSPACE_LIN_REC2020);
-              pixels = _proof (pixels, *proof, display->paper, true);
+              pixels = _proof (pixels, *proof, display->paper, true, readout);
             }
           else
             {
               if (display->paper)
                 throw std::invalid_argument (
                     "paper simulation requires an output profile");
+              if (warn)
+                readout.gamut = _warning_plane (
+                    readout.relative ? *readout.relative : pixels, encoding,
+                    *proof, *options.gamut, gamut_check::device);
+              readout.relative.reset ();
               convert (device,
                        proof->settings.peak / DT_HDR_REFERENCE_WHITE_NITS);
             }
@@ -450,6 +715,12 @@ make_frame (const render_request &request, const evaluated_image &image)
         throw std::invalid_argument (
             "paper simulation requires an output profile");
 
+      if (options.scope && !scope)
+        {
+          scope = _scope (readout.relative ? *readout.relative : pixels,
+                          encoding, request.delivery);
+          scope->device = std::move (readout.device);
+        }
       const auto monitor = _linear (display->monitor);
       if (monitor == DT_COLORSPACE_NONE)
         {
@@ -476,8 +747,6 @@ make_frame (const render_request &request, const evaluated_image &image)
             }
         }
     }
-  const auto &options = request.options;
-  const bool overlay = options.show_mask && image.plane;
   if (overlay || image.channel)
     {
       const auto &monitor = display->monitor;
@@ -507,15 +776,26 @@ make_frame (const render_request &request, const evaluated_image &image)
                                           INTENT_RELATIVE_COLORIMETRIC, false);
         }
     }
-  return { std::move (pixels),
-           request.delivery,
-           display,
-           encoding,
-           std::move (monitor_codes),
-           image.observations,
-           image.channel,
-           overlay,
-           image.readings };
+  render_frame frame{ std::move (pixels),
+                      request.delivery,
+                      display,
+                      encoding,
+                      std::move (monitor_codes),
+                      image.observations,
+                      image.channel,
+                      overlay,
+                      image.readings,
+                      {},
+                      std::move (scope) };
+  if (warn)
+    {
+      const auto flags
+          = image.output ? image.gamut : output_gamut (request, image.pixels);
+      if (flags || readout.gamut)
+        frame.warnings
+            = _mark (frame, options.gamut->colorscheme, flags, readout.gamut);
+    }
+  return frame;
 }
 
 mask_band
@@ -550,58 +830,5 @@ encode_frame (const render_frame &frame)
   if (frame.monitor_codes)
     return *frame.monitor_codes;
   return _encode (frame.pixels, frame.encoding, frame.target ());
-}
-
-sample_buffer<std::uint8_t>
-gamut_flags (const image_buffer &input, profile_type working,
-             const bound_target &target, float lower, float upper)
-{
-  if (input.format ().model != color_model::rgb
-      || !(lower >= 0 && upper <= 1 && lower < upper))
-    throw std::invalid_argument ("invalid gamut check");
-  const auto space = _linear (target);
-  const auto transfer = dt_colorspaces_hdr_transfer (target.settings.type);
-  auto wanted
-      = space == DT_COLORSPACE_NONE
-            ? on_host ([&] (device_chain &chain)
-                         { return rgb_to_lab (chain, input, working); })
-            : _convert (input, working, space);
-  auto made = wanted;
-  constexpr float tolerance = 8.f / 65536;
-  float high = (transfer == DT_HDR_PQ ? DT_HDR_PQ_PEAK_SCALE : 1.f)
-               * (upper == 1 ? 1.f + tolerance : upper);
-  if (space == DT_COLORSPACE_NONE)
-    {
-      const auto profile = icc::open (output_icc (target).value ());
-      const icc::profile_handle lab (cmsCreateLab4Profile (nullptr),
-                                     cmsCloseProfile);
-      if (!lab)
-        throw std::runtime_error ("cannot create Lab profile");
-      const bool ink = target.model == color_model::cmyk;
-      const auto format = ink ? TYPE_CMYK_16 : TYPE_RGBA_16;
-      const auto codes = icc::transform<std::uint16_t> (
-          wanted, ink ? _inks : input.format (), lab.get (), TYPE_LabA_FLT,
-          profile.get (), format, INTENT_RELATIVE_COLORIMETRIC, false);
-      made = icc::transform<float> (codes, wanted.format (), profile.get (),
-                                    format, lab.get (), TYPE_LabA_FLT,
-                                    INTENT_RELATIVE_COLORIMETRIC, false);
-      const auto lightness = [] (float y)
-        {
-          const cmsCIEXYZ xyz{ 0, y, 0 };
-          cmsCIELab value;
-          cmsXYZ2Lab (cmsD50_XYZ (), &value, &xyz);
-          return float (value.L);
-        };
-      lower = lightness (lower);
-      high = lightness (upper == 1 ? 1.001f : upper);
-    }
-  auto flags = sample_buffer<std::uint8_t>::allocate (
-      input.bounds (), { color_model::none, channel_role::gamut },
-      input.grid ());
-  if (dt_hl_gamut_flags_cpu (wanted.raw (), made.raw (),
-                             space == DT_COLORSPACE_NONE, transfer, lower,
-                             high, tolerance, 1e-6f, flags.raw ()))
-    throw std::runtime_error ("gamut check failed");
-  return flags;
 }
 }

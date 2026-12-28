@@ -131,6 +131,44 @@ main ()
     _check (room.open (photo));
     const auto ready = [&] { return !room.busy () && room.error ().empty (); };
     _wait (ready);
+    auto *canvas = room.canvas ();
+    gtk_test_widget_wait_for_draw (canvas);
+    _wait (ready);
+    const int scale = gtk_widget_get_scale_factor (canvas);
+    const double w = gtk_widget_get_width (canvas),
+                 h = gtk_widget_get_height (canvas);
+    const auto check_fit = [&] (double border)
+      {
+        _check (
+            std::abs (canvas_mapping (canvas)->scale
+                      - std::min ((w - 2 * border) / 5, (h - 2 * border) / 3))
+            < 1e-8);
+      };
+    check_fit (10);
+    configure_canvas (canvas, { .margin = 0 });
+    check_fit (0);
+    set_assessment (canvas, true);
+    check_fit (std::floor (.2 * std::min (w, h)));
+    set_assessment (canvas, false);
+    for (double level : { .5, 1., 2., 4., 8., 16. })
+      {
+        set_magnification (canvas, { zoom_mode::fixed, level });
+        _wait (ready);
+        const auto map = canvas_mapping (canvas).value ();
+        _check (std::abs (map.scale * map.grid.scale * scale - level) < 1e-7);
+        _check (map.grid.scale == std::min (level, 1.));
+        if (level == 1.)
+          {
+            _check (
+                std::abs ((map.forward ({ 1, 0 }).x - map.forward ({ 0, 0 }).x)
+                              * scale
+                          - 1)
+                < 1e-7);
+            _check (std::round (map.origin.x * scale) == map.origin.x * scale);
+          }
+      }
+    fit_canvas (canvas);
+    _wait (ready);
     _check (room.panels ()->focus (target));
     auto *row = room.panels ()->control (target);
     gtk_test_widget_wait_for_draw (row);
@@ -195,6 +233,31 @@ main ()
     release.release ();
     _wait (ready);
     _check (readings.size () == 2);
+    const auto accepted = room.current ()->document.editor.current ();
+    auto *samples = room.color_picker ();
+    auto *header = gtk_widget_get_first_child (samples);
+    auto *button = gtk_widget_get_first_child (header);
+    auto *add = gtk_widget_get_last_child (header);
+    auto *row1 = gtk_widget_get_next_sibling (header);
+    auto *label = GTK_LABEL (gtk_widget_get_last_child (row1));
+    g_signal_emit_by_name (button, "clicked");
+    _wait (ready);
+    const auto sampled = std::string (gtk_label_get_text (label));
+    _check (!sampled.empty () && gtk_widget_get_sensitive (add));
+    g_signal_emit_by_name (add, "clicked");
+    _wait (ready);
+    room.set_warnings (gamut_warning{}, raw_warning{});
+    room.set_peaking (true);
+    _wait (ready);
+    _check (room.view ()->accepted ()->frame->warnings.has_value ());
+    _check (sampled == gtk_label_get_text (label));
+    _check (accepted == room.current ()->document.editor.current ());
+    room.set_peaking (false);
+    room.set_warnings ({}, {});
+    _wait (ready);
+    _check (!room.view ()->accepted ()->frame->warnings);
+    _check (sampled == gtk_label_get_text (label));
+    _check (room.key (GDK_KEY_Escape, {}));
   }
   g_object_unref (app);
 }

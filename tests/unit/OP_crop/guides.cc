@@ -6,11 +6,15 @@
 */
 
 #include "ui/gui/guides.hpp"
+#include "tests/unit/support/profile.h"
+#include "ui/bauhaus/controls.h"
+#include "ui/gtk_ffi.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <numbers>
 #include <source_location>
 
@@ -54,9 +58,145 @@ _has (const std::vector<guide_line> &lines, guide_line l)
         });
 }
 
+static void
+grid_dashes ()
+{
+  for (const int scale : { 1, 2 })
+    for (const double zoom : { .5, 1., 2. })
+      {
+        auto *surface = cairo_image_surface_create (CAIRO_FORMAT_ARGB32,
+                                                    84 * scale, 70 * scale);
+        cairo_surface_set_device_scale (surface, scale, scale);
+        auto *cr = cairo_create (surface);
+        cairo_set_source_rgb (cr, .5, .5, .5);
+        cairo_paint (cr);
+        draw_guides (cr,
+                     { .kind = guide_kind::grid,
+                       .horizontal = 1,
+                       .vertical = 0,
+                       .subdivisions = 1 },
+                     2, 2.5, 40 * zoom, 32 * zoom);
+        cairo_destroy (cr);
+        cairo_surface_flush (surface);
+        const auto sample = [=] (int x, double y)
+          {
+            std::uint32_t pixel;
+            std::memcpy (&pixel,
+                         cairo_image_surface_get_data (surface)
+                             + int (y * scale)
+                                   * cairo_image_surface_get_stride (surface)
+                             + 4 * x * scale,
+                         sizeof (pixel));
+            return (pixel & 255) / 255.;
+          };
+        const auto check_row = [&] (double y, double alpha)
+          {
+            check (std::abs (sample (3, y) - (.5 - .25 * alpha)) < .01);
+            check (std::abs (sample (8, y) - (.5 + .25 * alpha)) < .01);
+          };
+        check_row (2.5 + 8 * zoom, .3);
+        check_row (2.5 + 16 * zoom, 1 - .7 * .5);
+        cairo_surface_destroy (surface);
+      }
+}
+
+static void
+shared_controls (const std::filesystem::path &config)
+{
+  settings_store settings (config);
+  unsigned redraws = 0;
+  const auto redraw = [&] { ++redraws; };
+  const auto active = [] { return true; };
+  const auto crop = gtk::hold (
+      module_guide_controls (settings, guide_module::crop, redraw, active));
+  const auto framing = gtk::hold (
+      module_guide_controls (settings, guide_module::borders, redraw, active));
+  const auto toggle = [] (GtkWidget *row)
+    { return GTK_CHECK_BUTTON (gtk_widget_get_first_child (row)); };
+  check (!gtk_check_button_get_active (toggle (crop.get ()))
+         && !gtk_check_button_get_active (toggle (framing.get ()))
+         && !settings.get (show_guides)
+         && current_guides (settings).kind == guide_kind::thirds);
+  gtk_check_button_set_active (toggle (framing.get ()), true);
+  check (settings.get (borders_guides) && !settings.get (crop_guides)
+         && redraws == 1);
+
+  auto *window = GTK_WINDOW (gtk_window_new ());
+  const auto box = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 4));
+  gtk_box_append (box, crop.get ());
+  gtk_box_append (box, framing.get ());
+  gtk_window_set_child (window, GTK_WIDGET (box));
+  gtk_window_present (window);
+  gtk_test_widget_wait_for_draw (GTK_WIDGET (window));
+  const auto menu = [] (GtkWidget *row)
+    { return GTK_MENU_BUTTON (gtk_widget_get_last_child (row)); };
+  const auto children = [&] (GtkWidget *row)
+    {
+      auto *body
+          = gtk_popover_get_child (gtk_menu_button_get_popover (menu (row)));
+      std::vector<GtkWidget *> result;
+      for (auto *w = gtk_widget_get_first_child (body); w;
+           w = gtk_widget_get_next_sibling (w))
+        result.push_back (w);
+      check (result.size () == 7);
+      return result;
+    };
+  const auto set_choice = [] (GtkWidget *w, int position)
+    { gtk_drop_down_set_selected (GTK_DROP_DOWN (w), position); };
+  const auto framing_widgets = children (framing.get ());
+  auto *grid = framing_widgets[1];
+  auto *flip = framing_widgets[2];
+  auto *type = framing_widgets[3];
+  auto *color = framing_widgets[5];
+  auto *contrast = framing_widgets[6];
+  check (!gtk_widget_get_visible (grid) && !gtk_widget_get_visible (flip));
+  gtk_menu_button_popup (menu (framing.get ()));
+  set_choice (type, int (guide_kind::triangles));
+  check (gtk_widget_get_visible (flip) && !gtk_widget_get_visible (grid));
+  set_choice (flip, 1);
+  set_choice (type, int (guide_kind::golden_spiral));
+  check (gtk_drop_down_get_selected (GTK_DROP_DOWN (flip)) == 0);
+  set_choice (flip, 2);
+  set_choice (type, int (guide_kind::triangles));
+  check (gtk_drop_down_get_selected (GTK_DROP_DOWN (flip)) == 1);
+  set_choice (type, int (guide_kind::grid));
+  check (gtk_widget_get_visible (grid) && !gtk_widget_get_visible (flip));
+  gtk_spin_button_set_value (
+      bauhaus::entry (gtk_widget_get_first_child (grid)), 5);
+  gtk_spin_button_set_value (bauhaus::entry (contrast), .725);
+  set_choice (color, 4);
+  gtk_menu_button_popdown (menu (framing.get ()));
+
+  gtk_menu_button_popup (menu (crop.get ()));
+  const auto crop_widgets = children (crop.get ());
+  check (gtk_drop_down_get_selected (GTK_DROP_DOWN (crop_widgets[3])) == 0
+         && gtk_drop_down_get_selected (GTK_DROP_DOWN (crop_widgets[5])) == 4);
+  gtk_menu_button_popdown (menu (crop.get ()));
+  gtk_window_destroy (window);
+
+  settings.save ();
+  settings_store restored (config);
+  check (restored.get (borders_guides) && !restored.get (crop_guides)
+         && current_guides (restored).kind == guide_kind::grid
+         && current_guides (restored).horizontal == 5);
+  const auto appearance = current_guide_color (restored);
+  check (appearance.red == 0 && appearance.green == 1 && appearance.blue == 1
+         && std::abs (appearance.contrast - .725) < 1e-9);
+  restored.set (guide_type, int (guide_kind::triangles));
+  check (current_guides (restored).flip_x
+         && !current_guides (restored).flip_y);
+  restored.set (guide_type, int (guide_kind::golden_spiral));
+  check (!current_guides (restored).flip_x
+         && current_guides (restored).flip_y);
+}
+
 int
 main ()
 {
+  cases::profile paths;
+  gtk_init ();
+  shared_controls (paths.config / "guides.ini");
+  grid_dashes ();
   const auto shape = [] (guide_kind kind, double width = w, double height = h)
     { return guide_geometry ({ kind }, width, height); };
   check (guide_names ().size () == 10);

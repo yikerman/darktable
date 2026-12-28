@@ -7,6 +7,9 @@
 
 #pragma once
 
+#include "ui/gui/settings.hpp"
+
+#include <array>
 #include <cairo.h>
 #include <span>
 #include <vector>
@@ -37,6 +40,15 @@ struct guide_settings
   int horizontal = 3, vertical = 3, subdivisions = 3; // lines of the grid
 };
 
+extern const setting<bool> show_guides, crop_guides, borders_guides,
+    show_guide_controls;
+extern const setting<int> guide_type, guide_horizontal, guide_vertical,
+    guide_subdivisions, guide_color;
+extern const std::array<setting<int>, 5> guide_flips;
+extern const setting<double> guide_contrast;
+
+guide_settings current_guides (const settings_store &settings);
+
 struct guide_line
 {
   double x0, y0, x1, y1;
@@ -64,6 +76,22 @@ struct overlay_color
   double red = 1, green = 1, blue = 1, contrast = .5;
   void set (cairo_t *cr, bool bright, double alpha) const;
 };
+
+overlay_color current_guide_color (const settings_store &settings);
+
+enum class guide_module
+{
+  crop,
+  borders
+};
+
+GtkWidget *guide_options (settings_store &settings,
+                          std::function<void ()> redraw,
+                          std::function<bool ()> active = {});
+GtkWidget *module_guide_controls (settings_store &settings,
+                                  guide_module module,
+                                  std::function<void ()> redraw,
+                                  std::function<bool ()> active);
 
 void draw_guides (cairo_t *cr, const guide_settings &guide, double x, double y,
                   double width, double height,

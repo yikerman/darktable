@@ -6,6 +6,7 @@
 */
 
 #include "ui/views/preview.hpp"
+#include "ui/views/darkroom.hpp"
 
 #include "catalog/photo_groups.h"
 #include "catalog/variables.hpp"
@@ -66,9 +67,6 @@ const setting<int> base{ "plugins/lighttable",
                          1,
                          0,
                          1 };
-const setting<bool> peaking{ "lighttable", "focus_peaking",
-                             N_ ("toggle focus peaking"), false };
-
 struct thumbnail_patterns
 {
   std::string text, tip, workspace;
@@ -610,6 +608,8 @@ _actions ()
           {
             auto &s = c.host.settings ();
             s.set (peaking, !s.get (peaking));
+            if (auto *room = c.host.editor ())
+              room->set_peaking (s.get (peaking));
             c.host.changed ();
           },
         { "lighttable", "darkroom" },

@@ -96,6 +96,20 @@ capture_request (const valid_edit &root, const revision_resources &available,
   if (options.display && options.display->monitor.model != color_model::rgb)
     throw std::invalid_argument ("display requires RGB");
 
+  if ((options.gamut || options.raw || options.scope)
+      && (options.purpose != render_purpose::preview || !options.display))
+    throw std::invalid_argument ("inspection requires a preview display");
+  if (const auto &g = options.gamut;
+      g
+      && !(g->colorscheme >= 0 && g->colorscheme <= 2 && g->lower >= -32
+           && g->lower <= -4 && g->upper >= 0 && g->upper <= 100))
+    throw std::invalid_argument ("invalid gamut warning");
+  if (const auto &r = options.raw;
+      r
+      && !(r->mode >= 0 && r->mode <= 2 && r->colorscheme >= 0
+           && r->colorscheme <= 3 && r->threshold >= 0 && r->threshold <= 2))
+    throw std::invalid_argument ("invalid raw warning");
+
   if ((options.show_mask || options.channel)
       && (options.purpose != render_purpose::preview || options.view
           || !options.display || (options.show_mask && !options.plane)

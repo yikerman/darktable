@@ -30,6 +30,7 @@ target_link_libraries(dt_thumbtable PUBLIC dt_thumbnails dt_canvas dt_focus dt_t
 # editing
 add_library(dt_settings STATIC gui/settings.cc)
 target_link_libraries(dt_settings PUBLIC PkgConfig::GTK4)
+target_link_libraries(dt_guides PUBLIC dt_settings PRIVATE dt_bauhaus)
 
 add_library(dt_control STATIC panels/imageop_gui.cc)
 target_link_libraries(dt_control PUBLIC dt_bauhaus dt_action)

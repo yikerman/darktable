@@ -11,6 +11,27 @@
 
 namespace dt
 {
+// simulated light in the image output space, before paper or monitor
+struct scope_image
+{
+  image_buffer codes;
+  bound_target target;
+  std::optional<sample_buffer<std::uint16_t>> device{};
+};
+
+struct device_values
+{
+  int channels;
+  std::array<float, 4> mean, minimum, maximum;
+};
+
+std::optional<device_values> pick_device (const scope_image &samples,
+                                          pixel_rect region);
+
+image_buffer scope_primaries (const scope_image &samples);
+image_buffer scope_linear (const scope_image &samples,
+                           dt_colorspaces_color_profile_type_t destination);
+
 // linear RGB, straight alpha or padding, 1.0 at reference white
 struct render_frame
 {
@@ -25,6 +46,8 @@ struct render_frame
   std::optional<image_buffer> channel{};
   bool mask_displayed = false;
   operation_readings readings{};
+  std::optional<image_buffer> warnings{}; // marked monitor codes
+  std::optional<scope_image> scope{};
 
   const bound_target &
   target () const
@@ -33,6 +56,8 @@ struct render_frame
   }
 };
 
+std::optional<image_buffer> output_gamut (const render_request &request,
+                                          const image_buffer &working);
 image_buffer output_rgb (const render_request &request,
                          const image_buffer &working);
 image_buffer working_rgb (const render_request &request,
@@ -47,6 +72,10 @@ image_buffer delivery_channels (const render_request &request,
                                 xyz_encoding xyz = xyz_encoding::icc_d50);
 render_frame make_frame (const render_request &request,
                          const evaluated_image &image);
+render_frame make_frame (const render_request &request,
+                         const evaluated_image &image,
+                         const decoded_image *original,
+                         std::stop_token stop = {});
 image_buffer encode_frame (const render_frame &frame);
 mask_band pick_band (const image_buffer &channel, mask_channel component,
                      pixel_rect region, float boost = 0);

@@ -114,7 +114,6 @@ struct controls : std::enable_shared_from_this<controls>
   std::optional<change> active;
   std::shared_ptr<canvas_claim> claim;
   std::optional<crop_handle> hovered;
-  std::optional<guide_kind> guides;
 
   controls (const panel_context &c, instance_id id)
       : context (c), id (id), picture (photo_frame (*c.original)),
@@ -346,7 +345,9 @@ struct controls : std::enable_shared_from_this<controls>
     cairo_set_source_rgba (cr, .2, .2, .2, .8);
     cairo_fill (cr);
 
-    const overlay_color color;
+    const auto *preferences = context.preferences;
+    const auto color
+        = preferences ? current_guide_color (*preferences) : overlay_color{};
     const double bx = std::min (30., w / 3), by = std::min (30., h / 3);
     cairo_set_line_width (cr, 1);
     color.set (cr, true, .5);
@@ -361,8 +362,9 @@ struct controls : std::enable_shared_from_this<controls>
         cairo_line_to (cr, x + w, at);
       }
     cairo_stroke (cr);
-    if (guides)
-      draw_guides (cr, { *guides }, x, y, w, h, color);
+    if (preferences
+        && (preferences->get (show_guides) || preferences->get (crop_guides)))
+      draw_guides (cr, current_guides (*preferences), x, y, w, h, color);
 
     color.set (cr, true, 1);
     cairo_rectangle (cr, x, y, w, h);
@@ -589,24 +591,16 @@ _tools (const std::shared_ptr<controls> &s)
   gtk_expander_set_child (GTK_EXPANDER (expander), margins);
   gtk_box_append (GTK_BOX (s->box), expander);
 
-  // whether guides are shown belongs to the view, not to the edit
-  std::vector<bauhaus::option> kinds{ { -1, _ ("none") } };
-  for (const auto *name : guide_names ())
-    kinds.push_back ({ int (kinds.size ()) - 1, _ (name) });
-  gtk_box_append (
-      GTK_BOX (s->box),
-      bauhaus::chooser (_ ("guide lines"), kinds, -1,
-                        [weak = std::weak_ptr (s)] (int kind)
-                          {
-                            const auto s = weak.lock ();
-                            if (!s)
-                              return;
-                            s->guides
-                                = kind < 0 ? std::nullopt
-                                           : std::optional (guide_kind (kind));
-                            if (s->claim)
-                              s->claim->redraw ();
-                          }));
+  if (s->context.preferences)
+    gtk_box_append (
+        GTK_BOX (s->box),
+        module_guide_controls (*s->context.preferences, guide_module::crop,
+                               s->context.redraw_canvas,
+                               [weak = std::weak_ptr (s)]
+                                 {
+                                   const auto panel = weak.lock ();
+                                   return panel && panel->usable ();
+                                 }));
 }
 
 panel_content

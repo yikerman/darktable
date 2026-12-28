@@ -140,6 +140,45 @@ std::optional<canvas_transform> canvas_mapping (GtkWidget *canvas);
 void on_canvas_scale (GtkWidget *canvas, std::function<void (double)> observe);
 void pan_canvas (GtkWidget *canvas, double dx, double dy);
 void zoom_canvas (GtkWidget *canvas, pixel_point anchor, double factor);
+enum class zoom_mode
+{
+  fit,
+  fill,
+  small,
+  fixed
+};
+
+struct canvas_zoom
+{
+  zoom_mode mode = zoom_mode::fit;
+  double scale = 1; // device pixels per original sample in fixed mode
+};
+
+struct canvas_options
+{
+  int margin = 0;
+  double border = .2, white = .4;
+  bool cycle = true;
+};
+
+void configure_canvas (GtkWidget *canvas, canvas_options options);
 void set_assessment (GtkWidget *canvas, bool enabled);
+canvas_zoom canvas_magnification (GtkWidget *canvas);
+sample_grid canvas_grid (GtkWidget *canvas, pixel_rect native);
+void set_magnification (GtkWidget *canvas, canvas_zoom zoom,
+                        std::optional<pixel_point> anchor = {});
+void scroll_canvas (GtkWidget *canvas, bool up, bool constrained,
+                    std::optional<pixel_point> anchor = {});
+void pinch_canvas (GtkWidget *canvas, pixel_point anchor, double factor,
+                   bool constrained);
+void bypass_canvas (GtkWidget *canvas, bool bypass);
+void move_canvas (GtkWidget *canvas, double horizontal, double vertical);
+void position_canvas (GtkWidget *canvas, pixel_point fraction);
+void on_canvas_move (GtkWidget *canvas, std::function<void ()> callback);
+void canvas_overlay (
+    GtkWidget *canvas,
+    std::function<void (GtkSnapshot *, const canvas_frame &)> draw);
+void set_display_texture (GtkWidget *canvas,
+                          std::shared_ptr<const render_frame> frame);
 void fit_canvas (GtkWidget *canvas);
 }

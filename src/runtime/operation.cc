@@ -15,8 +15,10 @@ apply_operation (device_chain &chain, const image_buffer &input,
 {
   pre (context.frame.facts);
   const auto &spec = *op.spec;
-  const bool plane
-      = spec.geometry && input.format ().role == channel_role::coverage;
+  const bool plane = spec.geometry
+                     && (input.format ().role == channel_role::coverage
+                         || (spec.output_effect
+                             && input.format ().role == channel_role::gamut));
   const pixel_rect frame = context.frame.bounds;
   if (!contains (frame, input.bounds ())
       || context.frame.scale != input.grid ().scale)

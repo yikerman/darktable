@@ -177,7 +177,9 @@ struct footprint
     // transport. a measurement between two steps needs no more, because it
     // has only the current picture beside its window and two conversions
     const auto count = std::max (_largest (windows, start), _pixels (output));
-    const auto lanes = 5 * 4 + 2 * (planes + 2 + int (bool (options.channel)));
+    const auto scalar = planes + 2 + int (bool (options.channel))
+                        + int (stage.output && options.gamut);
+    const auto lanes = 5 * 4 + 2 * scalar;
     constexpr auto limit = std::numeric_limits<std::size_t>::max ();
     if (count > limit / sizeof (float) / lanes)
       throw std::bad_alloc ();
@@ -550,6 +552,8 @@ _evaluate_tiled (const request_ptr &request, const decoded_image &original,
     { return budget.allocate (region, f, settings.grid, stop); };
   const sample_format scalar{ color_model::none, channel_role::coverage };
   evaluated_image result{ allocate (format), {} };
+  if (stage.output && request->warns_output () && !mask)
+    result.gamut = allocate ({ color_model::none, channel_role::gamut });
   if (settings.channel)
     result.channel = allocate (scalar);
   if (settings.plane)
@@ -569,6 +573,8 @@ _evaluate_tiled (const request_ptr &request, const decoded_image &original,
         result.plane.reset ();
       else if (!mask)
         _copy (*part.plane, *result.plane);
+      if (part.gamut)
+        _copy (*part.gamut, *result.gamut);
       if (part.channel)
         _copy (*part.channel, *result.channel);
       if (part.detail)

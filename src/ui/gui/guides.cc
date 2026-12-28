@@ -6,6 +6,8 @@
 */
 
 #include "ui/gui/guides.hpp"
+#include "ui/bauhaus/controls.h"
+#include "ui/gtk_ffi.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -31,6 +33,258 @@ guide_names ()
                                         N_ ("golden spiral sections"),
                                         N_ ("golden mean (all guides)") };
   return names;
+}
+
+const setting<bool> show_guides{ "guides/darkroom/global", "show",
+                                 N_ ("show guides") };
+const setting<bool> crop_guides{ "guides/darkroom/crop", "autoshow",
+                                 N_ ("show guides") };
+const setting<bool> borders_guides{ "guides/darkroom/borders", "autoshow",
+                                    N_ ("show guides") };
+const setting<bool> show_guide_controls{
+  "plugins/darkroom", "show_guides_in_ui",
+  N_ ("show the guides widget in modules UI"), true
+};
+const setting<int> guide_type{ "guides/darkroom/global",
+                               "guide",
+                               N_ ("type"),
+                               int (guide_kind::thirds),
+                               int (guide_kind::grid),
+                               int (guide_kind::golden_mean) };
+const setting<int> guide_horizontal{
+  "guides/darkroom/global", "grid_nbh", N_ ("horizontal lines"), 3, 0, 12
+};
+const setting<int> guide_vertical{
+  "guides/darkroom/global", "grid_nbv", N_ ("vertical lines"), 3, 0, 12
+};
+const setting<int> guide_subdivisions{
+  "guides/darkroom/global", "grid_subdiv", N_ ("subdivisions"), 3, 0, 10
+};
+const setting<int> guide_color{
+  "darkroom/ui", "overlay_color", N_ ("overlay color"), 0, 0, 5
+};
+const setting<double> guide_contrast{
+  "darkroom/ui", "overlay_contrast", N_ ("contrast"), .5, 0, 1
+};
+const std::array<setting<int>, 5> guide_flips{ {
+    { "guides/darkroom/global", "triangles_flip", N_ ("flip"), 0, 0, 3 },
+    { "guides/darkroom/global", "golden_sections_flip", N_ ("flip"), 0, 0, 3 },
+    { "guides/darkroom/global", "golden_spiral_flip", N_ ("flip"), 0, 0, 3 },
+    { "guides/darkroom/global", "golden_spiral_sections_flip", N_ ("flip"), 0,
+      0, 3 },
+    { "guides/darkroom/global", "golden_mean_flip", N_ ("flip"), 0, 0, 3 },
+} };
+
+namespace
+{
+constexpr const char *flip_names[]{ N_ ("none"), N_ ("horizontally"),
+                                    N_ ("vertically"), N_ ("both") };
+constexpr const char *color_names[]{
+  N_ ("gray"),   N_ ("red"),  N_ ("green"),
+  N_ ("yellow"), N_ ("cyan"), N_ ("magenta")
+};
+
+const setting<int> *
+flip_setting (guide_kind kind)
+{
+  if (kind < guide_kind::triangles)
+    return nullptr;
+  return &guide_flips[int (kind) - int (guide_kind::triangles)];
+}
+
+std::vector<bauhaus::option>
+options (std::span<const char *const> names)
+{
+  std::vector<bauhaus::option> items;
+  for (const auto *name : names)
+    items.push_back ({ int (items.size ()), _ (name) });
+  return items;
+}
+}
+
+guide_settings
+current_guides (const settings_store &settings)
+{
+  const auto kind = guide_kind (settings.get (guide_type));
+  const auto *key = flip_setting (kind);
+  const int flip = key ? settings.get (*key) : 0;
+  return { kind,
+           (flip & 1) != 0,
+           (flip & 2) != 0,
+           settings.get (guide_horizontal),
+           settings.get (guide_vertical),
+           settings.get (guide_subdivisions) };
+}
+
+overlay_color
+current_guide_color (const settings_store &settings)
+{
+  constexpr overlay_color palette[]{ { 1, 1, 1 }, { 1, 0, 0 }, { 0, 1, 0 },
+                                     { 1, 1, 0 }, { 0, 1, 1 }, { 1, 0, 1 } };
+  auto color = palette[settings.get (guide_color)];
+  color.contrast = settings.get (guide_contrast);
+  return color;
+}
+
+GtkWidget *
+guide_options (settings_store &settings, std::function<void ()> redraw,
+               std::function<bool ()> active)
+{
+  const auto bound
+      = [active = std::move (active)] { return !active || active (); };
+  const auto write = [&settings, redraw = std::move (redraw),
+                      bound] (const auto &key, auto value)
+    {
+      if (bound ())
+        {
+          settings.set (key, value);
+          if (redraw)
+            redraw ();
+        }
+    };
+  auto *box = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 4));
+  gtk_widget_set_size_request (GTK_WIDGET (box), 230, -1);
+  auto *title = gtk_label_new (_ ("global guide overlay settings"));
+  gtk_widget_add_css_class (title, "heading");
+  gtk_box_append (box, title);
+  auto *grid = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 4));
+  gtk_box_append (box, GTK_WIDGET (grid));
+  const auto slider
+      = [&settings, write] (GtkBox *parent, const auto &key, double step,
+                            unsigned digits, const char *tooltip)
+    {
+      using value_type = std::decay_t<decltype (key.initial)>;
+      const auto *setting = &key;
+      auto *control = bauhaus::slider (
+          _ (key.label),
+          { double (key.minimum), double (key.maximum), step,
+            double (key.initial), digits },
+          settings.get (key),
+          [write, setting] (drag_phase phase, double value)
+            {
+              if (phase == drag_phase::update || phase == drag_phase::cancel)
+                write (*setting, value_type (value));
+            });
+      gtk_widget_set_tooltip_text (control, tooltip);
+      gtk_box_append (parent, control);
+      return control;
+    };
+  auto *horizontal = slider (grid, guide_horizontal, 1, 0,
+                             _ ("number of horizontal guide lines"));
+  auto *vertical = slider (grid, guide_vertical, 1, 0,
+                           _ ("number of vertical guide lines"));
+  auto *subdivisions
+      = slider (grid, guide_subdivisions, 1, 0,
+                _ ("number of subdivisions per grid rectangle"));
+  auto *flip = bauhaus::chooser (
+      _ ("flip"), options (flip_names), 0,
+      [&settings, write, bound] (int value)
+        {
+          if (bound ())
+            if (const auto *key
+                = flip_setting (guide_kind (settings.get (guide_type))))
+              write (*key, value);
+        },
+      0);
+  gtk_widget_set_tooltip_text (flip, _ ("flip guides"));
+  gtk_box_append (box, flip);
+  const auto refresh_kind = [&settings, grid, flip]
+    {
+      const auto kind = guide_kind (settings.get (guide_type));
+      gtk_widget_set_visible (GTK_WIDGET (grid), kind == guide_kind::grid);
+      const auto *key = flip_setting (kind);
+      gtk_widget_set_visible (flip, key != nullptr);
+      if (key)
+        bauhaus::set_choice (flip, settings.get (*key));
+    };
+  auto *type = bauhaus::chooser (
+      _ (guide_type.label), options (guide_names ()),
+      settings.get (guide_type),
+      [write, refresh_kind, bound] (int value)
+        {
+          if (bound ())
+            {
+              write (guide_type, value);
+              refresh_kind ();
+            }
+        },
+      guide_type.initial);
+  gtk_widget_set_tooltip_text (type, _ ("setup guide lines"));
+  gtk_box_append (box, type);
+  gtk_box_append (box, gtk_separator_new (GTK_ORIENTATION_HORIZONTAL));
+  auto *color = bauhaus::chooser (
+      _ (guide_color.label), options (color_names), settings.get (guide_color),
+      [write] (int value) { write (guide_color, value); },
+      guide_color.initial);
+  gtk_widget_set_tooltip_text (color, _ ("set overlay color"));
+  gtk_box_append (box, color);
+  auto *contrast = slider (box, guide_contrast, .005, 3,
+                           _ ("set the contrast between the lightest and "
+                              "darkest part of the guide overlays"));
+  refresh_kind ();
+  gtk::on (
+      box, "map",
+      [&settings, bound, refresh_kind, type, horizontal, vertical,
+       subdivisions, color, contrast]
+        {
+          if (bound ())
+            {
+              bauhaus::set_choice (type, settings.get (guide_type));
+              bauhaus::set_choice (color, settings.get (guide_color));
+              bauhaus::set_value (contrast, settings.get (guide_contrast));
+              bauhaus::set_value (horizontal, settings.get (guide_horizontal));
+              bauhaus::set_value (vertical, settings.get (guide_vertical));
+              bauhaus::set_value (subdivisions,
+                                  settings.get (guide_subdivisions));
+              refresh_kind ();
+            }
+        });
+  return GTK_WIDGET (box);
+}
+
+GtkWidget *
+module_guide_controls (settings_store &settings, guide_module module,
+                       std::function<void ()> redraw,
+                       std::function<bool ()> active)
+{
+  const auto *key
+      = module == guide_module::crop ? &crop_guides : &borders_guides;
+  auto *box = GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 4));
+  auto *toggle
+      = GTK_CHECK_BUTTON (gtk_check_button_new_with_label (_ (key->label)));
+  gtk_widget_set_hexpand (GTK_WIDGET (toggle), true);
+  gtk_check_button_set_active (toggle, settings.get (*key));
+  gtk_widget_set_tooltip_text (
+      GTK_WIDGET (toggle),
+      _ ("show guide overlay when this module has focus"));
+  gtk_box_append (box, GTK_WIDGET (toggle));
+  gtk::on (toggle, "toggled",
+           [&settings, key, redraw, active] (GtkCheckButton *button)
+             {
+               if (active ())
+                 {
+                   settings.set (*key,
+                                 bool (gtk_check_button_get_active (button)));
+                   if (redraw)
+                     redraw ();
+                 }
+             });
+  auto *menu = GTK_MENU_BUTTON (gtk_menu_button_new ());
+  gtk_menu_button_set_icon_name (menu, "view-grid-symbolic");
+  gtk_widget_add_css_class (GTK_WIDGET (menu), "flat");
+  gtk_widget_set_tooltip_text (
+      GTK_WIDGET (menu),
+      _ ("change global guide settings\nnote that these settings are applied "
+         "globally "
+         "and will impact any module that shows guide overlays"));
+  auto *popover = GTK_POPOVER (gtk_popover_new ());
+  gtk_popover_set_child (popover, guide_options (settings, std::move (redraw),
+                                                 std::move (active)));
+  gtk_menu_button_set_popover (menu, GTK_WIDGET (popover));
+  gtk_box_append (box, GTK_WIDGET (menu));
+  gtk_widget_set_visible (GTK_WIDGET (box),
+                          settings.get (show_guide_controls));
+  return GTK_WIDGET (box);
 }
 
 static void
@@ -228,40 +482,52 @@ draw_guides (cairo_t *cr, const guide_settings &guide, double x, double y,
   cairo_clip (cr);
   cairo_translate (cr, x, y);
   cairo_set_line_width (cr, 1);
-  const auto trace = [cr] (const std::vector<guide_line> &lines)
+  const auto trace = [cr] (const guide_line &line)
     {
-      for (const auto &l : lines)
-        {
-          cairo_move_to (cr, l.x0, l.y0);
-          cairo_line_to (cr, l.x1, l.y1);
-        }
+      cairo_move_to (cr, line.x0, line.y0);
+      cairo_line_to (cr, line.x1, line.y1);
     };
-  const auto stroke = [&] (double dark, double bright)
+  constexpr double dash = 5;
+  if (guide.kind == guide_kind::grid)
     {
-      constexpr double dash = 5;
+      const auto grid = [&] (std::span<const guide_line> minor, double alpha)
+        {
+          for (const bool bright : { false, true })
+            {
+              cairo_set_dash (cr, &dash, 1, bright ? dash : 0);
+              color.set (cr, bright, alpha);
+              for (const auto lines :
+                   { minor, std::span<const guide_line> (shape.lines) })
+                for (const auto &line : lines)
+                  {
+                    trace (line);
+                    cairo_stroke (cr);
+                  }
+            }
+        };
+      grid (shape.minor, .3);
+      grid ({}, .5);
+    }
+  else
+    {
+      for (const auto &line : shape.lines)
+        trace (line);
+      for (const auto &a : shape.arcs)
+        {
+          cairo_save (cr);
+          cairo_translate (cr, a.x, a.y);
+          cairo_scale (cr, a.rx, a.ry);
+          cairo_new_sub_path (cr);
+          cairo_arc (cr, 0, 0, 1, a.from, a.to);
+          cairo_restore (cr);
+        }
       cairo_set_dash (cr, nullptr, 0, 0);
-      color.set (cr, false, dark);
+      color.set (cr, false, .8);
       cairo_stroke_preserve (cr);
       cairo_set_dash (cr, &dash, 1, 0);
-      color.set (cr, true, bright);
+      color.set (cr, true, 1);
       cairo_stroke (cr);
-    };
-  trace (shape.minor);
-  stroke (.3, .3);
-  trace (shape.lines);
-  for (const auto &a : shape.arcs)
-    {
-      cairo_save (cr);
-      cairo_translate (cr, a.x, a.y);
-      cairo_scale (cr, a.rx, a.ry);
-      cairo_new_sub_path (cr);
-      cairo_arc (cr, 0, 0, 1, a.from, a.to);
-      cairo_restore (cr);
     }
-  if (guide.kind == guide_kind::grid)
-    stroke (.5, .5);
-  else
-    stroke (.8, 1);
   cairo_restore (cr);
 }
 }

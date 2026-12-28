@@ -75,6 +75,9 @@ struct cache_key::inputs
   bool paper = false;
   std::optional<render_purpose> purpose{};
   bool output = false;
+  std::optional<gamut_warning> gamut{};
+  std::optional<raw_warning> raw{};
+  bool scope = false;
   precision depth = precision::f32;
   dither dithering = dither::none;
   bool operator== (const inputs &) const = default;
@@ -219,6 +222,9 @@ make_cache_key (const render_request &request, const decoded_image &original,
     key->delivery = _target (request.delivery);
   if (stage == cache_stage::display && o.display)
     {
+      key->gamut = o.gamut;
+      key->raw = o.raw;
+      key->scope = o.scope;
       key->monitor = _target (o.display->monitor);
       key->show_mask = o.show_mask;
       if (o.show_mask && !o.channel)
@@ -229,6 +235,8 @@ make_cache_key (const render_request &request, const decoded_image &original,
         key->proof = _target (*o.display->proof);
       key->paper = o.display->paper;
     }
+  if (stage == cache_stage::working && key->output && request.warns_output ())
+    key->gamut = gamut_warning{ 0, o.gamut->lower, o.gamut->upper };
   if (stage == cache_stage::encoded)
     {
       key->depth = o.depth;
@@ -297,6 +305,7 @@ render_cache::publish (const cache_key &key, const evaluated_image &result,
       || (result.output && k.delivery != _target (*result.output))
       || k.region != result.pixels.bounds () || k.grid != result.pixels.grid ()
       || bool (k.channel) != bool (result.channel)
+      || (!scalar && bool (k.gamut)) != bool (result.gamut)
       || (!k.plane && result.plane) || (!k.detail && result.detail))
     throw std::invalid_argument ("unexpected cache output");
   // an absent requested plane may represent an inactive mask. never retain
@@ -305,8 +314,8 @@ render_cache::publish (const cache_key &key, const evaluated_image &result,
       || (k.detail && k.facts.raw () && !result.detail))
     return false;
   const auto lanes = k.format.channels () + int (!scalar && result.plane)
-                     + int (bool (result.detail))
-                     + int (bool (result.channel));
+                     + int (bool (result.detail)) + int (bool (result.channel))
+                     + int (bool (result.gamut));
   auto bytes = std::size_t (k.region.width) * k.region.height * lanes
                * sizeof (float);
   for (const auto &[id, report] : result.readings)
@@ -354,6 +363,8 @@ render_cache::publish (const cache_key &key, const evaluated_image &result,
         saved.plane = scalar ? saved.pixels : copy (*result.plane);
       if (result.channel)
         saved.channel = copy (*result.channel);
+      if (result.gamut)
+        saved.gamut = copy (*result.gamut);
       if (result.detail)
         saved.detail = copy (*result.detail);
       auto owned = std::make_shared<const evaluated_image> (std::move (saved));

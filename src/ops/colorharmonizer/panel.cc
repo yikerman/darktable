@@ -431,7 +431,9 @@ _swatch (const std::shared_ptr<harmonizer_panel> &state, int i)
 panel_content
 colorharmonizer_panel (const panel_context &context, instance_id id)
 {
-  return colorharmonizer_panel (context, id, {});
+  return colorharmonizer_panel (context, id,
+                                context.harmony ? *context.harmony
+                                                : harmony_panel_services{});
 }
 
 panel_content
