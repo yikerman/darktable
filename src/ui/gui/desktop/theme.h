@@ -44,5 +44,6 @@ struct theme_settings
 // on a CSS diagnostic, keep the previous theme and return the diagnostic
 [[nodiscard]] std::string apply_theme (GdkDisplay *display,
                                        const theme_settings &settings = {});
+const char *seasonal_logo_resource ();
 GtkWidget *module_icon (const char *operation);
 }

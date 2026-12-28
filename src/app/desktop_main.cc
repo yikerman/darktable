@@ -25,6 +25,7 @@ struct desktop
   std::vector<fs::path> photos{};
   std::unique_ptr<dt::desk> desk{};
   bool failed = false;
+  bool starting = true;
   dt::gtk::source switching{};
 
   void open (const fs::path &path);
@@ -93,7 +94,10 @@ desktop::open (const fs::path &path)
             {
               fail (path, error);
             }
-        });
+        },
+      std::exchange (starting, false)
+          ? dt::show_startup_splash (app, *settings, DT_VERSION)
+          : dt::startup_window{});
   g_application_release (G_APPLICATION (app));
 }
 

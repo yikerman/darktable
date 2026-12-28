@@ -5,6 +5,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "ui/gui/desktop/theme.h"
 #include "ui/gui/view_router.hpp"
 
 #include <glib/gi18n.h>
@@ -75,34 +76,12 @@ _collapse (const action_call &c)
              });
 }
 
-const char *
-_logo ()
-{
-  g_autoptr (GDateTime) now = g_date_time_new_now_local ();
-  int y, m, d;
-  g_date_time_get_ymd (now, &y, &m, &d);
-  if ((m == 10 && d == 31) || (m == 11 && d == 1))
-    return "/org/darktable/themes/idbutton-1.svg";
-  if (m == 12 && d >= 24)
-    return "/org/darktable/themes/idbutton-2.svg";
-  // western Easter, src/common/utility.c:475
-  const int a = y % 19, b = y / 100, c = y % 100, f = (b + 8) / 25;
-  const int h = (19 * a + b - b / 4 - (b - f + 1) / 3 + 15) % 30;
-  const int l = (32 + 2 * (b % 4) + 2 * (c / 4) - h - c % 4) % 7;
-  const int date = h + l - 7 * ((a + 11 * h + 22 * l) / 451) + 114;
-  g_autoptr (GDateTime) easter
-      = g_date_time_new_local (y, date / 31, date % 31 + 1, 0, 0, 0);
-  if (std::abs (g_date_time_difference (now, easter)) <= 2 * G_TIME_SPAN_DAY)
-    return "/org/darktable/themes/idbutton-3.svg";
-  return "/org/darktable/themes/idbutton.svg";
-}
-
 panel_instance
 _brand (desk &d)
 {
   auto *button = gtk_button_new ();
   auto *row = GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 5));
-  auto *logo = gtk_picture_new_for_resource (_logo ());
+  auto *logo = gtk_picture_new_for_resource (seasonal_logo_resource ());
   gtk_widget_set_size_request (logo, 60, 50);
   gtk_widget_set_margin_top (logo, 7);
   gtk_picture_set_content_fit (GTK_PICTURE (logo), GTK_CONTENT_FIT_SCALE_DOWN);

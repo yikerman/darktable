@@ -13,6 +13,7 @@
 #include "ui/gui/presets.hpp"
 #include "ui/gui/shortcuts.hpp"
 #include "ui/gui/view_router.hpp"
+#include "ui/gui/welcome.hpp"
 #include "ui/views/darkroom.hpp"
 
 #include <algorithm>
@@ -385,7 +386,7 @@ extern const part preferences{
       { "interface",
         N_ ("interface"),
         { &colors, &compact, &icons, &rounded, &highlight, &focused, &expanded,
-          &stylesheet, &tooltips },
+          &stylesheet, &tooltips, &show_splash_screen },
         _apply_interface } }
 };
 }

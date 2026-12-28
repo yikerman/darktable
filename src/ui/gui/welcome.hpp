@@ -17,13 +17,33 @@ known_catalogs (const settings_store &settings);
 void remember_catalog (settings_store &settings,
                        const std::filesystem::path &catalog);
 
+inline const setting<bool> show_splash_screen{
+  "ui", "show_splash_screen", N_ ("show splash screen at startup"), true
+};
+
+struct close_splash
+{
+  void
+  operator() (GtkWindow *window) const noexcept
+  {
+    gtk_window_destroy (window);
+    g_object_unref (window);
+  }
+};
+using startup_window = std::unique_ptr<GtkWindow, close_splash>;
+
+startup_window show_startup_splash (GtkApplication *app,
+                                    const settings_store &settings,
+                                    const char *version, bool force = false);
+
 // remove what automatic saving superseded, on a worker. to be called each time
 // before the catalog is opened: only then nothing can refer to it. a window
 // appears if it takes long. ready gets the reason if it failed, which does not
 // keep the catalog from opening
 void prepare_catalog (GtkApplication *app,
                       const std::filesystem::path &catalog,
-                      std::function<void (std::string)> ready);
+                      std::function<void (std::string)> ready,
+                      startup_window splash = {});
 
 // known catalogs, another file or a new one. dismissed runs if the window is
 // closed

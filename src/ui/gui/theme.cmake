@@ -5,7 +5,7 @@ file(GLOB icons CONFIGURE_DEPENDS RELATIVE "${data_root}" "${data_root}/pixmaps/
 set(resources "<gresources><gresource prefix=\"/org/darktable/themes\">")
 set(icons_css "")
 set(inputs "")
-set(logos pixmaps/idbutton.svg pixmaps/idbutton-1.svg pixmaps/idbutton-2.svg pixmaps/idbutton-3.svg pixmaps/dt_text.svg)
+set(logos pixmaps/idbutton.svg pixmaps/idbutton-1.svg pixmaps/idbutton-2.svg pixmaps/idbutton-3.svg pixmaps/dt_text.svg pixmaps/darktable.svg)
 foreach(file IN LISTS palettes icons logos)
   get_filename_component(name "${file}" NAME)
   string(APPEND resources "<file alias=\"${name}\">${file}</file>")

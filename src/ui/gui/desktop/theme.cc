@@ -8,6 +8,7 @@
 #include "ui/gui/desktop/theme.h"
 #include "ui/gtk_ffi.hpp"
 
+#include <cmath>
 #include <mutex>
 
 extern "C" void dt_theme_register_resource ();
@@ -100,6 +101,28 @@ apply_theme (GdkDisplay *display, const theme_settings &settings)
       GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
   gtk::attach<installed> (display, std::move (provider));
   return {};
+}
+
+const char *
+seasonal_logo_resource ()
+{
+  g_autoptr (GDateTime) now = g_date_time_new_now_local ();
+  int y, m, d;
+  g_date_time_get_ymd (now, &y, &m, &d);
+  if ((m == 10 && d == 31) || (m == 11 && d == 1))
+    return "/org/darktable/themes/idbutton-1.svg";
+  if (m == 12 && d >= 24)
+    return "/org/darktable/themes/idbutton-2.svg";
+  // western Easter, src/common/utility.c:475
+  const int a = y % 19, b = y / 100, c = y % 100, f = (b + 8) / 25;
+  const int h = (19 * a + b - b / 4 - (b - f + 1) / 3 + 15) % 30;
+  const int l = (32 + 2 * (b % 4) + 2 * (c / 4) - h - c % 4) % 7;
+  const int date = h + l - 7 * ((a + 11 * h + 22 * l) / 451) + 114;
+  g_autoptr (GDateTime) easter
+      = g_date_time_new_local (y, date / 31, date % 31 + 1, 0, 0, 0);
+  if (std::abs (g_date_time_difference (now, easter)) <= 2 * G_TIME_SPAN_DAY)
+    return "/org/darktable/themes/idbutton-3.svg";
+  return "/org/darktable/themes/idbutton.svg";
 }
 
 GtkWidget *
