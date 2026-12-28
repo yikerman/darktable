@@ -48,6 +48,7 @@ struct panel_spec
   panel_slot slot = panel_slot::middle;
   const char *help = nullptr;         // below the root of the user manual
   std::function<void (desk &)> preferences{};
+  std::vector<std::string> optional_views{}; // available but initially hidden
 };
 
 // the panels of the current view. their arrangement is remembered per view

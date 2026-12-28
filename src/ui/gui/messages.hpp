@@ -53,7 +53,7 @@ public:
   {
     return standing;
   }
-  std::function<void ()> changed{}; // for the one display
+  std::function<void (bool added)> changed{};
 
 private:
   std::vector<message> messages;
@@ -62,6 +62,6 @@ private:
 
 // the last message, for a while, and every condition. a click shows the
 // history
-GtkWidget *message_bar (message_log &log);
+GtkWidget *message_bar (message_log &log, GtkBox *footer);
 void show_messages (GtkWindow *parent, const message_log &log);
 }

@@ -1,0 +1,5 @@
+if(BUILD_DESKTOP)
+  dt_gtk_test(SURFACES_LOG messages.cc)
+  dt_desktop(test_SURFACES_LOG)
+  dt_gtk_run(SURFACES_LOG_2X env GDK_SCALE=2 $<TARGET_FILE:test_SURFACES_LOG>)
+endif()

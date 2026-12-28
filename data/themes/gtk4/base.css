@@ -371,8 +371,28 @@ window > box:not(.workspace) > box:last-child {
 }
 
 .workspace #header-toolbar .collection-tools button.image-button {
-  min-width: 1.85em;
+  min-width: 1.5em;
   min-height: 1.85em;
+}
+
+.workspace #header-toolbar .collection-tools .bauhaus-chooser > button {
+  -gtk-icon-size: 1em;
+}
+
+.workspace #footer-toolbar .board-marks button {
+  min-width: 1.9em;
+  min-height: 1.9em;
+}
+
+.workspace #footer-toolbar spinbutton {
+  padding: 0 .15em;
+  margin: .12em 0;
+}
+
+.workspace #footer-toolbar spinbutton button {
+  min-width: 1.5em;
+  min-height: 1.5em;
+  -gtk-icon-size: 1em;
 }
 
 .workspace .sidebar scrollbar, .workspace .sidebar scrollbar > range > trough {
@@ -511,6 +531,12 @@ window > box:not(.workspace) > box:last-child {
   background: var(--dt-field);
   color: var(--dt-accent);
   border-color: var(--dt-hover);
+}
+
+#log-history-list, #log-history-list text {
+  color: var(--dt-accent);
+  background: color-mix(in srgb, var(--dt-bar) 75%, black);
+  font-size: 1rem;
 }
 
 .workspace .messages > button {

@@ -253,6 +253,13 @@ _files (desk &d, const cases::profile &paths)
   auto *track
       = bauhaus::track (room.exposure_slider (accepted->stack.back ().id));
   const auto start = _at (d, track);
+  graphene_rect_t track_bounds;
+  auto *host = GTK_WIDGET (d.window ());
+  check (gtk_widget_compute_bounds (track, host, &track_bounds));
+  auto *hit = gtk_widget_pick (
+      host, track_bounds.origin.x + .5 * track_bounds.size.width,
+      track_bounds.origin.y + .5 * track_bounds.size.height, GTK_PICK_DEFAULT);
+  check (hit && (hit == track || gtk_widget_is_ancestor (hit, track)));
   _block (
       d,
       [&]

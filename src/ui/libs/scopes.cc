@@ -1258,6 +1258,21 @@ struct scopes::state : std::enable_shared_from_this<state>
       }
   }
 
+  static void
+  measure (GtkWidget *area, GtkOrientation direction, int, int *minimum,
+           int *natural, int *, int *)
+  {
+    auto *graph = GTK_DRAWING_AREA (area);
+    if (direction == GTK_ORIENTATION_HORIZONTAL)
+      *minimum = *natural = gtk_drawing_area_get_content_width (graph);
+    else
+      {
+        // the preferred graph height must not push the filmstrip offscreen
+        *minimum = 100;
+        *natural = gtk_drawing_area_get_content_height (graph);
+      }
+  }
+
   void
   init ()
   {
@@ -1286,6 +1301,10 @@ struct scopes::state : std::enable_shared_from_this<state>
                                                  [&] (cairo_t *cr)
                                                    { s->draw (cr, w, h); });
                             });
+    gtk_widget_set_layout_manager (
+        area, gtk_custom_layout_new (
+                  nullptr, gtk::entry<measure>,
+                  gtk::entry<+[] (GtkWidget *, int, int, int) {}>));
     gtk_overlay_set_child (overlay.get (), area);
     tools = gtk_box_new (GTK_ORIENTATION_VERTICAL, 1);
     gtk_widget_set_valign (tools, GTK_ALIGN_START);
@@ -1368,7 +1387,8 @@ struct scopes::state : std::enable_shared_from_this<state>
                                        size.maximum);
                   if (prefs)
                     prefs->set (size, height);
-                  gtk_widget_set_size_request (area, 140, height);
+                  gtk_drawing_area_set_content_height (GTK_DRAWING_AREA (area),
+                                                       height);
                 }
               else if (!hit (p))
                 rotate (

@@ -68,11 +68,6 @@ desk::desk (GtkApplication *app, options options)
   auto *canvas = GTK_OVERLAY (gtk_overlay_new ());
   gtk_overlay_set_child (canvas, GTK_WIDGET (middle));
   shell = show_workspace (host.get (), GTK_WIDGET (canvas), true);
-  auto *messages = message_bar (log);
-  gtk_widget_add_css_class (messages, "messages");
-  gtk_widget_set_valign (messages, GTK_ALIGN_END);
-  gtk_widget_set_halign (messages, GTK_ALIGN_CENTER);
-  gtk_overlay_add_overlay (canvas, messages);
   gtk_box_append (shell.slot (panel_side::left, panel_slot::end),
                   job_list (board));
   utilities = std::make_unique<panel_host> (*this, stored, shell);
@@ -97,6 +92,12 @@ desk::desk (GtkApplication *app, options options)
           panel_slot::middle);
   append (action_place::footer_end, panel_side::bottom_toolbar,
           panel_slot::end);
+  auto *messages = message_bar (
+      log, shell.slot (panel_side::bottom_toolbar, panel_slot::end));
+  gtk_widget_add_css_class (messages, "messages");
+  gtk_widget_set_valign (messages, GTK_ALIGN_END);
+  gtk_widget_set_halign (messages, GTK_ALIGN_CENTER);
+  gtk_overlay_add_overlay (canvas, messages);
   for (auto side : { panel_side::left, panel_side::right, panel_side::header,
                      panel_side::bottom })
     {

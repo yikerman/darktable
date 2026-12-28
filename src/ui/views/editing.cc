@@ -21,6 +21,8 @@
 #include <algorithm>
 #include <format>
 #include <glib/gi18n.h>
+#include <iomanip>
+#include <ranges>
 #include <sstream>
 
 namespace dt
@@ -589,6 +591,147 @@ _build (desk &d)
            .editor = e->room.get () };
 }
 
+module_order
+_rgb_order (const valid_edit &image)
+{
+  module_order order;
+  for (const auto &item : image->stack | std::views::drop (first_rgb (*image)))
+    order.emplace_back (item.params.name, item.name);
+  return order;
+}
+
+double
+_rank (const module_order::value_type &entry)
+{
+  return operation (entry.first).order;
+}
+
+std::string
+_encode (const module_order &order)
+{
+  std::ostringstream out;
+  for (const auto &[operation, name] : order)
+    out << operation << ' ' << std::quoted (name) << '\n';
+  return std::move (out).str ();
+}
+
+void
+_order (desk &d, module_order order)
+{
+  const auto photo = d.editor ()->current ();
+  if (!photo)
+    return;
+  const auto &editor = photo->document.editor;
+  const auto before = editor.current ();
+  const auto recipe = validate_fragment ({}, { .order = std::move (order) });
+  if (!recipe)
+    return d.report (explain (recipe.error ()));
+  const auto next = append_fragment (*before, *recipe);
+  if (!next)
+    return d.report (explain (next.error ()));
+  photo->actions.send (editor.id (), apply_revision{ before, *next });
+}
+
+panel_instance
+_order_panel (desk &d)
+{
+  auto *row = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 4);
+  gtk_widget_add_css_class (row, "module-header");
+  const auto label = [row] (const char *caption)
+    {
+      auto *w = gtk_label_new (caption);
+      gtk_label_set_ellipsize (GTK_LABEL (w), PANGO_ELLIPSIZE_END);
+      gtk_label_set_xalign (GTK_LABEL (w), 0);
+      gtk_box_append (GTK_BOX (row), w);
+      return GTK_LABEL (w);
+    };
+  label (_ ("module order"));
+  auto *status = label ("");
+  gtk_widget_set_hexpand (GTK_WIDGET (status), true);
+  auto *reset = gtk_button_new_from_icon_name ("edit-undo-symbolic");
+  auto *menu = gtk_button_new_from_icon_name ("open-menu-symbolic");
+  gtk_widget_set_tooltip_text (reset, _ ("reset module order"));
+  gtk_widget_set_tooltip_text (menu, _ ("presets"));
+  gtk_box_append (GTK_BOX (row), reset);
+  gtk_box_append (GTK_BOX (row), menu);
+  const auto restore = [&d]
+    {
+      if (const auto photo = d.editor ()->current ())
+        {
+          auto order = _rgb_order (photo->document.editor.current ());
+          std::ranges::stable_sort (order, {}, _rank);
+          _order (d, std::move (order));
+        }
+    };
+  gtk::on (reset, "clicked", restore);
+  gtk::on (menu, "clicked",
+           [&d, menu] { d.panels ().menu ("ioporder", menu); });
+
+  struct order_display
+  {
+    module_order shown;
+    edit_events::subscription listener;
+  };
+  auto display = std::make_shared<order_display> ();
+  const auto update
+      = [&d, row, status, state = display.get ()] (bool presets_changed)
+    {
+      const auto photo = d.editor ()->current ();
+      gtk_widget_set_sensitive (row, bool (photo));
+      if (!photo)
+        return gtk_label_set_text (status, "");
+      const auto &image = photo->document.editor.current ();
+      const auto rgb = image->stack | std::views::drop (first_rgb (*image));
+      if (!presets_changed
+          && std::ranges::equal (rgb, state->shown,
+                                 [] (const instance &item, const auto &entry)
+                                   {
+                                     return item.params.name == entry.first
+                                            && item.name == entry.second;
+                                   }))
+        return;
+      auto &order = state->shown;
+      order = _rgb_order (image);
+      if (std::ranges::is_sorted (order, {}, _rank))
+        return gtk_label_set_text (status, _ ("default"));
+      const auto value = _encode (order);
+      for (const auto &[name, text] : saved_settings (d.store (), "ioporder"))
+        if (text == value)
+          return gtk_label_set_text (status, name.c_str ());
+      gtk_label_set_text (status, _ ("custom"));
+    };
+  display->listener = d.events ().subscribe (
+      [update] (const edit_event &event)
+        {
+          if (std::holds_alternative<live_edit> (event))
+            update (false);
+        });
+  return { row,
+           display,
+           [update] { update (true); },
+           restore,
+           { "ioporder",
+             [&d]
+               {
+                 const auto photo = d.editor ()->current ();
+                 return photo ? _encode (_rgb_order (
+                                    photo->document.editor.current ()))
+                              : std::string{};
+               },
+             [&d] (const std::string &value)
+               {
+                 std::istringstream in (value);
+                 module_order order;
+                 for (std::string op, name; in >> op;)
+                   {
+                     if (!(in >> std::quoted (name)))
+                       return d.report (_ ("invalid module order"));
+                     order.emplace_back (op, name);
+                   }
+                 _order (d, std::move (order));
+               } } };
+}
+
 panel_spec
 _page (panel_page page, const char *label, panel_side side, int position,
        bool expanded, const char *help)
@@ -849,7 +992,16 @@ extern const part modules{
         .slot = panel_slot::start,
         .help = "darkroom/organization/manage-module-layouts/" },
       _page (panel_page::modules, N_ ("modules"), panel_side::right, 20, true,
-             "darkroom/organization/manage-module-layouts/") },
+             "darkroom/organization/manage-module-layouts/"),
+      { .name = "ioporder",
+        .label = N_ ("module order"),
+        .views = { "darkroom" },
+        .side = panel_side::right,
+        .position = 880,
+        .build = _order_panel,
+        .heading = false,
+        .slot = panel_slot::end,
+        .help = "module-reference/utility-modules/darkroom/module-order/" } },
   .actions
   = { _edit ("search modules", N_ ("search modules"), {}, 0,
              [] (dt::darkroom &room)

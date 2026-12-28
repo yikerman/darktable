@@ -30,7 +30,7 @@ constexpr int min_side = 150, max_side = 1500, min_center = 650;
 struct DtColumns
 {
   GtkWidget parent;
-  int left, right;
+  int left, right, previous_width;
   int dragged_left, dragged_right;
 };
 using DtColumnsClass = GtkWidgetClass;
@@ -74,6 +74,16 @@ _measure (GtkWidget *row, GtkOrientation direction, int, int *minimum,
       }
 }
 
+int
+_center_width (GtkWidget *middle)
+{
+  // a toolbar wider than the canvas minimum would sit under the sidebar
+  int required;
+  gtk_widget_measure (middle, GTK_ORIENTATION_HORIZONTAL, -1, &required,
+                      nullptr, nullptr, nullptr);
+  return std::max (min_center, required);
+}
+
 void
 _allocate (GtkWidget *row, int width, int height, int)
 {
@@ -95,7 +105,7 @@ _allocate (GtkWidget *row, int width, int height, int)
   int a = l ? std::max (l, columns->left) : 0,
       b = r ? std::max (r, columns->right) : 0;
   // gtk.c:1655 - shrink the widest side first, preserving the canvas
-  int excess = a + b + min_center - width;
+  int excess = a + b + _center_width (middle) - width;
   const auto shrink = [&] (int &w, int low)
     {
       const int n = std::clamp (excess, 0, w - low);
@@ -111,17 +121,20 @@ _allocate (GtkWidget *row, int width, int height, int)
       GtkAllocation allocation{ x, 0, w, height };
       gtk_widget_size_allocate (child, &allocation, -1);
     };
-  if (a)
+  // the first allocation can precede maximization. only a real shrink
+  // should replace the requested sidebar widths
+  if (width < std::exchange (columns->previous_width, width))
     {
-      columns->left = a;
-      place (left, 0, a);
+      if (a)
+        columns->left = a;
+      if (b)
+        columns->right = b;
     }
+  if (a)
+    place (left, 0, a);
   place (middle, a, width - a - b);
   if (b)
-    {
-      columns->right = b;
-      place (right, width - b, b);
-    }
+    place (right, width - b, b);
 }
 void
 dt_columns_class_init (DtColumnsClass *type)
@@ -188,6 +201,8 @@ _region (panel_side side, const char *name, const char *label)
   if (vertical)
     {
       auto *scroll = GTK_SCROLLED_WINDOW (gtk_scrolled_window_new ());
+      // leave room to operate a row even with a horizontal scrollbar
+      gtk_scrolled_window_set_min_content_height (scroll, 48);
       gtk_scrolled_window_set_overlay_scrolling (scroll, false);
       gtk_scrolled_window_set_placement (scroll, side == panel_side::left
                                                      ? GTK_CORNER_TOP_RIGHT
@@ -388,9 +403,10 @@ workspace::bind (panel_side side, std::function<void ()> toggle,
             if (phase == drag_phase::begin)
               {
                 start = offset;
-                before = layout.size (side);
-                if (side == panel_side::bottom)
-                  before -= int (p.y);
+                before
+                    = side == panel_side::bottom
+                          ? layout.size (side) - int (p.y)
+                          : gtk_widget_get_width (layout.region (side).widget);
                 moved = false;
                 warned = false;
                 return;
@@ -402,9 +418,11 @@ workspace::bind (panel_side side, std::function<void ()> toggle,
             if (side != panel_side::bottom)
               {
                 const int limit = std::max (
-                    min_side, layout.size (side)
-                                  + gtk_widget_get_width (layout.center)
-                                  - min_center);
+                    min_side,
+                    gtk_widget_get_width (layout.region (side).widget)
+                        + gtk_widget_get_width (layout.center)
+                        - _center_width (
+                            gtk_widget_get_parent (layout.center)));
                 if (next > limit + 2 && !warned)
                   {
                     constrained ();

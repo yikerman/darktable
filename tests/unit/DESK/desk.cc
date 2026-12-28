@@ -364,9 +364,13 @@ _layout (GtkApplication *app, const cases::profile &paths)
     d.show_side (panel_side::left, true);
     check (d.panels ().reveal ("scopes")
            && gtk_widget_get_visible (d.panels ().widget ("scopes")));
+    check (d.panels ().reveal ("styles"));
     d.panels ().reset ();
     for (const auto &panel : d.panels ().entries ())
-      check (panel.shown == panel.spec->shown);
+      if (std::ranges::contains (panel.spec->optional_views, "darkroom"))
+        check (!panel.shown);
+      else
+        check (panel.shown == panel.spec->shown);
     // a panel nobody knew keeps its initial neighbor
     check (d.show ("lighttable"));
     auto added = d.panels ().add (

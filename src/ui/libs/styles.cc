@@ -588,13 +588,14 @@ namespace parts
 extern const part recipes{
   .panels = { { .name = "styles",
                 .label = N_ ("styles"),
-                .views = { "lighttable", "darkroom" },
+                .views = { "lighttable" },
                 .side = panel_side::right,
                 .position = 25,
                 .build = _styles,
                 .expanded = false,
                 .help = "module-reference/utility-modules/shared/styles/",
-                .preferences = _preferences } },
+                .preferences = _preferences,
+                .optional_views = { "darkroom" } } },
   .settings
   = { { "styles", N_ ("styles"), { &ask_delete } },
       { "presets",

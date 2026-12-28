@@ -141,11 +141,13 @@ panel_host::open (const std::string &next)
   for (const auto &weak : specs)
     {
       auto spec = weak.lock ();
-      if (!spec
-          || (!spec->views.empty ()
-              && std::ranges::find (spec->views, view) == spec->views.end ()))
+      if (!spec)
         continue;
-      bool shown = spec->shown, expanded = spec->expanded;
+      const bool optional = std::ranges::contains (spec->optional_views, view);
+      if (!optional && !spec->views.empty ()
+          && !std::ranges::contains (spec->views, view))
+        continue;
+      bool shown = spec->shown && !optional, expanded = spec->expanded;
       for (const auto &item : stored)
         if (item.size () > 2 && item.substr (2) == spec->name)
           {
@@ -154,11 +156,18 @@ panel_host::open (const std::string &next)
           }
       auto side = spec->side;
       if (spec->heading
-          && (side == panel_side::left || side == panel_side::right)
-          && settings.text ("layout/" + view,
-                            std::string (spec->name) + "_swapped")
-                 == "1")
-        side = side == panel_side::left ? panel_side::right : panel_side::left;
+          && (side == panel_side::left || side == panel_side::right))
+        {
+          const auto swapped = settings.text (
+              "layout/" + view, std::string (spec->name) + "_swapped");
+          // the darkroom reserves its right column for processing modules
+          if (swapped.empty () && view == "darkroom"
+              && spec->slot == panel_slot::middle)
+            side = panel_side::left;
+          else if (swapped == "1")
+            side = side == panel_side::left ? panel_side::right
+                                            : panel_side::left;
+        }
       panels.push_back (
           std::make_unique<mounted> (std::move (spec), shown, expanded, side));
     }
@@ -542,7 +551,7 @@ panel_host::reset ()
 {
   for (const auto &p : panels)
     settings.set_text ("layout/" + view,
-                       std::string (p->spec->name) + "_swapped", "0");
+                       std::string (p->spec->name) + "_swapped", "");
   settings.set_text ("layout/" + view, "panels", "");
   open (std::string (view));
 }
@@ -720,9 +729,13 @@ panel_host::menu (const std::string &name, GtkWidget *button,
   if (panel.reset)
     entries.push_back (
         { _ ("reset"), panel.reset, {}, bool (panel.presets.capture) });
-  entries.push_back ({ _ ("move up"), [this, name] { move (name, -1); } });
-  entries.push_back ({ _ ("move down"), [this, name] { move (name, 1); } });
-  entries.push_back ({ _ ("hide"), [this, name] { show (name, false); } });
+  if (p->spec->heading)
+    {
+      entries.push_back ({ _ ("move up"), [this, name] { move (name, -1); } });
+      entries.push_back (
+          { _ ("move down"), [this, name] { move (name, 1); } });
+      entries.push_back ({ _ ("hide"), [this, name] { show (name, false); } });
+    }
   if (p->spec->help)
     entries.push_back (
         { _ ("help"), [this, page = p->spec->help] { owner.help (page); } });
