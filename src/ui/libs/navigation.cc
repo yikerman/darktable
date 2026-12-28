@@ -5,6 +5,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "ui/gui/desktop/curve.h"
 #include "ui/gui/view_router.hpp"
 #include "ui/views/darkroom.hpp"
 #include "ui/views/inspection.hpp"
@@ -18,6 +19,10 @@ namespace dt
 {
 namespace
 {
+constexpr auto graph_height = setting<int>{
+  "plugins/darkroom/navigation", "graphheight", "", 200, 100, 300
+};
+
 struct thumbnail
 {
   double left, top, width, height;
@@ -96,6 +101,7 @@ struct navigator
                  h = y * gtk_widget_get_height (bound.get ());
     if (w >= frame.width && h >= frame.height)
       return;
+    cairo_save (ctx.cr);
     cairo_rectangle (ctx.cr, frame.left, frame.top, frame.width, frame.height);
     cairo_clip (ctx.cr);
     cairo_rectangle (ctx.cr, frame.left, frame.top, frame.width, frame.height);
@@ -112,6 +118,7 @@ struct navigator
     cairo_set_line_width (ctx.cr, 1);
     cairo_set_source_rgb (ctx.cr, 1, 1, 1);
     cairo_stroke (ctx.cr);
+    cairo_restore (ctx.cr);
   }
 
   void
@@ -136,18 +143,28 @@ _navigation (desk &d)
   auto view = std::make_shared<navigator> (*d.editor ());
   const auto weak = std::weak_ptr (view);
   auto *panel = GTK_OVERLAY (gtk_overlay_new ());
-  gtk_overlay_set_child (panel, GTK_WIDGET (view->picture));
+  gtk_overlay_add_overlay (panel, GTK_WIDGET (view->picture));
   gtk_picture_set_can_shrink (view->picture, true);
-  gtk_widget_set_size_request (GTK_WIDGET (panel), -1, 170);
   view->box = drawing_area (_ ("navigation"), 1, 1,
                             [weak] (const paint_context &ctx)
                               {
                                 if (auto v = weak.lock ())
-                                  v->draw (ctx);
+                                  {
+                                    v->draw (ctx);
+                                    draw_graph_handle (v->box, ctx);
+                                  }
                               });
   gtk_overlay_add_overlay (panel, view->box);
-  bind_input (
+  gtk_overlay_set_measure_overlay (panel, view->box, true);
+  bind_graph (
       view->box,
+      { d.settings ().get (graph_height), graph_height.minimum,
+        graph_height.maximum,
+        [weak, &d] (int height)
+          {
+            if (weak.lock ())
+              d.settings ().set (graph_height, height);
+          } },
       { .drag =
             [weak] (drag_phase phase, pointer_sample p)
           {
