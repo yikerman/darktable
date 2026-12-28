@@ -82,7 +82,7 @@ main (int argc, char **argv)
                                        .working = DT_COLORSPACE_LIN_REC709 };
       if (op.needs (frame, { 0, 0, 1, 1 }) == frame.bounds)
         op.settings = (*resolver_for ("demosaic")) (raw, op.settings, context);
-      _check (!op.settings.as<demosaic_settings> ().measures ());
+      _check (!op.settings.as<demosaic_settings> ().measures (facts.kind ()));
       auto result = run_operation (raw, op, context, kind, budget);
       _check (result.stats.target == kind && result.stats.retry_code == 0);
       return result.pixels;

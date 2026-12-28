@@ -1077,12 +1077,18 @@ darkroom::analyze (instance_id id, measurement_grid grid,
   else
     options.purpose = render_purpose::export_file;
   const auto &item = present (find_instance (**draft, id));
-  if (operation (item.params.name).reframes ())
+  const auto &spec = operation (item.params.name);
+  if (spec.reframes ())
     options.unframed.insert (id);
   options.filters = frame->request->options.filters;
   options.variables = frame->request->options.variables;
   const auto input = primary.input;
-  options.region = photo_bounds (**draft, *input, options);
+  options.region
+      = spec.formats ((*draft)->input.kind).reads == picture::mosaic
+            ? pixel_rect (edit_projection (**draft, id,
+                                           original_frame (*input), options)
+                              .bounds)
+            : photo_bounds (**draft, *input, options);
   auto request = capture_request (*draft, doc.resources, std::move (options));
   auto pending = workers.submit (
       [request, input, engine = execution,

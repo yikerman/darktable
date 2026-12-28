@@ -545,10 +545,14 @@ _render (prepared_photo &photo, const decoded_image &original,
   const auto &request = photo.plan.request;
   const auto &settings = request->options;
   const auto region = settings.region;
-  const auto full = photo_bounds (*request->closure.root, original, settings);
-  if (photo.plan.probe
-      && (region != full || photo.plan.probe->moves ()
-          || photo.plan.probe->input.model != color_model::rgb))
+  const auto &probe = photo.plan.probe;
+  const bool sensor = probe && probe->input.role == channel_role::sensor;
+  const auto full
+      = sensor ? pixel_rect (probe->frame.bounds)
+               : photo_bounds (*request->closure.root, original, settings);
+  if (probe
+      && (region != full
+          || (sensor ? settings.grid != sample_grid{} : probe->moves ())))
     throw std::invalid_argument (
         "analysis requires the complete operation input");
   if (intersection (region, full) != region)
@@ -571,7 +575,7 @@ _render (prepared_photo &photo, const decoded_image &original,
     };
   const bool whole
       = options.serial || support.whole || photo.plan.stages.size () != 1
-        || settings.view
+        || (settings.view && !settings.mask_view ())
         || (!settings.measurements.empty ()
             && (stage.output
                 || !std::ranges::all_of (settings.measurements, local)));
@@ -579,8 +583,8 @@ _render (prepared_photo &photo, const decoded_image &original,
     job.resolve (photo.plan, support.start, admit);
   const bool mask = settings.format.role == channel_role::coverage;
   const auto format
-      = photo.plan.probe
-                && photo.plan.probe->op.spec->model == color_model::lab
+      = sensor ? probe->input
+        : probe && probe->op.spec->model == color_model::lab
             ? sample_format{ color_model::lab, channel_role::alpha }
         : settings.format.model == color_model::cmyk
                 || settings.format.model == color_model::xyz

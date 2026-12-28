@@ -43,6 +43,18 @@ enum class green_match
   both
 };
 
+enum class demosaic_mask
+{
+  dual,
+  contrast,
+  radius
+};
+
+struct demosaic_view
+{
+  demosaic_mask mask;
+};
+
 struct demosaic_settings
 {
   static constexpr auto name = "demosaic";
@@ -59,7 +71,7 @@ struct demosaic_settings
   struct measurement
   {
     float radius, sensitivity;        // in effect
-    std::optional<float> green_ratio; // empty if the sensor has none
+    std::optional<float> green_ratio{}; // empty if the sensor has none
     bool operator== (const measurement &) const = default;
   };
   std::optional<measurement> measured{};
@@ -81,6 +93,20 @@ struct demosaic_settings
   }
 
   bool
+  supports_capture (input_kind kind) const
+  {
+    return kind == input_kind::monochrome
+           || (kind != input_kind::four_color && !passthrough ());
+  }
+
+  bool
+  supports (demosaic_mask mask, input_kind kind) const
+  {
+    return mask == demosaic_mask::dual ? dual ()
+                                       : sharpen && supports_capture (kind);
+  }
+
+  bool
   full_greens () const
   {
     return greens == green_match::full || greens == green_match::both;
@@ -94,9 +120,9 @@ struct demosaic_settings
 
   // whether something is still to be measured in the complete sensor
   bool
-  measures () const
+  measures (input_kind kind) const
   {
-    return !passthrough () && !measured
+    return supports_capture (kind) && !measured
            && (full_greens () || automatic_radius ());
   }
 

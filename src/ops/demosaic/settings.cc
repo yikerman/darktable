@@ -8,6 +8,7 @@
 #include "ops/demosaic/settings.h"
 #include "core/decoded_image.h"
 #include "ir/operation_definition.hpp"
+#include "ir/request.h"
 
 #include <algorithm>
 
@@ -44,10 +45,14 @@ default_demosaic (input_kind input)
 float
 capture_sensitivity (const input_facts &facts)
 {
-  const float base = facts.white > 14000  ? .3f
-                     : facts.white > 4096 ? .32f
-                                          : .4f;
-  return base - .000125f * (600 - std::clamp (facts.iso, 100.f, 1000.f));
+  // keep the subtractions in capture.c:59-71 before truncating to hundredths
+  float base = .4f;
+  if (facts.white > 4096)
+    base -= .08f;
+  if (facts.white > 14000)
+    base -= .02f;
+  const float iso = (600 - std::clamp (facts.iso, 100.f, 1000.f)) / 100;
+  return base - .0125f * iso;
 }
 
 static std::optional<demosaic_settings>
@@ -75,7 +80,7 @@ struct demosaic_reach
 };
 
 static demosaic_reach
-_reach (const demosaic_settings &p)
+_reach (const demosaic_settings &p, const operation_frame &frame)
 {
   int radius = 0;
   std::size_t floats = 8;
@@ -120,11 +125,15 @@ _reach (const demosaic_settings &p)
       break;
     case monochrome:
     case photosites:
-      return {};
+      if (!p.sharpen || !p.supports_capture (frame.facts->kind ()))
+        return {};
+      break;
     }
   if (p.greens == green_match::local || p.greens == green_match::both)
     radius += 2;
-  if (p.dual () && p.dual_threshold > 0)
+  if (p.dual ()
+      && (p.dual_threshold > 0
+          || (frame.render && frame.render->mask_view ())))
     {
       radius += 6;
       floats += 18;
@@ -135,7 +144,7 @@ _reach (const demosaic_settings &p)
       radius += 8 * (1 + passes);
       floats += 9 + 2 * passes;
     }
-  if (!p.dual ())
+  if (!p.dual () && !p.passthrough ())
     {
       radius += p.smooth;
       floats += 4 * p.smooth;
@@ -154,14 +163,16 @@ static input_area
 _needs (const demosaic_settings &p, const operation_frame &frame,
         output_area window)
 {
-  if (p.measures ())
+  const auto kind = frame.facts->kind ();
+  if (p.measures (kind))
     return frame.bounds;
+  const auto reach = _reach (p, frame);
   if (frame.facts->fuji_rotation_pos)
     return source_area (_geometry (p, frame), frame.bounds, window,
-                        _reach (p).radius + 2);
+                        reach.radius + 2);
   return tag<space::input> (
       grid_map (frame.bounds, frame.facts->exif_orientation)
-          .required (window, _reach (p).radius)
+          .required (window, reach.radius)
           .value ());
 }
 
@@ -177,7 +188,8 @@ extern const operation_spec demosaic_spec = operation_definition<s>{
         = { "PPG", "AMaZE", "VNG4", "RCD", "LMMSE", "RCD (dual)",
             "AMaZE (dual)", "VNG", "Markesteijn 1-pass", "Markesteijn 3-pass",
             "frequency domain chroma", "Markesteijn 3-pass (dual)",
-            "passthrough (monochrome)", "photosite color" } },
+            N_ ("passthrough (monochrome)"),
+            N_ ("photosite color (debug)") } },
       { .key = "greens",
         .value = &s::greens,
         .label = "match greens",
@@ -185,19 +197,25 @@ extern const operation_spec demosaic_spec = operation_definition<s>{
                      "full and local average" } },
       { "median", &s::median, "edge threshold", 0, 1, 0, 3 },
       { "dual_threshold", &s::dual_threshold, "dual threshold" },
-      { "smooth", &s::smooth, "color smoothing", 0, 5, 1, 0 },
+      { .key = "smooth",
+        .value = &s::smooth,
+        .label = N_ ("color smoothing"),
+        .choices
+        = { N_ ("disabled"), N_ ("once"), N_ ("twice"), N_ ("three times"),
+            N_ ("four times"), N_ ("five times") } },
       { .key = "refine",
         .value = &s::refine,
         .label = "LMMSE refine",
-        .choices = { "basic", "median", "3x median", "refine and medians",
-                     "2x refine and medians" } },
+        .choices = { N_ ("basic"), N_ ("median"), N_ ("3x median"),
+                     N_ ("refine & medians"), N_ ("2x refine + medians") } },
       { .key = "fdc_iso",
         .value = &s::fdc_iso,
         .label = "FDC crossover ISO",
         .max = 1e7,
         .step = 100,
         .digits = 0,
-        .soft_max = 12800 },
+        .soft_max = 12800,
+        .hidden = true },
       { "sharpen", &s::sharpen, "capture sharpening" },
       { .key = "radius",
         .value = &s::radius,
@@ -217,12 +235,15 @@ extern const operation_spec demosaic_spec = operation_definition<s>{
         .display_scale = 100,
         .suffix = "%" },
       { "iterations", &s::iterations, "iterations", 1, 25, 1, 0 },
-      { "gain_map", &s::gain_map, "DNG gain map" } },
+      { .key = "gain_map",
+        .value = &s::gain_map,
+        .label = "DNG gain map",
+        .hidden = true } },
   .needs = _needs,
   .memory = [] (const s &p, const operation_frame &frame) -> operation_memory
     {
       const auto &map = frame.facts->post_gain;
-      return { .bytes_per_pixel = _reach (p).bytes_per_pixel,
+      return { .bytes_per_pixel = _reach (p, frame).bytes_per_pixel,
                .fixed_bytes = p.gain_map && map
                                   ? 2 * sizeof (float) * map->values.size ()
                                   : 0 };
@@ -239,6 +260,13 @@ extern const operation_spec demosaic_spec = operation_definition<s>{
                                      : N_ ("a sensor of another kind");
     },
   .monochrome
-  = [] (const s &p) { return p.method == reconstruction::monochrome; }
+  = [] (const s &p) { return p.method == reconstruction::monochrome; },
+  .view = parameters<demosaic_view> (
+      { { .key = "mask",
+          .value = &demosaic_view::mask,
+          .label = N_ ("show mask"),
+          .choices = { N_ ("dual threshold"), N_ ("contrast sensitivity"),
+                       N_ ("overall radius") } } }),
+  .mask_view = true
 };
 }

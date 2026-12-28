@@ -458,11 +458,11 @@ struct operation_spec : parameter_spec
   std::vector<operation_preset> presets{};
   std::vector<operation_upgrade>
       upgrades{}; // from version 1 to 2, 2 to 3 and so on
-  // settings of a diagnostic picture that a view can request in place of the
-  // result. they never belong to an edit. the picture is computed for the
-  // whole frame, which it can measure
+  // a view can request a diagnostic picture in place of the result. these
+  // settings never belong to an edit. a replacement picture may measure the
+  // whole frame
   std::optional<parameter_spec> view{};
-  // the diagnostic produces a coverage plane over its unmodified input
+  // a mask uses the operation's declared support and output grid
   bool mask_view = false;
   // whether this purpose needs its own rendered pixels
   std::function<bool (const typed_settings &, render_purpose)>

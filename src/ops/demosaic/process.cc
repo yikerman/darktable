@@ -29,6 +29,7 @@
 #include "kernels/projective.h"
 #include "kernels/reorient.h"
 #include "kernels/scharr.h"
+#include "ops/demosaic/capture.h"
 #include "ops/demosaic/settings.h"
 #include "runtime/camera.h"
 #include "runtime/mosaic.h"
@@ -140,22 +141,28 @@ _smooth (device_chain &chain, image_buffer rgb, int count)
 }
 
 image_buffer
+_dual_weights (device_chain &chain, const image_buffer &rgb,
+               const sensor_levels &g, float level)
+{
+  const auto area = rgb.bounds ();
+  auto edges = invoke_image (chain, area, scalar, rgb.grid (), kernels::scharr,
+                             rgb, 1 / g[0], 1 / g[1], 1 / g[2]);
+  return invoke_image (chain, area, scalar, rgb.grid (), kernels::detail_mask,
+                       edges, .005f * std::pow (level, 1.1f), 1);
+}
+
+image_buffer
 _dual (device_chain &chain, const image_buffer &rgb, const image_buffer &raw,
-       const mosaic_pattern &sites, const sensor_levels &g, float level)
+       const mosaic_pattern &sites, const image_buffer &weights)
 {
   const auto area = raw.bounds ();
-  auto edges = invoke_image (chain, area, scalar, raw.grid (), kernels::scharr,
-                             rgb, 1 / g[0], 1 / g[1], 1 / g[2]);
-  const auto weights
-      = invoke_image (chain, area, scalar, raw.grid (), kernels::detail_mask,
-                      edges, .005f * std::pow (level, 1.1f), 1);
   const auto [a, b, c] = sites.words;
   auto low
       = invoke_image (chain, area, rgb.format (), raw.grid (),
                       kernels::demosaic_linear, raw, sites.filters, a, b, c);
   low = _smooth (chain, low, 2);
   return invoke_image (chain, area, rgb.format (), raw.grid (),
-                       kernels::demosaic_mix, rgb, low, weights, 0);
+                       kernels::demosaic_mix, rgb, low, weights);
 }
 
 image_buffer
@@ -175,11 +182,20 @@ _sharpen (device_chain &chain, const image_buffer &rgb,
   const float boost = (1 + 8 * p.center * p.center) * p.boost;
   auto luma = chain.allocate (r, scalar), mask = chain.allocate (r, scalar),
        index = chain.allocate (r, scalar);
-  chain.submit<3> (kernels::capture_prepare, rgb, raw, sites.filters, a, b, c,
-                   .9f * g[0], .9f * g[1], .9f * g[2], offset,
-                   cutoff > 0.f ? cutoff * cutoff : -1.f,
-                   frame.x + frame.width / 2, frame.y + frame.height / 2,
-                   radius, boost, p.center, luma, mask, index);
+  const bool show_radius
+      = context.view
+        && context.view->as<demosaic_view> ().mask == demosaic_mask::radius;
+  chain.submit<3> (
+      kernels::capture_prepare, rgb, raw, sites.filters, a, b, c, .9f * g[0],
+      .9f * g[1], .9f * g[2], offset, cutoff > 0.f ? cutoff * cutoff : -1.f,
+      frame.x + frame.width / 2, frame.y + frame.height / 2,
+      std::min (frame.width, frame.height) / 2, radius, boost, p.center,
+      show_radius ? 1.f / 255.f : 1.f, luma, mask, index);
+  if (context.view)
+    {
+      *context.raster = show_radius ? index : mask;
+      return rgb;
+    }
 
   auto estimate = luma;
   const int count = demosaic_passes (p);
@@ -193,35 +209,40 @@ _sharpen (device_chain &chain, const image_buffer &rgb,
                           ratio, estimate, mask, index, 0);
     }
   return invoke_image (chain, r, rgb.format (), raw.grid (),
-                       kernels::capture_result, rgb, luma, estimate, mask,
-                       0.f);
+                       kernels::capture_result, rgb, luma, estimate, mask);
 }
 }
 
-static float
-_measure_radius (const image_buffer &complete,
-                 const operation_context &context)
+static demosaic_settings::measurement
+_measure_capture (device_chain &chain, const image_buffer &complete,
+                  const operation_context &context)
 {
   const auto frame = complete.bounds ();
+  const auto &facts = *context.frame.facts;
+  const float sensitivity
+      = std::floor (100 * capture_sensitivity (facts)) * .01f;
   if (frame.width < 1000 || frame.height < 1000)
-    return .5f;
-  const mosaic_pattern sites (*context.frame.facts);
+    return { .5f, sensitivity };
+  auto radius = chain.array<float> ({});
+  const mosaic_pattern sites (facts);
   const auto [a, b, c] = sites.words;
   const auto &g = context.saturation;
   const int x = frame.width / 30 * 6, y = frame.height / 30 * 6;
-  const auto result = run_device (
-      backend::cpu, memory_budget (SIZE_MAX), {},
-      [&] (device_chain &chain)
-        {
-          auto radius = chain.array<float> ({});
-          chain.submit (kernels::capture_radius, complete, sites.filters, a, b,
-                        c, 1 / std::max (1.f, g[0]), 1 / std::max (1.f, g[1]),
-                        1 / std::max (1.f, g[2]), frame.x + x, frame.y + y,
-                        frame.width * 4 / 5 - x, frame.height * 4 / 5 - y,
-                        sites.green_x, sites.green_y, radius);
-          return radius;
-        });
-  return (*result.pixels) ();
+  chain.submit (kernels::capture_radius, complete, sites.filters, a, b, c,
+                1 / std::max (1.f, g[0]), 1 / std::max (1.f, g[1]),
+                1 / std::max (1.f, g[2]), frame.x + x, frame.y + y,
+                frame.width * 4 / 5 - x, frame.height * 4 / 5 - y,
+                sites.green_x, sites.green_y, radius);
+  chain.read_host (radius);
+  return { (*radius) (), sensitivity };
+}
+
+typed_settings
+capture_analysis (device_chain &chain, const image_buffer &complete,
+                  const bound_operation &, const operation_context &context,
+                  const memory_budget &, std::stop_token)
+{
+  return typed_settings (_measure_capture (chain, complete, context));
 }
 
 static std::optional<float>
@@ -246,15 +267,14 @@ demosaic_resolve (const image_buffer &complete, const demosaic_settings &input,
                   const operation_context &context)
 {
   auto p = input;
-  if (!p.measures ())
+  if (!p.measures (context.frame.facts->kind ()))
     return p;
   auto &found = p.measured.emplace (p.radius, p.sensitivity);
   if (p.automatic_radius ())
     {
-      found.sensitivity
-          = std::floor (100 * capture_sensitivity (*context.frame.facts))
-            * .01f;
-      found.radius = _measure_radius (complete, context);
+      device_stats stats{ backend::cpu };
+      device_chain chain (stats, memory_budget (SIZE_MAX), {});
+      found = _measure_capture (chain, complete, context);
     }
   if (p.full_greens ())
     found.green_ratio = _measure_greens (complete, context);
@@ -300,19 +320,31 @@ demosaic (device_chain &chain, const image_buffer &mosaic,
   if (mosaic.format ().role == channel_role::coverage)
     return _orient (chain, mosaic, context);
   const mosaic_pattern sites (facts);
-  pre (!p.measures ());
-  const auto raw
-      = p.passthrough () ? mosaic : _green (chain, mosaic, p, context);
+  pre (!p.measures (facts.kind ()));
+  if (context.view
+      && !p.supports (context.view->as<demosaic_view> ().mask, facts.kind ()))
+    throw std::invalid_argument ("unavailable demosaic mask");
+  const auto raw = context.view || p.passthrough ()
+                       ? mosaic
+                       : _green (chain, mosaic, p, context);
   auto rgb = _interpolate (chain, raw, sites, p, context.saturation,
                            facts.iso > p.fdc_iso, context.rgb,
                            combined_colors (facts.kind ())
                                ? camera_to_working (context)
                                : camera_rgb);
-  if (!p.passthrough () && p.sharpen)
-    rgb = _sharpen (chain, rgb, raw, sites, p, context);
-  if (p.dual () && p.dual_threshold > 0)
-    rgb = _dual (chain, rgb, raw, sites, context.sensor_gains,
-                 p.dual_threshold);
+  if (context.view
+      && context.view->as<demosaic_view> ().mask == demosaic_mask::dual)
+    *context.raster
+        = _dual_weights (chain, rgb, context.sensor_gains, p.dual_threshold);
+  else
+    {
+      if (p.supports_capture (facts.kind ()) && p.sharpen)
+        rgb = _sharpen (chain, rgb, raw, sites, p, context);
+      if (!context.view && p.dual () && p.dual_threshold > 0)
+        rgb = _dual (chain, rgb, raw, sites,
+                     _dual_weights (chain, rgb, context.sensor_gains,
+                                    p.dual_threshold));
+    }
   if (p.gain_map && facts.post_gain)
     {
       const auto &map = *facts.post_gain;
@@ -327,7 +359,9 @@ demosaic (device_chain &chain, const image_buffer &mosaic,
                           float (facts.full.height), map.origin_x,
                           map.origin_y, map.scale_x, map.scale_y);
     }
-  if (!p.passthrough () && !p.dual ())
+  if (context.view)
+    *context.raster = _orient (chain, **context.raster, context);
+  else if (!p.passthrough () && !p.dual ())
     rgb = _smooth (chain, rgb, p.smooth);
 
   return _orient (chain, rgb, context);

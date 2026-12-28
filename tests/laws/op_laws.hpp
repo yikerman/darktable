@@ -60,6 +60,8 @@ struct statement
   const char *everything = nullptr;
   // multiple output points may sample one source at a fold
   const char *folds = nullptr;
+  bool (*offers_view) (const typed_settings &, const typed_settings &,
+                       input_kind) = nullptr;
 };
 
 // what tests/unit/OP_NAME/laws.cc says, or null

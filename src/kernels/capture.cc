@@ -35,15 +35,6 @@ _schedule (const Target &target, Stage stage, Var x, Var y)
         .parallel (y);
 }
 
-template <typename Image>
-static void
-_sensor_layout (Image &image, Expr filters)
-{
-  const Expr channels = select (filters == 0, 4, 1);
-  image.dim (0).set_stride (channels);
-  image.dim (2).set_bounds (0, channels).set_stride (1);
-}
-
 static Expr
 _ratio (Expr a, Expr b, Expr valid)
 {
@@ -103,7 +94,7 @@ public:
   {
     Var x, y;
     Func raw, column;
-    _sensor_layout (input, sensor.filters);
+    input.dim (2).set_bounds (0, 1).set_stride (1);
     const Func src = BoundaryConditions::repeat_edge (input);
     const Expr gain = mux (sensor.color (x, y), { wb[0], wb[1], wb[2], 1.f });
     raw (x, y) = src (x, y, 0) * gain;
@@ -199,9 +190,10 @@ public:
   dt::Sensor sensor;
   Input<float[3]> white{ "white" };
   Input<float> offset{ "offset" }, cutoff{ "cutoff" };
-  Input<int> cx{ "cx" }, cy{ "cy" };
+  Input<int> cx{ "cx" }, cy{ "cy" }, half_span{ "half_span" };
   Input<float> radius{ "radius" };
   Input<float> boost{ "boost" }, center{ "center" };
+  Input<float> index_scale{ "index_scale" };
   Output<Buffer<float, 3>> luminance{ "luminance" }, mask{ "mask" },
       index{ "index" };
 
@@ -261,14 +253,14 @@ public:
     mask (x, y, c) = clamp (lerp (blurred, local, sharp), 0.f, 1.f);
 
     const Expr dx = cast<float> (x - cx), dy = cast<float> (y - cy);
-    const Expr distance = sqrt (dx * dx + dy * dy) / max (1, min (cx, cy));
+    const Expr distance = sqrt (dx * dx + dy * dy) / max (1, half_span);
     const Expr corner = max (0.f, distance - .5f - center);
     const Expr sigma
         = (radius + boost * corner * corner) * (.125f * min (8, edge));
-    index (x, y, c) = clamp (floor (sigma / .01f), 0.f, 255.f);
+    index (x, y, c) = clamp (floor (sigma / .01f), 0.f, 255.f) * index_scale;
 
     dt::interleaved_rgba (input);
-    _sensor_layout (cfa, sensor.filters);
+    cfa.dim (2).set_bounds (0, 1).set_stride (1);
     _schedule (get_target (), samples.compute_root (), x, y);
     _schedule (get_target (), contrast.compute_root (), x, y);
     for (auto *plane : { &luminance, &mask, &index })
@@ -310,7 +302,6 @@ class CaptureResult : public Generator<CaptureResult>
 public:
   Input<Buffer<float, 3>> input{ "input" }, luminance{ "luminance" },
       estimate{ "estimate" }, mask{ "mask" };
-  Input<float> display{ "display" };
   Output<Buffer<float, 3>> output{ "output" };
 
   void
@@ -322,9 +313,7 @@ public:
     const Expr factor
         = select (amount > 0.f, value / max (old, minimum_y), 1.f);
     const Expr original = input (x, y, c);
-    output (x, y, c)
-        = select (c == 3, select (display > 0.f, amount * display, original),
-                  display > 0.f, original, original * factor);
+    output (x, y, c) = select (c == 3, original, original * factor);
     dt::schedule_rgba (get_target (), input, output, x, y, c);
   }
 };

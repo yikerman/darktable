@@ -73,17 +73,18 @@ main ()
     auto &editor = room.current ()->document.editor;
     const auto id = demosaic ().id;
     const auto before = editor.current ();
+    const auto prior = editor.revisions ().size ();
     auto invalid = settings ();
     invalid.method = reconstruction::ppg;
     auto &actions = room.current ()->actions;
     if (actions.send (editor.id (), replace_settings{ id, invalid })
             != action_result::rejected
-        || editor.current () != before)
+        || editor.current () != before || editor.revisions ().size () != prior)
       return 6;
     gtk_drop_down_set_selected (xtrans, 2);
     wait ();
     if (settings ().method != reconstruction::markesteijn3
-        || editor.revisions ().size () != 2)
+        || editor.revisions ().size () != prior + 1)
       return 7;
     if (!room.panels ()->reset (id)
         || settings ().method != reconstruction::markesteijn)
@@ -91,12 +92,22 @@ main ()
     actions.send (editor.id (), undo{});
     if (gtk_drop_down_get_selected (xtrans) != 2 || !room.save ())
       return 9;
-    if (gtk_drop_down_get_selected (open (0)) != 1
+    bayer = open (0);
+    if (gtk_drop_down_get_selected (bayer) != 1
         || settings ().method != reconstruction::amaze)
       return 10;
-    if (gtk_drop_down_get_selected (open (1)) != 2
-        || settings ().method != reconstruction::markesteijn3)
+    bauhaus::reset (GTK_WIDGET (bayer));
+    wait ();
+    if (settings ().method != reconstruction::rcd)
       return 11;
+    xtrans = open (1);
+    if (gtk_drop_down_get_selected (xtrans) != 2
+        || settings ().method != reconstruction::markesteijn3)
+      return 12;
+    bauhaus::reset (GTK_WIDGET (xtrans));
+    wait ();
+    if (settings ().method != reconstruction::markesteijn)
+      return 13;
   }
   g_object_unref (app);
 }

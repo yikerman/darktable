@@ -49,7 +49,11 @@ the controls follow from that list. The range of a choice is that of its names. 
   declare `blend_geometry`. Liquify blends the warped candidate with the undistorted input at the same pixel.
   Its own drawings and pinned rasters follow the warp before refinement. Input and candidate guides read
   the two pictures before blending. Operations that can change dimensions never blend.
-- `view` declares the settings of a diagnostic picture. They never belong to an edit.
+- `view` declares the settings of a diagnostic picture. They never belong to an edit. A replacement picture
+  can measure the whole frame. A `mask_view` supplies coverage on the operation's output grid through
+  `operation_context::raster`. Its tiles use the operation's declared support and memory.
+- An `input_analysis` at the mosaic-to-RGB boundary uses the complete native sensor input. Its region
+  includes the active sensor origin and precedes orientation.
 - `uses_target` is set if the result depends on the output.
 - `order` is the default place in the stack, and required. `initial` gives the settings in a new edit from the facts of
   the original, or nothing if a new edit goes without the operation.

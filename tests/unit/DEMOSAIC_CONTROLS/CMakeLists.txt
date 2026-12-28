@@ -1,0 +1,8 @@
+dt_test(DEMOSAIC_CONTROLS masks.cc dt_dispatch dt_codec dt_operations TIFF::TIFF)
+dt_device_tests(DEMOSAIC_CONTROLS)
+dt_gtk_test(DEMOSAIC_CONTROLS_PANEL panel.cc dt_darkroom dt_import TIFF::TIFF)
+dt_gtk_run(DEMOSAIC_CONTROLS_PANEL_2X env GDK_SCALE=2 $<TARGET_FILE:test_DEMOSAIC_CONTROLS_PANEL>)
+if(EXISTS "${DT_RAW_FIXTURES}/hlrecovery.arw" AND (DT_RAWSPEED OR DT_LIBRAW))
+  dt_test(DEMOSAIC_CONTROLS_NATIVE native.cc dt_dispatch dt_input_image dt_operations)
+  target_compile_definitions(test_DEMOSAIC_CONTROLS_NATIVE PRIVATE DT_CAMERA="${DT_RAW_FIXTURES}/hlrecovery.arw")
+endif()

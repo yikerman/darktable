@@ -185,8 +185,20 @@ image_buffer
 _run (const trial &t, const bound_operation &op, const image_buffer &input,
       output_area window, backend device = backend::cpu)
 {
-  const auto result = run_operation (input, op, t.context (window), device,
-                                     memory_budget (SIZE_MAX));
+  const memory_budget budget (SIZE_MAX);
+
+  const auto mask = [&] (device_chain &chain)
+    {
+      auto context = t.context (window);
+      std::optional<image_buffer> raster;
+      context.raster = &raster;
+      apply_operation (chain, input, op, context);
+      return std::move (raster).value ();
+    };
+  const auto result
+      = t.view && t.spec.mask_view
+            ? run_device (device, budget, {}, mask)
+            : run_operation (input, op, t.context (window), device, budget);
   if (result.stats.target != device)
     throw std::runtime_error (
         std::format ("the device failed with {}, and the host took over",
@@ -273,8 +285,13 @@ _frame (const trial &t, record &)
     return "the output has other bounds than the geometry says";
   if (out.grid ().scale != t.scale)
     return "the output has another grid";
-  if ((t.spec.gives == picture::rgb)
-      != (out.format ().role == channel_role::alpha))
+  if (t.view && t.spec.mask_view)
+    {
+      if (out.format () != plane)
+        return "the diagnostic mask is not a coverage plane";
+    }
+  else if ((t.spec.gives == picture::rgb)
+           != (out.format ().role == channel_role::alpha))
     return "the output is not the picture that the operation gives";
   if (const auto bad = first_not_finite (out))
     return "finite samples became " + *bad;
@@ -535,7 +552,6 @@ _device (const trial &t, record &seen)
   return _compare (seen, "device", host, out, host.bounds (), limit);
 }
 
-// a diagnostic picture is always that of the complete frame
 finding
 _view (const trial &given, record &seen)
 {
@@ -544,6 +560,20 @@ _view (const trial &given, record &seen)
   auto t = given;
   auto d = t.own (5);
   t.view = t.spec.view->parse (any_fields (d, *t.spec.view));
+  if (seen.said.offers_view
+      && !seen.said.offers_view (present (bind_operation (t.values)).settings,
+                                 *t.view, t.facts.kind ()))
+    {
+      try
+        {
+          _whole (t, t.bind (), *t.input);
+        }
+      catch (const std::invalid_argument &)
+        {
+          return {};
+        }
+      return "the operation accepted an unavailable diagnostic view";
+    }
   if (auto bad = _frame (t, seen))
     return bad;
   return _device (t, seen);

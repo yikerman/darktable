@@ -479,7 +479,9 @@ struct stage_run
                   : tag<space::output> (input.windows[i + 1]),
               input.guides);
       }
-    if (current.format ().model != color_model::rgb)
+    if (current.format ().model != color_model::rgb
+        && !(plan.probe && &stage == &plan.stages.back ()
+             && current.format () == plan.probe->input))
       throw std::invalid_argument ("expected working RGB");
   }
 

@@ -86,7 +86,6 @@ class Mix : public Generator<Mix>
 {
 public:
   Input<Buffer<float, 3>> high{ "high" }, low{ "low" }, mask{ "mask" };
-  Input<int> display{ "display" };
   Output<Buffer<float, 3>> output{ "output" };
 
   void
@@ -94,10 +93,8 @@ public:
   {
     Var x, y, c;
     const Expr w = mask (x, y, 0);
-    const Expr value = select (display != 0, high (x, y, c),
+    output (x, y, c) = select (c == 3, high (x, y, 3),
                                lerp (low (x, y, c), high (x, y, c), w));
-    output (x, y, c)
-        = select (c == 3, select (display != 0, w, high (x, y, 3)), value);
     dt::interleaved_rgba (low);
     mask.dim (2).set_bounds (0, 1).set_stride (1);
     dt::schedule_rgba (get_target (), high, output, x, y, c);

@@ -107,10 +107,14 @@ main ()
   auto old_button = gtk::hold (button);
   check (room.open (photos[1]));
   wait ();
+  const auto before = room.current ()->document.editor.current ();
+  check (!room.add_operation ("cacorrect")
+         && room.current ()->document.editor.current () == before);
+  check (room.error () == "operation unavailable at this stage");
+  check (room.open (photos[1]));
+  wait ();
   const auto image = room.current ();
   auto &editor = image->document.editor;
-  const auto before = editor.current ();
-  check (!room.add_operation ("cacorrect") && editor.current () == before);
   // an existing revision can still carry the unsupported correction
   check (image->actions.send (editor.id (),
                               add_default{ { editor.next_instance ().value (),
