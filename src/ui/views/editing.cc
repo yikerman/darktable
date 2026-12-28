@@ -270,8 +270,14 @@ _profile_options (desk &d)
       { _ ("perceptual"), _ ("relative colorimetric"),
         C_ ("rendering intent", "saturation"), _ ("absolute colorimetric") },
       DT_INTENT_RELATIVE_COLORIMETRIC);
+  gtk_widget_set_tooltip_text (
+      GTK_WIDGET (intent),
+      _ ("rendering intent from the image to the softproof profile"));
   auto *bpc = files::toggle (printer, _ ("black point compensation"), true);
   auto *paper = files::toggle (printer, _ ("simulate paper"), state.paper);
+  gtk_widget_set_tooltip_text (
+      GTK_WIDGET (paper),
+      _ ("show paper white and black of the softproof profile"));
   auto *peak = bauhaus::slider (_ ("peak brightness"),
                                 { .min = DT_HDR_REFERENCE_WHITE_NITS,
                                   .max = DT_HDR_PQ_PEAK_NITS,
@@ -279,6 +285,8 @@ _profile_options (desk &d)
                                   .suffix = _ (" nits"),
                                   .logarithmic = true },
                                 DT_HDR_REFERENCE_WHITE_NITS, {});
+  gtk_widget_set_tooltip_text (
+      peak, _ ("peak brightness of the display\n203 nits - SDR white"));
   gtk_box_append (body, peak);
   gtk_box_append (body, GTK_WIDGET (printer));
 

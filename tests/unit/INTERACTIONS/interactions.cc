@@ -333,6 +333,42 @@ _device_menu (GtkWidget *options)
 }
 
 static void
+_check_tooltip (GtkWidget *control, const char *text)
+{
+  check (control);
+  const auto *tip = gtk_widget_get_tooltip_text (control);
+  check (tip && std::strstr (tip, text));
+}
+
+static void
+_warning_tooltips (desk &d)
+{
+  const auto check_options
+      = [&] (const char *action, std::initializer_list<const char *> tips)
+    {
+      d.show_options (action);
+      auto *window = GTK_WIDGET (d.window ());
+      wait ([&] { return _popup (window); });
+      auto *popup = GTK_POPOVER (_popup (window));
+      auto *control
+          = gtk_widget_get_first_child (gtk_popover_get_child (popup));
+      for (const auto *tip : tips)
+        {
+          _check_tooltip (control, tip);
+          control = gtk_widget_get_next_sibling (control);
+        }
+      send ("key Escape");
+      wait ([&] { return !_popup (window); });
+    };
+  check_options ("rawoverexposed",
+                 { "mark the clipped pixels", "mode = mark with solid color",
+                   "1.0 - white level\n0.0 - black level" });
+  check_options ("overexposed", { "too bright, too dark and too saturated",
+                                  "in EV, relatively to white (0 EV)",
+                                  "100% is peak medium luminance" });
+}
+
+static void
 _choose (desk &d, const char *name)
 {
   auto *options = _popup (_proof_button (d));
@@ -371,6 +407,9 @@ _profiles (desk &d)
                 { return gtk_widget_has_css_class (w, "bauhaus-slider"); });
   check (intent && bpc && paper && peak);
   check (!gtk_widget_get_mapped (paper) && gtk_widget_get_mapped (peak));
+  _check_tooltip (GTK_WIDGET (intent), "image to the softproof profile");
+  _check_tooltip (paper, "paper white and black");
+  _check_tooltip (peak, "203 nits - SDR white");
   auto *menu = _device_menu (options);
   const auto device = [&] { return d.settings ().text ("proof", "device"); };
   const auto prior = device ();
@@ -743,6 +782,7 @@ main ()
     _bindings (d);
     _files (d, paths);
     _keys (d);
+    _warning_tooltips (d);
     _proof (d);
     _profiles (d);
     _secondary (d);

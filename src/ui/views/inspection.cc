@@ -81,59 +81,80 @@ _warning_options (desk &d, bool raw)
   using namespace inspection;
   auto *box = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 2));
   const auto &enabled = raw ? sensor : gamut;
-  const auto choose
-      = [&] (const setting<int> &key, std::vector<std::string> names)
+  const auto choose = [&] (const setting<int> &key,
+                           std::vector<std::string> names, const char *tip)
     {
       std::vector<bauhaus::option> options;
       for (const auto &name : names)
         options.push_back ({ int (options.size ()), name });
-      gtk_box_append (box, bauhaus::chooser (
-                               _ (key.label), options, d.settings ().get (key),
-                               [&d, &key, &enabled] (int value)
-                                 {
-                                   d.settings ().set (key, value);
-                                   _warning (d, enabled, true);
-                                 },
-                               key.initial));
+      auto *control = bauhaus::chooser (
+          _ (key.label), options, d.settings ().get (key),
+          [&d, &key, &enabled] (int value)
+            {
+              d.settings ().set (key, value);
+              _warning (d, enabled, true);
+            },
+          key.initial);
+      gtk_widget_set_tooltip_text (control, tip);
+      gtk_box_append (box, control);
     };
   const auto limit = [&] (const setting<double> &key, double step, int digits,
-                          const char *suffix)
+                          const char *suffix, const char *tip)
     {
-      gtk_box_append (box,
-                      bauhaus::slider (
-                          _ (key.label),
-                          { .min = key.minimum,
-                            .max = key.maximum,
-                            .step = step,
-                            .reset = key.initial,
-                            .digits = unsigned (digits),
-                            .suffix = suffix },
-                          d.settings ().get (key),
-                          [&d, &key, &enabled] (drag_phase phase, double value)
-                            {
-                              if (phase == drag_phase::update
-                                  || phase == drag_phase::cancel)
-                                {
-                                  d.settings ().set (key, value);
-                                  _warning (d, enabled, true);
-                                }
-                            }));
+      auto *control = bauhaus::slider (
+          _ (key.label),
+          { .min = key.minimum,
+            .max = key.maximum,
+            .step = step,
+            .reset = key.initial,
+            .digits = unsigned (digits),
+            .suffix = suffix },
+          d.settings ().get (key),
+          [&d, &key, &enabled] (drag_phase phase, double value)
+            {
+              if (phase == drag_phase::update || phase == drag_phase::cancel)
+                {
+                  d.settings ().set (key, value);
+                  _warning (d, enabled, true);
+                }
+            });
+      gtk_widget_set_tooltip_text (control, tip);
+      gtk_box_append (box, control);
     };
   if (raw)
     {
-      choose (raw_mode, { _ ("mark with CFA color"),
-                          _ ("mark with solid color"), _ ("false color") });
+      choose (raw_mode,
+              { _ ("mark with CFA color"), _ ("mark with solid color"),
+                _ ("false color") },
+              _ ("select how to mark the clipped pixels"));
       choose (raw_scheme,
               { C_ ("solidcolor", "red"), C_ ("solidcolor", "green"),
-                C_ ("solidcolor", "blue"), C_ ("solidcolor", "black") });
-      limit (inspection::threshold, .01, 3, "");
+                C_ ("solidcolor", "blue"), C_ ("solidcolor", "black") },
+              _ ("select the solid color to indicate overexposure.\n"
+                 "will only be used if mode = mark with solid color"));
+      limit (inspection::threshold, .01, 3, "",
+             _ ("threshold of what shall be considered overexposed\n"
+                "1.0 - white level\n0.0 - black level"));
     }
   else
     {
-      choose (scheme, { _ ("black, white & gray"), _ ("red, blue & cyan"),
-                        _ ("purple, green & orange") });
-      limit (lower, 1, 2, _ (" EV"));
-      limit (upper, .1, 2, "%");
+      choose (scheme,
+              { _ ("black, white & gray"), _ ("red, blue & cyan"),
+                _ ("purple, green & orange") },
+              _ ("colors for too bright, too dark and too saturated"));
+      limit (lower, 1, 2, _ (" EV"),
+             _ ("clipping threshold for the black point,\n"
+                "in EV, relatively to white (0 EV).\n"
+                "8 bits sRGB clips blacks at -12.69 EV,\n"
+                "8 bits Adobe RGB clips blacks at -19.79 EV,\n"
+                "16 bits sRGB clips blacks at -20.69 EV,\n"
+                "typical fine-art mat prints produce black at -5.30 EV,\n"
+                "typical color glossy prints produce black at -8.00 EV,\n"
+                "typical B&W glossy prints produce black at -9.00 EV."));
+      /* xgettext:no-c-format */
+      limit (upper, .1, 2, "%",
+             _ ("clipping threshold for the white point.\n"
+                "100% is peak medium luminance."));
     }
   return GTK_WIDGET (box);
 }
