@@ -17,13 +17,6 @@ namespace dt
 {
 namespace
 {
-GtkWidget *
-_active (darkroom &room)
-{
-  auto *w = room.window (true);
-  return room.canvas (w && gtk_window_is_active (w));
-}
-
 action_spec
 _zoom (const char *name, const char *label, accelerator shortcut,
        void (*change) (GtkWidget *))
@@ -32,7 +25,7 @@ _zoom (const char *name, const char *label, accelerator shortcut,
            label,
            [change] (const action_call &call)
              {
-               if (auto *canvas = _active (*call.host.editor ()))
+               if (auto *canvas = call.host.editor ()->canvas ())
                  change (canvas);
              },
            { "darkroom" },
@@ -204,7 +197,24 @@ namespace parts
 {
 extern const part inspection_controls{
   .panels
-  = { { .name = "colorpicker",
+  = { { .name = "image_infos",
+        .label = N_ ("image information line"),
+        .views = { "darkroom" },
+        .side = panel_side::bottom_toolbar,
+        .position = 0,
+        .build = [] (desk &d)
+          { return panel_instance{ d.editor ()->information_line () }; },
+        .heading = false },
+      { .name = "snapshots",
+        .label = N_ ("snapshots"),
+        .views = { "darkroom" },
+        .side = panel_side::left,
+        .position = 5,
+        .build
+        = [] (desk &d) { return panel_instance{ d.editor ()->snapshots () }; },
+        .expanded = false,
+        .help = "module-reference/utility-modules/darkroom/snapshots/" },
+      { .name = "colorpicker",
         .label = N_ ("color picker"),
         .views = { "darkroom" },
         .side = panel_side::left,
@@ -214,7 +224,15 @@ extern const part inspection_controls{
         .expanded = false,
         .help = "module-reference/utility-modules/darkroom/color-picker/" } },
   .actions
-  = { _warning_action (true),
+  = { { "second_pin",
+        N_ ("toggle pinned state in second window"),
+        [] (const action_call &c) { c.host.editor ()->toggle_pin (); },
+        { "darkroom" } },
+      { "take_snapshot",
+        N_ ("take snapshot"),
+        [] (const action_call &c) { c.host.editor ()->take_snapshot (); },
+        { "darkroom" } },
+      _warning_action (true),
       _warning_action (false),
       _zoom ("zoom_closeup", N_ ("zoom close-up"), { GDK_KEY_1, GDK_ALT_MASK },
              [] (GtkWidget *canvas)

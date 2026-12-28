@@ -211,8 +211,8 @@ _ring (graph &result, const bound_target &target, scope_space type,
 
 static graph
 _measure (const scope_image &source, mode selected, bool vertical,
-          scope_space type, bool linear,
-          std::span<const std::array<float, 3>> samples, std::stop_token stop)
+          scope_space type, bool linear, std::span<const scope_point> samples,
+          std::stop_token stop)
 {
   check_canceled (stop);
   graph result;
@@ -251,18 +251,23 @@ _measure (const scope_image &source, mode selected, bool vertical,
     {
       check_canceled (stop);
       _ring (result, profile, type, linear);
-      if (!samples.empty ())
+      for (auto group : samples
+                            | std::views::chunk_by (
+                                [] (const scope_point &a, const scope_point &b)
+                                  { return a.target == b.target; }))
         {
-          auto swatches = image_buffer::allocate (
-              { 0, 0, int (samples.size ()), 1 }, codes.format ());
-          for (int i = 0; i < int (samples.size ()); ++i)
+          const int count = int (group.size ());
+          auto swatches
+              = image_buffer::allocate ({ 0, 0, count, 1 }, codes.format ());
+          for (int i = 0; i < count; ++i)
             {
               for (int c = 0; c < 3; ++c)
-                swatches (i, 0, c) = samples[i][c];
+                swatches (i, 0, c) = group[i].codes[c];
               swatches (i, 0, 3) = 1;
             }
-          const auto positions = _coordinates ({ swatches, profile }, type);
-          for (int i = 0; i < int (samples.size ()); ++i)
+          const auto positions
+              = _coordinates ({ swatches, group.front ().target }, type);
+          for (int i = 0; i < count; ++i)
             {
               const double x = positions (i, 0, 0), y = positions (i, 0, 1),
                            length = std::hypot (x, y);
@@ -594,7 +599,7 @@ struct scopes::state : std::enable_shared_from_this<state>
   std::optional<graph> reading{};
   std::optional<job<graph>> pending;
   std::weak_ptr<const view_frame> source, sampled;
-  std::vector<std::array<float, 3>> points;
+  std::vector<scope_point> points;
   std::vector<GtkWidget *> icons;
   gtk::wakeup done{ [this] { finish (); } };
   struct adjustment
@@ -1416,7 +1421,7 @@ scopes::refresh ()
   panel->refresh ();
 }
 void
-scopes::samples (std::vector<std::array<float, 3>> values)
+scopes::samples (std::vector<scope_point> values)
 {
   const auto view = panel->room.view ();
   const auto frame = view ? view->accepted () : nullptr;

@@ -101,6 +101,8 @@ darkroom::darkroom (editor_host place, catalog_store &store,
   gtk_overlay_add_overlay (center.get (), proof_label);
   information = GTK_LABEL (gtk_label_new (nullptr));
   gtk_label_set_ellipsize (information, PANGO_ELLIPSIZE_END);
+  gtk_label_set_ellipsize (footer.get (), PANGO_ELLIPSIZE_END);
+  gtk_widget_set_visible (information_line (), false);
   auto *info_widget = GTK_WIDGET (information);
   gtk_widget_set_can_target (info_widget, false);
   gtk_widget_set_visible (info_widget, false);
@@ -254,6 +256,7 @@ darkroom::arrange ()
   gtk_box_append (GTK_BOX (shell.center), widget ());
   gtk_widget_set_size_request (GTK_WIDGET (shell.right), 266, -1);
   gtk_box_append (shell.right, scopes ());
+  gtk_box_append (shell.right, snapshots ());
   for (const auto &page : pages)
     gtk_box_append (shell.right, GTK_WIDGET (page.get ()));
   status = GTK_LABEL (gtk_label_new (nullptr));
@@ -317,6 +320,7 @@ darkroom::disconnect ()
   info.reset ();
   panel_request = {};
   links.clear ();
+  comparison.reset ();
   samples.reset ();
   sampling.reset ();
   clear_sample ();
@@ -489,6 +493,7 @@ darkroom::open (version_id version, const std::string &name,
     host.report (name);
   gtk_widget_set_visible (proof_label, false);
   gtk_widget_set_visible (GTK_WIDGET (information), false);
+  gtk_widget_set_visible (information_line (), false);
   if (info)
     info->cancel ();
   info.reset ();
@@ -501,12 +506,14 @@ darkroom::open (version_id version, const std::string &name,
   masks.reset ();
   modules.reset ();
   for (auto *s : { &primary, &second })
-    if (s->canvas)
+    if (s->canvas && (s == &primary || !pin))
       {
         s->retire ();
         unbind_canvas (s->canvas.get (), s == &primary && !loading_screen);
       }
   graphs->refresh ();
+  if (comparison)
+    comparison->stop ();
   if (samples)
     samples->retire ();
   return true;
@@ -517,14 +524,15 @@ darkroom::restore (std::optional<version_id> failed)
 {
   if (shown)
     {
-      second.reference.reset ();
+      if (!pin)
+        second.reference.reset ();
       bind (primary);
       if (shown->presented)
         {
           show_loading ({});
           bind_panels ();
         }
-      if (second.window)
+      if (second.window && !pin)
         bind (second);
     }
   else
@@ -555,8 +563,7 @@ darkroom::bind (screen &s)
           gtk::connect (s.canvas.get (), "unmap", [&s] { s.retire (); }));
       if (&s == &second)
         {
-          gtk_window_set_child (s.window.get (), s.canvas.get ());
-          set_assessment (s.canvas.get (), second_assessment);
+          second_canvas ();
         }
       else
         {
@@ -807,7 +814,9 @@ darkroom::set_peaking (bool enabled)
 void
 darkroom::update_texture (screen &s)
 {
-  s.retire ();
+  if (s.peaking)
+    s.peaking->cancel ();
+  s.peaking.reset ();
   const auto accepted = s.view ? s.view->accepted () : nullptr;
   if (!accepted || !s.view->current (accepted->id) || !s.canvas
       || !gtk_widget_get_mapped (s.canvas.get ()))
@@ -886,6 +895,7 @@ darkroom::update_information ()
     info->cancel ();
   info.reset ();
   auto *label = GTK_WIDGET (information);
+  gtk_widget_set_visible (information_line (), false);
   gtk_widget_set_visible (label, false);
   if (!host.preferences || !shown || images.requested ())
     return;
@@ -959,67 +969,6 @@ darkroom::set_proof (std::optional<bound_target> target, bool paper,
     host.display_changed ();
   request (primary);
   request (second);
-}
-
-void
-darkroom::assess_second (bool enabled)
-{
-  second_assessment = enabled;
-  if (second.canvas)
-    set_assessment (second.canvas.get (), enabled);
-}
-
-void
-darkroom::toggle_second ()
-{
-  if (second.window
-      && gtk_widget_get_visible (GTK_WIDGET (second.window.get ())))
-    gtk_window_close (second.window.get ());
-  else
-    show_reference ({});
-}
-
-void
-darkroom::show_reference (std::optional<edit_session::snapshot> reference)
-{
-  second.reference = std::move (reference);
-  if (!second.window)
-    {
-      second.canvas = nullptr;
-      second.window
-          = open_window (gtk_window_get_application (primary.window.get ()),
-                         _ ("second preview"));
-      auto *window = second.window.get ();
-      gtk_window_set_transient_for (window, primary.window.get ());
-      gtk_window_set_destroy_with_parent (window, true);
-      gtk_window_set_hide_on_close (window, true);
-      follow_display (second);
-      if (host.shortcut)
-        bind_input (GTK_WIDGET (window),
-                    { .key = host.shortcut, .event = host.shortcut_event });
-      if (host.cancel_shortcut)
-        links.push_back (
-            gtk::connect (window, "notify::is-active",
-                          [cancel = host.cancel_shortcut] (GtkWindow *w)
-                            {
-                              if (!gtk_window_is_active (w))
-                                cancel ();
-                            }));
-      if (host.display_changed)
-        links.push_back (
-            gtk::connect (window, "notify::visible", host.display_changed));
-    }
-  gtk_window_set_title (second.window.get (), second.reference
-                                                  ? _ ("snapshot")
-                                                  : _ ("second preview"));
-  gtk_window_present (second.window.get ());
-  if (shown && !images.requested ())
-    {
-      if (!second.canvas)
-        bind (second);
-      else
-        request (second);
-    }
 }
 
 void
@@ -1097,13 +1046,9 @@ darkroom::take_canvas ()
     return;
   sampling = claim_canvas (
       primary.canvas.get (),
-      { .drag =
-            [this] (drag_phase phase, pointer_sample p,
-                    const canvas_frame &frame)
-          {
-            pick (phase, p, frame);
-            return true;
-          },
+      { .drag = [this] (drag_phase phase, pointer_sample p,
+                        const canvas_frame &frame)
+          { return pick (phase, p, frame); },
         .secondary
         = [this] (pointer_sample, const canvas_frame &) { sampling->end (); },
         .overlay = [this] (GtkSnapshot *snapshot, const canvas_frame &frame)
@@ -1216,8 +1161,12 @@ darkroom::measure_sample (GdkModifierType modifiers)
   const auto id = present (measurement.through);
   if (current->extent != sample_extent::whole)
     {
+      // normalized image edges refer to the full photograph. rounding a
+      // preview grid outward must not enlarge the selected region
+      auto geometry = frame->request->options;
+      geometry.grid = {};
       const edit_projection projection (*root, id, original_frame (*input),
-                                        frame->request->options);
+                                        geometry);
       const auto region
           = selection->region (projection.map, projection.bounds);
       if (!region
@@ -1376,14 +1325,16 @@ darkroom::select_scope ()
   observe ({});
 }
 
-void
+bool
 darkroom::pick (drag_phase phase, pointer_sample p, const canvas_frame &frame)
 {
-  if (phase == drag_phase::cancel || !primary.view->current (frame.image->id))
+  if (phase == drag_phase::cancel
+      || frame.image->request->closure.root
+             != shown->edit->document.editor.current ())
     {
       if (selection)
         clear_sample ();
-      return;
+      return false;
     }
   const auto r = frame.map.bounds;
   const auto position = frame.map.reverse ({ p.x, p.y });
@@ -1392,7 +1343,7 @@ darkroom::pick (drag_phase phase, pointer_sample p, const canvas_frame &frame)
   if (phase == drag_phase::begin)
     {
       if (point.x < 0 || point.y < 0 || point.x >= 1 || point.y >= 1)
-        return;
+        return false;
       if (picker && picker->pending)
         {
           picker->pending->cancel ();
@@ -1401,7 +1352,7 @@ darkroom::pick (drag_phase phase, pointer_sample p, const canvas_frame &frame)
       selection = sample_box{ point, point };
     }
   else if (!selection)
-    return;
+    return false;
   const bool area = picker && picker->extent == sample_extent::area;
   point.x = std::clamp (point.x, 0., area ? 1. : 1. - .5 / r.width);
   point.y = std::clamp (point.y, 0., area ? 1. : 1. - .5 / r.height);
@@ -1410,9 +1361,12 @@ darkroom::pick (drag_phase phase, pointer_sample p, const canvas_frame &frame)
     selection->start = point;
   sampling->redraw ();
   if (phase != drag_phase::end)
-    return;
+    return true;
   if (picker)
-    return measure_sample (p.modifiers);
+    {
+      measure_sample (p.modifiers);
+      return true;
+    }
   const auto &stack = frame.image->request->closure.root->stack;
   std::optional<instance_id> through;
   if (!stack.empty () && stack.back ().params.is<exposure_settings> ())
@@ -1422,12 +1376,15 @@ darkroom::pick (drag_phase phase, pointer_sample p, const canvas_frame &frame)
   selection.reset ();
   observe ({ { measurement_kind::picker, measurement_space::working, region,
                through } });
+  return true;
 }
 
 void
 darkroom::refresh_readings ()
 {
   graphs->refresh ();
+  if (comparison)
+    comparison->refresh ();
   if (samples)
     samples->refresh ();
   const auto result = primary.view->accepted ();
@@ -1492,7 +1449,8 @@ darkroom::refresh_readings ()
 void
 darkroom::request (screen &s)
 {
-  if (!shown || images.requested () || !s.window
+  const bool pinned = &s == &second && pin.has_value ();
+  if (!shown || (!pinned && images.requested ()) || !s.window
       || !gtk_widget_get_visible (GTK_WIDGET (s.window.get ())))
     return;
   s.retire ();
@@ -1511,7 +1469,7 @@ darkroom::request (screen &s)
         }
       decode_missing ();
       // until then the last picture stays
-      auto original = shown->originals.find (*root);
+      auto original = pinned ? s.input : shown->originals.find (*root);
       s.waiting = !original;
       if (s.waiting)
         {
@@ -1568,7 +1526,8 @@ darkroom::request (screen &s)
                                        == root->stack.end ();
                        });
       options.measurements = s.readings;
-      s.view->request (capture_request (root, doc.resources, options));
+      s.view->request (
+          capture_request (root, pinned ? *pin : doc.resources, options));
       progress ();
     }
   catch (const std::exception &error)
@@ -1600,7 +1559,8 @@ darkroom::decode_missing ()
   std::vector<edit_session::snapshot> roots;
   const auto &doc = shown->edit->document;
   for (const auto *s : { &primary, &second })
-    if (s->window && gtk_widget_get_visible (GTK_WIDGET (s->window.get ())))
+    if ((s == &primary || !pin) && s->window
+        && gtk_widget_get_visible (GTK_WIDGET (s->window.get ())))
       roots.push_back (s->reference.value_or (doc.editor.current ()));
   shown->originals.want (roots, doc.resources, workers, progress.remote ());
 }
@@ -1608,9 +1568,10 @@ darkroom::decode_missing ()
 bool
 darkroom::busy () const
 {
-  return (samples && samples->busy ()) || primary.rescale || second.rescale
-         || info || (picker && (picker->pending || picker->waiting))
-         || panel_request || images.requested () || images.saving () || depart
+  return (comparison && comparison->busy ()) || (samples && samples->busy ())
+         || primary.rescale || second.rescale || info
+         || (picker && (picker->pending || picker->waiting)) || panel_request
+         || images.requested () || images.saving () || depart
          || (modules && modules->loading_recipe ())
          || (masks && masks->busy ()) || (shown && shown->originals.busy ())
          || primary.peaking || second.peaking
@@ -1718,7 +1679,8 @@ darkroom::poll ()
         return;
       report ({});
       primary.view.reset ();
-      second.view.reset ();
+      if (!pin)
+        second.view.reset ();
       shown = std::make_shared<photograph> (images.current (),
                                             std::move (*source));
       restore ();
@@ -1729,8 +1691,12 @@ darkroom::poll ()
       try
         {
           const auto text = done->get ();
-          gtk_label_set_text (information, text.c_str ());
-          gtk_widget_set_visible (GTK_WIDGET (information), !text.empty ());
+          auto *label = host.preferences->get (inspection::info_position) == 3
+                                && gtk_widget_get_parent (information_line ())
+                            ? footer.get ()
+                            : information;
+          gtk_label_set_text (label, text.c_str ());
+          gtk_widget_set_visible (GTK_WIDGET (label), !text.empty ());
         }
       catch (const std::exception &e)
         {

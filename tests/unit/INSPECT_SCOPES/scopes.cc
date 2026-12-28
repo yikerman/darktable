@@ -13,9 +13,11 @@
 #include "ops/colorharmonizer/panel.hpp"
 #include "runtime/photo.h"
 #include "tests/unit/INPUT/fixtures.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 #include "ui/gui/workspace.hpp"
 #include "ui/views/darkroom.hpp"
+#include "ui/views/inspection.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -168,6 +170,140 @@ _send (std::string sequence)
           && !status);
 }
 
+static bool
+_marker (GtkWidget *graph, bool center)
+{
+  gtk_test_widget_wait_for_draw (graph);
+  const int w = gtk_widget_get_width (graph),
+            h = gtk_widget_get_height (graph);
+  g_autoptr (GdkPaintable) paintable = gtk_widget_paintable_new (graph);
+  auto *snapshot = gtk_snapshot_new ();
+  gdk_paintable_snapshot (paintable, GDK_SNAPSHOT (snapshot), w, h);
+  g_autoptr (GskRenderNode) node = gtk_snapshot_free_to_node (snapshot);
+  _check (node);
+  auto *surface = cairo_image_surface_create (CAIRO_FORMAT_ARGB32, w, h);
+  auto *cr = cairo_create (surface);
+  gsk_render_node_draw (node, cr);
+  cairo_surface_flush (surface);
+  const auto *data = cairo_image_surface_get_data (surface);
+  const int stride = cairo_image_surface_get_stride (surface);
+  int white = 0;
+  for (int y = center ? h / 2 - 6 : 0; y < (center ? h / 2 + 6 : h / 4); ++y)
+    for (int x = center ? w / 2 - 6 : 0; x < (center ? w / 2 + 6 : w); ++x)
+      {
+        const auto *p = data + y * stride + 4 * x;
+        if (std::min ({ p[0], p[1], p[2] }) > 220)
+          ++white;
+      }
+  cairo_destroy (cr);
+  cairo_surface_destroy (surface);
+  return white >= 4;
+}
+
+using readings = std::vector<picker_values>;
+
+static panel_content
+_probe (const panel_context &, instance_id)
+{
+  auto *widget = gtk_label_new (nullptr);
+  auto &curves = gtk::attach<readings> (widget);
+  return { .widget = widget,
+           .primary = widget,
+           .samples = [&curves] (auto working, auto)
+             { curves.assign (working.begin (), working.end ()); } };
+}
+
+static void
+_markers (darkroom &room, work_queue &queue, instance_id exposure)
+{
+  const std::array panels{ panel_definition{ "exposure", "exposure",
+                                             _probe } };
+  room.set_panels (panels);
+  _check (room.panels ()->focus (exposure));
+  auto *widget = room.panels ()->control (exposure);
+  auto &curves = present (gtk::attached<readings> (widget));
+  auto *mode = gtk_widget_get_first_child (room.scopes ());
+  gtk_drop_down_set_selected (GTK_DROP_DOWN (mode), 5);
+  _wait ([&] { return !room.busy (); });
+  screen_picker picker (room, queue, nullptr);
+  const auto view = room.view ();
+  const auto original = view->accepted ();
+  const auto show = [&] (auto working, auto output, bool gray)
+    {
+      auto image = *original->request->closure.root;
+      image.working = working;
+      image.output.type = output;
+      auto request = capture_request (cases::valid (image),
+                                      original->request->closure.resources,
+                                      original->request->options);
+      auto frame = std::make_shared<render_frame> (*original->frame);
+      auto pixels = image_buffer::allocate (
+          { 0, 0, 5, 3 }, { color_model::rgb, channel_role::padding });
+      for (int y = 0; y < 3; ++y)
+        for (int x = 0; x < 5; ++x)
+          for (int c = 0; c < 4; ++c)
+            pixels (x, y, c) = c == 3 || (x >= 2 && (gray || c == 0));
+      frame->scope = scope_image{ pixels, request->delivery };
+      _check (view->accept (view->request (request), frame));
+      picker.refresh ();
+    };
+  const auto wait = [&] { _wait ([&] { return !picker.busy (); }); };
+  auto *header = gtk_widget_get_first_child (picker.widget ());
+  auto *button = gtk_widget_get_first_child (header);
+  auto *add = gtk_widget_get_last_child (header);
+  show (DT_COLORSPACE_LIN_REC709, DT_COLORSPACE_SRGB, true);
+  g_autoptr (GListModel) controls = gtk_widget_observe_controllers (button);
+  for (guint i = 0; i < g_list_model_get_n_items (controls); ++i)
+    {
+      g_autoptr (GObject) c = G_OBJECT (g_list_model_get_item (controls, i));
+      if (GTK_IS_GESTURE_CLICK (c)
+          && gtk_gesture_single_get_button (GTK_GESTURE_SINGLE (c))
+                 == GDK_BUTTON_SECONDARY)
+        g_signal_emit_by_name (c, "pressed", 1, 2., 2.);
+    }
+  wait ();
+  _check (gtk_widget_get_sensitive (add));
+  g_signal_emit_by_name (add, "clicked");
+  wait ();
+  _check (curves.size () == 1);
+  const double middle = std::pow ((.5 + .055) / 1.055, 2.4);
+  g_print ("sRGB midpoint %.6f\n", curves.front ().mean[0]);
+  _check (std::abs (curves.front ().mean[0] - middle) < 1e-5);
+  _check (curves.front ().minimum[0] == 0
+          && std::abs (curves.front ().maximum[0] - 1) < 1e-5);
+
+  show (DT_COLORSPACE_LIN_REC709, DT_COLORSPACE_SRGB, false);
+  wait ();
+  auto *stat = GTK_DROP_DOWN (gtk_widget_get_prev_sibling (add));
+  auto *overlay = mode;
+  while (overlay && !GTK_IS_OVERLAY (overlay))
+    overlay = gtk_widget_get_next_sibling (overlay);
+  _check (overlay);
+  auto *graph = gtk_overlay_get_child (GTK_OVERLAY (overlay));
+  gtk_drop_down_set_selected (stat, 1);
+  _wait ([&] { return _marker (graph, true); });
+  gtk_drop_down_set_selected (stat, 2);
+  _wait ([&] { return _marker (graph, false); });
+
+  g_signal_emit_by_name (button, "clicked");
+  wait ();
+  g_signal_emit_by_name (add, "clicked");
+  wait ();
+  auto *row = gtk_widget_get_last_child (picker.widget ());
+  auto *lock = gtk_widget_get_prev_sibling (gtk_widget_get_last_child (row));
+  gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (lock), true);
+  wait ();
+  _check (curves.size () == 2 && std::abs (curves.back ().mean[0] - 1) < 1e-5);
+  show (DT_COLORSPACE_LIN_REC2020, DT_COLORSPACE_BRG, false);
+  wait ();
+  const auto &red = curves.back ().mean;
+  g_print ("locked red in Rec.2020 %.6f %.6f %.6f\n", red[0], red[1], red[2]);
+  _check (std::abs (red[0] - .6274f) < .0002f
+          && std::abs (red[1] - .0691f) < .0002f
+          && std::abs (red[2] - .0164f) < .0002f);
+  _wait ([&] { return _marker (graph, false); });
+}
+
 int
 main ()
 {
@@ -274,7 +410,8 @@ main ()
         display.refresh ();
         if (selection == 5)
           {
-            display.samples ({ { 1.f, 0.f, 0.f }, { 0.f, 1.f, 0.f } });
+            display.samples ({ { { 1.f, 0.f, 0.f }, pixels->scope->target },
+                               { { 0.f, 1.f, 0.f }, pixels->scope->target } });
             gtk_widget_set_visible (display.widget (), false);
             gtk_widget_set_visible (display.widget (), true);
           }
@@ -330,6 +467,7 @@ main ()
     _check (std::abs (imported.anchor_hue - harmony_to_ucs (.25f)) < .0001f);
     panel.unbind ();
     gtk_window_destroy (host);
+    _markers (room, queue, exposure);
     bool left = false;
     room.leave (
         [&] (std::string error)

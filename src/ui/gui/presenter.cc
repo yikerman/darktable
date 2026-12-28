@@ -265,7 +265,26 @@ _snapshot (GtkWidget *widget, GtkSnapshot *snapshot)
   if (!state.layer
       || !state.layer->draw (snapshot, state.texture.get (), *state.presented,
                              rect))
-    gtk_snapshot_append_texture (snapshot, state.texture.get (), &rect);
+    {
+      // scale quantized values directly to device pixels, without an
+      // intermediate logical-pixel raster on the Cairo renderer
+      const auto device = gtk_widget_get_scale_factor (widget);
+      if (map->scale * device > 1 && state.original)
+        {
+          gtk_snapshot_save (snapshot);
+          gtk_snapshot_scale (snapshot, 1.f / device, 1.f / device);
+          graphene_rect_t physical;
+          graphene_rect_init (&physical, rect.origin.x * device,
+                              rect.origin.y * device, rect.size.width * device,
+                              rect.size.height * device);
+          gtk_snapshot_append_scaled_texture (snapshot, state.texture.get (),
+                                              GSK_SCALING_FILTER_NEAREST,
+                                              &physical);
+          gtk_snapshot_restore (snapshot);
+        }
+      else
+        gtk_snapshot_append_texture (snapshot, state.texture.get (), &rect);
+    }
   if (state.assessment || state.options.margin)
     gtk_snapshot_pop (snapshot);
   if (state.overlay)

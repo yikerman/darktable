@@ -6,7 +6,7 @@
 */
 
 #include "ops/exposure/settings.h"
-#include "tests/unit/INPUT/fixtures.h"
+#include "tests/unit/RAW_LAYOUT/fixtures.h"
 #include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 #include "ui/views/darkroom.hpp"
@@ -25,7 +25,15 @@ main ()
   const auto path = paths.home / "chart.tif",
              mosaic = paths.home / "camera.dng";
   cases::write_chart (path);
-  cases::write_bayer (mosaic);
+  // a fresh photo without clipped highlights gets one automatic undo entry
+  cases::write_sensor (
+      mosaic, { .kind = input_kind::bayer, .orientation = 6 },
+      [] (int, int) { return 1.f; },
+      [] (TIFF *raw)
+        {
+          const std::uint32_t area[]{ 1, 3, 4, 8 };
+          TIFFSetField (raw, TIFFTAG_ACTIVEAREA, area);
+        });
   const auto a = import_source (store, events, path);
   const auto b = import_source (store, events, mosaic);
   const instance_id target{ 3 };

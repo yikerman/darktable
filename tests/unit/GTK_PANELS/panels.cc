@@ -141,12 +141,15 @@ main ()
     auto *take = _named (GTK_WIDGET (host), "take snapshot");
     if (!take)
       return 20;
-    auto *history = gtk_widget_get_parent (take);
+    auto *original_row = _named (GTK_WIDGET (host), "0   original");
+    if (!original_row)
+      return 22;
     g_signal_emit_by_name (take, "clicked");
-    g_signal_emit_by_name (gtk_widget_get_first_child (history), "clicked");
+    g_signal_emit_by_name (original_row, "clicked");
     if (editor.current () != original || editor.revisions ().size () != 2)
       return 8;
-    g_signal_emit_by_name (_named (GTK_WIDGET (host), "compare snapshot 1"),
+    g_signal_emit_by_name (gtk_widget_get_next_sibling (_named (
+                               GTK_WIDGET (host), "compare snapshot 1")),
                            "clicked");
     _wait ([&] { return !room.busy (); });
     if (room.view (true)->accepted ()->request->closure.root != edited

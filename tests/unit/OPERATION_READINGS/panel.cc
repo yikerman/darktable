@@ -49,8 +49,20 @@ _wait (auto ready, std::source_location at = std::source_location::current ())
 }
 
 static void
+_pointer (const char *command)
+{
+  int status = 0;
+  _check (
+      g_spawn_command_line_sync (command, nullptr, nullptr, &status, nullptr)
+      && !status);
+}
+
+static void
 _preview (GtkApplication *app, const cases::profile &paths)
 {
+  // at 2x the initial Xvfb pointer opens the quick access tooltip while
+  // switching photos, triggering GTK 4.24.2's duplicate frame submission
+  _pointer ("xdotool mousemove 1 1");
   catalog_store store (paths.database);
   edit_events events;
   work_queue workers;
@@ -268,10 +280,7 @@ _graph (const cases::profile &paths)
                   "windowfocus --sync mousemove --window %@ {} {} {}",
                   std::lround (q.x * scale), std::lround (q.y * scale),
                   gesture);
-              int status = 0;
-              _check (g_spawn_command_line_sync (command.c_str (), nullptr,
-                                                 nullptr, &status, nullptr)
-                      && !status);
+              _pointer (command.c_str ());
             };
           const int original = gtk_widget_get_height (graph);
           send (original - 3, "mousedown 1");

@@ -23,6 +23,7 @@ namespace dt
 class desk;
 class scopes;
 class screen_picker;
+class snapshot_panel;
 void proof_in_darkroom (desk &d, version_id id, const bound_target &printer,
                         bool override_output);
 class mask_editor;
@@ -146,6 +147,19 @@ public:
                   const std::string &name = {});
   void assess_second (bool enabled);
   void toggle_second ();
+  void toggle_pin ();
+  bool
+  pinned () const
+  {
+    return pin.has_value ();
+  }
+  GtkWidget *
+  information_line () const
+  {
+    return GTK_WIDGET (footer.get ());
+  }
+  GtkWidget *snapshots ();
+  void take_snapshot ();
   GtkWidget *color_picker ();
   void configure_inspection ();
   void set_warnings (std::optional<gamut_warning> gamut,
@@ -214,6 +228,10 @@ private:
   edit_switch images;
   bool owned;
   screen primary, second;
+  std::optional<revision_resources> pin{};
+  gtk::weak<GtkToggleButton> pin_button{};
+  friend class snapshot_panel;
+  std::unique_ptr<snapshot_panel> comparison{};
   std::optional<bound_target> simulation;
   bool simulate_paper = false;
   std::string proof_name;
@@ -260,6 +278,8 @@ private:
   std::array<bool, 2> sides{ true, true };
   GtkLabel *loading;
   GtkLabel *information;
+  gtk::owned<GtkLabel> footer
+      = gtk::hold (GTK_LABEL (gtk_label_new (nullptr)));
   std::optional<job<std::string>> info{};
   void update_information ();
   void draw_overlays (GtkSnapshot *snapshot, const canvas_frame &frame);
@@ -299,12 +319,13 @@ private:
   void restore_sample_mode (const sample_target &target);
   void clear_sample ();
   void take_canvas ();
-  void pick (drag_phase phase, pointer_sample p, const canvas_frame &frame);
+  bool pick (drag_phase phase, pointer_sample p, const canvas_frame &frame);
   void draw_selection (GtkSnapshot *snapshot, const canvas_frame &frame);
   void poll ();
   void bind (screen &s);
   void bind_panels ();
   void show_reference (std::optional<edit_session::snapshot> reference);
+  void second_canvas ();
   void request (screen &s);
   void decode_missing ();
   void follow_display (screen &s);

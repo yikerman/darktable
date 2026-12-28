@@ -108,3 +108,22 @@ private:
   std::shared_ptr<state> data;
 };
 }
+
+namespace dt
+{
+class snapshot_panel
+{
+public:
+  explicit snapshot_panel (darkroom &room);
+  ~snapshot_panel ();
+  GtkWidget *widget () const;
+  void stop ();
+  void refresh ();
+  void capture ();
+  bool busy () const;
+
+private:
+  struct state;
+  std::shared_ptr<state> data;
+};
+}

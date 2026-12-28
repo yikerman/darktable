@@ -12,7 +12,10 @@
 #include "tests/unit/support/gtk_x11.h"
 #include "tests/unit/support/press.h"
 #include "tests/unit/support/profile.h"
+#include "ui/gui/guides.hpp"
 #include "ui/libs/file_jobs.hpp"
+#include "ui/views/inspection.hpp"
+#include "ui/views/preview.hpp"
 #include <algorithm>
 
 #include <format>
@@ -212,8 +215,35 @@ _files (desk &d, const cases::profile &paths)
   // the output clips at 1 before the device limit of 2
   check (frame->pixels (0, 0, 0) == 1.f
          && std::abs (frame->pixels (0, 0, 1) - .25f) < 5e-5f);
+  auto &settings = d.settings ();
+  const auto color = settings.get (guide_color);
+  const auto original = room.current ()->document.editor.current ();
+  send ("key g ctrl+o o shift+o ctrl+b ctrl+shift+f");
+  wait (
+      [&]
+        {
+          return settings.get (show_guides)
+                 && settings.get (guide_color) != color
+                 && settings.get (inspection::gamut)
+                 && settings.get (inspection::sensor)
+                 && settings.get (inspection::assess) && settings.get (peaking)
+                 && !d.busy ();
+        });
+  check (room.view ()->accepted ()->frame->warnings.has_value ());
   send ("key ctrl+e");
   wait ([&] { return !d.busy () && fs::exists (folder / "a_02.jpg"); });
+  send ("key ctrl+g shift+o g ctrl+b ctrl+shift+f");
+  wait (
+      [&]
+        {
+          return !settings.get (show_guides)
+                 && !settings.get (inspection::gamut)
+                 && !settings.get (inspection::sensor)
+                 && !settings.get (inspection::assess)
+                 && !settings.get (peaking) && !d.busy ();
+        });
+  check (room.current ()->document.editor.current () == original
+         && !room.view ()->accepted ()->frame->warnings);
   check (d.run ("proof") && d.run ("export"));
   _wait (d);
   check (d.run ("add_exposure"));

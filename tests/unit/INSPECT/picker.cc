@@ -5,12 +5,15 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "ops/lut3d/settings.h"
 #include "tests/unit/INPUT/fixtures.h"
 #include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 #include "ui/views/darkroom.hpp"
 
 #include <cmath>
+#include <format>
+#include <fstream>
 #include <semaphore>
 #include <source_location>
 
@@ -174,6 +177,7 @@ main ()
     gtk_test_widget_wait_for_draw (row);
     auto &test = present (gtk::attached<panel> (row));
     std::vector<picked_colors> readings;
+    unsigned prepared = 0;
     const auto arm = [&] (unsigned control)
       {
         test.context.pick_area ({ test.controls.at (control), target,
@@ -181,10 +185,15 @@ main ()
                                   sample_extent::area, true },
                                 [&]
                                   {
+                                    ++prepared;
                                     return [&] (const picked_colors &v)
                                       { readings.push_back (v); };
                                   });
       };
+    // the 3x2 preview rounds both edges of the 5x3 original outwards
+    set_magnification (canvas, { zoom_mode::fixed, .5 });
+    _wait (ready);
+    _check (canvas_mapping (canvas)->bounds == pixel_rect{ 0, 0, 3, 2 });
     arm (0);
     _wait (ready);
     _check (readings.size () == 1);
@@ -210,6 +219,8 @@ main ()
               });
         entered.acquire ();
       };
+    set_magnification (canvas, { zoom_mode::fixed, 1 });
+    _wait (ready);
     hold ();
     arm (1);
     const auto proof = bind_target (
@@ -221,18 +232,74 @@ main ()
     _wait (ready);
     _check (readings.size () == 2
             && readings.back ().input.mean == first.input.mean);
+    fit_canvas (canvas);
+    gtk_window_set_title (room.window (), "dt-inspect");
+    gtk_test_widget_wait_for_draw (canvas);
+    _wait (ready);
+    const auto move = [&] (point_in<space::shown> sample)
+      {
+        const auto at = canvas_mapping (canvas)->forward (sample);
+        const graphene_point_t from{ float (at.x), float (at.y) };
+        graphene_point_t to{};
+        _check (gtk_widget_compute_point (canvas, GTK_WIDGET (room.window ()),
+                                          &from, &to));
+        return std::format ("mousemove --window %1 {} {} ", int (to.x * scale),
+                            int (to.y * scale));
+      };
+    const auto send = [] (const std::string &commands)
+      {
+        int status;
+        _check (g_spawn_command_line_sync (commands.c_str (), nullptr, nullptr,
+                                           &status, nullptr)
+                && !status);
+      };
+    const std::string focus
+        = "xdotool search --onlyvisible --name ^dt-inspect$ "
+          "windowraise windowfocus --sync ";
+    const auto screen = canvas_mapping (canvas).value ();
+    const auto margin = screen.reverse ({ 2., 2. });
+    const auto prepared_before = prepared;
+    // a press in the margin must not extend the remembered area
+    send (focus + move (margin) + "mousedown 1 mouseup 1");
+    for (const auto &[key, modifier] :
+         std::array{ std::pair{ "ctrl", GDK_CONTROL_MASK },
+                     std::pair{ "shift", GDK_SHIFT_MASK } })
+      {
+        const auto count = readings.size ();
+        send (focus + move ({ 1., 1. }) + "mousedown 1 " + move ({ 3., 1. })
+              + "keydown " + key + " mouseup 1 keyup " + key);
+        _wait ([&] { return readings.size () > count && ready (); });
+        _check (readings.back ().modifiers == modifier);
+        _check (readings.back ().input.mean
+                == std::array<float, 3>{ 0, .5, .5 });
+      }
+    _check (prepared == prepared_before + 2);
+    // a pending proof refresh must not discard the selection
+    const auto count_before_proof = readings.size ();
+    hold ();
+    room.set_proof ({});
+    send (focus + move ({ 1., 1. }) + "mousedown 1 " + move ({ 3., 1. })
+          + "keydown ctrl mouseup 1 keyup ctrl");
+    gtk_test_widget_wait_for_draw (canvas);
+    release.release ();
+    _wait (ready);
+    _check (readings.size () == count_before_proof + 1);
+    _check (readings.back ().modifiers == GDK_CONTROL_MASK);
+    room.set_proof (proof);
+    _wait (ready);
+    const auto count_before_cancel = readings.size ();
     hold ();
     arm (0);
     _check (room.key (GDK_KEY_Escape, {}));
     release.release ();
     _wait (ready);
-    _check (readings.size () == 2);
+    _check (readings.size () == count_before_cancel);
     hold ();
     arm (1);
     _check (room.open (photo));
     release.release ();
     _wait (ready);
-    _check (readings.size () == 2);
+    _check (readings.size () == count_before_cancel);
     const auto accepted = room.current ()->document.editor.current ();
     auto *samples = room.color_picker ();
     auto *header = gtk_widget_get_first_child (samples);
@@ -258,6 +325,157 @@ main ()
     _check (!room.view ()->accepted ()->frame->warnings);
     _check (sampled == gtk_label_get_text (label));
     _check (room.key (GDK_KEY_Escape, {}));
+    room.take_snapshot ();
+    const auto image = room.current ();
+    auto &edits = image->document.editor;
+    _check (image->actions.send (
+                edits.id (), set_exposure{ target, exposure_field::ev, -1 })
+            == action_result::changed);
+    _wait (ready);
+    const auto darker = edits.current ();
+    auto *bar = gtk_widget_get_first_child (room.snapshots ());
+    auto *saved
+        = gtk_widget_get_first_child (gtk_widget_get_next_sibling (bar));
+    auto *split = gtk_widget_get_first_child (saved);
+    auto *restore
+        = gtk_widget_get_next_sibling (gtk_widget_get_next_sibling (split));
+    g_signal_emit_by_name (split, "clicked");
+    _wait (ready);
+    gtk_test_widget_wait_for_draw (room.canvas ());
+    g_signal_emit_by_name (gtk_widget_get_last_child (bar), "clicked");
+    auto *side
+        = gtk_widget_get_next_sibling (gtk_widget_get_first_child (bar));
+    gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (side), true);
+    gtk_test_widget_wait_for_draw (room.canvas ());
+    _check (edits.current () == darker);
+    const auto count = edits.revisions ().size ();
+    g_signal_emit_by_name (restore, "clicked");
+    _wait (ready);
+    _check (*edits.current () == *accepted
+            && edits.revisions ().size () == count + 1);
+    room.history (false);
+    _wait (ready);
+    _check (edits.current () == darker);
+    _check (room.key (GDK_KEY_Escape, {}));
+    room.toggle_second ();
+    _wait (ready);
+    auto *other = room.canvas (true);
+    gtk_test_widget_wait_for_draw (other);
+    const auto second = room.view (true);
+    const auto unframed = canvas_mapping (other)->scale;
+    room.assess_second (true);
+    _check (canvas_mapping (other)->scale < unframed);
+    set_magnification (other, { zoom_mode::fixed, 2 });
+    _wait (ready);
+    room.toggle_pin ();
+    _check (room.pinned ());
+    const auto next = paths.output / "turned.tif";
+    cases::write_chart (next, 6);
+    const auto turned = import_source (store, events, next);
+    _check (room.open (turned));
+    _wait (ready);
+    const auto alternate = room.current ();
+    _check (alternate != image && room.view (true) == second);
+    _check (second->accepted ()->request->closure.root == darker);
+    _check (canvas_magnification (other).scale == 2);
+    room.set_proof ({});
+    _wait (ready);
+    _check (!second->accepted ()->frame->display->proof);
+    room.set_proof (proof);
+    room.set_warnings (gamut_warning{}, raw_warning{});
+    room.set_peaking (true);
+    _wait (ready);
+    _check (second->accepted ()->frame->display->proof == proof
+            && !second->accepted ()->frame->warnings);
+    _check (room.view ()->accepted ()->frame->warnings.has_value ());
+    room.add_exposure ();
+    _wait (ready);
+    _check (second->accepted ()->request->closure.root == darker);
+    room.toggle_pin ();
+    _wait (ready);
+    _check (!room.pinned () && room.view (true) != second);
+    _check (room.view (true)->accepted ()->request->closure.root
+            == alternate->document.editor.current ());
+    _check (canvas_magnification (other).scale == 2);
+    room.toggle_second ();
+
+    const auto copy = duplicate_version (store, events, turned, false);
+    const auto preview = duplicate_version (store, events, turned, false);
+    const auto path = paths.output / "look.cube";
+    std::ofstream (path) << "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 "
+                            "1\n1 0 1\n0 1 1\n1 1 1\n";
+    const auto table = ops::read_lut3d (path);
+    _check (std::filesystem::remove (path));
+    const auto asset = alternate->document.own (table.cube);
+    const ops::lut3d_settings lut{ .cube = asset,
+                                   .level = table.level,
+                                   .filepath = "look.cube" };
+    const instance_id id{ 42 };
+    auto &editor = alternate->document.editor;
+    _check (alternate->actions.send (editor.id (),
+                                     add_default{ { id, lut, false } })
+            == action_result::changed);
+    _wait (ready);
+    room.take_snapshot ();
+    const auto disabled = editor.current ();
+    _check (alternate->actions.send (editor.id (), set_enabled{ id, true })
+            == action_result::changed);
+    _wait (ready);
+    room.take_snapshot ();
+    auto *active
+        = gtk_widget_get_last_child (gtk_widget_get_next_sibling (bar));
+    auto *inactive = gtk_widget_get_prev_sibling (active);
+    auto *apply
+        = gtk_widget_get_prev_sibling (gtk_widget_get_last_child (inactive));
+    auto *compare
+        = gtk_widget_get_next_sibling (gtk_widget_get_first_child (active));
+
+    _check (room.open (copy));
+    _wait (ready);
+    const auto restored = room.current ();
+    _check (!restored->document.resources.assets.contains (asset));
+    g_signal_emit_by_name (apply, "clicked");
+    _wait (ready);
+    _check (*restored->document.editor.current () == *disabled);
+    _check (restored->document.resources.assets.contains (asset));
+    _check (room.save ());
+    _wait (ready);
+    _check (read_document (store, copy).resources.assets.at (asset)
+            == table.cube);
+    _check (restored->actions.send (restored->document.editor.id (),
+                                    set_enabled{ id, true })
+            == action_result::changed);
+    _wait (ready);
+    _check (
+        room.view ()->accepted ()->request->closure.resources.assets.contains (
+            asset));
+
+    _check (room.open (preview));
+    _wait (ready);
+    const auto &untouched = room.current ()->document;
+    const auto before = untouched.editor.current ();
+    const auto revisions = untouched.editor.revisions ().size ();
+    _check (!untouched.resources.assets.contains (asset));
+    g_signal_emit_by_name (compare, "clicked");
+    _wait ([&] { return !room.busy (); });
+    if (!room.error ().empty ())
+      g_error ("snapshot comparison failed %s", room.error ().c_str ());
+    const auto &reference = room.view (true)->accepted ()->request->closure;
+    _check (reference.root == editor.current ()
+            && reference.resources.assets.contains (asset));
+    _check (untouched.editor.current () == before
+            && untouched.editor.revisions ().size () == revisions);
+    room.toggle_second ();
+
+    _check (room.open (photo));
+    _wait (ready);
+    g_signal_emit_by_name (apply, "clicked");
+    _wait (ready);
+    const auto &destination = room.current ()->document;
+    const auto &item
+        = cases::step<ops::lut3d_settings> (*destination.editor.current ());
+    _check (!item.enabled && item.params == lut);
+    _check (destination.resources.assets.at (asset) == table.cube);
   }
   g_object_unref (app);
 }

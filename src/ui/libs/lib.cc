@@ -240,7 +240,6 @@ struct panel_stack::state : std::enable_shared_from_this<state>
   std::optional<color_document> document;
   std::vector<color_row> colors;
   std::set<const color_panel *> opened; // kept when the rows are made again
-  std::vector<edit_session::snapshot> snapshots;
   edit_events::subscription subscription;
   gtk::connections links;
   std::weak_ptr<canvas_claim> tool; // of the panel that asked last
@@ -1115,23 +1114,6 @@ struct panel_stack::state : std::enable_shared_from_this<state>
           gtk_widget_add_css_class (entry, "suggested-action");
         gtk_box_append (history, entry);
       }
-    auto *save = _button (_ ("take snapshot"),
-                          run (
-                              [] (state &s)
-                                {
-                                  s.snapshots.push_back (
-                                      s.context.editor.accepted ());
-                                  s.show_history ();
-                                }));
-    gtk_box_append (history, save);
-    for (std::size_t i = 0; i < snapshots.size (); ++i)
-      {
-        const auto name = std::string (_ ("compare snapshot")) + " "
-                          + std::to_string (i + 1);
-        gtk_box_append (history,
-                        _button (name, run ([saved = snapshots[i]] (state &s)
-                                              { s.compare (saved); })));
-      }
   }
 
 };
@@ -1350,9 +1332,11 @@ panel_stack::reset (instance_id id)
   return binding->reset (id);
 }
 bool
-panel_stack::apply_recipe (valid_edit next, revision_resources resources)
+panel_stack::apply_recipe (valid_edit next, revision_resources resources,
+                           bool preview)
 {
-  return binding->apply_recipe (std::move (next), std::move (resources));
+  return binding->apply_recipe (std::move (next), std::move (resources),
+                                preview);
 }
 bool
 panel_stack::loading_recipe () const

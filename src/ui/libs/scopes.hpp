@@ -7,7 +7,7 @@
 
 #pragma once
 
-#include "core/color_types.h"
+#include "core/bound_target.h"
 
 #include <array>
 #include <gtk/gtk.h>
@@ -34,6 +34,14 @@ struct scope_mark
 
 std::vector<scope_mark> scope_grid (const dt_color_target_t &target);
 
+struct scope_point
+{
+  std::array<float, 3> codes;
+  bound_target target;
+
+  bool operator== (const scope_point &) const = default;
+};
+
 class scopes
 {
 public:
@@ -43,8 +51,7 @@ public:
   scopes (const scopes &) = delete;
   GtkWidget *widget () const;
   void refresh ();
-  // encoded samples of the accepted scope output
-  void samples (std::vector<std::array<float, 3>> values);
+  void samples (std::vector<scope_point> values);
   const ops::harmony_panel_services *services () const;
 
 private:

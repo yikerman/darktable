@@ -29,7 +29,6 @@ const setting<int> statistic{
 const setting<bool> visible_marks{ "ui_last", "colorpicker_display_samples",
                                    N_ ("display samples on image"), true };
 
-using triple = std::array<float, 3>;
 const auto &
 _stat (const auto &value, unsigned choice)
 {
@@ -40,9 +39,35 @@ _stat (const auto &value, unsigned choice)
 
 struct patch
 {
-  picker_values codes, light, working, lab;
+  bound_target target;
+  picker_values codes, light, lab;
+
   std::optional<device_values> device{};
   std::array<std::array<float, 9>, 3> labels{};
+  picker_values working{};
+
+  void
+  project (dt_colorspaces_color_profile_type_t space)
+  {
+    // the curve shows the three encoded statistics, even for a locked sample
+    auto swatches = image_buffer::allocate (
+        { 0, 0, 3, 1 }, { color_model::rgb, channel_role::padding });
+    for (int i = 0; i < 3; ++i)
+      {
+        const auto &rgb = _stat (codes, i);
+        for (int c = 0; c < 3; ++c)
+          swatches (i, 0, c) = rgb[c];
+        swatches (i, 0, 3) = 1;
+      }
+    const auto values = scope_linear ({ swatches, target }, space);
+    const auto color = [&] (int i)
+      {
+        return std::array{ values (i, 0, 0), values (i, 0, 1),
+                           values (i, 0, 2) };
+      };
+    working = { color (0), color (1), color (2) };
+  }
+
   std::string
   text (unsigned mode, unsigned stat) const
   {
@@ -107,8 +132,9 @@ _read (const scope_image &frame, pixel_rect area,
   const auto working = scope_linear (sample, space);
   auto lab = on_host ([&] (device_chain &chain)
                         { return rgb_to_lab (chain, working, space); });
-  patch value{ read (sample.codes), read (scope_primaries (sample)),
-               read (working), read (lab), pick_device (frame, area) };
+  patch value{ frame.target, read (sample.codes),
+               read (scope_primaries (sample)), read (lab),
+               pick_device (frame, area) };
   Halide::Runtime::Buffer<float, 2> input (6, 3),
       output (value.labels.front ().data (), 9, 3);
   for (int i = 0; i < 3; ++i)
@@ -165,20 +191,21 @@ struct screen_picker::state : std::enable_shared_from_this<state>
   void
   publish ()
   {
-    std::vector<triple> colors;
+    const auto stat = gtk_drop_down_get_selected (stat_choice);
+    std::vector<scope_point> colors;
     std::vector<picker_values> working, lab;
     for (auto &row : rows)
       {
         gtk_widget_queue_draw (row.swatch);
         const auto result
             = row.result ? row.result->text (
-                               gtk_drop_down_get_selected (model_choice),
-                               gtk_drop_down_get_selected (stat_choice))
+                               gtk_drop_down_get_selected (model_choice), stat)
                          : std::string{};
         gtk_label_set_text (row.value, result.c_str ());
         if (!row.result || (&row == &rows.front () && !claim))
           continue;
-        colors.push_back (row.result->codes.mean);
+        colors.push_back (
+            { _stat (row.result->codes, stat), row.result->target });
         if (&row != &rows.front ())
           {
             working.push_back (row.result->working);
@@ -213,30 +240,34 @@ struct screen_picker::state : std::enable_shared_from_this<state>
       return;
     if (!frame->frame->scope)
       {
-        room.request (room.primary);
+        if (!frame->request->options.scope)
+          room.request (room.primary);
         return;
       }
     const auto &image = *frame->frame->scope;
     const auto bounds = tag<space::input> (image.codes.bounds ());
-    std::vector<std::optional<pixel_rect>> regions;
-    for (auto &row : rows)
-      regions.push_back (row.locked || (&row == &rows.front () && !claim)
-                             ? std::nullopt
-                             : row.selection.region (
-                                   unchanged<space::shown> (bounds), bounds));
+    std::vector<std::optional<pixel_rect>> regions (rows.size ());
+    std::vector<std::optional<patch>> result (rows.size ());
+    for (std::size_t i = 0; i < rows.size (); ++i)
+      if (rows[i].locked)
+        result[i] = rows[i].result;
+      else if (i || claim)
+        regions[i] = rows[i].selection.region (
+            unchanged<space::shown> (bounds), bounds);
     pending = workers.submit (
-        [image, regions,
-         space = frame->request->closure.root->working] (std::stop_token stop)
+        [image, regions = std::move (regions), result = std::move (result),
+         space = frame->request->closure.root->working] (
+            std::stop_token stop) mutable
           {
-            std::vector<std::optional<patch>> result;
-            for (const auto &area : regions)
+            for (std::size_t i = 0; i < result.size (); ++i)
               {
                 check_canceled (stop);
-                result.push_back (
-                    area ? std::optional (_read (image, *area, space))
-                         : std::nullopt);
+                if (regions[i])
+                  result[i] = _read (image, *regions[i], space);
+                if (result[i])
+                  result[i]->project (space);
               }
-            return result;
+            return std::move (result);
           },
         done.remote ());
   }
@@ -250,8 +281,7 @@ struct screen_picker::state : std::enable_shared_from_this<state>
       {
         auto result = work->get ();
         for (std::size_t i = 0; i < rows.size (); ++i)
-          if (!rows[i].locked)
-            rows[i].result = std::move (result[i]);
+          rows[i].result = std::move (result[i]);
         publish ();
       }
     catch (const std::exception &error)
