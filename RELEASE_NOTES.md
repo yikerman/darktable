@@ -89,6 +89,15 @@ changes (where available).
 
 ## Other Changes
 
+- Adjust perspective with the whole warped photo visible. Proof and
+  export use the saved crop. A correction that would send part of the
+  image to infinity leaves the previous crop intact.
+
+- Blend Liquify with the original image using masks and opacity.
+  Perspective guides and Liquify handles follow changes to earlier
+  geometry. If a fold maps several points to the same source, the
+  affected handle stays in place on its module's input.
+
 - Adjust exposure over the photo with the tone equalizer. Inspect
   the selected colors in color zones and the color equalizer, and
   resize an area sample by dragging a corner.
