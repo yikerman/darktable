@@ -124,11 +124,9 @@ main (int argc, char **argv)
   for (int i = 0; i < bounds.width; ++i)
     for (int c = 0; c < 4; ++c)
       input (bounds.x + i, bounds.y, c) = swatches[i][c];
-  const auto run =
-      [&] (const colorzones_settings &p, const typed_settings *view = nullptr)
+  const auto run = [&] (const colorzones_settings &p)
     {
       auto context = cases::context_of (input);
-      context.view = view;
       const auto result
           = run_operation (input, present (bind_operation (p)), context,
                            target, memory_budget (8 << 20));
@@ -141,7 +139,7 @@ main (int argc, char **argv)
           {
             actual[i][c] = result.pixels (bounds.x + i, bounds.y, c);
             _check (std::isfinite (actual[i][c]));
-            if (view ? c < 3 : c == 3)
+            if (c == 3)
               _check (actual[i][c] == swatches[i][c]);
           }
       return actual;
@@ -193,7 +191,23 @@ main (int argc, char **argv)
           = mode == zone_mode::smooth ? .5 : .5 / std::numbers::sqrt2;
       _near (selected[8][1], 64 * (.5 + normalized));
       const typed_settings mask (colorzones_view{ zone_axis::chroma });
-      _near (run (p, &mask)[8][3], 1 - 1 / std::numbers::sqrt2, .0001);
+      const auto diagnostic = run_device (
+          target, memory_budget (8 << 20), {},
+          [&] (device_chain &chain)
+            {
+              auto context = cases::context_of (input);
+              std::optional<image_buffer> coverage;
+              context.view = &mask;
+              context.raster = &coverage;
+              const auto result = apply_operation (
+                  chain, input, present (bind_operation (p)), context);
+              _check (result.raw ()->host == input.raw ()->host);
+              return present (coverage);
+            });
+      _check (diagnostic.stats.target == target
+              && diagnostic.pixels.format ().role == channel_role::coverage);
+      _near (diagnostic.pixels (bounds.x + 8, bounds.y, 0),
+             1 - 1 / std::numbers::sqrt2, .0001);
       p = colorzones_settings{ .mode = mode };
       p.curves[0] = { { .25, .75 } };
       p.curves[2] = { { .5, .75 } };

@@ -86,8 +86,10 @@ _steps (prepared_stage &stage, const stage_inputs &needed,
       const auto &item = stack[i];
       const bool bypass
           = !stage.key.revision && options.unframed.contains (item.id);
+      const bool candidate = needed.candidates.contains (item.id) && !bypass;
       const bool apply = item.enabled && !bypass
-                         && !stage.key.excluded.contains (item.params.name);
+                         && !stage.key.excluded.contains (item.params.name)
+                         && (!options.mask_view () || candidate);
       const auto &op = stage.image.operations ()[i];
       auto change
           = apply ? op.geometry (stage.frame) : unchanged (stage.frame.bounds);
@@ -97,16 +99,15 @@ _steps (prepared_stage &stage, const stage_inputs &needed,
       const auto formats = op.spec->formats (stage.image->input.kind);
       if (formats.reads == picture::codes)
         stage.sensor_gains = levels;
-      stage.steps.push_back (
-          { .index = i,
-            .apply = apply,
-            .candidate = needed.candidates.contains (item.id) && !bypass,
-            .op = op,
-            .frame = stage.frame,
-            .change = std::move (change),
-            .saturation = saturation,
-            .input = format (formats.reads),
-            .output = format (formats.gives) });
+      stage.steps.push_back ({ .index = i,
+                               .apply = apply,
+                               .candidate = candidate,
+                               .op = op,
+                               .frame = stage.frame,
+                               .change = std::move (change),
+                               .saturation = saturation,
+                               .input = format (formats.reads),
+                               .output = format (formats.gives) });
       stage.frame.bounds = to;
       saturation = levels;
       if (item.id == stage.key.through)
@@ -176,7 +177,8 @@ _dependencies (prepared_stage &stage, const stage_inputs &needed,
       step.publish_mask = root && options.all_masks && step.apply
                           && (step.frame.raster
                               || (item.blend_enabled && item.has_blend ()));
-      if (step.apply && item.blend_enabled && id)
+      if (step.apply && item.blend_enabled && id
+          && !(root && options.mask_view () && options.view->id == item.id))
         last.at (*id) = std::max (last.at (*id), step.index);
     }
   for (auto [id, i] : last)

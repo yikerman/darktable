@@ -7,8 +7,12 @@
 
 #pragma once
 
+#include "core/coords.hpp"
+
 #include <array>
 #include <cstdint>
+#include <functional>
+#include <optional>
 
 namespace dt::ops
 {
@@ -84,6 +88,7 @@ struct toneequal_reading
 {
   std::array<int, 256> histogram{};
   float low, high;
+  std::function<std::optional<float> (point_in<space::input>)> spot{};
 };
 toneequal_settings toneequal_auto (toneequal_settings p,
                                    const toneequal_reading &, bool contrast);

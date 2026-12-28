@@ -48,6 +48,8 @@ struct picker_control
   bool denoise = false;
   sample_extent extent = sample_extent::area;
   bool paired = false;
+  measurement_grid grid = measurement_grid::native;
+  std::function<void ()> canceled{};
 };
 
 struct picked_colors
@@ -104,6 +106,8 @@ struct panel_context
   const ops::harmony_panel_services *harmony = nullptr;
 
   std::function<void ()> redraw_canvas{};
+  std::function<void (GtkWidget *)> cancel_pick{};
+  std::function<bool ()> force_pan{};
   std::function<bool (instance_id, const char *)> may_display_mask{};
   graph_sizing graph (const setting<int> &height) const;
   graph_sizing graph (instance_id id) const;
@@ -191,6 +195,8 @@ struct module_hooks
   std::function<void ()> request_readings{};
   std::function<void ()> redraw_canvas{};
   const ops::harmony_panel_services *harmony = nullptr;
+  decltype (panel_context::cancel_pick) cancel_pick{};
+  decltype (panel_context::force_pan) force_pan{};
   decltype (panel_context::may_display_mask) may_display_mask{};
   std::function<bool (instance_id)> editing_mask{};
   module_layouts *layouts = nullptr;

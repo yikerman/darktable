@@ -135,11 +135,13 @@ extern const operation_spec colorzones_spec = definition{
                                        });
     },
   .order = 60,
+  .reading = reading_domain::complete_input,
   .presets = _presets (),
   .view = parameters<colorzones_view> ({ { .key = "axis",
                                            .value = &colorzones_view::axis,
                                            .label = N_ ("channel"),
                                            .choices = axes } }),
+  .mask_view = true,
   .couple =
       [] (operation_values &values, const operation_fields &changes)
     {

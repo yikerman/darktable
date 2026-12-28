@@ -118,11 +118,14 @@ capture_request (const valid_edit &root, const revision_resources &available,
     throw std::invalid_argument ("invalid raw warning");
 
   if ((options.show_mask || options.channel)
-      && (options.purpose != render_purpose::preview || options.view
-          || !options.display || (options.show_mask && !options.plane)
+      && (options.purpose != render_purpose::preview || !options.display
+          || (options.view && (options.channel || options.plane))
+          || (options.show_mask && !options.plane && !options.view)
           || !(options.mask_mix >= 0 && options.mask_mix <= 1)))
     throw std::invalid_argument ("invalid mask preview");
   render_selection selection{ options.through, options.plane, !replacement };
+  if (options.mask_view ())
+    selection.mask_view = options.view->id;
   if (const auto &channel = options.channel)
     {
       const auto *item = find_instance (*root, channel->id);
@@ -161,11 +164,20 @@ capture_request (const valid_edit &root, const revision_resources &available,
       const auto *spec = item == end || !item->enabled
                              ? nullptr
                              : &operation (item->params.name);
-      if (!spec || !spec->view || !spec->view->parse (options.view->fields))
+      if (!spec || !spec->view || spec->mask_view != options.show_mask
+          || (spec->mask_view && options.view->monitor_codes)
+          || !spec->view->parse (options.view->fields))
         throw std::invalid_argument ("missing or invalid operation view");
     }
   for (const auto &m : options.measurements)
     {
+      if (m.grid == measurement_grid::preview
+          && (!m.through || options.purpose != render_purpose::preview
+              || m.kind != measurement_kind::picker))
+        throw std::invalid_argument ("invalid preview measurement");
+      if (m.space == measurement_space::lch
+          && m.kind != measurement_kind::picker)
+        throw std::invalid_argument ("LCh measurement requires a picker");
       if (m.denoise
           && (m.kind != measurement_kind::picker
               || m.space != measurement_space::working))

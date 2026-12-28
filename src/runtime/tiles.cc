@@ -38,6 +38,20 @@ _largest (const std::vector<pixel_rect> &windows, std::size_t first)
                            | std::views::transform (_pixels));
 }
 
+// geometry.cc computes both tap tables and the horizontal rows at root
+std::size_t
+_resample_scratch (pixel_rect source, pixel_rect output,
+                   const render_options &options, std::size_t bytes)
+{
+  const auto pitch = std::ceil (
+      2 * sampling_radius (options.filters.scaling, options.grid.scale));
+  const auto extra = pitch * 8 * (double (output.width) + output.height)
+                     + 16. * output.width * source.height;
+  if (extra >= double (SIZE_MAX - bytes))
+    throw std::bad_alloc ();
+  return bytes + std::size_t (extra);
+}
+
 struct footprint
 {
   const prepared_stage &stage;
@@ -185,7 +199,8 @@ struct footprint
     // transport. a measurement between two steps needs no more, because it
     // has only the current picture beside its window and two conversions
     const auto count = std::max (_largest (windows, start), _pixels (output));
-    const auto scalar = planes + 2 + int (bool (options.channel))
+    const auto scalar = planes + 2
+                        + int (options.channel || options.mask_view ())
                         + int (stage.output && options.gamut);
     const auto lanes = 5 * 4 + 2 * scalar;
     constexpr auto limit = std::numeric_limits<std::size_t>::max ();
@@ -209,14 +224,7 @@ struct footprint
             = stage.resize ? windows[stage.resize->before] : windows.back ();
         if (stage.resize)
           output = windows.back ();
-        // geometry.cc computes both tap tables and the horizontal rows at root
-        const auto pitch = std::ceil (
-            2 * sampling_radius (options.filters.scaling, options.grid.scale));
-        const auto extra = pitch * 8 * (double (output.width) + output.height)
-                           + 16. * output.width * source.height;
-        if (extra >= double (limit - bytes))
-          throw std::bad_alloc ();
-        bytes += std::size_t (extra);
+        bytes = _resample_scratch (source, output, options, bytes);
       }
     return bytes;
   }
@@ -368,9 +376,10 @@ struct tile_job
            [&] (pixel_rect tile, const auto &windows,
                 const memory_budget &scratch)
              {
-               const auto result = evaluate_prefix (
-                   plan, prefix, prepare_input (prefix, original, windows),
-                   working, options.device, scratch);
+               auto in = prepare_input (prefix, original, windows);
+               in.guides = options.guides;
+               const auto result = evaluate_prefix (plan, prefix, in, working,
+                                                    options.device, scratch);
                count (result.stats, false);
                stats.max_input_pixels = std::max (
                    stats.max_input_pixels, _pixels (windows[support.start]));
@@ -412,7 +421,8 @@ struct tile_job
     auto &step = stage.steps[i];
     const auto pixels = input (plan, i, step.frame.bounds);
     const auto scratch = budget.reserve (_report_scratch (step), stop);
-    const auto context = context_of (plan, stage, step, step.change.bounds);
+    auto context = context_of (plan, stage, step, step.change.bounds);
+    context.guides = options.guides;
     const auto read = report_for (step.op.spec->name);
     auto result = run_device (
         options.device, budget, stop,
@@ -477,6 +487,10 @@ struct tile_job
     const pixel_rect frame = m.before ? pixel_rect (step.frame.bounds)
                                       : pixel_rect (step.change.bounds);
     auto region = m.region;
+    auto sample = region;
+    const auto &settings = plan.request->options;
+    const bool resize = m.grid == measurement_grid::preview
+                        && settings.grid != sample_grid{ step.frame.scale };
     if (m.kind == measurement_kind::range)
       {
         if (region == pixel_rect{})
@@ -492,20 +506,32 @@ struct tile_job
             };
           }
       }
-    else if (!contains (frame, region))
-      throw std::out_of_range ("window outside image");
-    const auto pixels
-        = input (plan, i, m.denoise ? grown (region, 2, frame) : region,
-                 m.before, m.space);
+    else if (resize)
+      {
+        const grid_map map (frame, 1, settings.grid);
+        sample = picker_window (m, map.bounds ());
+        region
+            = map.required (sample, sampling_radius (settings.filters.scaling,
+                                                     settings.grid.scale))
+                  .value ();
+      }
+    else
+      region = picker_window (m, frame);
+    const auto pixels = input (plan, i, region, m.before, m.space);
     // picker_summary has four accumulators per channel and row, range
     // has one min/max pair per column. chain arrays have their own claims
-    const auto bytes = m.kind == measurement_kind::picker
-                           ? std::size_t (region.height) * 12 * sizeof (float)
-                           : std::size_t (region.width) * 2 * sizeof (float);
+    auto bytes = m.kind == measurement_kind::picker
+                     ? std::size_t (m.region.height) * 12 * sizeof (float)
+                     : std::size_t (region.width) * 2 * sizeof (float);
+    if (resize)
+      bytes = _resample_scratch (region, sample, settings, bytes);
     const auto scratch = budget.reserve (bytes, stop);
     const auto result = run_device (
-        options.device, budget, stop, [&] (device_chain &chain)
-          { return observe_pixels (chain, *plan.request, pixels, m, {}); });
+        options.device, budget, stop,
+        [&] (device_chain &chain)
+          {
+            return observe_pixels (chain, *plan.request, pixels, m, {}, frame);
+          });
     count (result.stats, false);
     return result.pixels;
   }
@@ -572,7 +598,7 @@ _evaluate_tiled (const request_ptr &request, const decoded_image &original,
       if (step.publish_mask)
         result.masks.emplace (stage.image->stack[step.index].id,
                               allocate (scalar));
-  if (settings.plane)
+  if (settings.plane || settings.mask_view ())
     result.plane = mask ? result.pixels : allocate (scalar);
   if (settings.detail && original.facts.raw ())
     result.detail = allocate (scalar);
@@ -631,13 +657,32 @@ _evaluate_tiled (const request_ptr &request, const decoded_image &original,
         };
       std::size_t host = 0, device = 0;
       for (std::size_t i = support.start; i < stage.steps.size (); ++i)
-        if (const auto &s = stage.steps[i]; s.measures_input ())
-          {
-            host += _report_scratch (s);
-            device += _report_scratch (s) + column;
-            reports.emplace (stage.image->stack[s.index].id,
-                             budget.reserve (column, stop));
-          }
+        {
+          const auto &s = stage.steps[i];
+          for (const auto index : s.measurements)
+            {
+              const auto &m = settings.measurements[index];
+              if (m.grid == measurement_grid::preview
+                  && (!stage.output || i < *stage.output)
+                  && settings.grid != sample_grid{})
+                {
+                  const auto source = m.before ? pixel_rect (s.frame.bounds)
+                                               : pixel_rect (s.change.bounds);
+                  const grid_map map (source, 1, settings.grid);
+                  const auto output = picker_window (m, map.bounds ());
+                  host = _resample_scratch (source, output, settings, host);
+                  device
+                      = _resample_scratch (source, output, settings, device);
+                }
+            }
+          if (s.measures_input ())
+            {
+              host += _report_scratch (s);
+              device += _report_scratch (s) + column;
+              reports.emplace (stage.image->stack[s.index].id,
+                               budget.reserve (column, stop));
+            }
+        }
       for (const auto &s : photo.plan.stages)
         {
           const footprint f (s);
@@ -683,8 +728,10 @@ _evaluate_tiled (const request_ptr &request, const decoded_image &original,
             }
         }
       auto rendered = evaluate_photo (
-          photo, memory_budget (photo.plan.device == backend::cpu ? SIZE_MAX
-                                                                  : device));
+          photo,
+          memory_budget (photo.plan.device == backend::cpu ? SIZE_MAX
+                                                           : device),
+          options.guides);
       job.count (rendered.stats);
       auto &image = rendered.pixels;
       collect (image, support.frames ()[support.start]);
@@ -722,6 +769,7 @@ _evaluate_tiled (const request_ptr &request, const decoded_image &original,
                            {
                              auto input = prepare_input (s, original, windows);
                              input.observe = false;
+                             input.guides = options.guides;
                              return input;
                            },
                          tile, scratch);

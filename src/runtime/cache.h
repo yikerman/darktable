@@ -33,6 +33,8 @@ class cache_key
   {
   }
   friend class render_cache;
+  cache_key guide (instance_id id, const operation_values &settings,
+                   pixel_rect window) const;
   friend cache_key make_cache_key (const render_request &,
                                    const decoded_image &, cache_stage, backend,
                                    std::uint64_t);
@@ -72,10 +74,29 @@ private:
   };
   pin lookup (const cache_key &key);
   bool trim (std::size_t bytes);
+  bool insert (entry saved, std::stop_token stop);
 
   memory_budget budget;
   std::size_t limit;
   std::mutex mutex;
   std::list<entry> recent;
+
+public:
+  // per render. a canceled or replayed attempt never publishes its planes
+  struct guides
+  {
+    render_cache &cache;
+    const cache_key &frame;
+    const memory_budget &work;
+    std::stop_token stop;
+    std::vector<entry> pending{};
+    std::map<instance_id, std::shared_ptr<const image_buffer>> complete{};
+    bool cacheable = true;
+
+    operation_guide operator() (device_chain &, const operation_context &,
+                                const operation_values &, bool retain,
+                                const std::function<image_buffer ()> &compute);
+    void publish ();
+  };
 };
 }

@@ -90,8 +90,15 @@ enum class measurement_space
   proof,
   linear_rec709,
   lab,
+  lch,
   input_rgb // native RGB at the selected step, before color conversion if
             // pending
+};
+
+enum class measurement_grid
+{
+  native,
+  preview
 };
 
 enum class rgb_range_source
@@ -118,6 +125,9 @@ struct measurement_request
   // an empty region measures the whole input of a range request
   rgb_range_source range = rgb_range_source::all;
   bool denoise = false;
+  // a step's region and reduction can use the preview lattice before the
+  // final resize. measurements without a step always use the output grid
+  measurement_grid grid = measurement_grid::native;
   bool operator== (const measurement_request &) const = default;
 };
 
@@ -175,6 +185,12 @@ struct render_options
   std::shared_ptr<const output_variables> variables{};
   bool all_masks = false;
   bool resize_early = false;
+
+  bool
+  mask_view () const
+  {
+    return view && show_mask;
+  }
 };
 
 inline bool

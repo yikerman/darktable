@@ -10,6 +10,7 @@
 #include "ops/channelmixerrgb/checker.h"
 
 #include <functional>
+#include <optional>
 
 namespace dt::ops::calibration
 {
@@ -20,5 +21,8 @@ struct checker_host
   std::function<void (const checker_request &,
                       std::function<void (checker_reading)>)>
       request;
+  // accepted camera XYZ (Y = 1), or no usable light for this edit
+  std::function<void (std::optional<triple>)> illuminant;
+  std::function<void ()> invalidate;
 };
 }

@@ -26,6 +26,7 @@ struct tile_options
   bool serial = false;
   tile_stats *stats = nullptr;
   backend device = backend::cpu;
+  const guide_lookup *guides = nullptr;
 };
 
 // the caller owns the decoded original. all jobs sharing the pool compete

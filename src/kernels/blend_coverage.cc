@@ -8,6 +8,7 @@
 #include "blend_color.h"
 #include "ir/blend_mode.h"
 #include "jzazbz.h"
+#include "plane.h"
 #include "pointwise.h"
 #include "rgb_norms.h"
 
@@ -24,24 +25,6 @@ _pixel (const Image &image, Var x, Var y)
   return { image (x, y, 0), image (x, y, 1), image (x, y, 2) };
 }
 
-void
-_schedule_plane (const Target &target,
-                 GeneratorOutput<Buffer<float, 3>> &plane, Var x, Var y, Var c)
-{
-  plane.dim (2).set_bounds (0, 1).set_stride (1);
-  plane.bound (c, 0, 1).reorder (c, x, y).unroll (c);
-  if (target.has_gpu_feature ())
-    {
-      Var xi, yi;
-      plane.gpu_tile (x, y, xi, yi, 16, 16, TailStrategy::GuardWithIf);
-    }
-  else
-    plane
-        .vectorize (x, target.natural_vector_size<float> (),
-                    TailStrategy::GuardWithIf)
-        .parallel (y);
-}
-
 class Fill : public Generator<Fill>
 {
 public:
@@ -53,7 +36,7 @@ public:
   {
     Var x, y, c;
     output (x, y, c) = value;
-    _schedule_plane (get_target (), output, x, y, c);
+    dt::schedule_plane (get_target (), output, x, y, c);
   }
 };
 
@@ -73,7 +56,7 @@ public:
         channel, { source (x, y, 0), source (x, y, 1), source (x, y, 2) });
     output (x, y, c) = select (value >= minimum, 1.f, 0.f);
     dt::interleaved_rgba (source);
-    _schedule_plane (get_target (), output, x, y, c);
+    dt::schedule_plane (get_target (), output, x, y, c);
   }
 };
 
@@ -92,7 +75,7 @@ public:
     const Expr t = drawn (x, y, 0);
     output (x, y, c) = opacity * select (invert != 0, 1.f - t, t);
     drawn.dim (2).set_bounds (0, 1).set_stride (1);
-    _schedule_plane (get_target (), output, x, y, c);
+    dt::schedule_plane (get_target (), output, x, y, c);
   }
 };
 
@@ -253,7 +236,7 @@ public:
     drawn.dim (2).set_bounds (0, 1).set_stride (1);
     parameters.dim (0).set_bounds (0, DEVELOP_BLENDIF_PARAMETER_ITEMS
                                           * DEVELOP_BLENDIF_SIZE);
-    _schedule_plane (this->get_target (), output, x, y, c);
+    dt::schedule_plane (this->get_target (), output, x, y, c);
     if constexpr (std::is_same_v<Space, ICCChannels>)
       {
         dt::interleaved_rgba (space.lab_in);
@@ -283,7 +266,7 @@ public:
         component = select (channel == i, values[i], component);
     output (x, y, c) = component;
     dt::interleaved_rgba (source);
-    _schedule_plane (this->get_target (), output, x, y, c);
+    dt::schedule_plane (this->get_target (), output, x, y, c);
   }
 };
 

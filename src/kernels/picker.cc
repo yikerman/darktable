@@ -214,10 +214,12 @@ public:
 }
 
 using PickerSummary = Picker<Values, true>;
+using LchSummary = Picker<Lch, true>;
 using DeviceSummary = Picker<Device, true>;
 HALIDE_REGISTER_GENERATOR (PickerLabels, dt_picker_labels)
 HALIDE_REGISTER_GENERATOR (DeviceSummary, dt_device_summary)
 HALIDE_REGISTER_GENERATOR (PickerSummary, dt_picker_summary)
+HALIDE_REGISTER_GENERATOR (LchSummary, dt_picker_lch_summary)
 HALIDE_REGISTER_GENERATOR (PickerBlur, dt_picker_blur)
 HALIDE_REGISTER_GENERATOR (Picker<Values>, dt_picker_values)
 HALIDE_REGISTER_GENERATOR (Picker<Hsl>, dt_picker_hsl)

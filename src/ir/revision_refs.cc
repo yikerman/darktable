@@ -138,12 +138,17 @@ struct resolver
     if (!render && !stage.through)
       for (const auto &[id, part] : image.masks)
         masks.push_back (id);
+    bool geometry_only = false;
     for (auto item = image.stack.begin (); item != end; ++item)
       if (!render
           || (item->enabled && !stage.excluded.contains (item->params.name)))
         {
+          if (geometry_only && !operation (item->params.name).geometry)
+            continue;
           needed.candidates.insert (item->id);
-          if (item->coverage && item->blend_enabled)
+          if (requested && item->id == render->mask_view)
+            geometry_only = true;
+          else if (item->coverage && item->blend_enabled)
             masks.push_back (*item->coverage);
         }
 

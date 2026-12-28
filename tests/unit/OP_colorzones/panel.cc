@@ -275,11 +275,14 @@ main ()
                               { 75, 30, .6f } };
   g_signal_emit_by_name (picker, "clicked");
   _check (!editing && extent == sample_extent::point && pending);
-  std::exchange (pending, {}) (&values, {});
+  pending (&values, {});
+  const auto previous = pending;
   _check (settings () == modified);
   g_signal_emit_by_name (create, "clicked");
   _check (editing && extent == sample_extent::area && pending);
-  std::exchange (pending, {}) (&values, GDK_CONTROL_MASK);
+  previous (&values, GDK_SHIFT_MASK);
+  _check (settings () == modified);
+  pending (&values, GDK_CONTROL_MASK);
   _check (settings ().curves[2].size () == 7
           && settings ().curves[2][3].y > .69
           && settings ().curves[1] == modified.curves[1]);

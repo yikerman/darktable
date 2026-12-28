@@ -7,6 +7,8 @@
 
 #include "panel.hpp"
 #include "dt_hl_colorzones_graph_cpu.h"
+#include "runtime/device.h"
+#include "runtime/point.h"
 #include "tool.h"
 #include "ui/dtgtk/paint.hpp"
 #include "ui/gtk_ffi.hpp"
@@ -140,7 +142,30 @@ _speed (GdkModifierType modifiers)
                                         : 1.;
 }
 
-struct controls
+picker_values
+_lch (const picker_values &sample, dt_colorspaces_color_profile_type_t working)
+{
+  const auto convert = [&] (const auto &rgb)
+    {
+      auto pixel = image_buffer::allocate (
+          { 0, 0, 1, 1 }, { color_model::rgb, channel_role::padding });
+      for (int c = 0; c < 3; ++c)
+        pixel (0, 0, c) = rgb[c];
+      pixel (0, 0, 3) = 1;
+      const auto value = on_host (
+          [&] (device_chain &chain)
+            {
+              return measure (chain, rgb_to_lab (chain, pixel, working),
+                              { measurement_kind::picker,
+                                measurement_space::lch, pixel.bounds () });
+            });
+      return std::get<picker_values> (value.values).mean;
+    };
+  return { convert (sample.mean), convert (sample.minimum),
+           convert (sample.maximum) };
+}
+
+struct controls : std::enable_shared_from_this<controls>
 {
   panel_context context;
   instance_id id;
@@ -151,7 +176,7 @@ struct controls
   GtkToggleButton *mask{};
   gtk::connections links{};
   std::shared_ptr<canvas_claim> claim{};
-  std::shared_ptr<const edit_session::snapshot> pending{};
+  std::shared_ptr<edit_session::snapshot> pending{};
   std::function<void ()> cancel{};
   std::optional<picker_values> reading{};
   std::optional<scope_counts> counts{};
@@ -159,6 +184,7 @@ struct controls
   std::optional<int> resizing{};
   std::optional<viewport> panning{};
   bool bound = true, hover = false, creating = false;
+  sample_extent extent{};
   int axis = 0, selected = -1;
   zone_axis selection{};
   viewport view{};
@@ -228,7 +254,7 @@ struct controls
     cairo_clip (cr);
     if (item->enabled)
       {
-        if (reading || pending)
+        if (pending)
           {
             if (services.live)
               for (const auto &live : services.live ())
@@ -336,16 +362,22 @@ struct controls
   }
 
   void
-  pick (bool edit, sample_extent extent)
+  pick (bool edit, sample_extent size)
   {
-    const bool off = (pending || reading) && edit == creating;
+    const bool off = pending && edit == creating && size == extent;
     close ();
-    if (off || !services.pick || !context.find (id))
+    const auto *item = context.find (id);
+    if (off || !services.pick || !item)
+      return;
+    if (!edit && !item->enabled
+        && context.actions.send (context.editor.id (), set_enabled{ id, true })
+               == action_result::rejected)
       return;
     creating = edit;
+    extent = size;
     gtk_widget_add_css_class (edit ? create : picker, "active");
-    pending = std::make_shared<const edit_session::snapshot> (
-        context.editor.current ());
+    pending
+        = std::make_shared<edit_session::snapshot> (context.editor.current ());
     auto stop = services.pick (
         id, extent, edit,
         [this, weak = std::weak_ptr (pending),
@@ -354,8 +386,7 @@ struct controls
             const auto request = weak.lock ();
             if (!request)
               return;
-            pending.reset ();
-            cancel = {};
+            const auto keep = shared_from_this ();
             auto p = context.find<settings> (id);
             if (!value || !p || *request != context.editor.current ())
               return stop_pick ();
@@ -369,6 +400,7 @@ struct controls
                                               direction);
                 p->methods[axis] = interpolation::catmull_rom;
                 submit (*p);
+                *request = context.editor.current ();
               }
             redraw ();
           });
@@ -385,6 +417,10 @@ struct controls
         claim.reset ();
         return;
       }
+    if (context.may_display_mask
+        && !context.may_display_mask (
+            id, _ ("cannot display masks when the blending mask is displayed")))
+      return close ();
     stop_pick ();
     if (!item->enabled
         && context.actions.send (context.editor.id (), set_enabled{ id, true })
@@ -396,8 +432,11 @@ struct controls
             {
               if (const auto *entry = context.find (id);
                   entry && entry->enabled)
-                o.view = view_of<settings> (
-                    id, colorzones_view{ zone_axis (axis) });
+                {
+                  o.view = view_of<settings> (
+                      id, colorzones_view{ zone_axis (axis) });
+                  o.show_mask = true;
+                }
             },
           .ended = [this] { gtk_toggle_button_set_active (mask, false); } });
     if (claim && claim->active ())
@@ -716,6 +755,26 @@ struct controls
         create, _ ("create a curve based on an area from the image\ndrag to "
                    "create a flat curve\nctrl+drag to create a positive "
                    "curve\nshift+drag to create a negative curve"));
+    if (!services.pick && context.pick_area && context.cancel_pick)
+      services.pick = [this] (instance_id target, sample_extent size,
+                              bool edit, auto receive)
+        {
+          auto *button = edit ? create : picker;
+          context.pick_area (
+              { .button = button,
+                .id = target,
+                .space = measurement_space::lch,
+                .extent = size,
+                .grid
+                = edit ? measurement_grid::native : measurement_grid::preview,
+                .canceled = [receive] { receive (nullptr, {}); } },
+              [receive]
+                {
+                  return [receive] (const picked_colors &v)
+                    { receive (&v.input, v.modifiers); };
+                });
+          return [this, button] { context.cancel_pick (button); };
+        };
     for (auto *button : { picker, create })
       {
         gtk_widget_set_sensitive (button, bool (services.pick));
@@ -840,6 +899,22 @@ colorzones_panel (const panel_context &context, instance_id id,
       state->counts = counts ? std::optional (*counts) : std::nullopt;
       state->redraw ();
     };
+  if (!s->services.live)
+    {
+      auto live = std::make_shared<std::vector<picker_values>> ();
+      s->services.live = [live] { return *live; };
+      result.samples = [state, live] (std::span<const picker_values> working,
+                                      std::span<const picker_values>)
+        {
+          if (!state->bound)
+            return;
+          live->clear ();
+          const auto profile = state->context.editor.current ()->working;
+          for (const auto &sample : working)
+            live->push_back (_lch (sample, profile));
+          state->redraw ();
+        };
+    }
   result.reset = [state]
     {
       if (!state->bound)
@@ -867,6 +942,6 @@ colorzones_panel (const panel_context &context, instance_id id,
 panel_content
 colorzones_panel (const panel_context &context, instance_id id)
 {
-  return colorzones_panel (context, id, {});
+  return colorzones_panel (context, id, { .force_pan = context.force_pan });
 }
 }

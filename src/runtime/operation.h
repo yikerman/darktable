@@ -20,6 +20,19 @@ namespace dt
 struct raw_histogram;
 struct camera_profile;
 
+struct operation_context;
+
+struct operation_guide
+{
+  image_buffer pixels;
+  // only a completed, budgeted host plane may outlive the device chain
+  std::shared_ptr<const image_buffer> retained{};
+};
+
+using guide_lookup = std::function<operation_guide (
+    device_chain &, const operation_context &, const operation_values &,
+    bool retain, const std::function<image_buffer ()> &compute)>;
+
 struct operation_context
 {
   operation_frame frame; // of the complete input
@@ -48,6 +61,8 @@ struct operation_context
   // during preparation, charge storage kept for all tiles and temporary
   // workspace
   decode_admission retain{}, scratch{};
+  instance_id instance{};
+  const guide_lookup *guides = nullptr;
 };
 
 // an operation computes its picture with a function of its own settings:

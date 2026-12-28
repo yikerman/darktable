@@ -53,6 +53,7 @@ struct render_selection
   std::optional<mask_id> plane{};
   bool use_output_profile = true;
   std::optional<instance_id> candidate{};
+  std::optional<instance_id> mask_view{};
 };
 
 revision_closure resolve_authored (const valid_edit &root,

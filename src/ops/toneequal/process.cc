@@ -92,23 +92,61 @@ toneequal_apply (device_chain &chain, const image_buffer &input,
                        kernels::toneequal, input, guide, table, int (mask));
 }
 
+static operation_guide
+_guide (device_chain &chain, const image_buffer &input,
+        const toneequal_settings &p, const operation_context &context,
+        bool retain)
+{
+  const auto compute
+      = [&] { return toneequal_guide (chain, input, p, context); };
+  if (!context.guides)
+    return { compute () };
+  auto mask = p;
+  mask.bands = {};
+  mask.smoothing = 0;
+  return (*context.guides) (chain, context, mask, retain, compute);
+}
+
+static toneequal_reading
+_read (device_chain &chain, const operation_guide &guide)
+{
+  auto reading = toneequal_histogram (chain, guide.pixels);
+  if (guide.retained)
+    reading.spot = [plane = guide.retained] (
+                       point_in<space::input> point) -> std::optional<float>
+      {
+        // canvas_frame::project already maps to sample centers on this grid
+        const auto bounds = plane->bounds ();
+        const auto x = std::floor (point.x + .5),
+                   y = std::floor (point.y + .5);
+        if (!(x >= bounds.x && x < bounds.x + bounds.width && y >= bounds.y
+              && y < bounds.y + bounds.height))
+          return {};
+        device_stats stats{ backend::cpu };
+        device_chain host (stats, memory_budget (sizeof (float)), {});
+        return toneequal_spot (host, *plane, int (x), int (y));
+      };
+  return reading;
+}
+
 typed_settings
 toneequal_report (device_chain &chain, const image_buffer &input,
                   const toneequal_settings &p,
                   const operation_context &context)
 {
   return typed_settings (
-      toneequal_histogram (chain, toneequal_guide (chain, input, p, context)));
+      _read (chain, _guide (chain, input, p, context, true)));
 }
 
 image_buffer
 toneequal (device_chain &chain, const image_buffer &input,
            const toneequal_settings &p, const operation_context &context)
 {
-  const auto guide = toneequal_guide (chain, input, p, context);
+  const auto guide
+      = _guide (chain, input, p, context, context.reading != nullptr);
   if (context.reading)
-    context.reading->emplace (toneequal_histogram (chain, guide));
-  return toneequal_apply (chain, input, guide, p, context);
+    context.reading->emplace (_read (chain, guide));
+  return toneequal_apply (chain, input, guide.pixels, p, context);
 }
 
 toneequal_reading

@@ -36,7 +36,8 @@ context_of (const prepared_render &plan, const prepared_stage &stage,
            .view = viewed ? &*plan.view : nullptr,
            .source = stage.image->source,
            .purpose = request.options.purpose,
-           .filters = request.options.filters };
+           .filters = request.options.filters,
+           .instance = stage.image->stack[step.index].id };
 }
 
 static image_buffer
@@ -47,12 +48,31 @@ _working (device_chain &chain, const render_request &request,
   return working_rgb (request, input);
 }
 
+pixel_rect
+picker_window (const measurement_request &measurement, pixel_rect bounds)
+{
+  if (!contains (bounds, measurement.region))
+    throw std::out_of_range ("window outside image");
+  return measurement.denoise ? grown (measurement.region, 2, bounds)
+                             : measurement.region;
+}
+
 observation
 observe_pixels (device_chain &chain, const render_request &request,
-                const image_buffer &image,
+                const image_buffer &source,
                 const measurement_request &measurement,
-                const std::optional<bound_target> &output)
+                const std::optional<bound_target> &output, pixel_rect frame)
 {
+  const auto &options = request.options;
+  auto image = source;
+  if (measurement.grid == measurement_grid::preview
+      && image.grid () != options.grid)
+    {
+      const grid_map map (frame, 1, options.grid);
+      image = transport (chain, source, map, options.filters.scaling,
+                         picker_window (measurement, map.bounds ()))
+                  .value ();
+    }
   const auto working = request.closure.root->working;
   const auto part = [&]
     {
@@ -70,6 +90,7 @@ observe_pixels (device_chain &chain, const render_request &request,
                         measurement, working);
       return measure (chain, part (), measurement);
     case measurement_space::lab:
+    case measurement_space::lch:
       return measure (chain, rgb_to_lab (chain, part (), working),
                       measurement);
     case measurement_space::linear_rec709:
@@ -133,6 +154,7 @@ struct stage_run
   coverage_planes planes{};
   std::map<instance_id, image_buffer> masks{};
   std::optional<image_buffer> channel{};
+  std::optional<image_buffer> selection{};
   std::optional<bound_target> output{};
   std::optional<image_buffer> gamut{};
 
@@ -172,7 +194,10 @@ struct stage_run
                 : camera ? _from_camera (chain, current, *camera, image)
                 : output && saved ? saved->pixels
                                   : current;
-          readings[index] = observe_pixels (chain, request, sample, m, output);
+          readings[index]
+              = observe_pixels (chain, request, sample, m, output,
+                                before ? pixel_rect (step.frame.bounds)
+                                       : pixel_rect (step.change.bounds));
         }
   }
 
@@ -210,8 +235,9 @@ struct stage_run
       mask = run (mask, step, context);
     if (detail)
       detail = run (*detail, step, context);
-    if (channel)
-      channel = run (*channel, step, context);
+    for (auto *plane : { &channel, &selection })
+      if (*plane)
+        *plane = run (**plane, step, context);
     if (gamut)
       gamut = run (*gamut, step, context);
     if (step.op.spec->reads != picture::rgb
@@ -237,7 +263,10 @@ struct stage_run
     if (step.op.spec->model != color_model::lab)
       return run (current, step, context);
     const auto lab = rgb_to_lab (chain, current, image.working);
-    return lab_to_rgb (chain, run (lab, step, context), image.working);
+    auto result = run (lab, step, context);
+    if (context.view && step.op.spec->mask_view)
+      return current;
+    return lab_to_rgb (chain, result, image.working);
   }
 
   image_buffer
@@ -312,12 +341,14 @@ struct stage_run
   }
 
   void
-  take (const prepared_step &step, output_area window)
+  take (const prepared_step &step, output_area window,
+        const guide_lookup *guides = nullptr)
   {
     if (current.format () != step.input)
       throw std::invalid_argument ("wrong input sample format");
     const instance &item = image.stack[step.index];
     auto context = context_of (plan, stage, step, window);
+    context.guides = guides;
     // combined sensors enter linear Rec.709 before a manual transfer
     // (iop/colorin.c:2347-2350). otherwise demosaic goes straight to working
     if (step.input.model != step.output.model && step.index + 1 < working_start
@@ -340,7 +371,9 @@ struct stage_run
     if (step.reading != reading_domain::none)
       context.reading = &reading;
     std::optional<image_buffer> result, raster;
-    if (step.frame.raster)
+    if (context.view && step.op.spec->mask_view)
+      context.raster = &selection;
+    else if (step.frame.raster)
       context.raster = &raster;
     if (step.replaces ())
       replace (step, context);
@@ -385,8 +418,9 @@ struct stage_run
       move (mask);
     if (detail)
       move (*detail);
-    if (channel)
-      move (*channel);
+    for (auto *plane : { &channel, &selection })
+      if (*plane)
+        move (**plane);
   }
 
   void
@@ -423,10 +457,12 @@ struct stage_run
             current = output_rgb (request, current);
             output = request.delivery;
           }
-        take (step, !step.moves () ? tag<space::output> (current.bounds ())
-                    : input.windows.empty ()
-                        ? step.change.bounds
-                        : tag<space::output> (input.windows[i + 1]));
+        take (step,
+              !step.moves () ? tag<space::output> (current.bounds ())
+              : input.windows.empty ()
+                  ? step.change.bounds
+                  : tag<space::output> (input.windows[i + 1]),
+              input.guides);
       }
     if (current.format ().model != color_model::rgb)
       throw std::invalid_argument ("expected working RGB");
@@ -446,11 +482,11 @@ struct stage_run
         const grid_map map (stage.frame.bounds, 1, options.grid);
         resize (map, readings.empty () ? region : map.bounds ());
       }
-    auto plane = options.plane ? planes.at (*options.plane) : std::nullopt;
+    auto plane = options.plane ? planes.at (*options.plane) : selection;
     for (std::size_t i = 0; i < readings.size (); ++i)
       if (!wanted[i].through)
-        readings[i]
-            = observe_pixels (chain, request, current, wanted[i], output);
+        readings[i] = observe_pixels (chain, request, current, wanted[i],
+                                      output, current.bounds ());
     if (options.format.role != channel_role::coverage)
       return { current,
                plane,

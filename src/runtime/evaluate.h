@@ -23,6 +23,7 @@ struct render_input
   // resize. empty for complete frames
   std::vector<pixel_rect> windows{};
   bool observe = true;
+  const guide_lookup *guides = nullptr;
 };
 
 struct evaluated_image
@@ -45,10 +46,13 @@ operation_context context_of (const prepared_render &plan,
                               const prepared_stage &stage,
                               const prepared_step &step, pixel_rect window);
 
+pixel_rect picker_window (const measurement_request &measurement,
+                          pixel_rect bounds);
 observation observe_pixels (device_chain &chain, const render_request &request,
                             const image_buffer &image,
                             const measurement_request &measurement,
-                            const std::optional<bound_target> &output);
+                            const std::optional<bound_target> &output,
+                            pixel_rect frame);
 
 // evaluate the whole sensor up to the last operation that needs it
 void retain_sensor (const prepared_render &plan, prepared_stage &stage,

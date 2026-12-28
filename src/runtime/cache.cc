@@ -69,6 +69,7 @@ struct cache_key::inputs
   std::optional<operation_view> view;
   std::optional<output_variables> variables;
   std::set<instance_id> readings;
+  std::optional<pixel_rect> guide_window;
   std::optional<channel_view> channel;
   bool show_mask = false, false_color = false;
   float mask_mix = 0;
@@ -128,6 +129,7 @@ make_cache_key (const render_request &request, const decoded_image &original,
   key->all_masks = o.all_masks;
   key->resize_early = o.resize_early;
   key->view = o.view;
+  key->show_mask = o.mask_view ();
   if (o.purpose == render_purpose::preview
       && o.quality == render_quality::full)
     key->readings = o.readings;
@@ -253,6 +255,22 @@ make_cache_key (const render_request &request, const decoded_image &original,
   return cache_key (std::move (key));
 }
 
+cache_key
+cache_key::guide (instance_id id, const operation_values &settings,
+                  pixel_rect window) const
+{
+  auto key = std::make_shared<inputs> (*data);
+  key->guide_window = window;
+  key->readings.clear ();
+  auto &stack = key->upstream.back ().stack;
+  auto it = std::ranges::find (stack, id, &instance::id);
+  stack.erase (it + 1, stack.end ());
+  *it = { id, settings };
+  if (key->view && key->view->id == id)
+    key->view.reset ();
+  return cache_key (std::move (key));
+}
+
 render_cache::render_cache (memory_budget budget, std::size_t max_entries)
     : budget (std::move (budget)), limit (max_entries)
 {
@@ -300,6 +318,30 @@ render_cache::trim (std::size_t bytes)
   return true;
 }
 
+static image_buffer
+_snapshot (const memory_budget &budget, const image_buffer &image,
+           std::stop_token stop)
+{
+  auto output = budget.allocate (image.bounds (), image.format (),
+                                 image.grid (), stop);
+  if (dt_hl_copy_window_cpu (image.raw (), 0, 0, output.raw ()))
+    throw std::runtime_error ("cache copy failed");
+  return output;
+}
+
+bool
+render_cache::insert (entry saved, std::stop_token stop)
+{
+  std::lock_guard lock (mutex);
+  check_canceled (stop);
+  if (lookup (saved.key))
+    return true;
+  if (!trim (0))
+    return false;
+  recent.push_front (std::move (saved));
+  return true;
+}
+
 bool
 render_cache::publish (const cache_key &key, const evaluated_image &result,
                        std::stop_token stop)
@@ -307,18 +349,19 @@ render_cache::publish (const cache_key &key, const evaluated_image &result,
   check_canceled (stop);
   const auto &k = *key.data;
   const bool scalar = k.format.role == channel_role::coverage;
+  const bool plane = k.plane || (k.view && k.show_mask);
   if (k.stage != cache_stage::working || k.format != result.pixels.format ()
       || (k.output && !scalar) != bool (result.output)
       || (result.output && k.delivery != _target (*result.output))
       || k.region != result.pixels.bounds () || k.grid != result.pixels.grid ()
       || bool (k.channel) != bool (result.channel)
       || (!scalar && bool (k.gamut)) != bool (result.gamut)
-      || (!k.all_masks && !result.masks.empty ()) || (!k.plane && result.plane)
-      || (!k.detail && result.detail))
+      || (!k.all_masks && !result.masks.empty ())
+      || (!plane && result.plane) || (!k.detail && result.detail))
     throw std::invalid_argument ("unexpected cache output");
   // an absent requested plane may represent an inactive mask. never retain
   // a partial result in its place.
-  if ((k.plane && !result.plane)
+  if ((plane && !result.plane)
       || (k.detail && k.facts.raw () && !result.detail))
     return false;
   const auto lanes = result.masks.size () + k.format.channels ()
@@ -345,10 +388,7 @@ render_cache::publish (const cache_key &key, const evaluated_image &result,
       if (image.raw ()->device_dirty () || image.bounds () != k.region
           || image.grid () != k.grid)
         throw std::invalid_argument ("incomplete cache input");
-      auto output = budget.allocate (k.region, image.format (), k.grid, stop);
-      if (dt_hl_copy_window_cpu (image.raw (), 0, 0, output.raw ()))
-        throw std::runtime_error ("cache copy failed");
-      return output;
+      return _snapshot (budget, image, stop);
     };
   try
     {
@@ -379,14 +419,7 @@ render_cache::publish (const cache_key &key, const evaluated_image &result,
       if (result.detail)
         saved.detail = copy (*result.detail);
       auto owned = std::make_shared<const evaluated_image> (std::move (saved));
-      std::lock_guard lock (mutex);
-      check_canceled (stop);
-      if (lookup (key))
-        return true;
-      if (!trim (0))
-        return false;
-      recent.push_front ({ key, std::move (owned) });
-      return true;
+      return insert ({ key, std::move (owned) }, stop);
     }
   catch (const std::bad_alloc &)
     {
@@ -394,6 +427,76 @@ render_cache::publish (const cache_key &key, const evaluated_image &result,
       // allocation
       return false;
     }
+}
+
+operation_guide
+render_cache::guides::operator() (
+    device_chain &chain, const operation_context &context,
+    const operation_values &settings, bool retain,
+    const std::function<image_buffer ()> &compute)
+{
+  const auto id = context.instance;
+  const pixel_rect window = context.window;
+  const bool same_device = chain.target () == frame.data->target;
+  const auto saved
+      = [&] (image_buffer pixels, const pin &entry) -> operation_guide
+    {
+      if (!retain)
+        return { pixels };
+      auto plane = std::shared_ptr<const image_buffer> (entry, &entry->pixels);
+      complete.emplace (id, plane);
+      return { pixels, std::move (plane) };
+    };
+  // a complete-input report precedes the individual tiles, even on a miss
+  if (same_device)
+    if (const auto it = complete.find (id); it != complete.end ())
+      return { it->second->crop (window), it->second };
+
+  const auto key = frame.guide (id, settings, window);
+  if (same_device)
+    if (auto hit = cache.find (key))
+      return saved (hit->pixels, hit);
+
+  auto pixels = compute ();
+  const auto bytes
+      = std::size_t (window.width) * window.height * sizeof (float);
+  bool room = false;
+  if (same_device && pending.size () < cache.limit)
+    {
+      std::lock_guard lock (cache.mutex);
+      room = cache.trim (bytes);
+    }
+  if (!room && !retain)
+    return { pixels };
+  chain.read_host (pixels);
+  if (room)
+    try
+      {
+        auto copy = std::make_shared<const evaluated_image> (
+            evaluated_image{ _snapshot (cache.budget, pixels, stop), {} });
+        pending.push_back ({ key, copy });
+        return saved (pixels, copy);
+      }
+    catch (const std::bad_alloc &)
+      {
+        if (!retain)
+          return { pixels };
+      }
+  // a live reading must work without cache capacity. never let a cached
+  // frame keep its claim on the working pool
+  cacheable = false;
+  auto plane
+      = std::make_shared<const image_buffer> (_snapshot (work, pixels, stop));
+  if (same_device)
+    complete.emplace (id, plane);
+  return { pixels, std::move (plane) };
+}
+
+void
+render_cache::guides::publish ()
+{
+  for (auto &saved : pending)
+    cache.insert (std::move (saved), stop);
 }
 
 std::optional<evaluated_image>

@@ -98,6 +98,15 @@ _swatch (const cmsVEC3 &v)
   return { code (rgb.n[0]), code (rgb.n[1]), code (rgb.n[2]), 1 };
 }
 
+std::optional<xy>
+_white (const std::optional<triple> &xyz)
+{
+  if (!xyz)
+    return {};
+  const auto [x, y, z] = *xyz;
+  return xy{ x / (x + y + z), y / (x + y + z) };
+}
+
 GdkRGBA
 _color (xy w)
 {
@@ -143,6 +152,8 @@ struct controls : std::enable_shared_from_this<controls>
   float sun = 5003, black_body = 5003;
   cmsCIELCh target{};
   std::optional<cmsVEC3> sample{};
+  std::optional<valid_edit> camera_edit{};
+  std::optional<xy> camera_white{};
   std::shared_ptr<const edit_session::snapshot> pending{};
   std::size_t serial = 0;
   std::shared_ptr<canvas_claim> claim{};
@@ -216,6 +227,8 @@ struct controls : std::enable_shared_from_this<controls>
   std::optional<xy>
   camera (const triple *override_neutral = nullptr) const
   {
+    if (!override_neutral && camera_edit == c.editor.current ())
+      return camera_white;
     if (!c.original)
       return {};
     auto facts = c.original->facts;
@@ -240,10 +253,7 @@ struct controls : std::enable_shared_from_this<controls>
                                      .sensor_gains = gains })
               : camera_profile (facts, e.color, {}, e.working, gains)
                     .illuminant;
-    if (!xyz)
-      return {};
-    const auto [x, y, z] = *xyz;
-    return xy{ x / (x + y + z), y / (x + y + z) };
+    return _white (xyz);
   }
 
   void
@@ -675,7 +685,8 @@ struct controls : std::enable_shared_from_this<controls>
             const auto self = weak.lock ();
             if (!self || !self->bound || self->serial != number
                 || self->c.editor.current () != edit
-                || self->request != reading.request)
+                || self->request != reading.request
+                || reading.working != edit->working)
               return;
             const auto params = self->c.find<s> (self->id);
             if (!params)
@@ -683,12 +694,16 @@ struct controls : std::enable_shared_from_this<controls>
             try
               {
                 self->result = solve_checker (reading, *params);
-                gtk_label_set_text (
-                    GTK_LABEL (self->report),
-                    std::format ("{} {:.2f}, {} {:.2f}", _ ("average ΔE"),
-                                 self->result->mean, _ ("maximum"),
-                                 self->result->maximum)
-                        .c_str ());
+                const auto mean = self->result->mean;
+                const auto *quality = mean <= 1.2f   ? _ ("very good")
+                                      : mean <= 2.3f ? _ ("good")
+                                      : mean <= 3.4f ? _ ("passable")
+                                                     : _ ("bad");
+                g_autofree char *text = g_markup_printf_escaped (
+                    _ ("<b>Profile quality report: %s</b>\n"
+                       "output ΔE: avg. %.2f; max. %.2f"),
+                    quality, mean, self->result->maximum);
+                gtk_label_set_markup (GTK_LABEL (self->report), text);
                 gtk_widget_set_sensitive (self->accept,
                                           bool (self->result->profile));
                 if (self->claim)
@@ -857,7 +872,29 @@ struct controls : std::enable_shared_from_this<controls>
   void
   checker ()
   {
-    gtk::attach<checker_host> (root);
+    auto &host = gtk::attach<checker_host> (root);
+    host.illuminant = [weak = weak_from_this ()] (std::optional<triple> white)
+      {
+        if (auto self = weak.lock (); self && self->bound)
+          if (auto p = self->c.find<s> (self->id))
+            {
+              self->camera_edit = self->c.editor.current ();
+              self->camera_white = _white (white);
+              if (p->illuminant == lamp::as_shot)
+                self->show_light (*p);
+            }
+      };
+    host.invalidate = [weak = weak_from_this ()]
+      {
+        if (auto self = weak.lock (); self && self->bound)
+          {
+            self->invalidate ();
+            self->camera_edit.reset ();
+            if (auto p = self->c.find<s> (self->id);
+                p && p->illuminant == lamp::as_shot)
+              self->show_light (*p);
+          }
+      };
     chart_box = _append (
         root, gtk_expander_new (_ ("calibrate with a color checker")));
     auto *box = _column ();
@@ -918,6 +955,7 @@ struct controls : std::enable_shared_from_this<controls>
                         }));
     report = _append (box, gtk_label_new (""));
     gtk_label_set_wrap (GTK_LABEL (report), true);
+    gtk_label_set_xalign (GTK_LABEL (report), 0);
     auto *buttons = _append (box, gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 4));
     auto button = [&] (const char *label, auto action)
       {
@@ -1025,8 +1063,16 @@ struct controls : std::enable_shared_from_this<controls>
     gtk_widget_set_visible (fields.at ("version"), p.version != 2);
     gtk_widget_set_visible (hue, manual);
     gtk_widget_set_visible (chroma, manual);
-    const auto white
-        = mode == lamp::as_shot ? camera () : std::optional{ light (p) };
+    show_light (p);
+    updating = false;
+  }
+
+  void
+  show_light (const s &p)
+  {
+    const auto white = p.illuminant == lamp::as_shot
+                           ? camera ()
+                           : std::optional{ light (p) };
     const auto w = white.value_or (xy{ DT_D65_X, DT_D65_Y });
     auto [h, r] = coordinates (w);
     if (r > .001)
@@ -1057,7 +1103,6 @@ struct controls : std::enable_shared_from_this<controls>
               : "";
     gtk_label_set_text (GTK_LABEL (status), warning);
     gtk_widget_set_visible (status, *warning != '\0');
-    updating = false;
   }
 
   GtkWidget *

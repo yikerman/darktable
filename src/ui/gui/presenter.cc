@@ -641,6 +641,12 @@ bypass_canvas (GtkWidget *canvas, bool bypass)
   _state (canvas).bypass = bypass;
 }
 
+bool
+canvas_bypassed (GtkWidget *canvas)
+{
+  return _state (canvas).bypass;
+}
+
 canvas_zoom
 canvas_magnification (GtkWidget *canvas)
 {

@@ -17,6 +17,7 @@
 #include "kernels/histogram_lab.h"
 #include "kernels/histogram_rgb.h"
 #include "kernels/picker_blur.h"
+#include "kernels/picker_lch_summary.h"
 #include "kernels/picker_summary.h"
 #include "kernels/rgblevels_measure.h"
 #include "kernels/rgblevels_measure_norm.h"
@@ -119,11 +120,14 @@ scope_counts::at (int channel, int bin, int column) const
 }
 
 static picker_values
-_pick (device_chain &chain, const image_buffer &region)
+_pick (device_chain &chain, const image_buffer &region,
+       measurement_space space)
 {
   const auto r = region.bounds ();
   const auto table = chain.array<float> ({ 3, 3 });
-  chain.submit (kernels::picker_summary, region, r.x, r.width, table);
+  chain.submit (space == measurement_space::lch ? kernels::picker_lch_summary
+                                                : kernels::picker_summary,
+                region, r.x, r.width, table);
   chain.read_host (table);
   const auto &out = *table;
   return { { out (0, 0), out (1, 0), out (2, 0) },
@@ -227,7 +231,7 @@ measure (device_chain &chain, const image_buffer &pixels,
                                 pixels.grid (), kernels::picker_blur, pixels)
                 : window_of (chain, pixels, request.region);
       return { request, pixels.format (), pixels.grid (),
-               _pick (chain, sample) };
+               _pick (chain, sample, request.space) };
     }
   const auto region = window_of (chain, pixels, request.region);
   return { request, pixels.format (), pixels.grid (),

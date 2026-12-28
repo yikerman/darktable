@@ -293,6 +293,8 @@ private:
     std::optional<job<std::vector<observation>>> pending{};
     sample_receiver deliver{};
     GdkModifierType modifiers{};
+    std::function<void ()> canceled{};
+    std::optional<request_id> preview{};
   };
   std::shared_ptr<sample_target> picker;
   std::shared_ptr<canvas_claim> sampling;

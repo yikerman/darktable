@@ -7,6 +7,7 @@
 
 #include "blend_color.h"
 #include "curves.h"
+#include "plane.h"
 #include "pointwise.h"
 
 namespace
@@ -74,8 +75,9 @@ public:
         { input (x, y, 0), input (x, y, 1), input (x, y, 2) });
     const Expr v = _coordinate (lch, channel, cast<bool> (0));
     const Expr mask = min (4.f * abs (dt::lookup (table, v) - .5f), 1.f);
-    output (x, y, c) = select (c == 3, mask, input (x, y, c));
-    dt::schedule_rgba (get_target (), input, output, x, y, c);
+    output (x, y, c) = mask;
+    dt::interleaved_rgba (input);
+    dt::schedule_plane (get_target (), output, x, y, c);
   }
 };
 

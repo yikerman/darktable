@@ -425,6 +425,8 @@ struct operation_spec : parameter_spec
   // result. they never belong to an edit. the picture is computed for the
   // whole frame, which it can measure
   std::optional<parameter_spec> view{};
+  // the diagnostic produces a coverage plane over its unmodified input
+  bool mask_view = false;
   // whether this purpose needs its own rendered pixels
   std::function<bool (const typed_settings &, render_purpose)>
       purpose_variant{};

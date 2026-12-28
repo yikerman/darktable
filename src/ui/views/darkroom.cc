@@ -682,6 +682,12 @@ darkroom::bind_panels ()
     };
   hooks.history_compare = [this] (GtkBox *row, const valid_edit &step)
     { return comparison->history_compare (row, step); };
+  hooks.force_pan = [this] { return canvas_bypassed (primary.canvas.get ()); };
+  hooks.cancel_pick = [this] (GtkWidget *button)
+    {
+      if (picker && picker->button.get () == button)
+        clear_sample ();
+    };
   hooks.redraw_canvas
       = [this] { gtk_widget_queue_draw (primary.canvas.get ()); };
   hooks.request_readings = [this]
@@ -1029,6 +1035,8 @@ darkroom::clear_sample ()
     sampling->redraw ();
   if (abandoned && abandoned->receive)
     abandoned->receive (nullptr);
+  if (abandoned && abandoned->canceled)
+    abandoned->canceled ();
 }
 
 void
@@ -1115,7 +1123,8 @@ darkroom::arm (picker_control control, prepare_sample prepare)
                                .region = {},
                                .through = control.id,
                                .before = true,
-                               .denoise = control.denoise };
+                               .denoise = control.denoise,
+                               .grid = control.grid };
   picker = std::make_shared<sample_target> (
       sample_target{ request, control.extent, {}, {} });
   auto *saved = gtk::attached<remembered_pick> (button);
@@ -1125,6 +1134,7 @@ darkroom::arm (picker_control control, prepare_sample prepare)
   picker->button = button;
   picker->prepare = std::move (prepare);
   picker->paired = control.paired;
+  picker->canceled = std::move (control.canceled);
   picker->unmap = gtk::connect (button, "unmap", [this] { clear_sample (); });
   gtk_widget_set_state_flags (button, GTK_STATE_FLAG_CHECKED, false);
   sampling->redraw ();
@@ -1151,14 +1161,29 @@ darkroom::measure_sample (GdkModifierType modifiers)
   const auto input = primary.input;
   auto measurement = current->measurement;
   const auto id = present (measurement.through);
+  const bool preview = measurement.grid == measurement_grid::preview;
+  if (preview)
+    current->preview = frame->id;
   if (current->extent != sample_extent::whole)
     {
       // normalized image edges refer to the full photograph. rounding a
       // preview grid outward must not enlarge the selected region
       auto geometry = frame->request->options;
-      geometry.grid = {};
-      const edit_projection projection (*root, id, original_frame (*input),
-                                        geometry);
+      if (!preview)
+        geometry.grid = {};
+      edit_projection projection (*root, id, original_frame (*input),
+                                  geometry);
+      if (geometry.grid != sample_grid{})
+        {
+          const grid_map grid (projection.bounds, 1, geometry.grid);
+          transform<space::input, space::input> native{
+            projection.bounds,
+            [grid] (auto p) { return tag<space::input> (grid.reverse (p)); },
+            [grid] (auto p) { return tag<space::input> (grid.forward (p)); }
+          };
+          projection.map = std::move (native) | std::move (projection.map);
+          projection.bounds = tag<space::input> (grid.bounds ());
+        }
       const auto region
           = selection->region (projection.map, projection.bounds);
       if (!region
@@ -1173,7 +1198,10 @@ darkroom::measure_sample (GdkModifierType modifiers)
   // an edit uses native samples, without preview marks, even if proof or zoom
   // changes
   render_options options{};
-  options.purpose = render_purpose::export_file;
+  if (preview)
+    options.grid = frame->request->options.grid;
+  else
+    options.purpose = render_purpose::export_file;
   options.filters = frame->request->options.filters;
   options.variables = frame->request->options.variables;
   options.through = id;
@@ -1205,6 +1233,8 @@ darkroom::finish_sample ()
   auto done = take_finished (target->pending);
   if (!done)
     return;
+  if (target->preview && !primary.view->current (*target->preview))
+    return clear_sample ();
   std::vector<observation> readings;
   try
     {
@@ -1353,6 +1383,12 @@ darkroom::pick (drag_phase phase, pointer_sample p, const canvas_frame &frame)
   if (!area)
     selection->start = point;
   sampling->redraw ();
+  if (picker && !area && picker->measurement.grid == measurement_grid::preview)
+    {
+      if (phase != drag_phase::end)
+        measure_sample (p.modifiers);
+      return true;
+    }
   if (phase != drag_phase::end)
     return true;
   if (picker)
@@ -1454,6 +1490,8 @@ darkroom::request (screen &s)
           = s.reference ? s.reference->root : doc.editor.current ();
       if (&s == &primary)
         {
+          if (picker && picker->preview)
+            clear_sample ();
           if (samples)
             samples->retire ();
           suggestion.reset ();

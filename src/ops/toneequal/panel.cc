@@ -6,6 +6,7 @@
 */
 
 #include "panel.hpp"
+#include "runtime/frame_output.h"
 #include "ui/dtgtk/paint.hpp"
 #include "ui/gtk_ffi.hpp"
 #include "ui/gui/settings.hpp"
@@ -137,7 +138,7 @@ struct panel
   std::optional<gesture> editing{};
   std::optional<double> hover{};
   double last_y = 0;
-  std::optional<toneequal_reading> reading{};
+  std::optional<typed_settings> reading{};
   toneequal_probe probe{};
   std::optional<pointer_sample> position{};
   std::optional<float> spot{};
@@ -182,7 +183,8 @@ struct panel
   {
     if (enable () && reading)
       if (auto p = context.find<toneequal_settings> (id))
-        replace (toneequal_auto (*p, *reading, adjust_contrast));
+        replace (toneequal_auto (*p, reading->as<toneequal_reading> (),
+                                 adjust_contrast));
   }
 
   void
@@ -197,7 +199,7 @@ struct panel
     const plot box (ctx.width, ctx.height);
     _background (cr, box);
     if (item->enabled && reading)
-      _histogram (cr, box, *reading);
+      _histogram (cr, box, reading->as<toneequal_reading> ());
     const auto height = [&] (double ev)
       { return box.y (std::log2 (std::clamp (curve (ev), .25, 4.))); };
     cairo_set_source_rgb (cr, 1, 1, 1);
@@ -290,12 +292,34 @@ struct panel
     gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (mask), false);
   }
 
-  bool
-  scroll (pointer_sample p, double dy)
+  std::optional<float>
+  sample (pointer_sample p, const canvas_frame &frame) const
   {
-    if (!probe || dy == 0)
+    if (!reading
+        || frame.image->request->closure.root != context.editor.current ())
+      return {};
+    const auto &reports = frame.image->frame->readings;
+    const auto report = reports.find (id);
+    const auto &accepted = reading->as<toneequal_reading> ();
+    if (report == reports.end ()
+        || &report->second.as<toneequal_reading> () != &accepted
+        || !accepted.spot)
+      return {};
+    const auto projection = frame.project (id);
+    if (!projection)
+      return {};
+    return accepted.spot (
+        projection->reverse (frame.map.reverse ({ p.x, p.y })));
+  }
+
+  bool
+  scroll (pointer_sample p, double dy, const canvas_frame &frame)
+  {
+    if (dy == 0)
       return false;
-    if (enable () && spot)
+    if (!probe)
+      spot = sample (p, frame);
+    if (spot && enable ())
       if (auto settings = context.find<toneequal_settings> (id))
         {
           const float step = p.modifiers == GDK_SHIFT_MASK     ? 1.f
@@ -358,11 +382,19 @@ _take (const std::shared_ptr<panel> &state)
             [weak] (std::optional<pointer_sample> p, const canvas_frame &frame)
           {
             const auto s = weak.lock ();
-            if (!s || !s->probe)
+            if (!s)
               return;
             s->clear_spot ();
+            if (!p)
+              return;
+            if (!s->probe)
+              {
+                s->spot = s->sample (*p, frame);
+                s->position = p;
+                return;
+              }
             const auto projection = frame.project (s->id);
-            if (!p || !projection || !s->context.find (s->id))
+            if (!projection || !s->context.find (s->id))
               return;
             const auto point
                 = projection->reverse (frame.map.reverse ({ p->x, p->y }));
@@ -382,10 +414,11 @@ _take (const std::shared_ptr<panel> &state)
                         });
           },
         .scroll =
-            [weak] (pointer_sample p, double, double dy, const canvas_frame &)
+            [weak] (pointer_sample p, double, double dy,
+                    const canvas_frame &frame)
           {
             auto s = weak.lock ();
-            return s && s->scroll (p, dy);
+            return s && s->scroll (p, dy, frame);
           },
         .overlay =
             [weak] (GtkSnapshot *snapshot, const canvas_frame &)
@@ -443,7 +476,9 @@ toneequal_preview (GtkWidget *widget, std::optional<toneequal_reading> reading,
     {
       const auto &s = *binding;
       s->clear_spot ();
-      s->reading = std::move (reading);
+      s->reading = reading
+                       ? std::optional (typed_settings (std::move (*reading)))
+                       : std::nullopt;
       s->probe = std::move (probe);
       if (s->probe && gtk_widget_get_mapped (widget))
         _take (s);
@@ -546,6 +581,11 @@ toneequal_panel (const panel_context &context, instance_id id)
         {
           if (gtk_toggle_button_get_active (GTK_TOGGLE_BUTTON (state->mask)))
             {
+              if (state->context.may_display_mask
+                  && !state->context.may_display_mask (
+                      state->id, _ ("cannot display masks when the blending "
+                                    "mask is displayed")))
+                return state->stop ();
               state->enable ();
               _take (state);
             }
@@ -554,12 +594,6 @@ toneequal_panel (const panel_context &context, instance_id id)
         }));
   state->links.push_back (
       gtk::connect (widget, "unmap", [state] { state->stop (); }));
-  state->links.push_back (gtk::connect (widget, "map",
-                                        [state]
-                                          {
-                                            if (state->probe)
-                                              _take (state);
-                                          }));
   bind_input (
       area,
       { .drag = [state] (auto phase, auto p) { state->drag (phase, p); },
@@ -593,12 +627,20 @@ toneequal_panel (const panel_context &context, instance_id id)
       refresh (item);
       state->sync (item);
     };
+  fields.focus = [state] (bool active)
+    {
+      if (active)
+        _take (state);
+      else
+        state->stop ();
+    };
   fields.reset = [state] { state->stop (); };
   fields.unbind = [state, widget, unbind = std::move (fields.unbind)]
     {
       state->links.clear ();
       state->stop ();
       state->probe = {};
+      state->reading.reset ();
       unbind_input (state->area);
       gtk_drawing_area_set_draw_func (GTK_DRAWING_AREA (state->area), nullptr,
                                       nullptr, nullptr);
@@ -607,9 +649,9 @@ toneequal_panel (const panel_context &context, instance_id id)
     };
   fields.reading = [state] (const typed_settings *value)
     {
-      state->reading = value ? std::optional (value->as<toneequal_reading> ())
-                             : std::nullopt;
-      gtk_widget_queue_draw (state->area);
+      state->clear_spot ();
+      state->reading = value ? std::optional (*value) : std::nullopt;
+      state->probe = {};
     };
   return fields;
 }

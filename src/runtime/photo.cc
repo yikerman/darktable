@@ -418,11 +418,18 @@ prepare_photo (request_ptr request, const decoded_image &original,
 }
 
 device_result<evaluated_image>
-evaluate_photo (const prepared_photo &photo, const memory_budget &budget)
+evaluate_photo (const prepared_photo &photo, const memory_budget &budget,
+                const guide_lookup *guides)
 {
   return evaluate (
-      photo.plan, [&] (const prepared_stage &stage)
-        { return prepare_input (stage, photo.source (stage)); },
+      photo.plan,
+      [&] (const prepared_stage &stage)
+        {
+          auto input = prepare_input (stage, photo.source (stage));
+          if (&stage == &photo.plan.stages.back ())
+            input.guides = guides;
+          return input;
+        },
       photo.plan.request->options.region, budget);
 }
 

@@ -59,6 +59,7 @@ main ()
   _check (std::abs (neutral[0] * 1.831422 - 1) < 1e-6 && neutral[1] == 1
           && std::abs (neutral[2] * 1.245671 - 1) < 1e-6);
   auto *window = gtk_window_new ();
+  gtk_window_set_title (GTK_WINDOW (window), "dt-calibration");
   auto *host = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 0));
   gtk_window_set_child (GTK_WINDOW (window), GTK_WIDGET (host));
   for (bool raw : { false, true })
@@ -101,6 +102,7 @@ main ()
         };
       sample_receiver receive;
       GtkWidget *stale = nullptr;
+      std::function<void (std::optional<triple>)> illuminate;
       {
         panel_stack panels (
             host, store, image, events, facts, 0, editor_panels (), {}, {},
@@ -126,6 +128,8 @@ main ()
         while (root && !gtk::attached<checker_host> (root))
           root = gtk_widget_get_parent (root);
         _check (root && _find (root, "CCT: 5003 K (daylight)"));
+        auto &checker = *gtk::attached<checker_host> (root);
+        illuminate = checker.illuminant;
         if (raw)
           _check (_find (
               root,
@@ -177,16 +181,59 @@ main ()
         save ();
         undo_one ();
         _check (read () == hue);
-        number ("red_g", .51);
-        _check (read ().red[1] == .51f);
+        auto *tabs = GTK_NOTEBOOK (
+            gtk_widget_get_ancestor (field ("red_g"), GTK_TYPE_NOTEBOOK));
+        gtk_notebook_set_current_page (tabs, 1);
+        auto *track = bauhaus::track (field ("red_g"));
+        _check (gtk_widget_grab_focus (track));
+        gtk_test_widget_wait_for_draw (track);
+        int status;
+        _check (g_spawn_command_line_sync (
+                    "xdotool search --onlyvisible --name ^dt-calibration$ "
+                    "windowfocus --sync key Home",
+                    nullptr, nullptr, &status, nullptr)
+                && !status);
+        const auto limit = g_get_monotonic_time () + 3 * G_TIME_SPAN_SECOND;
+        while (read ().red[1] != -2 && g_get_monotonic_time () < limit)
+          {
+            g_main_context_iteration (nullptr, false);
+            g_usleep (1000);
+          }
+        _check (read ().red == triple{ 1, -2, 0 } && !editor.dragging ());
+        auto *normalize = GTK_CHECK_BUTTON (field ("normalize_red"));
+        _check (!gtk_check_button_get_active (normalize));
+        gtk_check_button_set_active (normalize, true);
+        _check (read ().normalize_red && read ().red == triple{ 1, -2, 0 });
+        undo_one ();
+        _check (!gtk_check_button_get_active (normalize));
         undo_one ();
         _check (read () == hue);
+        gtk_notebook_set_current_page (tabs, 0);
+        for (const auto *key :
+             { "red_r", "red_g", "red_b", "green_r", "green_g", "green_b",
+               "blue_r", "blue_g", "blue_b" })
+          {
+            auto *slider = field (key);
+            const auto limits = bauhaus::visible_limits (slider);
+            const std::string_view name = key;
+            const int initial
+                = name == "red_r" || name == "green_g" || name == "blue_b";
+            _check (limits.min == -2 && limits.max == 2 && limits.digits == 3
+                    && limits.reset == initial
+                    && gtk_widget_get_sensitive (slider));
+            number (key, -.51);
+            _check (find_instance (*editor.current (), id)->params.get (key)
+                    == -.51f);
+            bauhaus::reset (slider);
+            _check (read () == hue);
+          }
         gtk_drop_down_set_selected (GTK_DROP_DOWN (field ("adaptation")), 4);
         _check (!gtk_widget_get_visible (GTK_WIDGET (source)));
         undo_one ();
         auto *button = field ("picker");
         g_signal_emit_by_name (button, "clicked");
         _check (bool (receive));
+        checker.invalidate ();
         receive ({ { { .5f, .4f, .3f }, {}, {} } });
         _check (read ().illuminant == scene_illuminant::manual
                 && read () != hue);
@@ -204,11 +251,11 @@ main ()
         gtk_drop_down_set_selected (mode, 0);
         auto *chart_box = GTK_EXPANDER (gtk_widget_get_last_child (root));
         gtk_expander_set_expanded (chart_box, true);
-        bool sampled = false;
-        gtk::attached<checker_host> (root)->request
-            = [&] (const checker_request &request, auto receiver)
+        std::optional<bool> validating;
+        std::function<void ()> respond;
+        checker.request = [&] (const checker_request &request, auto receiver)
           {
-            sampled = true;
+            validating = request.validate;
             checker_reading data{ request, {}, editor.current ()->working };
             const auto convert
                 = matrix_of (working_profile (data.working).from_xyz);
@@ -221,7 +268,7 @@ main ()
                 data.sums.push_back ({ float (rgb.n[0]), float (rgb.n[1]),
                                        float (rgb.n[2]), 1 });
               }
-            receiver (data);
+            respond = [receiver, data] { receiver (data); };
           };
         const auto activate = [&] (const char *name)
           {
@@ -229,9 +276,30 @@ main ()
             _check (label != nullptr);
             g_signal_emit_by_name (gtk_widget_get_parent (label), "clicked");
           };
+        auto *accept = gtk_widget_get_parent (_find (root, "accept"));
+        const auto report = [&]
+          {
+            return _find (root, "Profile quality report: very good\noutput "
+                                "ΔE: avg. 0.00; max. 0.00");
+          };
+        _check (!gtk_widget_get_sensitive (accept));
         activate ("validate");
-        _check (sampled && read () == hue);
+        _check (validating == true && read () == hue);
+        respond ();
+        _check (report () && !gtk_widget_get_sensitive (accept));
         activate ("recompute");
+        _check (validating == false && !report ());
+        checker.invalidate ();
+        respond ();
+        _check (!report () && !gtk_widget_get_sensitive (accept));
+        activate ("recompute");
+        illuminate (triple{ 1, 1, 1 });
+        respond ();
+        _check (report () && gtk_widget_get_sensitive (accept));
+        checker.invalidate ();
+        _check (!report () && !gtk_widget_get_sensitive (accept));
+        activate ("recompute");
+        respond ();
         activate ("accept");
         _check (read () != hue && convex (read ().checker_box));
         undo_one ();
@@ -242,12 +310,41 @@ main ()
                 == (raw ? scene_illuminant::pipeline
                         : scene_illuminant::daylight));
         save ();
+        if (raw)
+          {
+            _check (gtk_widget_get_sensitive (field ("adaptation")));
+            _check (image->actions.send (
+                        editor.id (),
+                        replace_settings{
+                            id, s{ .illuminant = scene_illuminant::as_shot } })
+                    == action_result::changed);
+            const auto current = editor.current ();
+            _check (illuminate
+                    && !gtk_widget_get_sensitive (field ("adaptation")));
+            illuminate (std::nullopt);
+            _check (_find (root, "CCT: undefined")
+                    && _find (root, "the recorded illuminant is unavailable"));
+            illuminate (triple{ 1, 1, 334.f / 333 });
+            _check (_find (root, "CCT: 5491 K (invalid)")
+                    && editor.current () == current);
+            checker.invalidate ();
+            _check (!_find (root, "CCT: 5491 K (invalid)"));
+            illuminate (triple{ 1, 1, 334.f / 333 });
+            gtk_drop_down_set_selected (source,
+                                        int (scene_illuminant::manual));
+            _check (std::abs (read ().x - .333f) < 1e-6
+                    && std::abs (read ().y - .333f) < 1e-6
+                    && gtk_widget_get_sensitive (field ("adaptation")));
+            undo_one ();
+            undo_one ();
+          }
         undo_one ();
         _check (read () == hue);
         g_signal_emit_by_name (button, "clicked");
         stale = GTK_WIDGET (g_object_ref (source));
       }
       const auto kept = editor.current ();
+      illuminate (std::nullopt);
       receive ({ { { 1, 1, 1 }, {}, {} } });
       gtk_drop_down_set_selected (GTK_DROP_DOWN (stale), 0);
       _check (editor.current () == kept);

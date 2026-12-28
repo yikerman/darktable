@@ -186,6 +186,7 @@ void scroll_canvas (GtkWidget *canvas, bool up, bool constrained,
 void pinch_canvas (GtkWidget *canvas, pixel_point anchor, double factor,
                    bool constrained);
 void bypass_canvas (GtkWidget *canvas, bool bypass);
+bool canvas_bypassed (GtkWidget *canvas);
 void move_canvas (GtkWidget *canvas, double horizontal, double vertical);
 void position_canvas (GtkWidget *canvas, pixel_point fraction);
 void on_canvas_move (GtkWidget *canvas, std::function<void ()> callback);
