@@ -89,6 +89,12 @@ changes (where available).
 
 ## Other Changes
 
+- Keep each preview and its grading controls matched to its display
+  when moving windows between monitors.
+
+- Keep a fitted photo centered when dragging outside a mask. Zoom
+  and pan to reach mask handles beyond a crop.
+
 - Keep a disabled operation off when automation changes only its
   opacity. An explicit enable or disable choice still takes effect.
 
