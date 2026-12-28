@@ -5,6 +5,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "catalog/catalog_source.h"
 #include "ui/libs/collect.hpp"
 #include <algorithm>
 #include <format>
@@ -314,6 +315,25 @@ actions ()
       [] (const action_call &c) { session (c.host)->go (0); },
       views,
       { { GDK_KEY_k, GdkModifierType (GDK_CONTROL_MASK | GDK_SHIFT_MASK) } } },
+    { .name = "collect/filmroll",
+      .label = N_ ("jump to film roll"),
+      .run =
+          [] (const action_call &c)
+        {
+          auto collection = session (c.host);
+          if (auto path
+              = version_location (c.host.store (), c.photos.versions.front ()))
+            {
+              auto q = collection->current ();
+              q.rules = { { collection_test{
+                  property::film_roll, comparison::equal,
+                  path->parent_path ().string () } } };
+              collection->apply (std::move (q));
+            }
+        },
+      .keys = { { GDK_KEY_j, GDK_CONTROL_MASK } },
+      .enabled
+      = [] (const action_call &c) { return !c.photos.versions.empty (); } },
     { "timeline/start",
       N_ ("start selection"),
       [] (const action_call &c) { timeline_mark (c.host, true); },

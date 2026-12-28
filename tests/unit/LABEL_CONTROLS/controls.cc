@@ -263,17 +263,26 @@ _option (GtkWidget *row, const char *caption)
   return GTK_CHECK_BUTTON (w);
 }
 
-static std::string
-_detail (GtkWidget *grid, const char *label)
+static GtkGrid *
+_information_grid (GtkWidget *panel)
 {
+  auto *grid = find (panel, [] (GtkWidget *w) { return GTK_IS_GRID (w); });
+  check (grid);
+  return GTK_GRID (grid);
+}
+
+static std::string
+_detail (GtkWidget *panel, const char *label)
+{
+  auto *grid = _information_grid (panel);
   for (int row = 0;; ++row)
     {
-      auto *key = gtk_grid_get_child_at (GTK_GRID (grid), 0, row);
+      auto *key = gtk_grid_get_child_at (grid, 0, row);
       if (!key)
         return {};
       if (std::string_view (gtk_label_get_text (GTK_LABEL (key))) == label)
         return gtk_label_get_text (
-            GTK_LABEL (gtk_grid_get_child_at (GTK_GRID (grid), 1, row)));
+            GTK_LABEL (gtk_grid_get_child_at (grid, 1, row)));
     }
 }
 
@@ -327,8 +336,8 @@ _metadata (desk &d, version_id first, version_id second)
   _drag (_label (dialog, "filmroll"), _label (dialog, "filename"));
   click (dialog, "save");
   wait ([&] { return _detail (info, "group id").empty (); });
-  check (std::string_view (gtk_label_get_text (
-             GTK_LABEL (gtk_grid_get_child_at (GTK_GRID (info), 0, 0))))
+  check (std::string_view (gtk_label_get_text (GTK_LABEL (
+             gtk_grid_get_child_at (_information_grid (info), 0, 0))))
          == "image id");
   auto *editor = _reveal (d, "metadata");
   save_setting (d.store (), "metadata_fields", "credit", "credit");
@@ -396,6 +405,7 @@ main ()
   write_chart (a, 1);
   write_chart (b, 2);
   auto one = prepare_import (a), two = prepare_import (b);
+  one.initial.rating = 0;
   one.metadata["model"] = two.metadata["model"] = "A";
   one.metadata["focal_length"] = "30";
   one.metadata["crop_factor"] = "1.5";

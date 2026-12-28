@@ -7,6 +7,7 @@
 
 #include "catalog/keywords.h"
 #include "catalog/variables.hpp"
+#include "ui/gui/desktop/input.h"
 #include "ui/gui/metadata_tags.hpp"
 #include "ui/gui/view_router.hpp"
 #include "ui/views/darkroom.hpp"
@@ -234,7 +235,12 @@ information_fields (desk &d)
 
 namespace
 {
-using rows = std::vector<std::pair<std::string, std::string>>;
+struct detail
+{
+  std::string label, value;
+  bool filmroll = false;
+};
+using rows = std::vector<detail>;
 
 rows
 _details (desk &d)
@@ -275,9 +281,11 @@ _details (desk &d)
         if (library != data.library.end ())
           {
             const auto &text = library->second;
-            result.emplace_back (label, !text ? _ ("<various values>")
-                                        : text->empty () ? "-"
-                                                         : *text);
+            result.emplace_back (label,
+                                 !text            ? _ ("<various values>")
+                                 : text->empty () ? "-"
+                                                  : *text,
+                                 key == "filmroll");
             continue;
           }
         auto show = [&] (const std::optional<std::string> &value)
@@ -312,13 +320,19 @@ information (desk &d)
   gtk_widget_set_margin_end (GTK_WIDGET (grid), 10);
   gtk_widget_set_margin_top (GTK_WIDGET (grid), 4);
   gtk_grid_set_column_spacing (grid, 8);
+  auto *scroll = GTK_SCROLLED_WINDOW (gtk_scrolled_window_new ());
+  gtk_scrolled_window_set_policy (scroll, GTK_POLICY_NEVER,
+                                  GTK_POLICY_AUTOMATIC);
+  gtk_scrolled_window_set_max_content_height (scroll, 1000);
+  gtk_scrolled_window_set_propagate_natural_height (scroll, true);
+  gtk_scrolled_window_set_child (scroll, GTK_WIDGET (grid));
   return {
-    .widget = GTK_WIDGET (grid),
+    .widget = GTK_WIDGET (scroll),
     .update =
         [&d, grid]
       {
         int row = 0;
-        for (const auto &[name, value] : _details (d))
+        for (const auto &[name, value, roll] : _details (d))
           {
             for (int col : { 0, 1 })
               {
@@ -337,7 +351,24 @@ information (desk &d)
                     gtk_widget_set_hexpand (widget, col);
                     gtk_grid_attach (grid, widget, col, row, 1, 1);
                   }
-                if (text != gtk_label_get_text (GTK_LABEL (widget)))
+                const bool jump = col && roll;
+                const bool changed_role
+                    = jump
+                      != (std::string_view (gtk_widget_get_name (widget))
+                          == "filmroll");
+                if (changed_role)
+                  {
+                    gtk_widget_set_name (widget, jump ? "filmroll" : nullptr);
+                    if (jump)
+                      bind_input (widget,
+                                  { .double_click = [&d] (pointer_sample)
+                                      { d.run ("collect/filmroll"); },
+                                    .capture = true });
+                    else
+                      unbind_input (widget);
+                  }
+                if (changed_role
+                    || text != gtk_label_get_text (GTK_LABEL (widget)))
                   {
                     if (col && text == _ ("<various values>"))
                       {
@@ -347,7 +378,15 @@ information (desk &d)
                       }
                     else
                       gtk_label_set_text (GTK_LABEL (widget), text.c_str ());
-                    gtk_widget_set_tooltip_text (widget, text.c_str ());
+                    if (jump && text != "-" && text != _ ("<various values>"))
+                      {
+                        g_autofree char *tooltip = g_strdup_printf (
+                            _ ("double-click to jump to film roll\n%s"),
+                            text.c_str ());
+                        gtk_widget_set_tooltip_text (widget, tooltip);
+                      }
+                    else
+                      gtk_widget_set_tooltip_text (widget, text.c_str ());
                   }
               }
             ++row;

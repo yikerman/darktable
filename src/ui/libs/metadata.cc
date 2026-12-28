@@ -155,7 +155,6 @@ struct editor : std::enable_shared_from_this<editor>
             add (item.key, item.label.c_str ());
             const auto &f = fields.at (item.key);
             gtk_label_set_text (GTK_LABEL (f.label), item.label.c_str ());
-            gtk_widget_set_tooltip_text (f.label, item.label.c_str ());
             for (auto *cell : { f.label, f.overlay })
               {
                 auto *child = GTK_GRID_LAYOUT_CHILD (
@@ -264,7 +263,14 @@ struct editor : std::enable_shared_from_this<editor>
     gtk_label_set_xalign (GTK_LABEL (label), 0);
     gtk_label_set_ellipsize (GTK_LABEL (label), PANGO_ELLIPSIZE_END);
     gtk_label_set_max_width_chars (GTK_LABEL (label), 18);
-    gtk_widget_set_tooltip_text (label, title);
+    gtk_widget_set_tooltip_text (label, _ ("double-click to reset"));
+    bind_input (
+        label,
+        { .double_click = [weak = weak_from_this (), key] (pointer_sample)
+            {
+              if (auto s = weak.lock ())
+                gtk_text_buffer_set_text (s->fields.at (key).buffer, "", -1);
+            } });
     gtk_grid_attach (grid, label, 0, row, 1, 1);
     auto *overlay = gtk_overlay_new ();
     auto *view = gtk_text_view_new ();
@@ -274,7 +280,23 @@ struct editor : std::enable_shared_from_this<editor>
     gtk_text_view_set_accepts_tab (GTK_TEXT_VIEW (view), false);
     gtk_text_view_set_wrap_mode (GTK_TEXT_VIEW (view), GTK_WRAP_WORD_CHAR);
     gtk_widget_set_hexpand (view, true);
-    gtk_overlay_set_child (GTK_OVERLAY (overlay), view);
+    auto *scroll = GTK_SCROLLED_WINDOW (gtk_scrolled_window_new ());
+    gtk_scrolled_window_set_policy (scroll, GTK_POLICY_NEVER,
+                                    GTK_POLICY_AUTOMATIC);
+    gtk_scrolled_window_set_overlay_scrolling (scroll, false);
+    gtk_scrolled_window_set_propagate_natural_height (scroll, true);
+    gtk_scrolled_window_set_child (scroll, view);
+    gtk_overlay_set_child (GTK_OVERLAY (overlay), GTK_WIDGET (scroll));
+    gtk::on (view, "map",
+             [scroll] (GtkWidget *widget)
+               {
+                 auto *layout = gtk_widget_create_pango_layout (widget, " ");
+                 int height;
+                 pango_layout_get_pixel_size (layout, nullptr, &height);
+                 g_object_unref (layout);
+                 gtk_scrolled_window_set_min_content_height (scroll, height);
+                 gtk_scrolled_window_set_max_content_height (scroll, height);
+               });
     auto *hint = gtk_label_new (_ ("leave unchanged"));
     gtk_widget_set_can_target (hint, false);
     gtk_label_set_ellipsize (GTK_LABEL (hint), PANGO_ELLIPSIZE_END);

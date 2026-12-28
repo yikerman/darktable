@@ -68,6 +68,10 @@ button, entry, spinbutton, textview text, listview, columnview, gridview, notebo
   text-shadow: none;
 }
 
+textview {
+  color: var(--dt-text);
+}
+
 button, entry, spinbutton {
   border: var(--dt-edge) solid var(--dt-line);
   border-radius: .25em;

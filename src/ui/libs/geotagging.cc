@@ -326,8 +326,16 @@ struct geotagging::state : std::enable_shared_from_this<state>
   build_date (fields &row, const char *name)
   {
     const bool edit = &row == &date, delta = &row == &difference;
-    auto *title = _label (box.get (), name);
-    auto *part = _row (box.get ());
+    const char *tooltip
+        = edit    ? _ ("enter the new date/time (YYYY:MM:DD hh:mm:ss[.sss])"
+                       "\nkey in the new numbers or scroll over the cell")
+          : delta ? _ ("offset or difference ([-]dd hh:mm:ss[.sss])")
+                  : nullptr;
+    auto *fields_box = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 1));
+    gtk_box_append (box.get (), GTK_WIDGET (fields_box));
+    gtk_widget_set_tooltip_text (GTK_WIDGET (fields_box), tooltip);
+    auto *title = _label (fields_box, name);
+    auto *part = _row (fields_box);
     gtk_widget_set_halign (GTK_WIDGET (part), GTK_ALIGN_END);
     gtk_box_set_spacing (part, 0);
     if (delta)
@@ -346,7 +354,7 @@ struct geotagging::state : std::enable_shared_from_this<state>
       {
         if (i == 3)
           {
-            part = _row (box.get ());
+            part = _row (fields_box);
             gtk_widget_set_halign (GTK_WIDGET (part), GTK_ALIGN_END);
             gtk_box_set_spacing (part, 0);
           }
@@ -370,6 +378,7 @@ struct geotagging::state : std::enable_shared_from_this<state>
           fractions.push_back (entry);
         if (!edit)
           continue;
+        gtk_widget_set_tooltip_text (entry, tooltip);
         if (!i)
           gtk_label_set_mnemonic_widget (GTK_LABEL (title), entry);
         constexpr std::array labels{ N_ ("year"),       N_ ("month"),
@@ -379,8 +388,6 @@ struct geotagging::state : std::enable_shared_from_this<state>
         gtk_accessible_update_property (GTK_ACCESSIBLE (entry),
                                         GTK_ACCESSIBLE_PROPERTY_LABEL,
                                         _ (labels[i]), -1);
-        gtk_widget_set_tooltip_text (
-            entry, _ ("key in the new numbers or scroll over the cell"));
         bind_input (
             entry,
             { .scroll =
@@ -455,7 +462,10 @@ struct geotagging::state : std::enable_shared_from_this<state>
     auto *row = _row (box.get (), true);
     auto *label = _label (row, _ ("camera time zone"));
     gtk_label_set_ellipsize (GTK_LABEL (label), PANGO_ELLIPSIZE_END);
-    gtk_widget_set_tooltip_text (label, _ ("camera time zone"));
+    gtk_widget_set_tooltip_text (
+        label,
+        _ ("most cameras don't store the time zone in EXIF. give the "
+           "correct time zone so the GPX data can be correctly matched"));
     auto *group = GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0));
     gtk_box_append (row, GTK_WIDGET (group));
     zone = gtk_entry_new ();
@@ -626,6 +636,9 @@ struct geotagging::state : std::enable_shared_from_this<state>
                                 if (auto s = weak.lock ())
                                   s->choose ();
                               });
+    gtk_widget_set_tooltip_text (
+        direct,
+        _ ("parses a GPX file and updates location of selected images"));
     auto *area = files::section (box.get (), _ ("GPX file"));
     section = GTK_WIDGET (area);
     auto *row = _row (area);
