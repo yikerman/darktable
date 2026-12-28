@@ -677,9 +677,31 @@ window > box:not(.workspace) > box:last-child {
   border: none;
 }
 
-.workspace .thumbnail.selected, .workspace .filmstrip .thumbnail.anchor {
+.workspace .thumbnail.selected {
   background: var(--dt-accent);
   color: var(--dt-line);
+}
+
+.workspace .filmstrip .thumbnail {
+  --dt-filmstrip-selected: color-mix(in srgb, var(--dt-accent) 65%, var(--dt-board, var(--dt-surround)));
+  --dt-filmstrip-hover: var(--dt-accent);
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--dt-bar);
+  background: var(--dt-surround);
+}
+
+.workspace .filmstrip .thumbnail:not(.pointer) {
+  --dt-filmstrip-selected: var(--dt-accent);
+  --dt-filmstrip-hover: color-mix(in srgb, var(--dt-accent) 65%, var(--dt-board, var(--dt-surround)));
+}
+
+.workspace .filmstrip .thumbnail.selected, .workspace .filmstrip .thumbnail.anchor {
+  background: var(--dt-filmstrip-selected);
+}
+
+.workspace .filmstrip .thumbnail:hover, .workspace .filmstrip .thumbnail.hover {
+  background: var(--dt-filmstrip-hover);
 }
 
 .workspace .filmstrip-marker {

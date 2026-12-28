@@ -5,6 +5,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "catalog/catalog_facts.h"
 #include "session/prepare_import.h"
 #include "tests/unit/DESK/steps.h"
 #include "tests/unit/INPUT/fixtures.h"
@@ -27,12 +28,12 @@ _named (GtkWidget *root, const char *name)
 }
 
 static std::string
-_pointer (GtkWidget *root, GtkWidget *w)
+_pointer (GtkWidget *root, GtkWidget *w, double u = .5, double v = .5)
 {
   graphene_rect_t r;
   check (gtk_widget_compute_bounds (w, root, &r));
-  const auto x = r.origin.x + .5 * r.size.width;
-  const auto y = r.origin.y + .5 * r.size.height;
+  const auto x = r.origin.x + u * r.size.width;
+  const auto y = r.origin.y + v * r.size.height;
   auto *hit = gtk_widget_pick (root, x, y, GTK_PICK_DEFAULT);
   check (hit && (hit == w || gtk_widget_is_ancestor (hit, w)));
   const auto scale = gtk_widget_get_scale_factor (w);
@@ -67,28 +68,21 @@ _reset (GtkWidget *root, const char *title)
   return reset;
 }
 
-int
-main ()
+static std::pair<int, int>
+_widths (GtkWidget *root)
 {
-  profile paths;
-  g_set_prgname ("darktable");
-  g_set_application_name ("darktable");
-  g_autoptr (GtkApplication) app = gtk_application_new (
-      "org.darktable.test.chrome", G_APPLICATION_NON_UNIQUE);
-  check (g_application_register (G_APPLICATION (app), nullptr, nullptr));
-  g_log_set_writer_func (popup_log, nullptr, nullptr);
-  desktop d (app, paths.database, paths.home / "chrome.ini",
-             [] (settings_store &s) { s.override ("layout/maximized=0"); });
+  return { gtk_widget_get_width (_named (root, "left")),
+           gtk_widget_get_width (_named (root, "right")) };
+}
+
+static void
+_chrome (desktop &d, const profile &paths)
+{
   auto *root = GTK_WIDGET (d.window ());
   wait ([&] { return gtk_widget_get_mapped (root) && !d.busy (); });
-  auto widths = [&]
-    {
-      return std::pair{ gtk_widget_get_width (_named (root, "left")),
-                        gtk_widget_get_width (_named (root, "right")) };
-    };
   _resize (root, 1236, 500);
   _resize (root, 1440, 960);
-  const auto wide = widths ();
+  const auto wide = _widths (root);
   check (wide == std::pair{ 295, 271 });
   check (!gtk_widget_get_sensitive (_reset (root, "selection")));
   auto *reset = _reset (root, "tagging");
@@ -97,10 +91,23 @@ main ()
   wait ([&] { return d.panels ().widget ("tagging"); });
   check (!gtk_widget_get_mapped (d.panels ().widget ("tagging")));
   _resize (root, 1236, 500);
-  const auto small = widths ();
+  const auto small = _widths (root);
   check (small.first >= 150 && small.second >= 150 && small != wide);
   _resize (root, 1440, 960);
-  check (widths () == small);
+  check (_widths (root) == wide);
+
+  auto *handle = gtk_widget_get_last_child (_named (root, "left"));
+  const int step = 10 * gtk_widget_get_scale_factor (root);
+  send (_pointer (root, handle)
+        + std::format ("mousedown 1 mousemove_relative {} 0 sleep 0.1 "
+                       "mousemove_relative {} 0 sleep 0.1 mouseup 1",
+                       step, step));
+  gtk_test_widget_wait_for_draw (root);
+  check (_widths (root) == std::pair{ 315, 271 });
+  _resize (root, 1200, 500);
+  _resize (root, 1440, 960);
+  // the center and two outer borders leave 530 pixels for the sidebars
+  check (_widths (root) == std::pair{ 259, 271 });
 
   const auto file = paths.output / "test.tif";
   write_chart (file);
@@ -146,6 +153,50 @@ main ()
         });
   check (gtk_widget_grab_focus (defaults));
   check (gtk_window_get_focus (d.window ()) == defaults);
+
+  auto *strip = d.table ()->widget ();
+  auto *active = find (strip,
+                       [] (GtkWidget *w)
+                         {
+                           return gtk_widget_has_css_class (w, "thumbnail")
+                                  && gtk_widget_has_css_class (w, "anchor");
+                         });
+  check (active && gtk_widget_has_css_class (active, "hover"));
+  graphene_rect_t tile;
+  check (gtk_widget_compute_bounds (active, strip, &tile));
+  check (tile.size.height == gtk_widget_get_height (strip));
+  send (_pointer (root, active, .5, .945) + "click 1");
+  wait ([&] { return read_facts (d.store (), photo).rating == 3; });
+
+  check (d.show ("lighttable"));
+  wait ([&] { return d.view () == "lighttable" && !d.busy (); });
+  gtk_test_widget_wait_for_draw (root);
+  check (_widths (root) == std::pair{ 259, 271 });
   d.close ();
   wait ([&] { return !d.window (); });
+}
+
+int
+main ()
+{
+  profile paths;
+  g_set_prgname ("darktable");
+  g_set_application_name ("darktable");
+  g_autoptr (GtkApplication) app = gtk_application_new (
+      "org.darktable.test.chrome", G_APPLICATION_NON_UNIQUE);
+  check (g_application_register (G_APPLICATION (app), nullptr, nullptr));
+  g_log_set_writer_func (popup_log, nullptr, nullptr);
+  const auto config = paths.home / "chrome.ini";
+  {
+    desktop d (app, paths.database, config,
+               [] (settings_store &s) { s.override ("layout/maximized=0"); });
+    _chrome (d, paths);
+  }
+  desktop reopened (app, paths.database, config);
+  auto *root = GTK_WIDGET (reopened.window ());
+  wait ([&] { return gtk_widget_get_mapped (root) && !reopened.busy (); });
+  _resize (root, 1440, 960);
+  check (_widths (root) == std::pair{ 259, 271 });
+  reopened.close ();
+  wait ([&] { return !reopened.window (); });
 }

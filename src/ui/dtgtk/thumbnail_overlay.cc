@@ -173,11 +173,20 @@ thumbnail_overlay::draw (GtkDrawingArea *area, cairo_t *cr, int w, int h) const
           gdk_cairo_set_source_rgba (cr, &fg);
         }
     };
-  const auto text
-      = [&] (const std::string &markup, double x, double y, double limit)
+  const auto text = [&] (const std::string &markup, double x, double y,
+                         double limit, int pixels = 0)
     {
       g_autoptr (PangoLayout) layout
           = gtk_widget_create_pango_layout (GTK_WIDGET (area), nullptr);
+      if (pixels)
+        {
+          g_autoptr (PangoFontDescription) font = pango_font_description_copy (
+              pango_context_get_font_description (
+                  pango_layout_get_context (layout)));
+          pango_font_description_set_absolute_size (font,
+                                                    pixels * PANGO_SCALE);
+          pango_layout_set_font_description (layout, font);
+        }
       pango_layout_set_markup (layout, markup.c_str (), -1);
       pango_layout_set_width (layout, std::max (1., limit) * PANGO_SCALE);
       pango_layout_set_ellipsize (layout, PANGO_ELLIPSIZE_END);
@@ -193,6 +202,8 @@ thumbnail_overlay::draw (GtkDrawingArea *area, cairo_t *cr, int w, int h) const
   color ();
   if (!p.block)
     {
+      const bool filmstrip
+          = gtk_widget_has_css_class (GTK_WIDGET (area), "filmstrip");
       const auto ext = row.path.extension ().string ();
       if (ext.size () > 1 && g_utf8_validate (ext.c_str (), -1, nullptr))
         {
@@ -203,7 +214,8 @@ thumbnail_overlay::draw (GtkDrawingArea *area, cairo_t *cr, int w, int h) const
                                                                  : safe;
           if (details.monochrome)
             mode += " B&amp;W";
-          text (mode, 2, 0, p.width / 2);
+          text (mode, 2, 0, p.width / 2,
+                filmstrip ? std::min (22, h / 11) : 0);
         }
     }
   if (p.block)

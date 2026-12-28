@@ -51,20 +51,30 @@ struct thumb_table::state
     tile_view viewport{};
     gtk::source timeout{};
     std::string pressed_mark{};
-    bool inside = false;
+    bool inside = false, active_overlay = false;
     int width = 0, height = 0;
     double maximum = 1, full_edge = 0;
     std::size_t index = 0;
     void
+    show_marks () const
+    {
+      const auto mode = marks->options.mode;
+      marks->visible = mode != overlay_mode::none
+                       && (inside || active_overlay
+                           || (mode >= overlay_mode::always
+                               && mode != overlay_mode::block));
+    }
+
+    void
     redraw () const
     {
       const auto mode = marks->options.mode;
-      gtk_widget_set_visible (
-          GTK_WIDGET (info),
-          marks->visible
-              && (mode == overlay_mode::extended
-                  || mode == overlay_mode::extended_hover
-                  || (mode == overlay_mode::mixed && inside)));
+      gtk_widget_set_visible (GTK_WIDGET (info),
+                              marks->visible
+                                  && (mode == overlay_mode::extended
+                                      || mode == overlay_mode::extended_hover
+                                      || (mode == overlay_mode::mixed
+                                          && (inside || active_overlay))));
       gtk_widget_queue_draw (overlay);
     }
   };
@@ -365,10 +375,10 @@ struct thumb_table::state
       }
     marks.options.mode = options.mode;
     const auto mode = marks.options.mode;
-    marks.visible = mode != overlay_mode::none
-                    && (inside
-                        || (mode >= overlay_mode::always
-                            && mode != overlay_mode::block));
+    if (strip_height && this->mode == browse_mode::editing
+        && was_inside != inside)
+      mark ();
+    t.show_marks ();
     const auto action
         = inside ? marks.hit (t.width, t.height, x, y) : std::string{};
     marks.hover = inside && action.empty () ? "image" : action;
@@ -649,7 +659,7 @@ struct thumb_table::state
   }
 
   void
-  mark (GtkWidget *item, const tile &t)
+  mark (GtkWidget *item, tile &t)
   {
     auto style = session.selection ().contains (t.cell.id)
                      ? gtk_widget_add_css_class
@@ -658,6 +668,22 @@ struct thumb_table::state
     style = session.anchor () == t.cell.id ? gtk_widget_add_css_class
                                            : gtk_widget_remove_css_class;
     style (item, "anchor");
+    if (strip_height && mode == browse_mode::editing)
+      {
+        const bool active
+            = session.anchor () == t.cell.id
+              && !std::ranges::any_of (bound, [] (const auto &entry)
+                                         { return entry.second.inside; });
+        (active ? gtk_widget_add_css_class
+                : gtk_widget_remove_css_class) (item, "hover");
+        const auto mode = t.marks->options.mode;
+        t.active_overlay = active && mode != overlay_mode::block;
+        if (mode != overlay_mode::block)
+          {
+            t.show_marks ();
+            t.redraw ();
+          }
+      }
     (options.pointer ? gtk_widget_add_css_class
                      : gtk_widget_remove_css_class) (item, "pointer");
     (chosen == t.cell.id && view.layout != board_layout::preview
@@ -668,7 +694,7 @@ struct thumb_table::state
   void
   mark ()
   {
-    for (const auto &[item, t] : bound)
+    for (auto &[item, t] : bound)
       mark (item, t);
   }
 
@@ -695,12 +721,16 @@ struct thumb_table::state
     auto *picture = GTK_PICTURE (gtk_widget_get_next_sibling (
         gtk_overlay_get_child (GTK_OVERLAY (item))));
     auto *overlay = gtk_widget_get_next_sibling (GTK_WIDGET (picture));
+    (strip_height ? gtk_widget_add_css_class
+                  : gtk_widget_remove_css_class) (overlay, "filmstrip");
     gtk_widget_set_size_request (
         item,
         view.layout == board_layout::zoomable ? std::max (1, row_height - 6)
         : strip && !strip_height              ? 74
                                               : 1,
-        view.comparing () ? 1 : std::max (1, row_height - 6));
+        view.comparing () ? 1
+        : strip_height    ? row_height
+                          : std::max (1, row_height - 6));
     const int w = view.comparing () ? placement[i].width
                   : strip           ? row_height
                                     : width / columns;

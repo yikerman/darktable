@@ -104,32 +104,37 @@ _allocate (GtkWidget *row, int width, int height, int)
   const int l = floor (left), r = floor (right);
   int a = l ? std::max (l, columns->left) : 0,
       b = r ? std::max (r, columns->right) : 0;
-  // gtk.c:1655 - shrink the widest side first, preserving the canvas
-  int excess = a + b + _center_width (middle) - width;
-  const auto shrink = [&] (int &w, int low)
+  const auto fit = [&] (int center)
     {
-      const int n = std::clamp (excess, 0, w - low);
-      w -= n;
-      excess -= n;
+      int excess = a + b + center - width;
+      const auto shrink = [&] (int &w, int low)
+        {
+          const int n = std::clamp (excess, 0, w - low);
+          w -= n;
+          excess -= n;
+        };
+      // gtk.c:1687 - shrink the widest side first, preserving the canvas
+      if (a < b)
+        shrink (b, r);
+      shrink (a, l);
+      shrink (b, r);
     };
-  if (a >= b)
-    shrink (a, l);
-  shrink (b, r);
-  shrink (a, l);
   const auto place = [height] (GtkWidget *child, int x, int w)
     {
       GtkAllocation allocation{ x, 0, w, height };
       gtk_widget_size_allocate (child, &allocation, -1);
     };
   // the first allocation can precede maximization. only a real shrink
-  // should replace the requested sidebar widths
+  // against the canvas minimum replaces the requested sidebar widths
   if (width < std::exchange (columns->previous_width, width))
     {
+      fit (min_center);
       if (a)
-        columns->left = a;
+        columns->left = std::min (columns->left, a);
       if (b)
-        columns->right = b;
+        columns->right = std::min (columns->right, b);
     }
+  fit (_center_width (middle));
   if (a)
     place (left, 0, a);
   place (middle, a, width - a - b);
