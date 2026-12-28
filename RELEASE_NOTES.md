@@ -89,6 +89,22 @@ changes (where available).
 
 ## Other Changes
 
+- Restore culling layouts, thumbnail information and the darkroom
+  filmstrip. The lighttable shows progress while a new preview loads.
+  Resizing the window preserves the requested sidebar widths where
+  the photo and toolbar have room.
+
+- Use the module headers to change processing order, apply presets
+  and reset settings. Discarding history restores automatic presets
+  and their names. Undo restores the earlier edit.
+
+- Compare a masked adjustment without the mask and sample the image
+  in a module that has not yet been enabled. The darkroom now shows
+  proof and display limits alongside the photo.
+
+- Choose a crop for the neural restoration preview and refine object
+  masks with successive selections.
+
 - Adjust perspective with the whole warped photo visible. Proof and
   export use the saved crop. A correction that would send part of the
   image to infinity leaves the previous crop intact.
