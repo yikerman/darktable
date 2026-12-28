@@ -113,7 +113,7 @@ struct panel_context
   const instance *
   find (instance_id id) const
   {
-    return find_instance (*editor.current (), id);
+    return editor.control (id);
   }
   template <std::same_as<operation_values> T>
   const T *

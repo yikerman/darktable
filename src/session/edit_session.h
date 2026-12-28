@@ -63,6 +63,14 @@ public:
     return active;
   }
 
+  // a dormant control owns a reserved identity but no history row
+  [[nodiscard]] std::expected<instance_id, edit_error> next_instance () const;
+  [[nodiscard]] std::expected<instance_id, edit_error>
+  prepare (settings initial);
+  void discard (instance_id id);
+  const instance *control (instance_id id) const;
+  [[nodiscard]] edit_change with_instance (instance_id id) const;
+
   void initialize (snapshot initial);
   edit_result apply (snapshot next);
   std::optional<gesture> begin (instance_id instance);
@@ -114,6 +122,7 @@ private:
   std::size_t cursor = 0;
   std::uint64_t sequence = 0;
   std::optional<gesture> active;
+  std::map<instance_id, instance> dormant;
   std::optional<snapshot> preview; // while a gesture is active
 };
 }

@@ -69,19 +69,14 @@ _create (const edit_session &editor, settings initial,
          std::optional<preset_blend> blend = {})
 {
   const auto before = editor.current ();
-  instance_id last{};
+  const auto identity = editor.next_instance ();
+  if (!identity)
+    return std::unexpected (identity.error ());
+  const auto id = *identity;
   mask_id reserved{};
-  // redo entries can still have live controls when a new branch starts
   for (const auto &root : editor.revisions ())
-    {
-      for (const auto &item : root->stack)
-        last = std::max (last, item.id);
-      if (!root->masks.empty ())
-        reserved = std::max (reserved, root->masks.rbegin ()->first);
-    }
-  if (last.value == std::numeric_limits<std::int64_t>::max ())
-    return std::unexpected (edit_error{ edit_problem::identities });
-  const instance_id id{ last.value + 1 };
+    if (!root->masks.empty ())
+      reserved = std::max (reserved, root->masks.rbegin ()->first);
   instance item{ .id = id, .params = std::move (initial) };
   item.name = _instance_name (*before, item.params.name);
   const auto add = [&] () -> edit_change
@@ -198,10 +193,8 @@ edit_actions::begin (session_id id, instance_id target,
 {
   if (id != session.id () || !pending.empty ())
     return {};
-  const auto &stack = session.current ()->stack;
-  const auto item = std::ranges::find (stack, target, &instance::id);
-  if (item == stack.end ()
-      || (field && !item->params.is<exposure_settings> ()))
+  const auto *item = session.control (target);
+  if (!item || (field && !item->params.is<exposure_settings> ()))
     return {};
   auto token = session.begin (target);
   if (token)
@@ -260,8 +253,11 @@ edit_actions::apply (const edit_command &command)
     return session.select (select->root, select->row);
 
   // a change of an existing instance, in a gesture or on its own
+  const instance *initial = nullptr;
   const auto store = [&] (edit next, const std::optional<gesture> &drag)
     {
+      if (initial && *find_instance (next, initial->id) == *initial)
+        return edit_result::unchanged;
       const auto valid = validate_order (std::move (next));
       return !valid ? edit_result::rejected : accept (*valid, drag);
     };
@@ -277,6 +273,20 @@ edit_actions::apply (const edit_command &command)
     {
       return drag == session.dragging ()
              && (!drag || (target == drag->instance && field == active_field));
+    };
+
+  const auto control = [&] (instance_id id) -> instance *
+    {
+      if (auto *item = find (id))
+        return item;
+      initial = session.control (id);
+      if (!initial)
+        return nullptr;
+      auto root = session.with_instance (id);
+      if (!root)
+        return nullptr;
+      next = **root;
+      return find (id);
     };
 
   if (const auto *change = std::get_if<set_masks> (&command))
@@ -335,7 +345,7 @@ edit_actions::apply (const edit_command &command)
     };
   if (const auto *change = std::get_if<replace_settings> (&command))
     {
-      auto *item = find (change->target);
+      auto *item = control (change->target);
       if (!item || !allows (change->drag, change->target)
           || change->params.name != item->params.name)
         return edit_result::rejected;
@@ -345,7 +355,7 @@ edit_actions::apply (const edit_command &command)
     }
   if (const auto *set = std::get_if<set_exposure> (&command))
     {
-      auto *item = find (set->target);
+      auto *item = control (set->target);
       if (!item || !allows (set->drag, set->target, set->field))
         return edit_result::rejected;
       const auto params = item->params.find<exposure_settings> ();
@@ -428,7 +438,7 @@ edit_actions::apply (const edit_command &command)
     }
   if (const auto *change = std::get_if<set_enabled> (&command))
     {
-      auto *item = find (change->target);
+      auto *item = control (change->target);
       if (!item)
         return edit_result::rejected;
       item->enabled = change->enabled;

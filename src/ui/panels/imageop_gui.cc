@@ -22,13 +22,12 @@ struct exposure_binding
 }
 
 static void
-_refresh (GtkWidget *slider, const edit &image, instance_id target,
+_refresh (GtkWidget *slider, const edit_session &editor, instance_id target,
           exposure_field field)
 {
-  const auto item = std::ranges::find (image.stack, target, &instance::id);
-  const auto e = item == image.stack.end ()
-                     ? std::nullopt
-                     : item->params.find<exposure_settings> ();
+  const auto *item = editor.control (target);
+  const auto e
+      = !item ? std::nullopt : item->params.find<exposure_settings> ();
   gtk_widget_set_sensitive (slider, e.has_value ());
   if (e)
     bauhaus::set_value (slider, exposure_value (*e, field));
@@ -50,13 +49,13 @@ bind_exposure (GtkWidget *slider, edit_session &editor, edit_actions &actions,
   unbind_exposure (slider);
   const auto id = editor.id ();
   auto listener = events.subscribe (
-      [=] (const edit_event &event)
+      [=, &editor] (const edit_event &event)
         {
           const auto *change = std::get_if<live_edit> (&event);
           if (change && change->session == id
               && std::ranges::find (change->affected, target)
                      != change->affected.end ())
-            _refresh (slider, *change->root, target, field);
+            _refresh (slider, editor, target, field);
         });
   gtk::attach<exposure_binding> (slider, std::move (listener));
   bauhaus::set_change (
@@ -75,7 +74,7 @@ bind_exposure (GtkWidget *slider, edit_session &editor, edit_actions &actions,
                           : action_result::rejected;
               if (result == action_result::rejected
                   || result == action_result::unchanged)
-                _refresh (slider, *editor.current (), target, field);
+                _refresh (slider, editor, target, field);
             }
           else if (token)
             {
@@ -84,6 +83,6 @@ bind_exposure (GtkWidget *slider, edit_session &editor, edit_actions &actions,
                             end_drag{ *ending, phase == drag_phase::cancel });
             }
         });
-  _refresh (slider, *editor.current (), target, field);
+  _refresh (slider, editor, target, field);
 }
 }

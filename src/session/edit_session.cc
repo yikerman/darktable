@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
@@ -67,12 +68,69 @@ edit_session::apply (snapshot next)
   return edit_result::changed;
 }
 
+std::expected<instance_id, edit_error>
+edit_session::next_instance () const
+{
+  instance_id last{};
+  if (!dormant.empty ())
+    last = dormant.rbegin ()->first;
+  for (const auto &root : revisions ())
+    for (const auto &item : root->stack)
+      last = std::max (last, item.id);
+  if (last.value == std::numeric_limits<std::int64_t>::max ())
+    return std::unexpected (edit_error{ edit_problem::identities });
+  return instance_id{ last.value + 1 };
+}
+
+std::expected<instance_id, edit_error>
+edit_session::prepare (settings initial)
+{
+  const auto id = next_instance ();
+  if (!id)
+    return id;
+  instance item{ *id, std::move (initial), false };
+  if (const auto result = insert_default (*current (), item); !result)
+    return std::unexpected (result.error ());
+  dormant.emplace (*id, std::move (item));
+  return id;
+}
+
+void
+edit_session::discard (instance_id id)
+{
+  dormant.erase (id);
+}
+
+const instance *
+edit_session::control (instance_id id) const
+{
+  const auto root = current ();
+  if (const auto *item = find_instance (*root, id))
+    return item;
+  const auto slot = dormant.find (id);
+  if (slot == dormant.end ()
+      || std::ranges::any_of (
+          root->stack, [&] (const instance &item)
+            { return item.params.name == slot->second.params.name; }))
+    return nullptr;
+  return &slot->second;
+}
+
+edit_change
+edit_session::with_instance (instance_id id) const
+{
+  const auto root = current ();
+  if (find_instance (*root, id))
+    return root;
+  if (const auto *item = control (id))
+    return insert_default (*root, *item);
+  return std::unexpected (edit_error{ edit_problem::missing_instance, id });
+}
+
 std::optional<gesture>
 edit_session::begin (instance_id target)
 {
-  const auto &stack = history[cursor]->stack;
-  if (active
-      || std::ranges::find (stack, target, &instance::id) == stack.end ())
+  if (active || !control (target))
     return {};
   preview = accepted ();
   active = gesture{ identity, target, ++sequence };
