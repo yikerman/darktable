@@ -221,9 +221,9 @@ main ()
 {
   const auto mixed
       = pack_comparison (std::array{ 1.5, 2. / 3, 1.5, 2. / 3 }, 840, 684);
-  check (mixed[0].height == 342 && mixed[1].height == 342
-         && mixed[0].width == 513 && mixed[1].width == 228);
-  check (mixed[1].x == mixed[0].x + mixed[0].width && mixed[2].y == 342
+  check (mixed[0].height == 340 && mixed[1].height == 340
+         && mixed[0].width == 510 && mixed[1].width == 226);
+  check (mixed[0].x == 50 && mixed[1].x == 563 && mixed[2].y == 343
          && mixed[3].x == mixed[1].x);
   const auto portrait = pack_comparison (std::array{ 2. / 3 }, 1440, 960);
   check (portrait.front ().x == 400 && portrait.front ().width == 640

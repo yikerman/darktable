@@ -9,7 +9,7 @@
 
 #include <algorithm>
 #include <cmath>
-#include <numeric>
+#include <ranges>
 
 namespace dt
 {
@@ -65,44 +65,150 @@ comparison_page (const browse_session &browse, board_view view)
 std::vector<tile_placement>
 pack_comparison (std::span<const double> aspects, int width, int height)
 {
-  // a row of equal-height images has aspect ratio equal to the sum
-  // of its members' ratios. Maximize the common height in reading order
-  const int count = aspects.size ();
-  const auto ratio = [&] (int start, int columns)
+  if (aspects.empty ())
+    return {};
+  if (aspects.size () == 1)
     {
-      const auto row
-          = aspects.subspan (start, std::min (count - start, columns));
-      return std::accumulate (row.begin (), row.end (), 0.);
+      const auto aspect = aspects.front ();
+      const double h = std::min (double (height), width / aspect);
+      const double w = h * aspect;
+      const double x = .5 * (width - w), y = .5 * (height - h);
+      return { { int (std::round (x)), int (std::round (y)),
+                 std::max (1, int (std::round (x + w) - std::round (x))),
+                 std::max (1, int (std::round (y + h) - std::round (y))) } };
+    }
+
+  constexpr int spacing = 1;
+  constexpr int nominal_edge = 100;
+  std::vector<tile_placement> tiles (aspects.size ());
+  int tallest = 0, average_width = 0;
+  // equal nominal area keeps a portrait from being dwarfed by a panorama
+  for (std::size_t i = 0; i < aspects.size (); ++i)
+    {
+      const auto root = std::sqrt (float (aspects[i]));
+      auto &tile = tiles[i];
+      tile.width = std::max (1, int (root * nominal_edge));
+      tile.height = std::max (1, int (nominal_edge / root));
+      tallest = std::max (tallest, tile.height);
+      average_width
+          = int (average_width + (tile.width - average_width) / float (i + 1));
+    }
+
+  struct stack
+  {
+    std::vector<std::size_t> images;
+    int width = 0, height = 0;
+  };
+  std::vector<stack> stacks;
+  for (std::size_t i = 0; i < tiles.size (); ++i)
+    {
+      const int h = tiles[i].height;
+      auto recent_first = stacks | std::views::reverse;
+      const auto fit = std::ranges::find_if (
+          recent_first,
+          [=] (const stack &s) { return s.height + spacing + h < tallest; });
+      if (fit == recent_first.end ())
+        stacks.push_back ({ .images = { i }, .height = h });
+      else
+        {
+          fit->images.push_back (i);
+          fit->height += spacing + h;
+        }
+    }
+
+  int combined_width = 0;
+  for (auto &s : stacks)
+    {
+      const float equal_height = tallest / float (s.height);
+      s.height = -spacing;
+      for (const auto i : s.images)
+        {
+          auto &tile = tiles[i];
+          const float limit = stacks.size () == 2
+                                  ? 1.2f
+                                  : 2 * average_width / float (tile.width);
+          const float factor = std::min (equal_height, limit);
+          tile.width = std::max (1, int (tile.width * factor));
+          tile.height = std::max (1, int (tile.height * factor));
+          s.width = std::max (s.width, tile.width);
+          s.height += tile.height + spacing;
+        }
+      combined_width += s.width + spacing;
+    }
+  combined_width -= spacing;
+
+  const float screen_aspect = width / float (height);
+  const auto deviation = [screen_aspect] (float w, float h)
+    {
+      const float aspect = w / h;
+      return std::max (aspect / screen_aspect, screen_aspect / aspect);
     };
-  int columns = 1;
-  double best = 0;
-  for (int n = 1; n <= count; ++n)
+  const auto planned_deviation = [&] (std::size_t n)
+    { return deviation (combined_width / float (n), n * tallest); };
+  std::size_t row_count = 1;
+  while (row_count < stacks.size ()
+         && planned_deviation (row_count + 1) < planned_deviation (row_count))
+    ++row_count;
+  const int row_limit = combined_width / row_count;
+
+  struct row
+  {
+    std::size_t first, count = 0;
+    int width = 0, height = 0;
+  };
+  std::vector<row> rows{ { .first = 0 } };
+  // the running row and frame extents include their trailing gutter
+  int total_width = 0, total_height = 0, y = 0;
+  for (std::size_t i = 0; i < stacks.size (); ++i)
     {
-      double h = double (height) / ((count + n - 1) / n);
-      for (int first = 0; first < count; first += n)
-        h = std::min (h, width / ratio (first, n));
-      if (h > best)
+      const auto &s = stacks[i];
+      const auto &current = rows.back ();
+      const int end = current.width + s.width;
+      // allow an overhang and compare both placements for the last stack
+      if (current.width + .4 * s.width > row_limit
+          && (i + 1 < stacks.size ()
+              || deviation (std::max (total_width, s.width),
+                            total_height + s.height)
+                     <= deviation (std::max (total_width, end),
+                                   std::max (total_height, y + s.height))))
         {
-          columns = n;
-          best = h;
+          y += current.height;
+          rows.push_back ({ .first = i });
         }
+      auto &r = rows.back ();
+      ++r.count;
+      r.width += s.width + spacing;
+      r.height = std::max (r.height, s.height + spacing);
+      total_width = std::max (total_width, r.width);
+      total_height = y + r.height;
     }
-  std::vector<tile_placement> result;
-  double y = .5 * (height - best * ((count + columns - 1) / columns));
-  for (int first = 0; first < count; first += columns)
+  total_width -= spacing;
+  total_height -= spacing;
+
+  const float factor
+      = std::min (width / float (total_width), height / float (total_height));
+  const int xoff = (width - total_width * factor) / 2;
+  const int yoff = (height - total_height * factor) / 2;
+  y = 0;
+  for (const auto &r : rows)
     {
-      double x = .5 * (width - best * ratio (first, columns));
-      for (int i = first; i < std::min (first + columns, count); ++i)
+      int x = (total_width + spacing - r.width) / 2;
+      for (const auto &s : std::span (stacks).subspan (r.first, r.count))
         {
-          const double next = x + best * aspects[i];
-          result.push_back (
-              { int (std::round (x)), int (std::round (y)),
-                std::max (1, int (std::round (next) - std::round (x))),
-                std::max (1, int (std::round (y + best) - std::round (y))) });
-          x = next;
+          int top = y + (r.height - spacing - s.height) / 2;
+          for (const auto i : s.images)
+            {
+              auto &tile = tiles[i];
+              tile.x = int (xoff + (x + (s.width - tile.width) / 2) * factor);
+              tile.y = int (yoff + top * factor);
+              top += tile.height + spacing;
+              tile.width = std::max (1, int (tile.width * factor));
+              tile.height = std::max (1, int (tile.height * factor));
+            }
+          x += s.width + spacing;
         }
-      y += best;
+      y += r.height;
     }
-  return result;
+  return tiles;
 }
 }

@@ -47,6 +47,7 @@ struct thumb_table::state
     bool pressed = false;
     GtkWidget *overlay = nullptr;
     thumbnail_overlay *marks = nullptr;
+    GtkLabel *info = nullptr;
     tile_view viewport{};
     gtk::source timeout{};
     std::string pressed_mark{};
@@ -57,6 +58,13 @@ struct thumb_table::state
     void
     redraw () const
     {
+      const auto mode = marks->options.mode;
+      gtk_widget_set_visible (
+          GTK_WIDGET (info),
+          marks->visible
+              && (mode == overlay_mode::extended
+                  || mode == overlay_mode::extended_hover
+                  || (mode == overlay_mode::mixed && inside)));
       gtk_widget_queue_draw (overlay);
     }
   };
@@ -268,6 +276,7 @@ struct thumb_table::state
       session.hover ({});
     unbind_transfer (GTK_WIDGET (gtk_widget_get_parent (t.overlay)));
     gtk_picture_set_paintable (t.picture, nullptr);
+    gtk_label_set_text (t.info, "");
     *t.marks = {};
     t.redraw ();
   }
@@ -457,12 +466,19 @@ struct thumb_table::state
                [&marks] (GtkDrawingArea *area, cairo_t *cr, int w, int h)
                  { marks.draw (area, cr, w, h); });
     gtk_overlay_add_overlay (GTK_OVERLAY (box), overlay);
+    auto *info = gtk_label_new (nullptr);
+    gtk_label_set_ellipsize (GTK_LABEL (info), PANGO_ELLIPSIZE_MIDDLE);
+    gtk_label_set_yalign (GTK_LABEL (info), 0);
+    gtk_widget_set_overflow (info, GTK_OVERFLOW_HIDDEN);
+    gtk_widget_set_can_target (info, false);
+    gtk_widget_set_visible (info, false);
+    gtk_overlay_add_overlay (GTK_OVERLAY (box), info);
     auto *item = box;
     auto &events = item_links[item];
     events.push_back (gtk::connect (
         box, "get-child-position",
-        [this, item, image] (GtkOverlay *parent, GtkWidget *child,
-                             GdkRectangle *rect)
+        [this, item, image, info] (GtkOverlay *parent, GtkWidget *child,
+                                   GdkRectangle *rect)
           {
             auto it = bound.find (item);
             if (it == bound.end ())
@@ -471,16 +487,35 @@ struct thumb_table::state
             const int w = t.width = gtk_widget_get_width (GTK_WIDGET (parent)),
                       h = t.height
                       = gtk_widget_get_height (GTK_WIDGET (parent));
-            if (child == image)
+            if (child == image || child == info)
               {
+                const bool extended
+                    = t.marks->options.mode == overlay_mode::extended;
+                int text_height = 0;
+                if ((extended || child == info)
+                    && *gtk_label_get_text (GTK_LABEL (info)))
+                  gtk_widget_measure (info, GTK_ORIENTATION_VERTICAL, -1,
+                                      nullptr, &text_height, nullptr, nullptr);
+                const int footer = std::min (h, int (std::min (22., w / 9.4)));
+                const int above_footer = std::max (0, h - footer - 3);
+                const int label_height = std::min (text_height, above_footer);
+                const int label_y = above_footer - label_height;
+                if (child == info)
+                  {
+                    const int inset = std::min (4, w / 2);
+                    *rect = { inset, label_y, w - 2 * inset, label_height };
+                    return true;
+                  }
+                const int top = extended ? std::min (footer, label_y) : 0;
+                const int photo_height = extended ? label_y - top : h;
                 if (t.full_edge > 0)
                   t.maximum = std::max (
                       1., t.full_edge / std::max (1, std::max (w, h)));
                 const auto &v = t.viewport;
                 const int sw = std::round (w * v.zoom),
-                          sh = std::round (h * v.zoom);
-                *rect = { int ((w - sw) / 2 + v.x), int ((h - sh) / 2 + v.y),
-                          sw, sh };
+                          sh = std::round (photo_height * v.zoom);
+                *rect = { int ((w - sw) / 2 + v.x),
+                          int (top + (photo_height - sh) / 2 + v.y), sw, sh };
               }
             else
               *rect = { 0, 0, w, h };
@@ -681,6 +716,7 @@ struct thumb_table::state
     t.height = h;
     t.overlay = overlay;
     t.marks = gtk::attached<thumbnail_overlay> (overlay);
+    t.info = GTK_LABEL (gtk_widget_get_next_sibling (overlay));
     describe (item, t, row);
     motion (item, 0, 0, false);
     if (actions.mark && view.layout == board_layout::grid)
@@ -774,6 +810,7 @@ struct thumb_table::state
             gtk_picture_set_paintable (t.picture, paintable);
             t.marks->details = std::move (loaded_tile.details);
             const auto &info = t.marks->details;
+            gtk_label_set_markup (t.info, info.text.c_str ());
             const auto area = reply.frame.pixels.bounds ();
             const auto extent = std::max (area.width, area.height)
                                 / reply.frame.pixels.grid ().scale;

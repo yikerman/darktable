@@ -206,10 +206,8 @@ thumbnail_overlay::draw (GtkDrawingArea *area, cairo_t *cr, int w, int h) const
           text (mode, 2, 0, p.width / 2);
         }
     }
-  if (p.block || options.mode == overlay_mode::extended
-      || options.mode == overlay_mode::extended_hover
-      || (options.mode == overlay_mode::mixed && !hover.empty ()))
-    text (details.text, p.block ? 10 : 3, p.block ? 10 : 19, p.width - 15);
+  if (p.block)
+    text (details.text, 10, 10, p.width - 15);
   if (p.block)
     text (scale ? std::format ("{:.0f}%", 100 * scale) : _ ("fit"),
           p.width - 60, 93, 58);
