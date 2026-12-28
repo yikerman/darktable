@@ -223,9 +223,12 @@ file_destination (const export_settings &settings, const library_item &item,
 void
 validate_masks (const photo_delivery &delivery, const export_output &output)
 {
-  const bool single
-      = delivery.plane || !delivery.mask.empty () || output.mask_name;
-  if ((delivery.all_masks && single)
+  const bool named = !delivery.mask.empty ();
+  const bool single = delivery.plane || named;
+  if ((named && delivery.plane)
+      || (!named && bool (delivery.plane) != bool (output.mask_name))
+      || (output.mask_name && output.mask_name->empty ())
+      || (delivery.all_masks && single)
       || ((delivery.all_masks || single) && !supports_masks (output.format)))
     throw std::invalid_argument (_ ("invalid mask layer selection"));
 }
@@ -331,8 +334,11 @@ run_batch (const photo_batch &batch, std::stop_token stop,
                           std::move (v));
                 }
             }
-          auto job = pin_export (item.root, resources, options, item.output,
-                                 target);
+          auto output = item.output;
+          if (!delivery.mask.empty () && !output.mask_name)
+            output.mask_name = delivery.mask;
+          auto job = pin_export (item.root, resources, std::move (options),
+                                 std::move (output), target);
           if (batch.create_directories)
             {
               validate_export (job);
@@ -624,8 +630,6 @@ capture_exports (catalog_store &store, std::span<const version_id> ids,
                       : std::nullopt;
           if (!copy && supported_metadata (info.format).xmp)
             output.selected_metadata = select_metadata (s, v);
-          if (!batch.delivery.mask.empty () && !output.mask_name)
-            output.mask_name = batch.delivery.mask;
           if (pattern.empty ())
             throw std::invalid_argument (_ ("empty export pattern"));
           std::shared_ptr<const output_variables> variables;

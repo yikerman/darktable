@@ -1,0 +1,7 @@
+if(BUILD_DESKTOP)
+  dt_gtk_test(EXPORT_SCALE_CONTROLS controls.cc TIFF::TIFF)
+  dt_desktop(test_EXPORT_SCALE_CONTROLS)
+  add_dependencies(test_EXPORT_SCALE_CONTROLS darktable-cli)
+  target_compile_definitions(test_EXPORT_SCALE_CONTROLS PRIVATE DT_CLI_PATH="$<TARGET_FILE:darktable-cli>")
+  dt_gtk_run(EXPORT_SCALE_CONTROLS_2X env GDK_SCALE=2 $<TARGET_FILE:test_EXPORT_SCALE_CONTROLS>)
+endif()

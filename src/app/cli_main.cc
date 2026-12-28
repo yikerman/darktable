@@ -87,6 +87,16 @@ _automate (std::string_view mode, const char *catalog,
 #endif
 }
 
+static bool
+_export_flag (const char *value)
+{
+  if (std::string_view (value) == "1" || !g_ascii_strcasecmp (value, "true"))
+    return true;
+  if (std::string_view (value) == "0" || !g_ascii_strcasecmp (value, "false"))
+    return false;
+  throw std::invalid_argument (_ ("expected 0, 1, false or true"));
+}
+
 static int
 _export (const char *catalog, std::string_view version,
          std::span<char *const> args, bool sidecars)
@@ -95,6 +105,7 @@ _export (const char *catalog, std::string_view version,
   const auto id = _version (version);
   auto config = std::filesystem::path (g_get_user_config_dir ()) / "darktable";
   std::vector<export_settings> choices;
+  std::optional<bool> high_quality, all_masks;
   for (std::size_t i = 0; i < args.size (); ++i)
     {
       const std::string_view flag = args[i];
@@ -102,6 +113,10 @@ _export (const char *catalog, std::string_view version,
         throw std::invalid_argument (_ ("missing export option value"));
       if (flag == "--configdir")
         config = args[i];
+      else if (!sidecars && flag == "--hq")
+        high_quality = _export_flag (args[i]);
+      else if (!sidecars && flag == "--export_masks")
+        all_masks = _export_flag (args[i]);
       else if (flag == "--settings")
         choices.push_back (decode_export (args[i]));
       else if (flag == "--preset")
@@ -146,6 +161,10 @@ _export (const char *catalog, std::string_view version,
         throw std::invalid_argument (
             _ ("choose a disk export for the command line"));
       s.delivery.filters = filters;
+      if (high_quality)
+        s.delivery.high_quality = *high_quality;
+      if (all_masks)
+        s.delivery.all_masks = *all_masks;
       labels::filter_metadata (visibility, s);
       if (!s.omit_hierarchy)
         s.omit_hierarchy = omit
@@ -201,7 +220,8 @@ main (int argc, char **argv)
       std::fputs (
           _ ("usage: darktable-cli CATALOG VERSION_ID OUTPUT.tif\n"
              "       darktable-cli --export CATALOG VERSION_ID [--configdir "
-             "DIR] [--preset NAME | --settings JSON] ...\n"
+             "DIR] [--hq BOOL] [--export_masks BOOL] "
+             "[--preset NAME | --settings JSON] ...\n"
              "       darktable-cli --write-xmp CATALOG VERSION_ID "
              "[--configdir DIR] [--preset NAME | --settings JSON]\n"
              "       darktable-cli --command CATALOG NAME [JSON]\n"
@@ -211,6 +231,8 @@ main (int argc, char **argv)
              "export settings use the desktop preset format, for example "
              "{\"format\":\"tiff\",\"depth\":\"f16\",\"pattern\":\"out/"
              "$(FILE_NAME)\"}\n"
+             "--hq and --export_masks override high_quality and all_masks "
+             "for every export (0|1|false|true, both default to false)\n"
              "without options, export the saved edit as a full-resolution "
              "float TIFF without "
              "replacing existing files,\n"

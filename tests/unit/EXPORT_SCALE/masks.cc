@@ -78,6 +78,16 @@ main ()
     check (cases::refuses ([&] { decode_export (bad); }));
   const auto captured
       = capture_exports (store, ids, std::array{ settings }, &live);
+  auto incomplete = captured.front ();
+  incomplete.delivery.all_masks = false;
+  incomplete.delivery.plane = sky;
+  const auto missing = paths.output / "incomplete.tif";
+  incomplete.items.front ().output.path = missing;
+  check (run_batch (incomplete).front ().file->status == file_status::failed);
+  check (!std::filesystem::exists (missing));
+  for (const auto *bad : { R"({"format":"tiff","mask_id":8})",
+                           R"({"format":"tiff","mask_name":"sky"})" })
+    check (cases::refuses ([&] { decode_export (bad); }));
   settings.delivery.mask = "sky";
   check (cases::refuses (
       [&] { capture_exports (store, ids, std::array{ settings }, &live); }));

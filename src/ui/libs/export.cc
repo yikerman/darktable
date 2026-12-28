@@ -5,6 +5,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "ui/bauhaus/controls.h"
 #include "ui/gtk_ffi.hpp"
 #include "ui/gui/desktop/input.h"
 #include "ui/gui/preferences_dialogs.hpp"
@@ -185,44 +186,6 @@ _format (GtkBox *body, const export_format_info &selected,
                               read (rotate),         pdf_mode (read (mode)) };
             });
     }
-  if (f == tiff || f == exr || f == xcf)
-    {
-      auto *masks = files::group (group, _ ("store masks"));
-      auto *source = text (masks, _ ("mask name"),
-                           restore ? initial.delivery.mask : "");
-      auto *id = text (masks, _ ("optional mask ID"),
-                       defaults.mask_name && initial.delivery.plane
-                           ? std::to_string (initial.delivery.plane->value)
-                           : "");
-      auto *name = text (masks, _ ("mask layer name"),
-                         defaults.mask_name.value_or (""));
-      settings.push_back (
-          [=] (auto &s)
-            {
-              auto value = read (id);
-              if (!read (source).empty ())
-                {
-                  if (!value.empty ())
-                    throw std::invalid_argument (
-                        _ ("choose a mask by name or ID"));
-                  s.delivery.mask = read (source);
-                  if (!read (name).empty ())
-                    s.output.mask_name = read (name);
-                  return;
-                }
-              if (value.empty () && read (name).empty ())
-                return;
-              mask_id mask;
-              auto end = value.data () + value.size ();
-              auto result = std::from_chars (value.data (), end, mask.value);
-              if (result.ec != std::errc{} || result.ptr != end
-                  || mask.value <= 0 || read (name).empty ())
-                throw std::invalid_argument (
-                    _ ("enter a mask ID and a layer name"));
-              s.delivery.plane = mask;
-              s.output.mask_name = read (name);
-            });
-    }
 
   auto *size = section (body, _ ("global options"));
   auto *unit
@@ -281,6 +244,74 @@ _format (GtkBox *body, const export_format_info &selected,
         });
   auto *upscale
       = toggle (size, _ ("allow upscaling"), initial.delivery.upscale);
+  std::vector<bauhaus::option> modes{ { 0, _ ("no") }, { 1, _ ("yes") } };
+  auto *quality = bauhaus::chooser (_ ("high quality resampling"), modes,
+                                    initial.delivery.high_quality, {}, 0);
+  gtk_widget_set_tooltip_text (quality,
+                               _ ("do high quality resampling during export"));
+  gtk_box_append (size, quality);
+  const bool layers = supports_masks (f);
+  const bool single
+      = restore && (initial.delivery.plane || !initial.delivery.mask.empty ());
+  const auto selected_masks = initial.delivery.all_masks ? 1 : single ? 2 : 0;
+  modes.push_back ({ 2, _ ("by name or ID") });
+  auto *store = bauhaus::chooser (_ ("store masks"), modes,
+                                  layers ? selected_masks : 0, {}, 0);
+  gtk_widget_set_tooltip_text (store,
+                               _ ("store masks as layers in exported images"));
+  gtk_widget_set_sensitive (store, layers);
+  gtk_box_append (size, store);
+  if (layers)
+    {
+      auto *masks = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 6));
+      gtk_box_append (size, GTK_WIDGET (masks));
+      changed (GTK_DROP_DOWN (store),
+               [fields = gtk::weak (GTK_WIDGET (masks))] (unsigned mode)
+                 {
+                   if (fields)
+                     gtk_widget_set_visible (fields.get (), mode == 2);
+                 });
+      auto *source = text (masks, _ ("mask name"),
+                           restore ? initial.delivery.mask : "");
+      auto *id = text (masks, _ ("optional mask ID"),
+                       defaults.mask_name && initial.delivery.plane
+                           ? std::to_string (initial.delivery.plane->value)
+                           : "");
+      auto *name = text (masks, _ ("mask layer name"),
+                         defaults.mask_name.value_or (""));
+      settings.push_back (
+          [=] (auto &s)
+            {
+              const auto mode = read (GTK_DROP_DOWN (store));
+              s.delivery.all_masks = mode == 1;
+              if (mode != 2)
+                return;
+              auto value = read (id);
+              if (!read (source).empty ())
+                {
+                  if (!value.empty ())
+                    throw std::invalid_argument (
+                        _ ("choose a mask by name or ID"));
+                  s.delivery.mask = read (source);
+                  if (!read (name).empty ())
+                    s.output.mask_name = read (name);
+                  return;
+                }
+              if (value.empty () && read (name).empty ())
+                throw std::invalid_argument (
+                    _ ("choose a mask by name or ID"));
+              mask_id mask;
+              auto end = value.data () + value.size ();
+              auto result = std::from_chars (value.data (), end, mask.value);
+              if (result.ec != std::errc{} || result.ptr != end
+                  || mask.value <= 0 || read (name).empty ())
+                throw std::invalid_argument (
+                    _ ("enter a mask ID and a layer name"));
+              s.delivery.plane = mask;
+              s.output.mask_name = read (name);
+            });
+    }
+
   const bool netpbm = f == ppm || f == pfm;
   auto target = initial.target;
   if (selected.profile && (netpbm || !restore))
@@ -372,6 +403,7 @@ _format (GtkBox *body, const export_format_info &selected,
           = { size_unit (read (unit)), gtk_spin_button_get_value (width),
               gtk_spin_button_get_value (height), read (dpi), read (scale) };
       s.delivery.upscale = read (upscale);
+      s.delivery.high_quality = read (GTK_DROP_DOWN (quality));
       if (read (style))
         s.style = names_of_styles.at (read (style) - 1);
       s.style_mode = read (mode) ? paste_mode::append : paste_mode::overwrite;
@@ -511,6 +543,8 @@ export_controls (GtkBox *parent, const export_settings &initial,
                    if (last.output.format != export_format::copy)
                      {
                        remembered.insert_or_assign (last.output.format, last);
+                       if (!supports_masks (last.output.format))
+                         last.delivery.all_masks = state.delivery.all_masks;
                        const auto support
                            = supported_metadata (last.output.format);
                        if (support.xmp)
@@ -525,6 +559,9 @@ export_controls (GtkBox *parent, const export_settings &initial,
                          {
                            state.size = last.size;
                            state.delivery.upscale = last.delivery.upscale;
+                           state.delivery.high_quality
+                               = last.delivery.high_quality;
+                           state.delivery.all_masks = last.delivery.all_masks;
                            state.style = last.style;
                            state.style_mode = last.style_mode;
                          }
