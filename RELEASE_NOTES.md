@@ -89,6 +89,12 @@ changes (where available).
 
 ## Other Changes
 
+- Browse import folders with previews, select new photos by content
+  and customize folder and file names when copying.
+
+- Keep embedded ratings on import and apply the initial rating to
+  unrated photos. Use the file time when the camera date is missing.
+
 - Add SVG and PNG watermarks with text, font, color, alignment and
   sizing controls. Selected custom artwork stays with the edit.
 
