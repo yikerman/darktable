@@ -153,14 +153,41 @@ remove_style (catalog_store &store, std::string_view name,
   return found;
 }
 
-void
-remove_styles (catalog_store &store, std::span<const std::string> names)
+std::vector<style_id>
+freeze_styles (catalog_store &store,
+               std::optional<std::span<const std::string>> selection)
+{
+  std::vector<style_id> ids;
+  if (selection)
+    for (const auto &name : *selection)
+      {
+        statement row (store,
+                       "SELECT id FROM styles WHERE operation='' AND name=?",
+                       name);
+        if (!row.step ())
+          return {};
+        ids.push_back ({ row.integer (0) });
+      }
+  else
+    {
+      statement rows (store, "SELECT id FROM styles WHERE operation=''");
+      while (rows.step ())
+        ids.push_back ({ rows.integer (0) });
+    }
+  return ids;
+}
+
+bool
+remove_styles (catalog_store &store, std::span<const style_id> styles)
 {
   catalog_write tx (store);
-  for (const auto &name : names)
-    statement (tx, "DELETE FROM styles WHERE operation='' AND name=?", name)
-        .run ();
+  for (const auto id : styles)
+    if (!statement (tx, "DELETE FROM styles WHERE operation='' AND id=?",
+                    id.value)
+             .run ())
+      return false;
   tx.commit ();
+  return true;
 }
 
 std::vector<std::string>

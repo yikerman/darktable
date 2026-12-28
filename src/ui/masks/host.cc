@@ -54,7 +54,9 @@ mask_editor::configure ()
       show_notes = preferences->get (masks::notes);
       defaults.sticky = !preferences->get (masks::forget_opacity);
       reset_opacity ();
-      expanded = !preferences->get (masks::folded)
+      if (position != masks::placement::canvas || always)
+        folded_by_reset = false;
+      expanded = !folded_by_reset && !preferences->get (masks::folded)
                  && (position != masks::placement::embedded
                      || (item () && mask_active (*item ())));
       if (changed && position != masks::placement::utility && hide)
@@ -77,8 +79,21 @@ mask_editor::move_panel (masks::placement next)
 }
 
 void
+mask_editor::fold_unmasked ()
+{
+  const auto *op = item ();
+  if (position != masks::placement::canvas || always || !expanded
+      || (op && mask_active (*op)))
+    return;
+  folded_by_reset = true;
+  expanded = false;
+  relocate ();
+}
+
+void
 mask_editor::fold (bool folded)
 {
+  folded_by_reset = false;
   expanded = !folded;
   if (preferences)
     preferences->set (masks::folded, folded);

@@ -57,6 +57,12 @@ struct initial_recipe
   valid_edit root;
   revision_resources resources;
   bool automatic;
+  struct selected_preset
+  {
+    instance_id target;
+    std::string name, edited_name;
+  };
+  std::vector<selected_preset> presets{};
 };
 initial_recipe apply_defaults (catalog_store &store, const valid_edit &basic,
                                const metadata_fields &facts);

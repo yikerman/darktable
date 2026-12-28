@@ -63,6 +63,38 @@ _preferences (desk &d)
         { d.settings ().set (preview_size, int (files::read (choice))); });
 }
 
+void
+_remove (desk &d, std::optional<std::vector<std::string>> selection = {})
+{
+  auto styles = freeze_styles (d.store (), selection);
+  const auto count = styles.size ();
+  if (!count)
+    return;
+  const auto erase = [&d, styles = std::move (styles)]
+    {
+      if (!remove_styles (d.store (), styles))
+        return d.report (_ ("a style changed before removal"),
+                         severity::warning);
+      d.events ().publish (catalog_change{});
+    };
+  if (!d.settings ().get (ask_delete))
+    return erase ();
+  auto *receiver = GTK_WIDGET (d.window ());
+  if (selection)
+    {
+      std::string question;
+      for (const auto &name : *selection)
+        question += name + "\n";
+      return confirm (receiver, _ ("delete style?"), question.c_str (), erase);
+    }
+  g_autofree char *question = g_strdup_printf (
+      ngettext ("do you really want to remove %zu style?",
+                "do you really want to remove %zu styles?", count),
+      count);
+  confirm (receiver, ngettext ("remove style?", "remove styles?", count),
+           question, erase);
+}
+
 struct style_panel
 {
   desk &d;
@@ -533,22 +565,7 @@ struct style_panel
                   [this] { edit_selected (selected ()); });
     remove = button (_ ("remove"),
                      _ ("removes the selected styles in list above"),
-                     [this, root]
-                       {
-                         const auto selected_names = selected ();
-                         const auto erase = [this, selected_names]
-                           {
-                             remove_styles (d.store (), selected_names);
-                             d.events ().publish (catalog_change{});
-                           };
-                         if (!d.settings ().get (ask_delete))
-                           return erase ();
-                         std::string question;
-                         for (const auto &name : selected_names)
-                           question += name + "\n";
-                         confirm (root, _ ("delete style?"), question.c_str (),
-                                  erase);
-                       });
+                     [this] { _remove (d, selected ()); });
     row = line ();
     button (_ ("import..."), _ ("import styles from files"),
             [this, root]
@@ -637,6 +654,7 @@ _styles (desk &d)
   return { .widget = GTK_WIDGET (s->box),
            .owner = s,
            .update = [s] { s->refresh (); },
+           .reset = [&d] { _remove (d); },
            .display = [s] { s->refresh_preview (); } };
 }
 }
@@ -651,6 +669,7 @@ extern const part recipes{
                 .position = 25,
                 .build = _styles,
                 .expanded = false,
+                .resettable = true,
                 .help = "module-reference/utility-modules/shared/styles/",
                 .preferences = _preferences,
                 .optional_views = { "darkroom" } } },

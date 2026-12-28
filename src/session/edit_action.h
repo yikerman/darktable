@@ -83,6 +83,11 @@ bool adapts_scene (const instance &item);
 settings calibration_defaults (const valid_edit &root, bool monochrome,
                                std::optional<instance_id> resetting = {});
 
+struct discard_history
+{
+  valid_edit before;
+  reset_origin initial;
+};
 struct select_revision
 {
   edit_session::snapshot root;
@@ -166,7 +171,7 @@ using edit_command
                    add_default, delete_instance, reorder, duplicate_group,
                    undo, redo, replace_settings, apply_revision,
                    select_revision, set_masks, set_blend, set_mask_lock,
-                   set_colors, orient_photo, history_edit>;
+                   set_colors, orient_photo, history_edit, discard_history>;
 
 enum class action_result
 {

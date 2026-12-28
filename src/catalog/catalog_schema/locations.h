@@ -19,6 +19,16 @@ catalog_change affected (catalog_write &tx, source_id source);
 // key an imported photograph starts with
 std::string order_key (std::string_view previous, std::string_view next);
 
+struct version_record
+{
+  version_info version;
+  std::optional<revision_id> initial{};
+};
+std::optional<version_record> read_version (catalog_store &store,
+                                            version_id id);
+void restore_initial (catalog_write &tx, version_id id,
+                      std::optional<revision_id> initial);
+
 version_id duplicate (catalog_write &tx, version_id id, bool copy_edit);
 bool remove (catalog_write &tx, version_id id);
 version_id bind_source (catalog_write &tx, source_id source,

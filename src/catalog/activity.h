@@ -34,5 +34,6 @@ photo_activity read_activity (catalog_store &store, version_id version);
 void record_delivery (catalog_store &store, edit_events &events,
                       std::span<const version_id> versions, delivery kind);
 // the present edit becomes the one the photograph starts from
-void mark_initial (catalog_write &tx, version_id version);
+void mark_initial (catalog_write &tx, version_id version,
+                   bool automatic = false);
 }

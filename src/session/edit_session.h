@@ -34,6 +34,13 @@ enum class history_edit
   truncate
 };
 
+struct reset_origin
+{
+  valid_edit root;
+  bool automatic;
+  bool operator== (const reset_origin &) const = default;
+};
+
 // only the editor thread advances history. jobs keep a snapshot by value.
 class edit_session
 {
@@ -107,6 +114,14 @@ public:
   edit_result select (const snapshot &revision,
                       std::optional<std::size_t> row = {});
   edit_result reshape (history_edit change);
+  edit_result reset_history (reset_origin initial);
+  std::optional<reset_origin>
+  initial_after_reset () const
+  {
+    if (automatic)
+      return reset_origin{ history.front (), *automatic };
+    return {};
+  }
   bool
   untouched () const
   {
@@ -124,13 +139,17 @@ private:
   {
     std::vector<snapshot> history, previous;
     std::size_t cursor, at;
+    std::optional<bool> automatic;
   };
+  edit_result replace_history (checkpoint next);
   void exchange (checkpoint &other);
   std::vector<checkpoint> changes;
   std::size_t applied = 0;
 
   session_id identity;
   std::vector<snapshot> history, previous;
+  // only an explicit discard makes the first row the new catalog baseline
+  std::optional<bool> automatic;
   std::size_t cursor = 0;
   std::uint64_t sequence = 0;
   std::optional<gesture> active;

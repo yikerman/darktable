@@ -5,8 +5,10 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "catalog/edit_presets.h"
 #include "codecs/icc.h"
 #include "codecs/input.h"
+#include "runtime/photo.h"
 #include "ui/bauhaus/controls.h"
 #include "ui/dtgtk/paint.hpp"
 #include "ui/gui/metadata_tags.hpp"
@@ -14,6 +16,8 @@
 #include "ui/gui/preferences_dialogs.hpp"
 #include "ui/gui/presets.hpp"
 #include "ui/gui/view_router.hpp"
+#include "ui/libs/history.hpp"
+#include "ui/masks/editor.hpp"
 #include "ui/masks/options.hpp"
 #include "ui/panels/color_boundary.hpp"
 #include "ui/views/darkroom.hpp"
@@ -784,6 +788,26 @@ _order_panel (desk &d)
                } } };
 }
 
+void
+_discard_history (desk &d)
+{
+  auto *room = d.editor ();
+  const auto image = room ? room->current () : nullptr;
+  if (!image || image->document.editor.dragging ())
+    return;
+  const auto &editor = image->document.editor;
+  const auto discard = [&d, id = editor.id (), before = editor.accepted ()]
+    {
+      if (auto *room = d.editor ())
+        room->reset_history (id, before);
+    };
+  if (!d.settings ().get (ask_discard))
+    return discard ();
+  confirm (GTK_WIDGET (d.window ()), _ ("delete image's history?"),
+           _ ("do you really want to clear history of current image?"),
+           discard);
+}
+
 panel_spec
 _page (panel_page page, const char *label, panel_side side, int position,
        bool expanded, const char *help)
@@ -797,11 +821,15 @@ _page (panel_page page, const char *label, panel_side side, int position,
                [page] (desk &d)
              {
                auto &room = *d.editor ();
-               return panel_instance{ room.page (page) };
+               panel_instance panel{ room.page (page) };
+               if (page == panel_page::history)
+                 panel.reset = [&d] { _discard_history (d); };
+               return panel;
              },
            .expanded = expanded,
            .shown = page != panel_page::masks,
            .heading = page != panel_page::modules,
+           .resettable = page == panel_page::history,
            .help = help };
 }
 
@@ -853,6 +881,46 @@ _operations (desk &d)
                             { "darkroom" } }));
   return list;
 }
+}
+
+void
+darkroom::reset_history (session_id id, const valid_edit &before)
+{
+  const auto image = current ();
+  if (!image || leaving () || image->document.editor.id () != id
+      || image->document.editor.accepted () != before
+      || image->document.editor.dragging ())
+    return;
+  auto fresh = *initial_edit (shown->source ());
+  // reopening decodes RGB in the saved working space, unlike import
+  fresh.working = default_working;
+  fresh.output = before->output;
+  fresh.output_profile = before->output_profile;
+  auto initial = catalog_detail::apply_defaults (
+      store, checked (validate_order (std::move (fresh))),
+      read_metadata (store, before->source),
+      geometry_of (original_frame (shown->source ())));
+  const bool name_automatically = host.preferences
+                                      ? host.preferences->get (automatic_name)
+                                      : automatic_name.initial;
+  // auto-apply keeps hand-edited names (src/common/presets.c:1904-1908)
+  for (auto &[target, name, edited] : initial.presets)
+    initial.root = checked (
+        name_preset (initial.root, target, std::move (name),
+                     name_automatically || !edited.empty (), edited));
+  const auto discard = [this, image, id, before,
+                        automatic = initial.automatic] (valid_edit root)
+    {
+      const auto result = image->actions.send (
+          id, discard_history{ before, { root, automatic } });
+      if (result != action_result::changed
+          && result != action_result::unchanged)
+        return;
+      if (host.modules.layouts)
+        modules->groups ().show (layouts ().tab ());
+      masks->fold_unmasked ();
+    };
+  modules->apply_recipe (initial.root, std::move (initial.resources), discard);
 }
 
 void

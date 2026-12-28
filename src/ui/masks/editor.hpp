@@ -51,6 +51,7 @@ public:
   void place (GtkBox *page, GtkBox *stage = nullptr,
               GtkOverlay *surface = nullptr, std::function<void ()> hide = {});
   void configure ();
+  void fold_unmasked ();
   void sides (bool left, bool right);
   bool key (guint key, GdkModifierType mods);
   bool
@@ -139,6 +140,7 @@ private:
   std::int64_t last_id = 0;
   tool mode = tool::pan;
   bool overlay = false, expanded = false, solo = false, suppress = false;
+  bool folded_by_reset = false;
   std::weak_ptr<const valid_edit> listing;
   std::optional<std::pair<unsigned, float>> empty_hint;
   gtk::source hide_hint;

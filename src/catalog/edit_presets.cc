@@ -439,6 +439,9 @@ catalog_detail::apply_defaults (catalog_store &store, const valid_edit &basic,
           result.resources.assets.merge (selected->resources.assets);
           result.resources.revisions.merge (selected->resources.revisions);
           result.resources.originals.merge (selected->resources.originals);
+          result.presets.emplace_back (
+              target, std::move (selected->name),
+              std::move (selected->settings.edited_name));
         }
       result.automatic = true;
     }
@@ -465,13 +468,7 @@ catalog_detail::save_initial (
       = save_revision (tx, version, result.root, result.resources);
   if (!saved)
     throw std::logic_error ("lost initial version");
-  mark_initial (tx, version.id);
-  if (result.automatic)
-    statement (tx,
-               "INSERT INTO recipe_origins(revision, initial, automatic) "
-               "VALUES(?1,?1,1)",
-               saved->value)
-        .run ();
+  mark_initial (tx, version.id, result.automatic);
   return *saved;
 }
 

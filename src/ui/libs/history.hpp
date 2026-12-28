@@ -8,10 +8,16 @@
 #pragma once
 
 #include "ui/gtk_ffi.hpp"
+#include "ui/gui/settings.hpp"
 #include "ui/libs/modulegroups.hpp"
 
 namespace dt
 {
+inline const setting<bool> ask_discard{
+  "storage", "ask_before_discard", N_ ("ask before discarding history stack"),
+  true
+};
+
 class history_panel
 {
 public:

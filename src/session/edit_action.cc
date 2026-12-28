@@ -247,6 +247,10 @@ edit_actions::apply (const edit_command &command)
     }
   if (const auto *change = std::get_if<history_edit> (&command))
     return session.reshape (*change);
+  if (const auto *reset = std::get_if<discard_history> (&command))
+    return session.accepted () == reset->before
+               ? session.reset_history (reset->initial)
+               : edit_result::rejected;
   if (std::holds_alternative<undo> (command))
     return session.undo () ? edit_result::changed : edit_result::rejected;
   if (std::holds_alternative<redo> (command))

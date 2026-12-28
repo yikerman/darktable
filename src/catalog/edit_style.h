@@ -70,7 +70,15 @@ void save_style (catalog_store &store, std::string_view name,
 edit_style load_style (catalog_store &store, std::string_view name);
 bool remove_style (catalog_store &store, std::string_view name,
                    std::string_view operation = {});
-void remove_styles (catalog_store &store, std::span<const std::string> names);
+struct style_id
+{
+  std::int64_t value;
+};
+std::vector<style_id>
+freeze_styles (catalog_store &store,
+               std::optional<std::span<const std::string>> selection = {});
+[[nodiscard]] bool remove_styles (catalog_store &store,
+                                  std::span<const style_id> styles);
 std::vector<std::string> style_names (catalog_store &store,
                                       std::string_view filter = {});
 std::vector<version_info> freeze_style_targets (catalog_store &store,

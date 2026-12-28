@@ -6,6 +6,7 @@
 */
 
 #include "session/session_store.h"
+#include "catalog/activity.h"
 #include "catalog/catalog_schema/locations.h"
 
 #include <utility>
@@ -14,7 +15,7 @@ namespace dt
 {
 document_session::document_session (document_data data)
     : editor (data.root), resources (std::move (data.resources)),
-      binding (data.version),
+      binding (data.version), opening_initial (data.initial),
       durable (binding.head ? std::optional (data.root) : std::nullopt)
 {
 }
@@ -28,39 +29,45 @@ document_session::open (catalog_store &store, version_id id)
 document_data
 read_document (catalog_store &store, version_id id)
 {
-  auto version = find_version (store, id);
-  if (!version)
+  const auto record = catalog_detail::read_version (store, id);
+  if (!record)
     throw std::invalid_argument ("version is unavailable");
-  if (version->head)
+  const auto &[version, baseline] = *record;
+  if (version.head)
     {
-      auto loaded = load_revision (store, *version->head);
-      return { *version, loaded.root, std::move (loaded.resources) };
+      auto loaded = load_revision (store, *version.head);
+      return { version, loaded.root, std::move (loaded.resources), baseline };
     }
 
   edit initial{};
-  initial.source = version->source;
+  initial.source = version.source;
   revision_resources resources;
   const auto file = resolve_source (store, initial.source);
   if (const auto *found = std::get_if<resolved_source> (&file))
     resources.originals.emplace (initial.source, found->source);
   else
     resources.originals.emplace (initial.source, std::nullopt);
-  return { *version, present (validate_order (initial)),
-           std::move (resources) };
+  return { version, present (validate_order (initial)), std::move (resources),
+           baseline };
+}
+
+bool
+document_session::differs (const valid_edit &live) const
+{
+  return !durable || editor.initial_after_reset () != durable_reset
+         || (live != *durable && *live != **durable);
 }
 
 bool
 document_session::dirty () const
 {
-  const auto live = editor.current ();
-  return !durable || (live != *durable && *live != **durable);
+  return differs (editor.current ());
 }
 
 bool
 document_session::unsaved () const
 {
-  const auto live = editor.accepted ();
-  return !durable || (live != *durable && *live != **durable);
+  return differs (editor.accepted ());
 }
 
 save_snapshot
@@ -68,7 +75,9 @@ document_session::capture_save () const
 {
   // a transient gesture is previewable and exportable, but has no undo entry
   // yet
-  return { editor.id (), binding, editor.accepted (), resources };
+  const auto reset = editor.initial_after_reset ();
+  return { editor.id (), binding,         editor.accepted (),    resources,
+           reset,        opening_initial, reset != durable_reset };
 }
 
 asset_id
@@ -79,13 +88,35 @@ document_session::own (pinned_asset asset)
   return id;
 }
 
+static std::optional<revision_id>
+_save (catalog_write &tx, version_info version, const save_snapshot &saved)
+{
+  if (saved.change_initial || (saved.reset && version.id != saved.expected.id))
+    {
+      if (saved.reset)
+        {
+          // the next gesture can finish before the first save after discard
+          version.head = save_revision (tx, version, saved.reset->root,
+                                        saved.resources);
+          if (!version.head)
+            return {};
+          mark_initial (tx, version.id, saved.reset->automatic);
+          if (saved.root == saved.reset->root)
+            return version.head;
+        }
+      else
+        catalog_detail::restore_initial (tx, version.id,
+                                         saved.opening_initial);
+    }
+  return save_revision (tx, version, saved.root, saved.resources);
+}
+
 std::optional<version_info>
 commit_save (catalog_store &store, const save_snapshot &saved)
 {
   catalog_write tx (store);
   auto stored = saved.expected;
-  stored.head
-      = save_revision (tx, saved.expected, saved.root, saved.resources);
+  stored.head = _save (tx, stored, saved);
   if (!stored.head)
     return {};
   tx.commit ();
@@ -104,8 +135,7 @@ save_apart (catalog_store &store, const save_snapshot &saved)
       = find_version (store,
                       catalog_detail::duplicate (tx, saved.expected.id, true))
             .value ();
-  stored.head
-      = save_revision (tx, stored, saved.root, saved.resources).value ();
+  stored.head = _save (tx, stored, saved).value ();
   tx.commit ();
   return stored;
 }
@@ -120,6 +150,7 @@ document_session::acknowledge (const save_snapshot &saved,
   const bool branched = binding.id != stored.id;
   binding = stored;
   durable = saved.root;
+  durable_reset = saved.reset;
   if (branched)
     events.publish (catalog_change{ { stored.id } });
   events.publish (saved_edit{ stored.id, *stored.head });

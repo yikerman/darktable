@@ -52,10 +52,16 @@ record_delivery (catalog_store &store, edit_events &events,
 }
 
 void
-mark_initial (catalog_write &tx, version_id id)
+mark_initial (catalog_write &tx, version_id id, bool automatic)
 {
   statement (tx, "UPDATE versions SET initial=head,changed=NULL WHERE id=?",
              id.value)
       .run ();
+  if (automatic)
+    statement (tx,
+               "INSERT INTO recipe_origins(revision, initial, automatic) "
+               "SELECT head, head, 1 FROM versions WHERE id=?",
+               id.value)
+        .run ();
 }
 }

@@ -18,6 +18,9 @@ struct save_snapshot
   version_info expected;
   edit_session::snapshot root;
   revision_resources resources;
+  std::optional<reset_origin> reset{};
+  std::optional<revision_id> opening_initial{};
+  bool change_initial = false;
 };
 
 // both are safe on any thread with its own store.
@@ -35,6 +38,7 @@ struct document_data
   version_info version;
   valid_edit root;
   revision_resources resources;
+  std::optional<revision_id> initial{};
 };
 
 document_data read_document (catalog_store &store, version_id id);
@@ -63,6 +67,7 @@ public:
   abandon ()
   {
     durable = editor.accepted ();
+    durable_reset = editor.initial_after_reset ();
   }
   // safe to leave only if the session is still clean after notifying observers
   [[nodiscard]] bool save (catalog_store &store, edit_events &events);
@@ -71,7 +76,10 @@ public:
   revision_resources resources;
 
 private:
+  bool differs (const valid_edit &live) const;
   version_info binding;
+  std::optional<revision_id> opening_initial;
+  std::optional<reset_origin> durable_reset;
   std::optional<valid_edit> durable; // what the catalog holds
 };
 }

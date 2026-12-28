@@ -10,6 +10,7 @@
 #include "runtime/photo.h"
 #include "ui/gui/presets.hpp"
 #include "ui/gui/view_router.hpp"
+#include "ui/libs/history.hpp"
 
 #include <format>
 #include <glib/gi18n.h>
@@ -18,10 +19,6 @@ namespace dt
 {
 namespace
 {
-const setting<bool> ask_discard{ "storage", "ask_before_discard",
-                                 N_ ("ask before discarding history stack"),
-                                 true };
-
 struct clipboard
 {
   version_id origin;

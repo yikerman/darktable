@@ -744,6 +744,11 @@ mask_editor::refresh ()
   const auto *op = item ();
   if (!op)
     return;
+  if (folded_by_reset && op->enabled && mask_active (*op))
+    {
+      folded_by_reset = false;
+      configure ();
+    }
   if ((op->mask_locked && mode != tool::pan)
       || (!op->blend_enabled && mode == tool::edit)
       || (overlay && (!op->enabled || !mask_active (*op))))

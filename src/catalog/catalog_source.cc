@@ -16,19 +16,38 @@ namespace dt
 {
 namespace fs = std::filesystem;
 
+std::optional<catalog_detail::version_record>
+catalog_detail::read_version (catalog_store &store, version_id id)
+{
+  statement row (
+      store,
+      "SELECT source,head,initial FROM versions WHERE id=? AND removed=0",
+      id.value);
+  if (!row.step ())
+    return {};
+  version_record result{ { id, {}, {} } };
+  std::ranges::copy (row.blob (0), result.version.source.bytes.begin ());
+  if (!row.is_null (1))
+    result.version.head = revision_id{ row.integer (1) };
+  if (!row.is_null (2))
+    result.initial = revision_id{ row.integer (2) };
+  return result;
+}
+
 std::optional<version_info>
 find_version (catalog_store &store, version_id id)
 {
-  statement row (store,
-                 "SELECT source,head FROM versions WHERE id=? AND removed=0",
-                 id.value);
-  if (!row.step ())
-    return {};
-  version_info result{ id, {}, {} };
-  std::ranges::copy (row.blob (0), result.source.bytes.begin ());
-  if (!row.is_null (1))
-    result.head = revision_id{ row.integer (1) };
-  return result;
+  return catalog_detail::read_version (store, id).transform (
+      [] (const auto &record) { return record.version; });
+}
+
+void
+catalog_detail::restore_initial (catalog_write &tx, version_id id,
+                                 std::optional<revision_id> initial)
+{
+  statement (tx, "UPDATE versions SET initial=nullif(?,0) WHERE id=?",
+             initial.value_or (revision_id{}).value, id.value)
+      .run ();
 }
 
 static std::vector<version_id>

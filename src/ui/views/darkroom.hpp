@@ -149,6 +149,7 @@ public:
   }
   bool key (guint key, GdkModifierType modifiers);
   void history (bool redo);
+  void reset_history (session_id id, const valid_edit &before);
   bool
   proofing () const
   {

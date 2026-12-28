@@ -224,6 +224,7 @@ edit_session::reshape (history_edit change)
   if (active)
     return edit_result::rejected;
   checkpoint next{};
+  next.automatic = automatic;
   std::set<instance_id> seen;
   bool input = false, output = false, masks = false, order = false;
   const auto latest = [&] (std::size_t i)
@@ -260,6 +261,24 @@ edit_session::reshape (history_edit change)
   std::ranges::reverse (next.history);
   std::ranges::reverse (next.previous);
   next.cursor = next.history.size () - 1;
+  return replace_history (std::move (next));
+}
+
+edit_result
+edit_session::reset_history (reset_origin initial)
+{
+  if (active || initial.root->source != accepted ()->source
+      || initial.root->input != accepted ()->input)
+    return edit_result::rejected;
+  if (history.size () == 1 && automatic == initial.automatic
+      && *initial.root == *accepted ())
+    return edit_result::unchanged;
+  return replace_history ({ { initial.root }, {}, 0, 0, initial.automatic });
+}
+
+edit_result
+edit_session::replace_history (checkpoint next)
+{
   branch ();
   changes.push_back (std::move (next));
   exchange (changes[applied++]);
@@ -272,6 +291,7 @@ edit_session::exchange (checkpoint &other)
   history.swap (other.history);
   previous.swap (other.previous);
   std::swap (cursor, other.cursor);
+  std::swap (automatic, other.automatic);
   other.at = cursor;
 }
 
