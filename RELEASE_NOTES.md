@@ -89,6 +89,10 @@ changes (where available).
 
 ## Other Changes
 
+- Measure small areas and process haze removal and profiled wavelet
+  denoising on large photos with less working memory. Opening an RGB
+  Levels histogram keeps tiled processing available.
+
 - Save export settings as presets and run several in one batch.
   Use the same settings for command-line exports. Choose the output
   size, style, metadata and mask, or write a separate XMP sidecar.
