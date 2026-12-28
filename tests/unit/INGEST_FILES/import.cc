@@ -5,11 +5,15 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "catalog/local_copy.h"
 #include "catalog/variables.hpp"
+#include "core/work_queue.h"
+#include "ops/exposure/settings.h"
 #include "session/jobs/film_jobs.hpp"
 #include "session/prepare_import.h"
 #include "tests/unit/INPUT/fixtures.h"
 #include "tests/unit/RECORDS/state.h"
+#include "tests/unit/support/edits.h"
 
 #include <chrono>
 #include <exiv2/exiv2.hpp>
@@ -159,8 +163,222 @@ _camera (const cases::profile &paths, const fs::path &fixtures)
       fs::copy_file (fixtures / name, file);
       const auto raw = prepare_import (file);
       check (raw.metadata.at ("kind") == "raw");
-      check (raw.initial.rating == (file.extension () == ".cr2" ? 1 : 0));
+      const auto canon = file.extension () == ".cr2";
+      check (raw.initial.rating == (canon ? 1 : 0));
+      check (raw.metadata.at ("capture_time")
+             == (canon ? "2007-09-11T13:53:33.18" : "2020-05-08T11:18:49"));
     }
+}
+
+static void
+_copy (const cases::profile &paths)
+{
+  const auto card = paths.home / "camera", root = paths.output / "copies";
+  fs::create_directory (card);
+  const auto a = card / "a.jpg", b = card / "b.dng";
+  _jpeg (a,
+         [] (auto &image)
+           {
+             image.exifData ()["Exif.Photo.DateTimeOriginal"]
+                 = "2013:03:10 10:20:30";
+             image.xmpData ()["Xmp.dc.subject"] = "sea";
+           });
+  cases::write_bayer (b, true);
+  using namespace std::chrono;
+  fs::last_write_time (b, file_clock::from_sys (sys_days (2005y / April / 1)));
+  fs::copy_file (a, card / "dup.jpg");
+  std::ofstream (card / "a.jpg.xmp") << "sidecar";
+  catalog_store store (paths.database);
+  auto reader = catalog_store::read_only (paths.database);
+  edit_events events;
+  import_options settings{ .metadata = { { "title", "A & B" } },
+                           .copy_to = root,
+                           .tags = { "summer", "trip|lake" },
+                           .new_only = true,
+                           .jobcode = "voyage",
+                           .subdirectory
+                           = "$(YEAR)$(MONTH)$(DAY)_$(JOBCODE)/$(EXIF.YEAR)",
+                           .filename
+                           = "$(TITLE)-$(SEQUENCE).$(FILE_EXTENSION)  " };
+  settings.environment.time = "2023-07-15T12:13:14+05:00";
+  check (cases::rejected ([&] { prepare_imports ({ card }, settings, {}); }));
+  const auto import
+      = [&] { return prepare_imports ({ card }, settings, {}, {}, &reader); };
+  const auto files = import ();
+  check (files.photos.size () == 2 && files.failures.empty ());
+  const auto folder = root / "20230715_voyage";
+  check (files.photos[0].location == folder / "2013" / "A & B-0001.jpg");
+  check (files.photos[1].location == folder / "2005" / "A & B-0002.dng");
+  check (pinned_source::read (files.photos[0].location)
+         == pinned_source::read (a));
+  check (pinned_source::read (files.photos[1].location)
+         == pinned_source::read (b));
+  save_preset (
+      store, "camera", { exposure_settings{ 2 }, { "ev" } }, {},
+      { .automatic = true, .conditions = { { "model", "test camera" } } });
+  const auto ids = import_photos (store, events, files.photos);
+  const auto first = *find_version (store, ids[1])->head;
+  const auto initial = load_revision (store, first);
+  check (cases::step<exposure_settings> (*initial.root)
+             .params.as<exposure_settings> ()
+             .ev
+         == 2);
+  save_preset (
+      store, "changed", { exposure_settings{ 3 }, { "ev" } }, {},
+      { .automatic = true, .conditions = { { "model", "test camera" } } },
+      "camera");
+  check (import_photos (store, events, files.photos) == ids
+         && find_version (store, ids[1])->head == first);
+  check (read_facts (store, ids[0]).tags
+         == std::set<std::string>{ "sea", "summer", "trip|lake" });
+  check (read_facts (store, ids[0]).metadata.at ("title") == "A & B");
+  check (effective_metadata (store, ids[1]).at ("capture_time")
+         == "2005-04-01T00:00:00Z");
+  fs::rename (a, card / "renamed.jpg");
+  fs::rename (b, card / "renamed.raw");
+  settings.copy_to = paths.output / "second";
+  const auto known = card / "known.dat";
+  std::ofstream (known) << "known but not decodable";
+  import_source (store, events, known);
+  const auto again = import ();
+  check (again.photos.empty () && again.failures.empty ()
+         && !fs::exists (settings.copy_to));
+  const auto separate
+      = prepare_imports ({ card / "dup.jpg" }, {}, {}, {}, &reader);
+  const auto third = import_photos (store, events, separate.photos).front ();
+  check (third != ids[0]
+         && read_facts (store, third).tags == std::set<std::string>{ "sea" });
+}
+
+static void
+_collisions (const cases::profile &paths)
+{
+  const auto card = paths.home / "disk", root = paths.output / "keep";
+  fs::create_directories (card / "two");
+  fs::create_directories (root);
+  auto one = card / "roll.tif", two = card / "two" / "roll.tif";
+  cases::write_chart (one);
+  cases::write_chart (two, 3);
+  auto original = root / "roll.tif";
+  cases::write_chart (original, 5);
+  const auto first = pinned_source::read (original);
+  auto files = prepare_imports ({ one, two }, { .copy_to = root }, {});
+  check (files.photos.size () == 2 && files.failures.empty ());
+  check (first == pinned_source::read (original));
+  check (pinned_source::read (root / "roll_01.tif")
+         == pinned_source::read (one));
+  check (pinned_source::read (root / "roll_02.tif")
+         == pinned_source::read (two));
+  catalog_store store (paths.database);
+  edit_events events;
+  const auto same = prepare_imports (
+      { one, two }, { .copy_to = root, .new_only = true }, {}, {}, &store);
+  check (same.photos.size () == 2
+         && same.photos.front ().location == files.photos.front ().location);
+  const auto ids = import_photos (store, events, same.photos);
+  const auto old = read_item (store, ids[0]);
+  const auto intent
+      = plan_file_op (store, old.version.source, file_operation::copy,
+                      same.photos[0].location, root / "reserved.tif");
+  check (!can_import_at (store, intent.to, old.version.source)
+         && !can_import_at (store, intent.from, old.version.source));
+  check (recover_file_ops (store, events).empty ());
+  check (can_import_at (store, intent.to, old.version.source));
+  make_local_copy (store, events, old.version.source);
+  const auto offline = source_locations (store, old.version.source).back ();
+  check (offline.offline);
+  const auto active = same.photos.front ().location;
+  fs::copy_file (two, active, fs::copy_options::overwrite_existing);
+  const auto changed = prepare_imports ({ active }, {}, {}, {}, &store);
+  check (changed.photos.empty () && changed.failures.size () == 1);
+  const auto fresh = prepare_imports (
+      { active }, { .copy_to = root, .filename = "next$(CONFLICT).tif" }, {},
+      {}, &store);
+  check (fresh.photos.size () == 1
+         && fresh.photos.front ().location == root / "next.tif");
+  check (import_photos (store, events, fresh.photos).front () != ids[0]);
+  fs::remove (active);
+  auto next = prepare_imports (
+      { original }, { .copy_to = root, .filename = "roll_01$(CONFLICT).tif" },
+      {}, {}, &store);
+  check (next.photos.size () == 1
+         && next.photos.front ().location == root / "roll_0101.tif");
+  check (!fs::exists (active));
+  check (!can_import_at (store, offline.path, old.version.source));
+  check (read_item (store, ids[0]).version.head == old.version.head);
+  check (std::get<resolved_source> (resolve_source (store, old.version.source))
+             .offline);
+  check (recover_file_ops (store, events).empty ());
+}
+
+static void
+_errors (const cases::profile &paths)
+{
+  const auto a = paths.home / "right.tif", b = paths.home / "bad.tif";
+  cases::write_chart (a, 7);
+  cases::write_chart (b, 8);
+  const auto captured = read_import_file (a);
+  fs::rename (a, paths.home / "gone.tif");
+  check (prepare_import (captured).defaults->source == captured.source.id ());
+  fs::rename (paths.home / "gone.tif", a);
+  const auto root = paths.output / "bad";
+  import_options settings{ .copy_to = root };
+  for (auto pattern : { "$(FILE_NAME", "$(FILE_NAME[", "$(FILE_NAME/x)",
+                        "../escape", "$(FILE_NAME/bad/x/y)", "" })
+    {
+      settings.filename = pattern;
+      check (
+          cases::rejected ([&] { prepare_imports ({ a, b }, settings, {}); }));
+      check (!fs::exists (root));
+    }
+  settings.filename.reset ();
+  settings.subdirectory = "../escape";
+  check (cases::rejected ([&] { prepare_imports ({ a }, settings, {}); }));
+  fs::create_directories (root);
+  fs::create_directory_symlink (paths.home, root / "outside");
+  settings.subdirectory = "outside";
+  check (cases::rejected ([&] { prepare_imports ({ a }, settings, {}); }));
+  settings.subdirectory = {};
+  settings.filename = R"dt(\$(FILE_NAME)-$(SEQUENCE).tif)dt";
+  auto partial
+      = prepare_imports ({ a, b }, settings, {},
+                         [&] (auto, auto)
+                           {
+                             if (fs::exists (root / "$(FILE_NAME)-0001.tif"))
+                               fs::remove (b);
+                           });
+  check (partial.photos.size () == 1 && partial.failures.size () == 1);
+  check (pinned_source::read (root / "$(FILE_NAME)-0001.tif")
+         == pinned_source::read (a));
+  check (!fs::exists (root / "$(FILE_NAME)-0002.tif"));
+  cases::write_chart (b, 8);
+  settings.filename = "$(SEQUENCE).tif";
+  const auto changed = prepare_imports ({ a, b }, settings, {},
+                                        [&] (auto done, auto total)
+                                          {
+                                            if (done * 2 == total)
+                                              cases::write_chart (b, 1);
+                                          });
+  check (changed.photos.size () == 1 && changed.failures.size () == 1
+         && !fs::exists (root / "0002.tif"));
+  settings.filename = "cancel_$(SEQUENCE).tif";
+  std::stop_source cancel;
+  try
+    {
+      prepare_imports ({ a, b }, settings, cancel.get_token (),
+                       [&] (auto, auto)
+                         {
+                           if (fs::exists (root / "cancel_0001.tif"))
+                             cancel.request_stop ();
+                         });
+      check (false);
+    }
+  catch (const job_canceled &)
+    {
+    }
+  check (pinned_source::read (root / "cancel_0001.tif")
+             == pinned_source::read (a)
+         && !fs::exists (root / "cancel_0002.tif"));
 }
 
 int
@@ -174,4 +392,7 @@ main (int argc, char **argv)
     }
   _defaults (paths);
   _ratings (paths);
+  _copy (paths);
+  _collisions (paths);
+  _errors (paths);
 }

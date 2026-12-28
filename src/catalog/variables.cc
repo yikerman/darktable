@@ -99,14 +99,28 @@ _tags (catalog_store &store, output_variables &v, tag_options options)
 }
 }
 
+static statement
+_next_image (catalog_store &store)
+{
+  return statement (
+      store, "SELECT coalesce(max(id),0)+1 FROM versions WHERE removed=0");
+}
+
+version_id
+next_image_id (catalog_store &store)
+{
+  auto next = _next_image (store);
+  next.step ();
+  return { next.integer (0) };
+}
+
 output_variables
 capture_variables (catalog_store &store, version_id id, tag_options options)
 {
   output_variables v;
   {
     // keep the same SQLite read snapshot until all the facts are captured
-    statement next (
-        store, "SELECT coalesce(max(id),0)+1 FROM versions WHERE removed=0");
+    auto next = _next_image (store);
     next.step ();
     v.id = id;
     v.next_id = { next.integer (0) };

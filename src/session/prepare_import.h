@@ -17,7 +17,20 @@ struct import_rating
   bool ignore_exif = false;
 };
 
-// perform file I/O and resolve creation defaults before taking the writer slot
+// keep the bytes for one candidate until deciding whether to decode it
+struct import_file
+{
+  std::filesystem::path path;
+  pinned_source source;
+  std::string modified;
+};
+
+import_file read_import_file (const std::filesystem::path &file,
+                              std::stop_token stop = {});
+photo_import prepare_import (const import_file &file,
+                             std::stop_token stop = {},
+                             import_rating rating = {});
+
 photo_import prepare_import (const std::filesystem::path &file,
                              std::stop_token stop = {},
                              import_rating rating = {});

@@ -164,8 +164,8 @@ catalog_detail::location (const fs::path &path)
          / path.filename ();
 }
 
-bool
-catalog_detail::reserved (catalog_write &tx, const fs::path &path)
+static bool
+_reserved (auto &tx, const fs::path &path)
 {
   return statement (
              tx,
@@ -173,6 +173,25 @@ catalog_detail::reserved (catalog_write &tx, const fs::path &path)
              " OR ?1 GLOB '*/.darktable-' || token || '/original'",
              path.native ())
       .step ();
+}
+
+bool
+catalog_detail::reserved (catalog_write &tx, const fs::path &path)
+{
+  return _reserved (tx, path);
+}
+
+bool
+can_import_at (catalog_store &store, const fs::path &path, source_id source)
+{
+  return !_reserved (store, path)
+         && !statement (store,
+                        "SELECT 1 FROM locations WHERE path=? AND (offline OR "
+                        "(source<>? AND EXISTS "
+                        "(SELECT 1 FROM versions WHERE "
+                        "location=locations.path AND removed=0)))",
+                        path.native (), source.bytes)
+                 .step ();
 }
 
 catalog_change

@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include "catalog/variables.hpp"
 #include "session/prepare_import.h"
 
 #include <functional>
@@ -21,6 +22,11 @@ struct import_options
   bool ignore_jpeg = false;
   std::filesystem::path copy_to{};
   import_rating rating{};
+  std::set<std::string> tags{};
+  bool new_only = false;
+  std::string jobcode = "no_name", subdirectory{};
+  std::optional<std::string> filename{}; // absent keeps the original name
+  variable_environment environment = capture_environment ();
 };
 
 struct import_result
@@ -29,10 +35,11 @@ struct import_result
   std::vector<std::string> failures;
 };
 
+// pass the worker's own catalog connection for new_only and reserved paths
 import_result prepare_imports (
     const std::vector<std::filesystem::path> &files,
     const import_options &settings, std::stop_token stop,
     const std::function<void (std::size_t done, std::size_t total)> &progress
-    = {});
-
+    = {},
+    catalog_store *catalog = nullptr);
 }

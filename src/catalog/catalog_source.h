@@ -53,6 +53,10 @@ struct missing_original
 // photographs of the library without any file. contents are not verified
 std::vector<missing_original> missing_originals (catalog_store &store);
 
+// checks a normalized primary path. import checks again in its transaction
+bool can_import_at (catalog_store &store, const std::filesystem::path &path,
+                    source_id source);
+
 // import returns the oldest active version at this verified location
 version_id import_source (catalog_store &store, edit_events &events,
                           const std::filesystem::path &path);

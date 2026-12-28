@@ -684,7 +684,7 @@ _svg_value (const std::string &value)
 // needs no recursion or retry of a partially expanded expression
 std::string
 _expand (view input, const output_variables &v, variable_context context,
-         axes *lists)
+         axes *lists, bool strict = false)
 {
   std::vector<expression> stack (1);
   while (!input.empty ())
@@ -697,10 +697,15 @@ _expand (view input, const output_variables &v, variable_context context,
               stack.push_back (std::move (next));
               continue;
             }
+          if (strict)
+            throw std::invalid_argument (_ ("invalid variable expression"));
         }
       auto &top = stack.back ();
       if (stack.size () > 1 && _consume (input, ')'))
         {
+          if (strict && top.operation == '/' && !top.pattern)
+            throw std::invalid_argument (
+                _ ("missing replacement in variable expression"));
           auto result = top.finish ();
           stack.pop_back ();
           if (context == variable_context::svg && stack.size () == 1)
@@ -716,6 +721,8 @@ _expand (view input, const output_variables &v, variable_context context,
           top.argument += _take (input, 1);
         }
     }
+  if (strict && stack.size () != 1)
+    throw std::invalid_argument (_ ("unterminated variable expression"));
   auto result = std::move (stack.front ().argument);
   for (const auto &part : stack | std::views::drop (1))
     {
@@ -739,6 +746,13 @@ expand_variables (std::string_view pattern, const output_variables &variables,
                   variable_context context)
 {
   return _expand (pattern, variables, context, nullptr);
+}
+
+std::string
+expand_filename (std::string_view pattern, const output_variables &variables)
+{
+  return _expand (pattern, variables, variable_context::filename, nullptr,
+                  true);
 }
 
 std::vector<std::string>

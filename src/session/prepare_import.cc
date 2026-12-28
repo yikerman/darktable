@@ -29,34 +29,48 @@ set_output (photo_import &photo, dt_colorspaces_color_profile_type_t type)
   photo.defaults = checked (validate_order (std::move (next)));
 }
 
+import_file
+read_import_file (const std::filesystem::path &file, std::stop_token stop)
+{
+  check_canceled (stop);
+  const auto path = catalog_detail::location (file);
+  if (!std::filesystem::is_regular_file (path))
+    throw std::invalid_argument ("expected an original file");
+  const auto modified = std::chrono::file_clock::to_sys (
+      std::chrono::floor<std::chrono::seconds> (
+          std::filesystem::last_write_time (path)));
+  const auto bytes = pinned_source::read (path);
+  if (!bytes)
+    throw std::invalid_argument ("unavailable original");
+  check_canceled (stop);
+  return { path, *bytes, std::format ("{:%FT%TZ}", modified) };
+}
+
 photo_import
 prepare_import (const std::filesystem::path &file, std::stop_token stop,
+                import_rating rating)
+{
+  return prepare_import (read_import_file (file, stop), stop, rating);
+}
+
+photo_import
+prepare_import (const import_file &file, std::stop_token stop,
                 import_rating rating)
 {
   check_canceled (stop);
   if (rating.initial < 0 || rating.initial > 5)
     throw std::invalid_argument (_ ("invalid initial rating"));
-  const auto path = catalog_detail::location (file);
-  if (!std::filesystem::is_regular_file (path))
-    throw std::invalid_argument ("expected an original file");
-  const auto modified = std::chrono::file_clock::to_sys (
-      std::filesystem::last_write_time (path));
-  const auto bytes = pinned_source::read (path);
-  if (!bytes)
-    throw std::invalid_argument ("unavailable original");
+  auto decoded = decode_source (file.source);
   check_canceled (stop);
-  auto decoded = decode_source (*bytes);
-  check_canceled (stop);
-  photo_import photo{ path, initial_edit (decoded),
+  photo_import photo{ file.path, initial_edit (decoded),
                       std::move (decoded.metadata) };
   const auto &facts = decoded.facts;
   auto &fields = photo.metadata;
-  auto embedded = geo::read_fields (bytes->bytes ());
+  auto embedded = geo::read_fields (file.source.bytes ());
   fields.merge (embedded.metadata);
   // identical bytes at different locations may have different file times
   if (!fields.contains ("capture_time"))
-    photo.initial.metadata["capture_time"] = std::format (
-        "{:%FT%TZ}", std::chrono::floor<std::chrono::seconds> (modified));
+    photo.initial.metadata["capture_time"] = file.modified;
   const int stars = rating.ignore_exif
                         ? rating.initial
                         : embedded.rating.value_or (rating.initial);

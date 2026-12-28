@@ -73,6 +73,10 @@ std::string expand_variables (std::string_view pattern,
                               const output_variables &variables,
                               variable_context context);
 
+// refuse incomplete expressions before creating files
+std::string expand_filename (std::string_view pattern,
+                             const output_variables &variables);
+
 // CATEGORY_EACH variables sharing a category walk the same tag. Independent
 // categories multiply, with a length_error above 1024 combinations
 std::vector<std::string> expand_paths (std::string_view pattern,

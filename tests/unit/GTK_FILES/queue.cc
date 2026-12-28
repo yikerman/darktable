@@ -51,7 +51,8 @@ main ()
   if (source.id () != pinned_source::read (card / "sub" / "image.tif")->id ())
     return 4;
   auto again = prepare_imports ({ card / "sub" / "image.tif" }, defaults, {});
-  if (!again.photos.empty () || again.failures.size () != 1)
+  if (again.photos.size () != 1 || !again.failures.empty ()
+      || again.photos.front ().location != original)
     return 5;
   if (pinned_source::read (original)->id () != source.id ())
     return 6;

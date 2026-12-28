@@ -23,6 +23,8 @@ struct tag_options
 output_variables capture_variables (catalog_store &store, version_id id,
                                     tag_options options = {});
 
+version_id next_image_id (catalog_store &store);
+
 output_variables
 capture_output_variables (catalog_store &store, version_id id,
                           tag_options options = {}, bool gps = false,
