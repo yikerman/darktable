@@ -29,6 +29,13 @@ struct tile_options
   const guide_lookup *guides = nullptr;
 };
 
+// one attempt within memory_budget::evaluate. any guide copies must use
+// that attempt's working pool and be released before a retry
+evaluated_image render_tiles (const request_ptr &request,
+                              const decoded_image &original,
+                              const memory_budget &work, tile_options options,
+                              std::stop_token stop);
+
 // the caller owns the decoded original. all jobs sharing the pool compete
 // for its capacity, including pending scratch and retained result buffers.
 typed_settings

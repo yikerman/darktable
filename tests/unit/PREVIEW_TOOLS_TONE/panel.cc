@@ -28,9 +28,10 @@ main ()
   edit image{};
   image.source = file.id ();
   constexpr instance_id id{ 1 };
-  image.stack
-      = { { id, toneequal_settings{ .method = toneequal_method::value,
-                                    .details = toneequal_filter::none } } };
+  image.stack = { { id,
+                    toneequal_settings{ .method = toneequal_method::value,
+                                        .details = toneequal_filter::none },
+                    false } };
   edit_session editor (cases::valid (image));
   edit_events events;
   edit_actions actions (editor, events);
@@ -68,38 +69,53 @@ main ()
   auto held = gtk::hold (panel.widget);
   auto *mask = GTK_TOGGLE_BUTTON (
       gtk_widget_get_last_child (gtk_widget_get_last_child (held.get ())));
-  gtk_toggle_button_set_active (mask, true);
-  gtk_toggle_button_set_active (mask, false);
+  panel.focus (true);
   check (claims == 1);
   render_dispatch engine ({ .cache_bytes = 0 });
   const auto present = [&] (double scale)
     {
-      render_options options{ .region = {},
-                              .grid = { scale },
-                              .readings = { id } };
-      options.region = photo_bounds (*initial, *original, options);
-      auto request = capture_request (initial, files, options);
+      const auto root = editor.current ();
+      render_options options{ .region = {}, .grid = { scale } };
+      if (root->stack.front ().enabled)
+        options.readings.insert (id);
+      options.region = photo_bounds (*root, *original, options);
+      auto request = capture_request (root, files, options);
       const auto wanted = view->request (request);
       auto result = engine.render (request, *original);
       check (view->accept (wanted, std::make_shared<const render_frame> (
                                        make_frame (*request, result))));
       auto accepted = view->accepted ();
-      panel.reading (&accepted->frame->readings.at (id));
+      const auto &reports = accepted->frame->readings;
+      const auto report = reports.find (id);
+      panel.reading (report == reports.end () ? nullptr : &report->second);
       return canvas_frame{ { options.region, options.grid, { 10, 20 }, 2 },
                            accepted,
                            original };
     };
+  constexpr pointer_sample here{ 34, 28 };
+  const auto disabled = present (1);
+  check (disabled.image->frame->readings.empty ());
+  check (!tool.scroll (here, 1, 0, disabled));
+  check (editor.current () == initial);
+  check (tool.scroll (here, 0, -1, disabled));
+  const auto enabled = editor.current ();
+  check (enabled->stack.front ().enabled);
+  check (enabled->stack.front ().params == initial->stack.front ().params);
+  check (tool.scroll (here, 0, -1, disabled));
+  check (editor.current () == enabled);
+
+  gtk_toggle_button_set_active (mask, true);
+  gtk_toggle_button_set_active (mask, false);
   const auto old = present (1), current = present (.5);
   check (claims == 1);
   // at half scale the same display position now sees the right-hand patch
-  constexpr pointer_sample here{ 34, 28 };
   tool.hover (here, old);
   tool.scroll (here, 0, -1, old);
-  check (editor.current () == initial);
+  check (editor.current () == enabled);
   tool.hover (here, current);
   panel.reading (nullptr);
   tool.scroll (here, 0, -1, current);
-  check (editor.current () == initial);
+  check (editor.current () == enabled);
   panel.reading (&current.image->frame->readings.at (id));
   check (tool.scroll (here, 0, -1, current));
   const auto changed = editor.current ();
@@ -108,7 +124,13 @@ main ()
   check (settings.bands[7] > .2f && settings.bands[4] < .05f);
   tool.scroll (here, 0, -1, current);
   check (editor.current () == changed);
+  actions.send (editor.id (), set_enabled{ id, false });
+  const auto off = editor.current ();
+  panel.focus (false);
+  check (!tool.scroll (here, 0, -1, current));
+  check (editor.current () == off);
+  panel.focus (true);
   panel.unbind ();
-  tool.scroll (here, 0, -1, current);
-  check (editor.current () == changed);
+  check (!tool.scroll (here, 0, -1, current));
+  check (editor.current () == off);
 }

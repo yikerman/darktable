@@ -315,11 +315,13 @@ struct panel
   bool
   scroll (pointer_sample p, double dy, const canvas_frame &frame)
   {
-    if (dy == 0)
+    if (dy == 0 || !claim || !claim->active ())
       return false;
+    if (!enable ())
+      return true;
     if (!probe)
       spot = sample (p, frame);
-    if (spot && enable ())
+    if (spot)
       if (auto settings = context.find<toneequal_settings> (id))
         {
           const float step = p.modifiers == GDK_SHIFT_MASK     ? 1.f

@@ -12,8 +12,11 @@
 #include "tests/unit/COLOR_BOUNDARY/check.h"
 #include "tests/unit/support/edits.h"
 
+#include <chrono>
+#include <latch>
 #include <numeric>
 #include <print>
+#include <thread>
 
 using namespace dt;
 using namespace dt::ops;
@@ -292,6 +295,48 @@ _replay ()
 }
 
 void
+_contention ()
+{
+  scene s;
+  s.settings.details = toneequal_filter::guided;
+  render_stats stats;
+  render_dispatch single ({ .cache_bytes = 0 });
+  s.render (single, stats);
+
+  auto options = s.options;
+  options.readings.clear ();
+  options.through = tone;
+  const auto request
+      = capture_request (cases::valid (s.image), s.files, options);
+  // the input reduction holds one RGBA image. one extra byte makes only
+  // the final guide copy depend on memory another evaluation can free
+  render_dispatch shared (
+      { .work_bytes = single.peak () + 4 * plane, .cache_bytes = 0 });
+  std::latch ready (1);
+  std::jthread other (
+      [&]
+        {
+          shared.analyze (request, s.input,
+                          [&] (device_chain &, const image_buffer &,
+                               const bound_operation &,
+                               const operation_context &,
+                               const memory_budget &work, std::stop_token)
+                            {
+                              const auto held = work.reserve (1);
+                              ready.count_down ();
+                              std::this_thread::sleep_for (
+                                  std::chrono::milliseconds (100));
+                              return typed_settings (true);
+                            });
+        });
+  ready.wait ();
+  const auto result = s.render (shared, stats);
+  other.join ();
+  close (*_reading (result).spot ({ 0, 0 }), std::log2 (dark), 1e-5);
+  check (shared.used () == 5 * plane);
+}
+
+void
 _work_only ()
 {
   scene s;
@@ -354,6 +399,7 @@ main ()
   _invalidate ();
   _prefix ();
   _replay ();
+  _contention ();
   _work_only ();
   for (const auto filter : { toneequal_filter::none, toneequal_filter::guided,
                              toneequal_filter::eigf })

@@ -43,29 +43,33 @@ render_dispatch::render (request_ptr request, const decoded_image &original,
         return std::move (*hit);
       }
 
-  render_cache::guides guides{ cache, key, work, stop };
-  const guide_lookup lookup = std::ref (guides);
-  tile_stats tiles;
-  const tile_options policy{
-    options.edge,
-    options.edge,
-    false,
-    &tiles,
-    options.device,
-    request->options.purpose == render_purpose::preview ? &lookup : nullptr
-  };
-  auto result = evaluate_tiled (request, original, work, policy, stop);
-  check_canceled (stop);
-  // a failed device result must never populate the device cache with replay
-  // pixels
-  if (options.cache_bytes && !tiles.retry_code)
+  const auto attempt = [&] (const memory_budget &local)
     {
-      guides.publish ();
-      if (guides.cacheable)
-        cache.publish (key, result, stop);
-    }
-  if (stats)
-    *stats = { tiles, false };
-  return result;
+      render_cache::guides guides{ cache, key, local, stop };
+      const guide_lookup lookup = std::ref (guides);
+      tile_stats tiles;
+      const tile_options policy{
+        options.edge,
+        options.edge,
+        false,
+        &tiles,
+        options.device,
+        request->options.purpose == render_purpose::preview ? &lookup : nullptr
+      };
+      auto result = render_tiles (request, original, local, policy, stop);
+      check_canceled (stop);
+      // a failed device result must never populate the device cache with
+      // replay pixels
+      if (options.cache_bytes && !tiles.retry_code)
+        {
+          guides.publish ();
+          if (guides.cacheable)
+            cache.publish (key, result, stop);
+        }
+      if (stats)
+        *stats = { tiles, false };
+      return result;
+    };
+  return work.evaluate (attempt, stop);
 }
 }

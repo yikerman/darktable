@@ -786,27 +786,21 @@ _render (prepared_photo &photo, const decoded_image &original,
 
 auto
 _with_photo (const request_ptr &request, const decoded_image &original,
-             const memory_budget &budget, tile_options options,
+             const memory_budget &work, tile_options options,
              std::stop_token stop, bool before, const auto &finish)
 {
   check_canceled (stop);
   if (options.width <= 0 || options.height <= 0)
     throw std::invalid_argument ("invalid tile size");
-  return budget.evaluate (
-      [&] (const memory_budget &work)
-        {
-          std::vector<memory_budget::claim> pending, reductions;
-          auto photo = prepare_photo (
-              request, original, [&] (std::size_t bytes)
-                { pending.push_back (work.reserve (bytes, stop)); },
-              [&] (std::size_t bytes)
-                { reductions.push_back (work.reserve (bytes, stop)); }, stop,
-              before);
-          reductions.clear ();
-          auto result = _render (photo, original, work, options, stop);
-          return finish (photo.plan, work, std::move (result));
-        },
-      stop);
+  std::vector<memory_budget::claim> pending, reductions;
+  auto photo = prepare_photo (
+      request, original, [&] (std::size_t bytes)
+        { pending.push_back (work.reserve (bytes, stop)); },
+      [&] (std::size_t bytes)
+        { reductions.push_back (work.reserve (bytes, stop)); }, stop, before);
+  reductions.clear ();
+  auto result = _render (photo, original, work, options, stop);
+  return finish (photo.plan, work, std::move (result));
 }
 }
 
@@ -820,35 +814,48 @@ analyze_tiled (request_ptr request, const decoded_image &original,
       || !settings.measurements.empty () || settings.resize_early
       || settings.format.model != color_model::rgb)
     throw std::invalid_argument ("invalid input analysis");
-  return _with_photo (
-      request, original, budget, options, stop, true,
-      [&] (const prepared_render &plan, const memory_budget &work,
-           const evaluated_image &image)
+  const auto analyze
+      = [&] (const prepared_render &plan, const memory_budget &work,
+             const evaluated_image &image)
+    {
+      const auto &probe = *plan.probe;
+      const auto &input = image.pixels;
+      auto context
+          = context_of (plan, plan.stages.back (), probe, input.bounds ());
+      context.frame.native = context.frame.bounds;
+      context.frame.bounds = tag<space::input> (input.bounds ());
+      context.frame.scale = input.grid ().scale;
+      auto result = run_device (
+          options.device, work, stop, [&] (device_chain &chain)
+            { return reduce (chain, input, probe.op, context, work, stop); });
+      if (options.stats)
         {
-          const auto &probe = *plan.probe;
-          const auto &input = image.pixels;
-          auto context
-              = context_of (plan, plan.stages.back (), probe, input.bounds ());
-          context.frame.native = context.frame.bounds;
-          context.frame.bounds = tag<space::input> (input.bounds ());
-          context.frame.scale = input.grid ().scale;
-          auto result = run_device (options.device, work, stop,
-                                    [&] (device_chain &chain)
-                                      {
-                                        return reduce (chain, input, probe.op,
-                                                       context, work, stop);
-                                      });
-          if (options.stats)
-            {
-              options.stats->submitted += result.stats.submitted;
-              options.stats->uploaded += result.stats.uploaded;
-              options.stats->downloaded += result.stats.downloaded;
-              if (result.stats.retry_code)
-                options.stats->retry_code = result.stats.retry_code;
-            }
-          check_canceled (stop);
-          return std::move (result.pixels);
-        });
+          options.stats->submitted += result.stats.submitted;
+          options.stats->uploaded += result.stats.uploaded;
+          options.stats->downloaded += result.stats.downloaded;
+          if (result.stats.retry_code)
+            options.stats->retry_code = result.stats.retry_code;
+        }
+      check_canceled (stop);
+      return std::move (result.pixels);
+    };
+  return budget.evaluate (
+      [&] (const memory_budget &work)
+        {
+          return _with_photo (request, original, work, options, stop, true,
+                              analyze);
+        },
+      stop);
+}
+
+evaluated_image
+render_tiles (const request_ptr &request, const decoded_image &original,
+              const memory_budget &work, tile_options options,
+              std::stop_token stop)
+{
+  return _with_photo (request, original, work, options, stop, false,
+                      [] (const prepared_render &, const memory_budget &,
+                          evaluated_image result) { return result; });
 }
 
 evaluated_image
@@ -856,8 +863,9 @@ evaluate_tiled (request_ptr request, const decoded_image &original,
                 const memory_budget &budget, tile_options options,
                 std::stop_token stop)
 {
-  return _with_photo (request, original, budget, options, stop, false,
-                      [] (const prepared_render &, const memory_budget &,
-                          evaluated_image result) { return result; });
+  return budget.evaluate (
+      [&] (const memory_budget &work)
+        { return render_tiles (request, original, work, options, stop); },
+      stop);
 }
 }
