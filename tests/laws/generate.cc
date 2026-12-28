@@ -256,7 +256,7 @@ any_settings (dice &d, const operation_spec &spec, const input_facts &facts,
     };
   operation_values result = defaults (spec.name);
   if (const auto initial = spec.initial ? spec.initial (facts) : std::nullopt)
-    result.fields = spec.write (*initial);
+    result.fields = spec.write (initial->params);
   if (!spec.presets.empty () && d.one_in (4))
     result.fields = spec.presets[d.below (int (spec.presets.size ()))].fields;
   else if (!d.one_in (8))

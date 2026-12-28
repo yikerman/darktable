@@ -241,7 +241,8 @@ template <operation_settings T> struct operation_definition
   bool sensor_blend = false;
   bool writes_raster = false;
   double order = 0; // required, see operation_spec
-  std::optional<T> (*initial) (const input_facts &) = nullptr;
+  std::optional<initial_settings<T>> (*initial) (const input_facts &)
+      = nullptr;
   const char *(*lacks) (const T &, const input_traits &) = nullptr;
   bool (*unique) (const T &) = nullptr;
   sensor_readout (*readout) (const T &, const input_facts &) = nullptr;
@@ -359,14 +360,15 @@ template <operation_settings T> struct operation_definition
                                             const operation_frame &frame)
         { return f (x.as<T> (), frame); };
     if (initial)
-      spec.initial
-          = [f = initial] (
-                const input_facts &facts) -> std::optional<typed_settings>
+      spec.initial = [f = initial] (const input_facts &facts)
+          -> std::optional<initial_settings<typed_settings>>
         {
           auto settings = f (facts);
           if (!settings)
             return {};
-          return typed_settings (*std::move (settings));
+          return initial_settings{
+            typed_settings (std::move (settings->params)), settings->enabled
+          };
         };
     if (lacks)
       spec.lacks

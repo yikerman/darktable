@@ -69,6 +69,7 @@ camera_fields ()
                                           { "full_width", true },
                                           { "full_height", true },
                                           { "exif_orientation", true, false },
+                                          { "exif_crop", true, false },
                                           { "active_x", true, false },
                                           { "active_y", true, false },
                                           { "active_width", true, false },
@@ -192,6 +193,64 @@ struct reader
   {
     const auto it = search (tags);
     return it != tags.end () && it->size () ? &*it : nullptr;
+  }
+
+  std::optional<crop_box>
+  user_crop () const
+  {
+    const auto t = find ({ "Exif.SubImage1.0xc7b5", "Exif.Image.0xc7b5" });
+    if (!t || t->count () != 4 || t->typeId () != Exiv2::unsignedRational)
+      return {};
+    std::array<float, 4> edges;
+    for (std::size_t i = 0; i < edges.size (); ++i)
+      {
+        edges[i] = t->toFloat (i);
+        if (!t->value ().ok () || edges[i] > 1)
+          return {};
+      }
+    const auto [top, left, bottom, right] = edges;
+    // 568e41788a common/exif.cc:946-951 excludes the full frame and slivers
+    const crop_box box{ left, top, right, bottom };
+    if (box == crop_box{ 0, 0, 1, 1 } || bottom - top <= .05f
+        || right - left <= .05f)
+      return {};
+    return box;
+  }
+
+  std::optional<proportion>
+  camera_aspect () const
+  {
+    // the camera's pixel dimensions usually omit part of the active area.
+    // only the ratio transfers (568e41788a common/exif.cc:960-1026)
+    if (const auto t = find ({ "Exif.Canon.0x009a" });
+        t && t->count () == 5
+        && (t->typeId () == Exiv2::unsignedLong
+            || t->typeId () == Exiv2::unsignedShort)
+        && (t->toInt64 (3) > 0 || t->toInt64 (4) > 0))
+      switch (t->toInt64 ())
+        {
+        case 1:
+          return proportion{ 1, 1 };
+        case 2:
+          return proportion{ 4, 3 };
+        case 7:
+          return proportion{ 16, 9 };
+        case 12:
+          return proportion{ 185, 100 };
+        }
+    if (const auto t = find ({ "Exif.OlympusIp.0x1112" });
+        t && t->count () == 2 && t->typeId () == Exiv2::unsignedByte
+        && t->toInt64 (1) == 1)
+      switch (t->toInt64 ())
+        {
+        case 2:
+          return proportion{ 3, 2 };
+        case 3:
+          return proportion{ 16, 9 };
+        case 4:
+          return proportion{ 1, 1 };
+        }
+    return {};
   }
 
   // estimated stops withheld by the camera (568e41788a common/exif.cc:1948)
@@ -549,6 +608,10 @@ read_camera (std::span<const std::uint8_t> original, input_facts *facts)
       r.put ("crop_factor", crop);
       r.put ("focus_distance", distance);
       r.put ("lens", lens);
+      const auto user_crop = r.user_crop ();
+      const auto camera_aspect = r.camera_aspect ();
+      if (user_crop || camera_aspect)
+        r.put ("exif_crop", "1");
       if (facts)
         {
           const auto positive
@@ -558,6 +621,8 @@ read_camera (std::span<const std::uint8_t> original, input_facts *facts)
           facts->crop_factor = positive (crop);
           facts->focus_distance = positive (distance);
           facts->lens = lens;
+          facts->user_crop = user_crop;
+          facts->camera_aspect = camera_aspect;
           if (facts->raw ())
             {
               facts->highlight_bias = r.highlight_bias ();

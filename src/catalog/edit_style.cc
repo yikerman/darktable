@@ -9,6 +9,7 @@
 #include "catalog/catalog_schema/locations.h"
 #include "catalog/catalog_schema/sql.h"
 #include "catalog/edit_presets.h"
+#include "core/grid.h"
 
 #include <algorithm>
 #include <charconv>
@@ -48,7 +49,8 @@ _imported_geometry (const metadata_fields &source, bool sensor)
     {
       if (shown.width <= 0 || shown.height <= 0)
         return {};
-      return { shown, full, orientation };
+      // shown can already include the camera crop, which the edit applies
+      return { grid_map (full, orientation).bounds (), full, orientation };
     }
   const pixel_rect active{ get ("active_x"), get ("active_y"),
                            get ("active_width"), get ("active_height") };

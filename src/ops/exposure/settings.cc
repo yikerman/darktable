@@ -14,13 +14,14 @@
 
 namespace dt::ops
 {
-static std::optional<exposure_settings>
+static std::optional<initial_settings<exposure_settings>>
 _initial (const input_facts &facts)
 {
   if (!facts.raw ())
     return {};
-  return default_exposure (true, true, facts.kind () == input_kind::monochrome,
-                           facts.baseline_exposure);
+  return initial_settings{ default_exposure (
+      true, true, facts.kind () == input_kind::monochrome,
+      facts.baseline_exposure) };
 }
 
 static sensor_levels

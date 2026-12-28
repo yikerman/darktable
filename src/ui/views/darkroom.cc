@@ -1657,8 +1657,8 @@ darkroom::refresh_readings ()
   const auto &options = result->request->options;
   if (!options.view && !options.through && !options.channel
       && !options.show_mask && !options.suppress_mask
-      && options.unframed.empty () && !options.uncropped
-      && images.untouched () && shown->source ().facts.mosaic ())
+      && options.unframed.empty () && !options.uncropped && images.untouched ()
+      && shown->source ().facts.mosaic ())
     for (const auto &item : editor.current ()->stack)
       if (item.params.is<ops::highlights_settings> ())
         {

@@ -182,7 +182,8 @@ internal_tags (catalog_store &store, std::span<const version_id> photos)
   std::map<std::string, std::size_t> result;
   statement rows (store, R"(
     SELECT location, edited AND (exported IS NULL OR changed > exported),
-           exported IS NOT NULL, EXISTS(SELECT 1 FROM locations l WHERE l.source=v.source AND offline)
+           exported IS NOT NULL, EXISTS(SELECT 1 FROM locations l WHERE l.source=v.source AND offline),
+           EXISTS(SELECT 1 FROM source_metadata m WHERE m.source=v.source AND key='exif_crop' AND value='1')
       FROM version_history v WHERE id IN (SELECT value FROM json_each(?)))",
                   _ids (photos));
   while (rows.step ())
@@ -199,6 +200,8 @@ internal_tags (catalog_store &store, std::span<const version_id> photos)
         ++result["darktable|exported"];
       if (rows.integer (3))
         ++result["darktable|local-copy"];
+      if (rows.integer (4))
+        ++result["darktable|mode|exif-crop"];
     }
   return result;
 }

@@ -42,7 +42,7 @@ struct controls
   defaults () const
   {
     const auto &spec = operation (rawprepare_settings::name);
-    return present (spec.initial (facts ())).as<rawprepare_settings> ();
+    return present (spec.initial (facts ())).params.as<rawprepare_settings> ();
   }
 
   void

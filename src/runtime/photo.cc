@@ -44,7 +44,8 @@ initial_edit (const decoded_image &image)
         = spec->initial ? spec->initial (image.facts) : std::nullopt)
       value.stack.push_back (
           { instance_id{ std::int64_t (value.stack.size () + 1) },
-            { spec->name, spec->write (*settings) } });
+            { spec->name, spec->write (settings->params) },
+            settings->enabled });
   // the settings follow what the file says of itself
   return checked (validate_order (std::move (value)));
 }

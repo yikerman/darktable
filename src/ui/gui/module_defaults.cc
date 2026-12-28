@@ -78,7 +78,7 @@ module_defaults (const panel_context &c, std::string_view name,
         return ops::denoiseprofile_defaults (c.original->facts);
       if (spec.initial)
         if (auto initial = spec.initial (c.original->facts))
-          return { spec.name, spec.write (*initial) };
+          return { spec.name, spec.write (initial->params) };
     }
   return defaults (name);
 }

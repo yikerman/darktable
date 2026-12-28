@@ -7,24 +7,11 @@
 
 #pragma once
 
-#include "core/grid.h"
+#include "core/decoded_image.h"
 #include "ir/edit_binding.h"
 
 namespace dt
 {
-// width to height in output pixels, never relative to the orientation of the
-// photograph
-struct proportion
-{
-  std::int32_t width = 1, height = 1;
-  proportion
-  turned () const
-  {
-    return { height, width };
-  }
-  bool operator== (const proportion &) const = default;
-};
-
 // original and original_turned follow the photograph that the edit is applied
 // to
 enum class crop_aspect
@@ -44,7 +31,7 @@ struct crop_settings
   float left = 0, top = 0, right = 1, bottom = 1;
   // only constrains later changes of the edges
   crop_aspect aspect = crop_aspect::free;
-  proportion ratio{}; // for a fixed aspect
+  proportion ratio{}; // fixed width to height in output pixels
   bool operator== (const crop_settings &) const = default;
 
   // the visible part of the input, at least one sample

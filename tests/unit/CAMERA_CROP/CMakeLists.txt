@@ -1,0 +1,5 @@
+dt_test(CAMERA_CROP framing.cc dt_action dt_document dt_import dt_operations TIFF::TIFF PkgConfig::EXIV2)
+if((DT_RAWSPEED OR DT_LIBRAW) AND EXISTS "${DT_RAW_FIXTURES}/mire1.cr2")
+  add_test(NAME CAMERA_CROP_camera COMMAND test_CAMERA_CROP "${DT_RAW_FIXTURES}/mire1.cr2")
+endif()
+dt_gtk_test(CAMERA_CROP_PANEL panel.cc dt_panels dt_analysis dt_import TIFF::TIFF PkgConfig::EXIV2)

@@ -7,6 +7,7 @@
 
 #include "ops/crop/settings.h"
 #include "ir/operation_definition.hpp"
+#include "ops/crop/tool.h"
 
 #include <algorithm>
 #include <cmath>
@@ -78,6 +79,31 @@ _needs (const crop_settings &p, const operation_frame &input,
 }
 
 using s = crop_settings;
+
+static std::optional<initial_settings<s>>
+_initial (const input_facts &facts)
+{
+  if (const auto &box = facts.user_crop)
+    return initial_settings{ s{ box->left, box->top, box->right, box->bottom },
+                             false };
+  if (!facts.camera_aspect)
+    return {};
+
+  const auto frame = facts.sensor_geometry (facts.active).bounds;
+  const auto ratio = facts.exif_orientation >= 5
+                         ? facts.camera_aspect->turned ()
+                         : *facts.camera_aspect;
+  const float want = float (ratio.width) / ratio.height;
+  const float have = float (frame.width) / frame.height;
+  // some cameras already apply the chosen aspect (568e41788a iop/crop.c:937)
+  if (std::min (want / have, have / want) > .995f)
+    return {};
+
+  s crop{ .aspect = crop_aspect::fixed, .ratio = ratio };
+  crop.set_area (frame, fit_crop (frame, frame, ratio));
+  return initial_settings{ crop };
+}
+
 extern const operation_spec crop_spec = operation_definition<s>{
   .label = "crop",
   .model = color_model::rgb,
@@ -98,6 +124,7 @@ extern const operation_spec crop_spec = operation_definition<s>{
   .needs = _needs,
   .geometry = _geometry,
   .valid = _valid,
-  .order = 24.5
+  .order = 24.5,
+  .initial = _initial
 };
 }

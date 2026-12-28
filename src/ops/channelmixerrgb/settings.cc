@@ -15,13 +15,13 @@ using s = channelmixerrgb_settings;
 using lamp = scene_illuminant;
 using space = calibration_space;
 
-static std::optional<s>
+static std::optional<initial_settings<s>>
 _initial (const input_facts &facts)
 {
   const auto original = facts.traits ();
-  return original.color_sensor () && original.color == sensor_color::as_shot
-             ? std::optional{ s{ .illuminant = lamp::as_shot } }
-             : std::nullopt;
+  if (!original.color_sensor () || original.color != sensor_color::as_shot)
+    return {};
+  return initial_settings{ s{ .illuminant = lamp::as_shot } };
 }
 
 static void

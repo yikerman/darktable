@@ -55,14 +55,14 @@ capture_sensitivity (const input_facts &facts)
   return base - .0125f * iso;
 }
 
-static std::optional<demosaic_settings>
+static std::optional<initial_settings<demosaic_settings>>
 _initial (const input_facts &facts)
 {
   if (!facts.mosaic ())
     return {};
   auto p = default_demosaic (facts.kind ());
   p.sensitivity = capture_sensitivity (facts);
-  return p;
+  return initial_settings{ p };
 }
 
 // number of deconvolution passes

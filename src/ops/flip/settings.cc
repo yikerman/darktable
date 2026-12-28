@@ -80,6 +80,8 @@ orient_crop (crop_settings &crop, orientation step)
     {
       std::swap (crop.left, crop.top);
       std::swap (crop.right, crop.bottom);
+      if (crop.aspect == crop_aspect::fixed)
+        crop.ratio = crop.ratio.turned ();
     }
 }
 

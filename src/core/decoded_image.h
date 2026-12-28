@@ -122,6 +122,23 @@ struct noise_profile
   bool operator== (const noise_profile &) const = default;
 };
 
+struct proportion
+{
+  std::int32_t width = 1, height = 1;
+  proportion
+  turned () const
+  {
+    return { height, width };
+  }
+  bool operator== (const proportion &) const = default;
+};
+
+struct crop_box
+{
+  float left, top, right, bottom;
+  bool operator== (const crop_box &) const = default;
+};
+
 struct input_facts
 {
   image_decoder decoder;
@@ -167,6 +184,9 @@ struct input_facts
         crop_factor = 0; // mm, f-number, m, ratio
   lens_correction correction{};
   bool shading_compensation = false;
+
+  std::optional<crop_box> user_crop{};       // fractions of the oriented frame
+  std::optional<proportion> camera_aspect{}; // in sensor orientation
 
   transform<space::input, space::output>
   sensor_geometry (pixel_rect frame) const;

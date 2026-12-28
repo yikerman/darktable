@@ -90,7 +90,7 @@ sensor_gains (const rawprepare_settings &p, const input_facts &facts)
   return gains;
 }
 
-static std::optional<rawprepare_settings>
+static std::optional<initial_settings<rawprepare_settings>>
 _initial (const input_facts &facts)
 {
   if (!facts.raw ())
@@ -105,7 +105,7 @@ _initial (const input_facts &facts)
         for (int i = 0; i < 3; ++i)
           gains[i] = (*neutral)[1] / (*neutral)[i];
     }
-  return p;
+  return initial_settings{ p };
 }
 
 static const char *

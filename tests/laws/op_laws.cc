@@ -113,8 +113,9 @@ _levels (const trial &t)
       before.emplace (other->order, other);
   auto levels = t.saturation;
   for (const auto &[order, other] : before)
-    if (const auto settings = other->initial (t.facts))
-      levels = other->saturation (*settings, t.place (), levels);
+    if (const auto settings = other->initial (t.facts);
+        settings && settings->enabled)
+      levels = other->saturation (settings->params, t.place (), levels);
   return levels;
 }
 

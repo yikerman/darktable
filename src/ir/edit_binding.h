@@ -358,6 +358,12 @@ enum class reading_domain
   focused_input
 };
 
+template <class T> struct initial_settings
+{
+  T params;
+  bool enabled = true;
+};
+
 // what the program knows about an operation. authors write an
 // operation_definition instead
 struct operation_spec : parameter_spec
@@ -403,7 +409,9 @@ struct operation_spec : parameter_spec
   // v50_order in 568e41788a:src/common/iop_order.c:306
   double order = 0;
   // the settings of a new edit of this original, if it has the operation
-  std::function<std::optional<typed_settings> (const input_facts &)> initial{};
+  std::function<std::optional<initial_settings<typed_settings>> (
+      const input_facts &)>
+      initial{};
   // the fact that the settings follow and such an original lacks, or null. an
   // edit with such settings is invalid
   std::function<const char *(const typed_settings &, const input_traits &)>

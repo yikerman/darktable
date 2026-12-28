@@ -38,13 +38,14 @@ s::saturation (input_kind kind, const sensor_levels &input) const
   return { level, level, level, input[3] };
 }
 
-static std::optional<s>
+static std::optional<initial_settings<s>>
 _initial (const input_facts &facts)
 {
   if (!facts.traits ().color_sensor ())
     return {};
-  return s{ .mode = facts.kind () == input_kind::four_color ? clip : opposed,
-            .clip = std::min (s{}.clip, facts.linear_response_limit) };
+  return initial_settings{ s{
+      .mode = facts.kind () == input_kind::four_color ? clip : opposed,
+      .clip = std::min (s{}.clip, facts.linear_response_limit) } };
 }
 
 static input_area
