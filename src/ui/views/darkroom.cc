@@ -1675,15 +1675,10 @@ darkroom::request (screen &s)
       // until then the last picture stays
       auto original = pinned ? s.input : shown->originals.find (*root);
       render_options options{};
+      options.display
+          = display_targets{ s.output.image, simulation, simulate_paper };
       if (&s == &primary)
-        {
-          adjust_view (s.canvas.get (), options);
-          if (proofing () && options.uncropped)
-            {
-              options.uncropped.reset ();
-              options.unframed.clear ();
-            }
-        }
+        adjust_view (s.canvas.get (), options);
       const auto frozen = s.reference ? s.reference->variables : nullptr;
       const bool variables
           = !frozen && uses_variables (*root, options.channel);
@@ -1752,8 +1747,6 @@ darkroom::request (screen &s)
         if (reading.kind == measurement_kind::histogram
             || reading.kind == measurement_kind::waveform)
           reading.region = options.region;
-      options.display
-          = display_targets{ s.output.image, simulation, simulate_paper };
       std::erase_if (s.readings,
                      [&] (const auto &reading)
                        {

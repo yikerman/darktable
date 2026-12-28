@@ -57,6 +57,8 @@ main ()
   auto &panels = *room.panels ();
   auto &editor = room.current ()->document.editor;
   const auto initial = editor.current ();
+  const auto proof
+      = bind_target ({ DT_COLORSPACE_SRGB, "", DT_INTENT_PERCEPTUAL, 0, 203 });
   const auto expect = [&] (int width, int height)
     {
       wait (
@@ -71,13 +73,29 @@ main ()
       check (room.error ().empty ());
       return room.view ()->accepted ()->request;
     };
+  const auto expect_proof = [&] (int width, int height)
+    {
+      room.set_proof (proof);
+      wait (
+          [&]
+            {
+              const auto frame = room.view ()->accepted ();
+              return !d.busy () && frame && room.view ()->current (frame->id)
+                     && frame->request->closure.root == editor.current ()
+                     && frame->frame->display->proof.has_value ();
+            });
+      const auto &options = room.view ()->accepted ()->request->options;
+      if (options.region != pixel_rect{ 0, 0, width, height })
+        g_error ("proof is %d x %d, expected %d x %d", options.region.width,
+                 options.region.height, width, height);
+      check (!options.uncropped && options.unframed.empty ());
+    };
+  const auto color = room.layouts ().tab ();
   check (panels.focus (turn));
   const auto focused = expect (96, 128);
   check (focused->options.uncropped == turn
          && focused->options.unframed.contains (crop));
-  room.set_proof (
-      bind_target ({ DT_COLORSPACE_SRGB, "", DT_INTENT_PERCEPTUAL, 0, 203 }));
-  check (!expect (48, 64)->options.uncropped);
+  expect_proof (48, 64);
   d.settings ().set (warp_interpolator, int (pixel_filter::bilinear));
   room.set_proof ({});
   check (expect (96, 128)->options.filters.warp == pixel_filter::bilinear);
@@ -147,12 +165,91 @@ main ()
   check (d.run ("undo"));
   expect (64, 96);
   check (stored () == node);
+
+  auto *bar = d.panels ().widget ("modulegroups");
+  auto *search = GTK_EDITABLE (
+      find (bar, [] (GtkWidget *w) { return GTK_IS_SEARCH_ENTRY (w); }));
+  check (search);
+  panels.groups ().show (color);
+  gtk_editable_set_text (search, "rotate and");
   check (panels.focus (turn));
+  auto *rotation = panels.field (turn, "rotation");
+  check (rotation && gtk_widget_get_mapped (rotation));
   expect (128, 96);
   orient (orientation::upright);
   expect (96, 128);
   check (present (find_instance (*editor.current (), turn)).params
          == present (find_instance (*initial, turn)).params);
+
+  const auto edited = editor.current ();
+
+  // a group switch clears the search without ending the focused tool
+  check (d.run ("undo"));
+  check (!*gtk_editable_get_text (search)
+         && !gtk_widget_get_mapped (rotation));
+  check (panels.focused () == turn);
+  check (expect (128, 96)->options.uncropped == turn);
+  check (d.run ("redo"));
+  check (expect (96, 128)->options.uncropped == turn);
+  gtk_editable_set_text (search, "rotate and");
+  check (gtk_widget_get_mapped (rotation));
+  panels.groups ().show (color);
+  check (!gtk_widget_get_mapped (rotation) && panels.focused () == turn);
+  check (expect (96, 128)->options.uncropped == turn);
+
+  // clearing the field by hand releases a tool outside the group
+  gtk_editable_set_text (search, "exposure");
+  check (panels.focused () == turn);
+  gtk_editable_set_text (search, "");
+  check (!panels.focused ());
+  check (!expect (48, 64)->options.uncropped);
+  check (panels.focus (turn));
+  gtk_editable_set_text (search, "rotate and");
+  gtk_editable_set_text (search, "");
+  check (gtk_widget_get_mapped (rotation) && panels.focused () == turn);
+  check (expect (96, 128)->options.uncropped == turn);
+  check (panels.toggle ("ashift", turn) && !panels.focused ());
+  check (!expect (48, 64)->options.uncropped);
+  check (editor.current () == edited);
+
+  panels.groups ().show (module_view::active);
+  check (panels.focus (turn));
+  auto *enabled = find (room.page (panel_page::modules),
+                        [&] (GtkWidget *w)
+                          {
+                            const auto *field
+                                = gtk::attached<field_address> (w);
+                            return GTK_IS_CHECK_BUTTON (w) && field
+                                   && field->id == turn && field->key.empty ();
+                          });
+  check (enabled && gtk_widget_get_mapped (enabled));
+  gtk_check_button_set_active (GTK_CHECK_BUTTON (enabled), false);
+  check (!panels.focused ());
+  check (d.run ("undo") && editor.current () == edited);
+  check (!expect (48, 64)->options.uncropped);
+
+  check (
+      room.current ()->actions.send (editor.id (), set_enabled{ turn, false })
+      == action_result::changed);
+  check (panels.focus (turn));
+  const auto disabled = expect (128, 96);
+  check (!disabled->options.uncropped
+         && disabled->options.unframed.contains (crop));
+  expect_proof (128, 48);
+  room.set_proof ({});
+  check (expect (128, 96)->options.unframed.contains (crop));
+
+  check (panels.toggle ("ashift", turn) && !panels.focused ());
+  check (room.current ()->actions.send (editor.id (), delete_instance{ turn })
+         == action_result::changed);
+  check (panels.toggle ("ashift", {}));
+  const auto dormant = panels.focused ();
+  check (dormant && !find_instance (*editor.current (), *dormant)
+         && !present (editor.control (*dormant)).enabled);
+  check (expect (128, 96)->options.unframed.contains (crop));
+  expect_proof (128, 48);
+  room.set_proof ({});
+  check (expect (128, 96)->options.unframed.contains (crop));
   d.close ();
   wait ([&] { return !d.window (); });
 }

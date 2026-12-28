@@ -14,6 +14,7 @@
 
 #include <cmath>
 #include <glib/gi18n.h>
+#include <ranges>
 #include <utility>
 
 namespace dt::ops
@@ -58,6 +59,20 @@ struct motion
   std::optional<s> adjusted{};
 };
 
+auto
+_geometry_before (const edit &image, instance_id id)
+{
+  return image.stack
+         | std::views::take_while ([id] (const instance &item)
+                                     { return item.id != id; })
+         | std::views::filter (
+             [] (const instance &item)
+               {
+                 return item.enabled && operation (item.params.name).geometry;
+               })
+         | std::views::transform (&instance::params);
+}
+
 static double
 _distance (pixel_point p, pixel_point a, pixel_point b)
 {
@@ -89,6 +104,7 @@ struct controls : std::enable_shared_from_this<controls>
   guides lines;
   std::optional<pixel_point> hover;
   double radius = 5;
+  std::optional<valid_edit> detected;
   memory_budget::claim line_storage;
   std::function<void ()> analysis;
   std::optional<scan_request> waiting;
@@ -135,7 +151,11 @@ struct controls : std::enable_shared_from_this<controls>
   void
   refresh (const s &p)
   {
-    if (waiting && waiting->edit != c.editor.current ())
+    if ((waiting && waiting->edit != c.editor.current ())
+        || (detected
+            && !std::ranges::equal (
+                _geometry_before (**detected, id),
+                _geometry_before (*c.editor.current (), id))))
       cancel ();
     for (auto [slider, field] : sliders)
       bauhaus::set_value (slider, p.*field);
@@ -271,6 +291,7 @@ struct controls : std::enable_shared_from_this<controls>
     if (tool == mode::automatic)
       {
         lines = guides{};
+        detected.reset ();
         line_storage.reset ();
         notice ();
       }
@@ -321,6 +342,7 @@ struct controls : std::enable_shared_from_this<controls>
       }
     const auto &result = data->as<ashift_detection> ();
     drag.reset ();
+    detected = c.editor.current ();
     line_storage = result.retained;
     lines = result.lines;
     redraw ();
@@ -481,6 +503,8 @@ struct controls : std::enable_shared_from_this<controls>
           .view =
               [weak] (render_options &options)
             {
+              if (options.display && options.display->proof)
+                return;
               if (auto self = weak.lock (); self && self->bound)
                 if (const auto *item = self->c.find (self->id))
                   {
@@ -979,12 +1003,6 @@ struct controls : std::enable_shared_from_this<controls>
               });
         gtk_box_append (GTK_BOX (row), chooser);
         gtk_box_append (GTK_BOX (box), row);
-        links.push_back (gtk::connect (box, "unmap",
-                                       [this]
-                                         {
-                                           claim.reset ();
-                                           cancel ();
-                                         }));
       }
     gtk_label_set_wrap (GTK_LABEL (message), true);
     gtk_box_append (GTK_BOX (box), message);

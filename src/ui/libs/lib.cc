@@ -309,6 +309,7 @@ struct panel_stack::state : std::enable_shared_from_this<state>
                               s.show (panel_page::modules);
                               s.refresh ();
                             }),
+                      run ([] (state &s) { s.blur_hidden (); }),
                       run ([] (state &s) { s.first_match (); }),
                       [this] { return allow_quick (); });
     gtk_box_append (page, GTK_WIDGET (modules));
@@ -384,6 +385,14 @@ struct panel_stack::state : std::enable_shared_from_this<state>
           if (std::exchange (r->overlay, on) != on)
             r->content.focus (on);
         }
+  }
+
+  void
+  blur_hidden ()
+  {
+    if (selected
+        && !gtk_widget_is_visible (GTK_WIDGET (find (*selected)->body)))
+      select ({});
   }
 
   void
@@ -1412,9 +1421,13 @@ struct panel_stack::state : std::enable_shared_from_this<state>
             if (!s.send (set_enabled{ id, on }))
               gtk_check_button_set_active (button, !on);
             else if (s.groups && s.preference (activate_expand))
-              if (auto *current = s.find (id))
-                gtk_toggle_button_set_active (
-                    GTK_TOGGLE_BUTTON (current->heading), on);
+              {
+                if (auto *current = s.find (id))
+                  gtk_toggle_button_set_active (
+                      GTK_TOGGLE_BUTTON (current->heading), on);
+              }
+            else if (!on && s.selected == id)
+              s.blur_hidden ();
           });
     gtk::on (enabled, "toggled", std::move (toggle));
     auto &r
@@ -1525,6 +1538,8 @@ struct panel_stack::state : std::enable_shared_from_this<state>
     // an unaccepted preview must keep its dormant identity on cancellation
     const auto root = context.editor.accepted ();
     const bool compact = groups && groups->quick ();
+    if (compact)
+      select ({});
     std::map<std::string, std::vector<std::string>, std::less<>> controls;
     if (groups)
       {
@@ -1609,8 +1624,6 @@ struct panel_stack::state : std::enable_shared_from_this<state>
         const bool shown = !groups || !r.controls.empty ()
                            || groups->visible (item.params.name, item.enabled,
                                                r.live, item.name);
-        if ((!shown || compact) && selected == r.id)
-          select ({});
         gtk_widget_set_visible (r.module (), shown);
       }
     if (groups)

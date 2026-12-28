@@ -86,6 +86,30 @@ main ()
          == action_result::rejected);
   check (posted (d, "project to infinity"));
   check (editor.current () == accepted);
+
+  auto *panels = d.editor ()->panels ();
+  check (panels->focus ({ 1 }));
+  wait ([&] { return !d.busy (); });
+  auto *aspect = panels->control ({ 1 });
+  auto *ratio = GTK_EDITABLE (gtk_widget_get_next_sibling (aspect));
+  auto *box = gtk_widget_get_parent (gtk_widget_get_parent (aspect));
+  auto *margins
+      = find (box, [] (GtkWidget *w) { return GTK_IS_EXPANDER (w); });
+  auto *left = gtk_widget_get_first_child (
+      gtk_expander_get_child (GTK_EXPANDER (margins)));
+  auto *right = bauhaus::entry (gtk_widget_get_next_sibling (left));
+
+  gtk_drop_down_set_selected (GTK_DROP_DOWN (aspect), 1);
+  check (editor.current () == accepted);
+  check (gtk_drop_down_get_selected (GTK_DROP_DOWN (aspect)) == 0);
+  gtk_editable_set_text (ratio, "16:9");
+  g_signal_emit_by_name (ratio, "activate");
+  check (editor.current () == accepted);
+  check (std::string_view (gtk_editable_get_text (ratio)).empty ());
+  gtk_spin_button_set_value (right, 0);
+  check (!editor.dragging () && editor.current () == accepted);
+  check (gtk_spin_button_get_value (right) == 43.75);
+
   image.stack.front ().enabled = false;
   bool preview = false;
   check (!d.editor ()->panels ()->apply_recipe (valid (image), {}, [&] (auto)

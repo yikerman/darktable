@@ -6,6 +6,9 @@
 */
 
 #include "ops/ashift/settings.h"
+#include "ops/crop/settings.h"
+#include "ops/exposure/settings.h"
+#include "ops/flip/settings.h"
 #include "tests/unit/COLOR_BOUNDARY/check.h"
 #include "tests/unit/INPUT/fixtures.h"
 #include "tests/unit/support/edits.h"
@@ -73,10 +76,15 @@ main ()
   const auto path = profile.output / "stripes.tif";
   _stripes (path);
   const auto photo = import_source (store, events, path);
-  constexpr instance_id target{ 1 };
+  constexpr instance_id flip{ 1 }, trim{ 2 }, exposure{ 3 }, target{ 4 },
+      after{ 5 };
   auto doc = document_session::open (store, photo);
   auto edit = *doc.editor.current ();
-  edit.stack = { { target, ashift_settings{ .rotation = 20 }, false } };
+  edit.stack = { { flip, flip_settings{ orientation::upright } },
+                 { trim, crop_settings{} },
+                 { exposure, exposure_settings{} },
+                 { target, ashift_settings{ .rotation = 20 }, false },
+                 { after, crop_settings{} } };
   doc.editor.apply (cases::valid (edit));
   check (doc.save (store, events));
 
@@ -99,16 +107,40 @@ main ()
 
   click (detect);
   _wait (ready);
-  check (editor.current ()->stack.front ().enabled);
+  check (editor.control (target)->enabled);
   check (gtk_widget_is_sensitive (fit) && !gtk_widget_get_visible (message));
+  auto &actions = room.current ()->actions;
+  const auto change = [&] (instance_id id, const operation_values &value)
+    {
+      check (actions.send (editor.id (), replace_settings{ id, value })
+             == action_result::changed);
+    };
+  const auto rotation = [&]
+    {
+      return editor.control (target)->params.as<ashift_settings> ().rotation;
+    };
+  const double tilt = std::atan (.125) * 180 / G_PI;
+
+  // exposure and a later crop keep the lines available for an immediate fit
+  change (exposure, exposure_settings{ .ev = -.5 });
+  change (after, crop_settings{ .right = .75 });
+  _wait (ready);
+  click (fit);
+  check (std::abs (rotation () + tilt) < 1);
+  _wait (ready);
+
+  // mirroring reverses the slope, cropping preserves it
+  change (flip, flip_settings{ orientation::horizontal });
+  _wait (ready);
   click (fit);
   _wait (ready);
-  // the vertical stripes lean one pixel for each eight rows at the input
-  const auto rotation = editor.current ()
-                            ->stack.front ()
-                            .params.as<ashift_settings> ()
-                            .rotation;
-  check (std::abs (rotation + std::atan (.125) * 180 / G_PI) < 1);
+  check (std::abs (rotation () - tilt) < 1);
+  change (target, ashift_settings{ .rotation = 20 });
+  change (trim, crop_settings{ .bottom = .5 });
+  _wait (ready);
+  click (fit);
+  _wait (ready);
+  check (std::abs (rotation () - tilt) < 1);
   click (detect);
   check (!gtk_widget_is_sensitive (fit));
   auto *manual = gtk_widget_get_next_sibling (GTK_WIDGET (grid));
@@ -127,13 +159,8 @@ main ()
           GTK_ACCESSIBLE_PROPERTY_LABEL, horizontal);
     };
   labels ("lens shift (vertical)", "lens shift (horizontal)");
-  auto &actions = room.current ()->actions;
-  check (actions.send (
-             editor.id (),
-             replace_settings{
-                 target, ashift_settings{ .rotation = 90,
-                                          .cropmode = ashift_crop::off } })
-         == action_result::changed);
+  change (target,
+          ashift_settings{ .rotation = 90, .cropmode = ashift_crop::off });
   _wait (ready);
   labels ("lens shift (horizontal)", "lens shift (vertical)");
   check (actions.send (editor.id (), undo{}) == action_result::changed);
@@ -141,16 +168,17 @@ main ()
   labels ("lens shift (vertical)", "lens shift (horizontal)");
   check (actions.send (editor.id (), undo{}) == action_result::changed);
   _wait (ready);
-  const auto before = editor.current ();
+  auto before = editor.current ();
 
   enum class interrupt
   {
     toggle,
+    geometry,
     proof,
     unbind
   };
-  for (auto action :
-       { interrupt::toggle, interrupt::proof, interrupt::unbind })
+  for (auto action : { interrupt::toggle, interrupt::geometry,
+                       interrupt::proof, interrupt::unbind })
     {
       std::binary_semaphore entered (0), release (0);
       auto blocker = workers.submit (
@@ -169,6 +197,10 @@ main ()
         case interrupt::toggle:
           click (detect);
           break;
+        case interrupt::geometry:
+          change (flip, flip_settings{ orientation::upright });
+          before = editor.current ();
+          break;
         case interrupt::proof:
           room.set_proof (bind_target (edit.output));
           break;
@@ -180,7 +212,7 @@ main ()
       blocker->get ();
       _wait (ready);
       check (editor.current () == before);
-      if (action == interrupt::proof)
+      if (action == interrupt::proof || action == interrupt::geometry)
         {
           check (!gtk_widget_get_visible (message));
           click (detect);

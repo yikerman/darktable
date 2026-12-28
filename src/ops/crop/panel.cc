@@ -143,9 +143,11 @@ struct controls : std::enable_shared_from_this<controls>
   void
   send (const crop_settings &crop, std::optional<gesture> token = {})
   {
-    context.actions.send (
-        context.editor.id (),
-        replace_settings{ id, operation_values (crop), token });
+    if (context.actions.send (context.editor.id (),
+                              replace_settings{ id, crop, token })
+            == action_result::rejected
+        && usable ())
+      refresh ();
   }
 
   bool

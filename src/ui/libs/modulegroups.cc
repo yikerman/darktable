@@ -16,6 +16,7 @@ namespace dt
 module_groups::module_groups (GtkBox *parent, module_layouts &layouts,
                               std::function<void (GtkWidget *)> menu,
                               std::function<void ()> filter,
+                              std::function<void ()> blur_hidden,
                               std::function<void ()> activate,
                               std::function<bool ()> allow_quick)
     : layouts (layouts),
@@ -37,13 +38,19 @@ module_groups::module_groups (GtkBox *parent, module_layouts &layouts,
   gtk_search_entry_set_placeholder_text (GTK_SEARCH_ENTRY (entry),
                                          _ ("search modules by name or tag"));
   links.push_back (gtk::connect (entry, "changed",
-                                 [this]
+                                 [this, blur = std::move (blur_hidden)]
                                    {
-                                     query = gtk_editable_get_text (
+                                     const auto *text = gtk_editable_get_text (
                                          GTK_EDITABLE (entry));
+                                     if (query == text)
+                                       return;
+                                     query = text;
                                      forced.clear ();
+                                     const bool cleared = query.empty ();
                                      sync ();
                                      this->filter ();
+                                     if (cleared)
+                                       blur ();
                                    }));
   links.push_back (gtk::connect (entry, "activate", std::move (activate)));
   links.push_back (gtk::connect (
@@ -88,18 +95,16 @@ module_groups::show (module_tab tab)
     tab = module_view::all;
   forced.clear ();
   layouts.show (tab);
-  if (!query.empty ())
-    gtk_editable_set_text (GTK_EDITABLE (entry), "");
-  else
-    {
-      sync ();
-      filter ();
-    }
+  query.clear ();
+  sync ();
+  filter ();
 }
 
 void
 module_groups::sync ()
 {
+  if (query != gtk_editable_get_text (GTK_EDITABLE (entry)))
+    gtk_editable_set_text (GTK_EDITABLE (entry), query.c_str ());
   const auto current = layouts.tab ();
   for (auto &[tab, button] : buttons)
     gtk_toggle_button_set_active (button, query.empty () && forced.empty ()
@@ -225,8 +230,7 @@ module_groups::reveal (std::string_view operation)
   for (std::size_t i = 0; i < groups.size (); ++i)
     if (groups[i].modules.contains (operation))
       return show (i);
-  if (!query.empty ())
-    gtk_editable_set_text (GTK_EDITABLE (entry), "");
+  query.clear ();
   forced = operation;
   sync ();
   filter ();

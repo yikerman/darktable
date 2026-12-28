@@ -232,6 +232,7 @@ public:
   module_groups (GtkBox *parent, module_layouts &layouts,
                  std::function<void (GtkWidget *)> menu,
                  std::function<void ()> filter,
+                 std::function<void ()> blur_hidden,
                  std::function<void ()> activate,
                  std::function<bool ()> allow_quick);
   ~module_groups ();
