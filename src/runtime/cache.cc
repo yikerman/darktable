@@ -356,8 +356,8 @@ render_cache::publish (const cache_key &key, const evaluated_image &result,
       || k.region != result.pixels.bounds () || k.grid != result.pixels.grid ()
       || bool (k.channel) != bool (result.channel)
       || (!scalar && bool (k.gamut)) != bool (result.gamut)
-      || (!k.all_masks && !result.masks.empty ())
-      || (!plane && result.plane) || (!k.detail && result.detail))
+      || (!k.all_masks && !result.masks.empty ()) || (!plane && result.plane)
+      || (!k.detail && result.detail))
     throw std::invalid_argument ("unexpected cache output");
   // an absent requested plane may represent an inactive mask. never retain
   // a partial result in its place.

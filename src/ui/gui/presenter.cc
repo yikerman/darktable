@@ -647,6 +647,12 @@ canvas_bypassed (GtkWidget *canvas)
   return _state (canvas).bypass;
 }
 
+bool
+canvas_free (GtkWidget *canvas)
+{
+  return !_state (canvas).owner;
+}
+
 canvas_zoom
 canvas_magnification (GtkWidget *canvas)
 {
@@ -835,6 +841,36 @@ canvas_claim::set_cursor (const char *name) const
 {
   if (canvas)
     gtk_widget_set_cursor_from_name (canvas, name);
+}
+
+std::optional<std::array<mask_point, 4>>
+canvas_claim::corners (instance_id id, double inset) const
+{
+  if (!canvas)
+    return {};
+  const auto frame = _frame (canvas);
+  if (!frame || !_state (canvas).view->current (frame->image->id))
+    return {};
+  const auto view = frame->project (id);
+  if (!view)
+    return {};
+  const auto &map = frame->map;
+  const int w = gtk_widget_get_width (canvas),
+            h = gtk_widget_get_height (canvas);
+  const double border = _state (canvas).border (w, h);
+  const auto low = map.reverse ({ border, border }),
+             high = map.reverse ({ w - border, h - border });
+  const auto edges = [inset] (double start, double end, int origin, int size)
+    {
+      const auto left = std::max (start, origin - .5);
+      const auto right = std::min (end, origin + size - .5);
+      const auto margin = std::min (inset, (right - left) / 4);
+      return std::pair{ left + margin, right - margin };
+    };
+  const auto [l, r] = edges (low.x, high.x, map.bounds.x, map.bounds.width);
+  const auto [t, b] = edges (low.y, high.y, map.bounds.y, map.bounds.height);
+  return std::array{ view->normalize ({ l, t }), view->normalize ({ r, t }),
+                     view->normalize ({ r, b }), view->normalize ({ l, b }) };
 }
 
 std::shared_ptr<canvas_claim>

@@ -124,7 +124,8 @@ capture_request (const valid_edit &root, const revision_resources &available,
           || !(options.mask_mix >= 0 && options.mask_mix <= 1)))
     throw std::invalid_argument ("invalid mask preview");
   render_selection selection{ options.through, options.plane, !replacement };
-  if (options.mask_view ())
+  // mask coverage and device values both follow later geometry alone
+  if (options.view && (options.show_mask || options.view->monitor_codes))
     selection.mask_view = options.view->id;
   if (const auto &channel = options.channel)
     {

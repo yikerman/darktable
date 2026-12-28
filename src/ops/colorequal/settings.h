@@ -43,5 +43,10 @@ struct colorequal_view
 {
   std::int32_t channel = 0;
   bool weighting = false;
+  bool
+  monitor_codes () const
+  {
+    return true;
+  }
 };
 }

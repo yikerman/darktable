@@ -30,12 +30,16 @@ chart (int index)
 bool
 convex (const std::array<float, 8> &q)
 {
+  // a reflected downstream frame reverses all four turns
+  bool clockwise = false;
   for (int i = 0; i < 8; i += 2)
     {
       const auto j = (i + 2) % 8, k = (i + 4) % 8;
-      if (!((q[j] - q[i]) * (q[k + 1] - q[i + 1])
-            > (q[j + 1] - q[i + 1]) * (q[k] - q[i]) + 1e-7f))
+      const auto turn = (q[j] - q[i]) * (q[k + 1] - q[i + 1])
+                        - (q[j + 1] - q[i + 1]) * (q[k] - q[i]);
+      if (!(std::abs (turn) > 1e-7f) || (i && clockwise != (turn > 0)))
         return false;
+      clockwise = turn > 0;
     }
   return true;
 }
@@ -71,11 +75,19 @@ read_checker (device_chain &chain, const image_buffer &pixels,
   const auto &target = chart (request.chart);
   const auto frame = context.frame.bounds;
   const auto tile = pixels.bounds ();
-  const auto model = product (
-      cmsMAT3{ { { { double (frame.width), 0, double (frame.x - tile.x) } },
-                 { { 0, double (frame.height), double (frame.y - tile.y) } },
-                 { { 0, 0, 1 } } } },
-      projection (request.corners));
+  // match edit_projection at fractional grids. the rounded extent can
+  // include an extra output sample at each edge
+  const auto native = context.frame.native;
+  const auto grid = pixels.grid ();
+  const bool scaled = native && grid != sample_grid{};
+  const auto w = scaled ? native->width * grid.scale : frame.width;
+  const auto h = scaled ? native->height * grid.scale : frame.height;
+  const auto x0 = scaled ? -grid.offset_x * grid.scale : frame.x;
+  const auto y0 = scaled ? -grid.offset_y * grid.scale : frame.y;
+  const auto model = product (cmsMAT3{ { { { w, 0, x0 - tile.x } },
+                                         { { 0, h, y0 - tile.y } },
+                                         { { 0, 0, 1 } } } },
+                              projection (request.corners));
   const auto inv = inverse (model);
   std::array<float, 9> rows{};
   for (int i = 0; i < 9; ++i)
@@ -116,10 +128,35 @@ read_checker (device_chain &chain, const image_buffer &pixels,
       rows);
   chain.read_host (sums);
   checker_reading result{ request, {}, context.working };
+  result.sums.reserve (n);
   for (int i = 0; i < n; ++i)
     std::copy_n (sums->data () + 4 * i, 4,
                  result.sums.emplace_back ().begin ());
   return result;
+}
+
+input_analysis
+checker_analysis (checker_request request)
+{
+  return
+      [request] (device_chain &chain, const image_buffer &input,
+                 const bound_operation &op, const operation_context &context,
+                 const memory_budget &budget, std::stop_token stop)
+    {
+      const auto n = chart (request.chart).patches.size ();
+      auto keep = budget.reserve (n * 4 * sizeof (float), stop);
+      const auto scratch = budget.reserve (
+          n * sizeof (float) * (6 + 4ull * input.bounds ().height), stop);
+      // validation reads the candidate before blending or masking
+      const auto pixels = request.validate
+                              ? apply_operation (chain, input, op, context)
+                              : input;
+      auto result = read_checker (chain, pixels,
+                                  op.settings.as<channelmixerrgb_settings> (),
+                                  context, request);
+      result.held = std::move (keep);
+      return typed_settings (std::move (result));
+    };
 }
 
 xy

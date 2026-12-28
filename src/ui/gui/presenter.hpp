@@ -94,6 +94,9 @@ public:
   void redraw () const; // the overlay changed
   void render () const; // the view changed
   void set_cursor (const char *name) const;
+  // visible image corners inset in preview pixels, normalized to the input
+  std::optional<std::array<mask_point, 4>> corners (instance_id id,
+                                                    double inset) const;
   void
   release ()
   {
@@ -187,6 +190,7 @@ void pinch_canvas (GtkWidget *canvas, pixel_point anchor, double factor,
                    bool constrained);
 void bypass_canvas (GtkWidget *canvas, bool bypass);
 bool canvas_bypassed (GtkWidget *canvas);
+bool canvas_free (GtkWidget *canvas);
 void move_canvas (GtkWidget *canvas, double horizontal, double vertical);
 void position_canvas (GtkWidget *canvas, pixel_point fraction);
 void on_canvas_move (GtkWidget *canvas, std::function<void ()> callback);

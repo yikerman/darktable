@@ -7,8 +7,10 @@
 
 #include "ops/colorequal/panel.hpp"
 #include "dt_hl_colorbalancergb_pick_cpu.h"
+#include "dt_hl_colorequal_cursor_cpu.h"
 #include "dt_hl_colorequal_gradient_cpu.h"
 #include "runtime/analysis.h"
+#include "runtime/frame_output.h"
 #include "runtime/gamut.h"
 #include "runtime/matrix.h"
 #include "ui/dtgtk/paint.hpp"
@@ -18,8 +20,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <format>
 #include <glib/gi18n.h>
 #include <numbers>
+#include <numeric>
 
 namespace dt::ops
 {
@@ -91,12 +95,29 @@ struct plot
   }
 };
 
+float
+_degrees (colorequal_hsb sample)
+{
+  return std::fmod (sample.hue * 180 / std::numbers::pi_v<float> + 340.f,
+                    360.f);
+}
+
+input_analysis
+_hues (pixel_rect area)
+{
+  return [area] (device_chain &chain, const image_buffer &image,
+                 const bound_operation &, const operation_context &context,
+                 const memory_budget &, std::stop_token)
+    { return typed_settings (colorequal_hues (chain, image, context, area)); };
+}
+
 struct panel_state
 {
   panel_context context;
   instance_id id;
   GtkNotebook *book = nullptr;
   GtkWidget *graph = nullptr, *smoothing = nullptr, *picker = nullptr;
+  GtkWidget *white = nullptr;
   GtkExpander *sliders = nullptr;
   GtkStack *stack = nullptr;
   std::array<GtkWidget *, 3> pages{};
@@ -112,14 +133,20 @@ struct panel_state
                                    : graph_height.initial;
   int channel = 0, selected = 0, mask = 0;
   bool over = false, sync = false, ready = false;
-  std::optional<float> cursor{};
+  std::optional<colorequal_hsb> cursor{};
   std::optional<colorequal_pick> picked{};
   hue_picker request{};
   std::shared_ptr<const edit_session::snapshot> pending{};
   std::shared_ptr<canvas_claim> claim{};
   s params{};
   std::optional<float> shift{};
-  s::table curve{};
+  std::array<s::table, 3> curves{};
+  bool focused = false;
+  std::optional<request_id> accepted{};
+  std::optional<pointer_sample> pointer{};
+  std::optional<colorequal_preview> guide{};
+  std::shared_ptr<const edit_session::snapshot> analyzing{};
+  std::function<void ()> cancel{};
   std::shared_ptr<cairo_surface_t> background{};
 
   double
@@ -141,8 +168,11 @@ struct panel_state
   void
   refresh (const s &p)
   {
+    for (int c = 0; c < 3; ++c)
+      if (shift != p.hue_shift || params.curves[c] != p.curves[c]
+          || (!c && params.smoothing_hue != p.smoothing_hue))
+        curves[c] = p.interpolate (c);
     params = p;
-    curve = p.interpolate (channel);
     gtk_widget_set_visible (smoothing, channel == 0);
     gtk_check_button_set_active (use_filter, p.use_filter);
     for (auto *w : guided)
@@ -206,7 +236,7 @@ struct panel_state
     constexpr double red = (180. + 20.) * 512 / 360;
     for (int i = int (red); i <= int (red) + 513; ++i)
       {
-        const float sample = curve[i % 512];
+        const float sample = curves[channel][i % 512];
         const double x = (i - red) * w / 512;
         const double y
             = channel ? g.y (sample - 1, 1) : g.y (sample, std::numbers::pi);
@@ -231,16 +261,16 @@ struct panel_state
           cairo_set_source_rgb (cr, .31, .31, .31);
         cairo_fill (cr);
       }
-    const auto line = [&] (float turn)
+    const auto line = [&] (float turn, double alpha)
       {
-        cairo_set_source_rgba (cr, 1, 1, 1, .75);
+        cairo_set_source_rgba (cr, 1, 1, 1, alpha);
         cairo_set_line_width (cr, 1.5);
         cairo_move_to (cr, w * turn, 4);
         cairo_line_to (cr, w * turn, h + 4);
         cairo_stroke (cr);
       };
     if (cursor)
-      line (*cursor / 360);
+      line (_degrees (*cursor) / 360, 1);
     if (picked)
       {
         const auto [mean, lo, hi] = *picked;
@@ -253,7 +283,7 @@ struct panel_state
         else
           cairo_rectangle (cr, lo * w, 4, (hi - lo) * w, h);
         cairo_fill (cr);
-        line (mean);
+        line (mean, lo == hi ? .6 : .3);
       }
   }
 
@@ -268,15 +298,271 @@ struct panel_state
   }
 
   void
+  clear_hover ()
+  {
+    cursor.reset ();
+    if (claim)
+      {
+        claim->set_cursor (nullptr);
+        claim->redraw ();
+      }
+    gtk_widget_queue_draw (graph);
+  }
+
+  void
+  invalidate ()
+  {
+    analyzing.reset ();
+    if (auto stop = std::exchange (cancel, {}))
+      stop ();
+    guide.reset ();
+    ready = false;
+    clear_hover ();
+  }
+
+  void
+  analyze ()
+  {
+    const auto *item = context.find (id);
+    if (!context.analyze || !item || !item->enabled || !claim
+        || !claim->active ())
+      return;
+    analyzing = std::make_shared<const edit_session::snapshot> (
+        context.editor.current ());
+    cancel = context.analyze (
+        id, measurement_grid::preview, colorequal_analyze,
+        [this, weak = std::weak_ptr (analyzing)] (const typed_settings *value)
+          {
+            const auto ticket = weak.lock ();
+            if (!ticket || *ticket != context.editor.current () || !value)
+              return;
+            guide = value->as<colorequal_preview> ();
+            ready = true;
+            if (pointer)
+              claim->redraw ();
+          });
+  }
+
+  bool
+  matches (const canvas_frame &frame) const
+  {
+    return guide && (!accepted || frame.image->id == *accepted)
+           && frame.image->request->closure.root == context.editor.current ();
+  }
+
+  void
+  sample (const canvas_frame &frame)
+  {
+    const auto projection = frame.project (id);
+    if (!projection)
+      return;
+    const auto shown = frame.map.reverse ({ pointer->x, pointer->y });
+    const auto bounds = frame.map.bounds;
+    if (shown.x < bounds.x - .5 || shown.x >= bounds.x + bounds.width - .5
+        || shown.y < bounds.y - .5 || shown.y >= bounds.y + bounds.height - .5)
+      return;
+    const grid_map map (projection->bounds, 1,
+                        frame.image->request->options.grid);
+    cursor = guide->at (map.forward (projection->reverse (shown)));
+    if (cursor)
+      {
+        claim->set_cursor ("none");
+        gtk_widget_queue_draw (graph);
+      }
+  }
+
+  void
+  track (std::optional<pointer_sample> pos, const canvas_frame &frame)
+  {
+    pointer = pos;
+    clear_hover ();
+    if (pos && matches (frame))
+      sample (frame);
+  }
+
+  bool
+  wheel (GdkModifierType modifiers, double steps)
+  {
+    return scroll (modifiers, steps,
+                   cursor ? std::optional (_degrees (*cursor)) : std::nullopt);
+  }
+
+  void
+  overlay (GtkSnapshot *snapshot, const canvas_frame &frame)
+  {
+    if (!pointer || !matches (frame))
+      return;
+    if (!cursor)
+      sample (frame);
+    if (!cursor)
+      return;
+    const auto &image = *frame.image->frame;
+    const auto &displayed
+        = image.monitor_codes ? *image.monitor_codes : image.pixels;
+    const auto x = pointer->x, y = pointer->y;
+    const auto shown = frame.map.reverse ({ x, y });
+    const pixel_rect pixel{ int (std::floor (shown.x + .5)),
+                            int (std::floor (shown.y + .5)), 1, 1 };
+    if (!contains (displayed.bounds (), pixel))
+      return;
+    const int radius
+        = std::clamp (int (std::lround (16 / frame.map.scale)), 1, 48);
+    const auto patch
+        = displayed.crop (grown (pixel, radius, displayed.bounds ()));
+    const auto &gamut
+        = gamut_boundary (DT_COLORSPACE_LIN_REC709, saturation_formula::ucs);
+    const auto m = columns (working_from_d65 (DT_COLORSPACE_LIN_REC709));
+    const auto [h, sat, b] = *cursor;
+    using table = Halide::Runtime::Buffer<float, 1>;
+    table hue (curves[0].data (), 512), saturation (curves[1].data (), 512),
+        brightness (curves[2].data (), 512), colors (7);
+    if (dt_hl_colorequal_cursor_cpu (
+            patch.raw (), image.monitor_codes.has_value (), h, sat, b, hue,
+            saturation, brightness, gamut->raw_buffer (), m[0], m[1], m[2],
+            m[3], m[4], m[5], m[6], m[7], m[8], colors))
+      throw std::runtime_error ("cannot paint color equalizer cursor");
+    const auto weights = params.weights (_degrees (*cursor));
+    const double value
+        = std::inner_product (weights.begin (), weights.end (),
+                              params.curves[channel].begin (), 0.)
+          / std::accumulate (weights.begin (), weights.end (), 0.);
+    const auto label = channel ? std::format ("{:+.1f}%", 100 * value)
+                               : std::format ("{:+.1f}°", value);
+    graphene_rect_t bounds;
+    graphene_rect_init (&bounds, x - 50, y - 38, 160, 76);
+    auto *cr = gtk_snapshot_append_cairo (snapshot, &bounds);
+    cairo_translate (cr, x, y);
+    const auto pi = std::numbers::pi;
+    const auto outline = [&]
+      { cairo_set_source_rgb (cr, colors (6), colors (6), colors (6)); };
+    outline ();
+    cairo_set_line_width (cr, 8);
+    const auto end = pi + pi / 2 * (value / limit ());
+    if (value >= 0)
+      cairo_arc (cr, 0, 0, 32, pi, end);
+    else
+      cairo_arc_negative (cr, 0, 0, 32, pi, end);
+    cairo_stroke (cr);
+    cairo_set_line_width (cr, 1.5);
+    cairo_move_to (cr, -48, 0);
+    cairo_line_to (cr, -16, 0);
+    cairo_move_to (cr, 16, 0);
+    cairo_line_to (cr, 24, 0);
+    cairo_move_to (cr, 0, -36);
+    cairo_line_to (cr, 0, -16);
+    cairo_move_to (cr, 0, 16);
+    cairo_line_to (cr, 0, 36);
+    cairo_stroke (cr);
+    for (int k : { 0, 3 })
+      {
+        cairo_set_source_rgba (cr, colors (k), colors (k + 1), colors (k + 2),
+                               .9);
+        cairo_arc (cr, 0, 0, k ? 8 : 16, 0, 2 * pi);
+        cairo_fill_preserve (cr);
+        outline ();
+        cairo_set_line_width (cr, 1);
+        cairo_stroke (cr);
+      }
+    g_autoptr (PangoLayout) layout
+        = gtk_widget_create_pango_layout (graph, label.c_str ());
+    int width, height;
+    pango_layout_get_pixel_size (layout, &width, &height);
+    cairo_set_source_rgba (cr, 0, 0, 0, .8);
+    cairo_rectangle (cr, 24, -height / 2. - 4, width + 8, height + 8);
+    cairo_fill (cr);
+    cairo_set_source_rgb (cr, 1, 1, 1);
+    cairo_move_to (cr, 28, -height / 2.);
+    pango_cairo_show_layout (cr, layout);
+    cairo_destroy (cr);
+  }
+
+  void
   close ()
   {
+    focused = false;
+    pointer.reset ();
+    invalidate ();
     claim.reset ();
     pending.reset ();
     opening = {};
     picked.reset ();
-    cursor.reset ();
+    if (context.cancel_pick)
+      {
+        context.cancel_pick (picker);
+        context.cancel_pick (white);
+      }
     select (0);
-    gtk_widget_queue_draw (graph);
+  }
+
+  void
+  take ()
+  {
+    if (!context.take_canvas || (claim && claim->active ()))
+      return;
+    canvas_tool tool{ .hover = [this] (auto pos, const canvas_frame &frame)
+                        { track (pos, frame); },
+                      .scroll =
+                          [this] (pointer_sample pos, double, double dy,
+                                  const canvas_frame &frame)
+                        {
+                          if (dy == 0)
+                            return false;
+                          track (pos, frame);
+                          return wheel (pos.modifiers, -dy);
+                        },
+                      .overlay = [this] (GtkSnapshot *snapshot,
+                                         const canvas_frame &frame)
+                        { overlay (snapshot, frame); },
+                      .ended =
+                          [this]
+                        {
+                          pointer.reset ();
+                          invalidate ();
+                          select (0);
+                        } };
+    if (mask)
+      tool.view = [this] (render_options &o)
+        {
+          const auto *entry = context.find (id);
+          if (entry && entry->enabled)
+            o.view = view_of<s> (id, colorequal_view{ channel, mask == 2 });
+        };
+    claim = context.take_canvas (std::move (tool));
+    analyze ();
+  }
+
+  void
+  resume ()
+  {
+    if (focused && context.canvas_free && context.canvas_free ())
+      take ();
+  }
+
+  void
+  display (int which)
+  {
+    if (mask && which)
+      {
+        select (which);
+        claim->render ();
+        return;
+      }
+    invalidate ();
+    claim.reset ();
+    select (which);
+    if (focused || which)
+      take ();
+  }
+
+  bool
+  enable ()
+  {
+    const auto *item = context.find (id);
+    return item
+           && (item->enabled
+               || context.actions.send (context.editor.id (),
+                                        set_enabled{ id, true })
+                      != action_result::rejected);
   }
 
   void
@@ -284,29 +570,11 @@ struct panel_state
   {
     if (sync)
       return;
-    const auto *item = context.find (id);
-    if (!item || !gtk_toggle_button_get_active (masks[which - 1]))
+    if (!gtk_toggle_button_get_active (masks[which - 1]))
+      return display (0);
+    if (!enable ())
       return close ();
-    if (!item->enabled
-        && context.actions.send (context.editor.id (), set_enabled{ id, true })
-               == action_result::rejected)
-      return close ();
-    select (which);
-    if (!claim || !claim->active ())
-      claim = context.take_canvas (
-          { .view =
-                [this] (render_options &o)
-              {
-                const auto *entry = context.find (id);
-                if (entry && entry->enabled && mask)
-                  o.view
-                      = view_of<s> (id, colorequal_view{ channel, mask == 2 });
-              },
-            .ended = [this] { select (0); } });
-    if (claim && claim->active ())
-      claim->render ();
-    else
-      close ();
+    display (which);
   }
 
   void
@@ -443,13 +711,20 @@ struct panel_state
   }
 
   void
-  pick (GtkWidget *white_button = nullptr)
+  pick (GtkWidget *white_button = nullptr, bool area = false)
   {
-    if (!context.find (id))
+    if (!white_button && context.cancel_pick
+        && (gtk_widget_get_state_flags (picker) & GTK_STATE_FLAG_CHECKED))
+      return context.cancel_pick (picker);
+    if (!enable ())
       return;
     if (white_button)
       context.arm (
-          { white_button, id, measurement_space::working }, pending,
+          { .button = white_button,
+            .id = id,
+            .space = measurement_space::working,
+            .canceled = [this] { resume (); } },
+          pending,
           [this] (const picked_colors &reading)
             {
               const auto &sample = reading.input;
@@ -473,12 +748,7 @@ struct panel_state
         pending = std::make_shared<const edit_session::snapshot> (
             context.editor.current ());
         const auto weak = std::weak_ptr (pending);
-        auto *seat
-            = gdk_display_get_default_seat (gtk_widget_get_display (graph));
-        auto *keyboard = seat ? gdk_seat_get_keyboard (seat) : nullptr;
-        request (keyboard
-                     && (gdk_device_get_modifier_state (keyboard)
-                         & GDK_CONTROL_MASK),
+        request (area,
                  [this, weak] (auto value)
                    {
                      auto ticket = weak.lock ();
@@ -511,10 +781,7 @@ colorequal_reading (GtkWidget *panel, bool ready,
     {
       auto *p = *state;
       p->ready = ready;
-      p->cursor.reset ();
-      if (value)
-        p->cursor = std::fmod (
-            value->hue * 180 / std::numbers::pi_v<float> + 340.f, 360.f);
+      p->cursor = value;
       gtk_widget_queue_draw (p->graph);
     }
 }
@@ -523,7 +790,7 @@ bool
 colorequal_scroll (GtkWidget *panel, GdkModifierType modifiers, double steps)
 {
   auto *state = gtk::attached<panel_state *> (panel);
-  return state && (*state)->scroll (modifiers, steps, (*state)->cursor);
+  return state && (*state)->wheel (modifiers, steps);
 }
 
 panel_content
@@ -582,13 +849,43 @@ colorequal_panel (const panel_context &context, instance_id id)
   p->picker = bauhaus::add_picker (placement,
                                    _ ("pick hue from image and visualize "
                                       "it\nctrl+click to select an area"));
-  gtk_widget_set_sensitive (p->picker, false);
-  p->links.push_back (gtk::connect (p->picker, "clicked",
-                                    [p]
-                                      {
-                                        if (p->request)
-                                          p->pick ();
-                                      }));
+  if (context.pick_input)
+    p->request
+        = [p, weak = std::weak_ptr (state)] (bool area, hue_receiver receive)
+      {
+        p->context.pick_input (
+            p->picker, p->id,
+            area ? sample_extent::area : sample_extent::point, _hues,
+            [weak, receive] (const typed_settings *value)
+              {
+                receive (value ? value->as<std::optional<colorequal_pick>> ()
+                               : std::nullopt);
+                if (!value)
+                  if (auto panel = weak.lock ())
+                    panel->resume ();
+              });
+      };
+  gtk_widget_set_sensitive (p->picker, bool (p->request));
+  bind_input (p->picker, { .secondary =
+                               [p] (pointer_sample)
+                             {
+                               if (p->request)
+                                 p->pick (nullptr, true);
+                             },
+                           .capture = true });
+  p->links.push_back (gtk::connect (
+      p->picker, "clicked",
+      [p]
+        {
+          if (!p->request)
+            return;
+          auto *seat = gdk_display_get_default_seat (
+              gtk_widget_get_display (p->picker));
+          auto *keyboard = seat ? gdk_seat_get_keyboard (seat) : nullptr;
+          p->pick (nullptr, keyboard
+                                && (gdk_device_get_modifier_state (keyboard)
+                                    & GDK_CONTROL_MASK));
+        }));
 
   const auto section = [&] (const setting<bool> &key, GtkWidget *body)
     {
@@ -610,8 +907,8 @@ colorequal_panel (const panel_context &context, instance_id id)
     };
   auto *settings = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 0));
   section (options, GTK_WIDGET (settings));
-  auto *white = bauhaus::add_picker (move (settings, "white_level"),
-                                     _ ("pick white level from image"));
+  auto *white = p->white = bauhaus::add_picker (
+      move (settings, "white_level"), _ ("pick white level from image"));
   gtk_widget_set_sensitive (white, bool (context.pick_area));
   if (context.pick_area)
     p->links.push_back (
@@ -682,8 +979,10 @@ colorequal_panel (const panel_context &context, instance_id id)
                         p->channel = index;
                         p->background.reset ();
                         p->refresh (p->params);
-                        if (p->claim)
+                        if (p->mask)
                           p->claim->render ();
+                        else if (p->claim)
+                          p->claim->redraw ();
                         if (auto *prefs = p->context.preferences)
                           prefs->set (page, p->channel);
                       }));
@@ -738,14 +1037,25 @@ colorequal_panel (const panel_context &context, instance_id id)
                 .discrete = true });
   p->links.push_back (
       gtk::connect (panel.widget, "unmap", [p] { p->close (); }));
-  auto *focus = gtk_event_controller_focus_new ();
-  p->links.push_back (gtk::connect (focus, "leave",
-                                    [p]
-                                      {
-                                        if (p->claim)
-                                          p->close ();
-                                      }));
-  gtk_widget_add_controller (panel.widget, focus);
+  panel.focus = [state] (bool on)
+    {
+      state->focused = on;
+      if (on)
+        state->take ();
+      else
+        state->close ();
+    };
+  panel.preview = [state] (const view_frame *frame)
+    {
+      state->invalidate ();
+      state->accepted.reset ();
+      state->picked.reset ();
+      if (frame)
+        {
+          state->accepted = frame->id;
+          state->analyze ();
+        }
+    };
   p->refresh (present (context.find<s> (id)));
   panel.refresh
       = [state, refresh = std::move (panel.refresh)] (const instance &item)
@@ -754,8 +1064,9 @@ colorequal_panel (const panel_context &context, instance_id id)
       state->pending.reset ();
       state->picked.reset ();
       const auto value = item.params.as<s> ();
-      if (!item.enabled || !value.use_filter)
-        state->close ();
+      state->invalidate ();
+      if ((!item.enabled || !value.use_filter) && state->mask)
+        state->display (0);
       state->refresh (value);
     };
   panel.unbind = [state, box, unbind = std::move (panel.unbind)]
@@ -764,6 +1075,7 @@ colorequal_panel (const panel_context &context, instance_id id)
       state->links.clear ();
       state->request = {};
       state->close ();
+      unbind_input (state->picker);
       unbind_input (state->graph);
       unbind ();
     };

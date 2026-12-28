@@ -320,7 +320,7 @@ _camera (const prepared_stage &stage, const input_facts &facts,
 prepared_photo
 prepare_photo (request_ptr request, const decoded_image &original,
                const decode_admission &admit, const decode_admission &analysis,
-               std::stop_token stop)
+               std::stop_token stop, bool before)
 {
   // decode each demanded source in its requested space once. a nested stage
   // never follows a filename or a catalog head after submission.
@@ -349,7 +349,8 @@ prepare_photo (request_ptr request, const decoded_image &original,
           if (!matches (image, input))
             throw std::invalid_argument ("the original of a layer changed");
           return original_frame (input);
-        });
+        },
+      before);
   photo.plan.stop = stop;
   std::map<source_id,
            std::pair<sensor_readout, std::shared_ptr<const raw_histogram>>>

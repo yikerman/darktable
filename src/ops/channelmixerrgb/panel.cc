@@ -158,8 +158,11 @@ struct controls : std::enable_shared_from_this<controls>
   std::size_t serial = 0;
   std::shared_ptr<canvas_claim> claim{};
   checker_request request{};
+  std::function<void ()> cancel_chart{}, after_frame{};
+  bool accepted = false, place_chart = false;
   std::optional<checker_result> result{};
   int corner = -1;
+  mask_point anchor{};
   std::array<float, 8> start{};
   controls (const panel_context &c, instance_id id) : c (c), id (id) {}
 
@@ -185,6 +188,8 @@ struct controls : std::enable_shared_from_this<controls>
   unbind ()
   {
     bound = false;
+    if (cancel_chart)
+      cancel_chart ();
     loading.reset ();
     ++serial;
     pending.reset ();
@@ -655,6 +660,9 @@ struct controls : std::enable_shared_from_this<controls>
   void
   invalidate ()
   {
+    after_frame = {};
+    if (auto cancel = std::exchange (cancel_chart, {}))
+      cancel ();
     ++serial;
     result.reset ();
     gtk_widget_set_sensitive (accept, false);
@@ -675,6 +683,17 @@ struct controls : std::enable_shared_from_this<controls>
         gtk_label_set_text (GTK_LABEL (report),
                             _ ("the chart needs a preview reading"));
         return;
+      }
+    auto p = present (c.find<s> (id));
+    if (!std::ranges::equal (p.checker_box, request.corners,
+                             [] (float a, float b)
+                               { return std::abs (a - b) < 1e-6f; }))
+      {
+        p.checker_box = request.corners;
+        if (c.actions.send (c.editor.id (), replace_settings{ id, p })
+                == action_result::rejected
+            || !bound)
+          return;
       }
     request.validate = validate;
     host.request (
@@ -742,46 +761,100 @@ struct controls : std::enable_shared_from_this<controls>
     const float rx
         = target.radius * std::hypot (1.f, target.aspect) * request.scale,
         ry = rx / target.aspect;
-    auto stroke = [&]
+    const auto segment = [&] (pixel_point a, pixel_point b)
       {
-        cairo_close_path (cr);
-        cairo_set_line_width (cr, 3);
-        cairo_set_source_rgba (cr, 0, 0, 0, .7);
-        cairo_stroke_preserve (cr);
-        cairo_set_line_width (cr, 1);
-        cairo_set_source_rgb (cr, 1, 1, 1);
-        cairo_stroke (cr);
+        cairo_move_to (cr, a.x, a.y);
+        cairo_line_to (cr, b.x, b.y);
       };
+    const auto chart_point
+        = [&] (xy p) { return screen (project (model, p)); };
     for (int i = 0; i < 8; i += 2)
       {
         const auto p = screen ({ q[i], q[i + 1] });
-        cairo_line_to (cr, p.x, p.y);
+        cairo_set_source_rgb (cr, 1, 1, 1);
+        cairo_set_line_width (cr, 2);
+        if (corner == i)
+          for (int sign : { -1, 1 })
+            {
+              segment ({ p.x + 9 * sign, p.y }, { p.x + 18 * sign, p.y });
+              segment ({ p.x, p.y + 9 * sign }, { p.x, p.y + 18 * sign });
+            }
+        cairo_new_sub_path (cr);
+        cairo_arc (cr, p.x, p.y, 8, 0, 2 * G_PI);
+        cairo_stroke (cr);
+        cairo_set_source_rgb (cr, 0, 0, 0);
+        cairo_arc (cr, p.x, p.y, 1.5, 0, 2 * G_PI);
+        cairo_fill (cr);
       }
-    stroke ();
-    for (int i = 0; i < 8; i += 2)
-      {
-        const auto p = screen ({ q[i], q[i + 1] });
-        cairo_arc (cr, p.x, p.y, 7, 0, 2 * G_PI);
-        stroke ();
-      }
+    cairo_set_source_rgb (cr, 1, 1, 1);
+    cairo_set_line_width (cr, 1.5);
+    segment (chart_point ({ 0, .5 }), chart_point ({ 1, .5 }));
+    segment (chart_point ({ .5, 0 }), chart_point ({ .5, 1 }));
+    cairo_stroke (cr);
     for (size_t k = 0; k < target.patches.size (); ++k)
       {
-        const auto [u, v] = target.patches[k].center;
-        for (auto point : { xy{ u - rx, v - ry }, xy{ u + rx, v - ry },
-                            xy{ u + rx, v + ry }, xy{ u - rx, v + ry } })
-          {
-            auto p = screen (project (model, point));
-            cairo_line_to (cr, p.x, p.y);
-          }
-        if (result)
-          {
-            const float error = result->errors[k];
-            cairo_set_source_rgba (cr, error / 5, 1 - error / 5, 0, .6);
-            cairo_fill_preserve (cr);
-          }
-        stroke ();
+        const auto &patch = target.patches[k];
+        const auto [u, v] = patch.center;
+        const auto a = chart_point ({ u - rx, v - ry }),
+                   b = chart_point ({ u + rx, v - ry }),
+                   d = chart_point ({ u - rx, v + ry }),
+                   e = chart_point ({ u + rx, v + ry });
+        segment (a, b);
+        cairo_line_to (cr, e.x, e.y);
+        cairo_line_to (cr, d.x, d.y);
+        cairo_close_path (cr);
+        if (result && result->errors[k] > 2.3f)
+          segment (a, e);
+        if (result && result->errors[k] > 4.6f)
+          segment (b, d);
+        cairo_set_line_cap (cr, CAIRO_LINE_CAP_SQUARE);
+        cairo_set_source_rgb (cr, 0, 0, 0);
+        cairo_set_line_width (cr, 5);
+        cairo_stroke_preserve (cr);
+        cairo_set_line_width (cr, 2);
+        cairo_set_source_rgb (cr, 1, 1, 1);
+        cairo_stroke (cr);
+        cmsCIEXYZ xyz;
+        cmsLab2XYZ (nullptr, &xyz, &patch.reference);
+        const auto color = _swatch ({ { xyz.X, xyz.Y, xyz.Z } });
+        gdk_cairo_set_source_rgba (cr, &color);
+        const auto center = chart_point (patch.center);
+        // the local area scale includes downstream warps as well as the chart
+        constexpr float h = .001f;
+        const auto left = chart_point ({ u - h, v }),
+                   right = chart_point ({ u + h, v }),
+                   top = chart_point ({ u, v - h }),
+                   bottom = chart_point ({ u, v + h });
+        const auto scale
+            = std::sqrt (std::abs ((right.x - left.x) * (bottom.y - top.y)
+                                   - (right.y - left.y) * (bottom.x - top.x)))
+              / (2 * h);
+        cairo_arc (cr, center.x, center.y, .25 * (rx + ry) * scale, 0,
+                   2 * G_PI);
+        cairo_fill (cr);
       }
     cairo_destroy (cr);
+  }
+
+  int
+  nearest (pointer_sample at, const canvas_frame &frame,
+           const edit_projection &view) const
+  {
+    const auto p = frame.map.reverse ({ at.x, at.y });
+    double best = 15;
+    int found = -1;
+    const auto &q = request.corners;
+    for (int i = 0; i < 8; i += 2)
+      {
+        const auto pt = view.forward (mask_point{ q[i], q[i + 1] });
+        if (const double distance = std::hypot (p.x - pt.x, p.y - pt.y);
+            distance < best)
+          {
+            found = i;
+            best = distance;
+          }
+      }
+    return found;
   }
 
   bool
@@ -791,39 +864,22 @@ struct controls : std::enable_shared_from_this<controls>
     if (!bound || !view || !c.find (id))
       return false;
     auto &q = request.corners;
-    const auto &bounds = view->bounds;
+    const auto p = view->normalize (frame.map.reverse ({ at.x, at.y }));
     if (phase == drag_phase::begin)
       {
-        double best = 22;
-        corner = -1;
-        for (int i = 0; i < 8; i += 2)
-          {
-            const auto pt
-                = frame.map.forward (view->forward (point_in<dt::space::input>{
-                    bounds.x - .5 + q[i] * bounds.width,
-                    bounds.y - .5 + q[i + 1] * bounds.height }));
-            const double distance = std::hypot (at.x - pt.x, at.y - pt.y);
-            if (distance < best)
-              {
-                corner = i;
-                best = distance;
-              }
-          }
+        corner = nearest (at, frame, *view);
+        anchor = p;
         start = q;
         return corner >= 0;
       }
-    if (corner < 0)
-      return false;
     if (phase == drag_phase::cancel)
       q = start;
-    if (phase == drag_phase::update)
+    else
       {
-        const auto p = view->reverse (frame.map.reverse ({ at.x, at.y }));
-        auto next = q;
-        next[corner]
-            = std::clamp ((p.x - bounds.x + .5) / bounds.width, 0., 1.);
+        auto next = start;
+        next[corner] = std::clamp (start[corner] + (p.x - anchor.x), 0.f, 1.f);
         next[corner + 1]
-            = std::clamp ((p.y - bounds.y + .5) / bounds.height, 0., 1.);
+            = std::clamp (start[corner + 1] + (p.y - anchor.y), 0.f, 1.f);
         if (convex (next))
           q = next;
       }
@@ -832,17 +888,42 @@ struct controls : std::enable_shared_from_this<controls>
   }
 
   void
+  fit_chart ()
+  {
+    if (!place_chart || !claim)
+      return;
+    if (const auto box = claim->corners (id, 10))
+      {
+        auto q = request.corners;
+        for (int i = 0; i < 4; ++i)
+          {
+            q[2 * i] = std::clamp ((*box)[i].x, 0.f, 1.f);
+            q[2 * i + 1] = std::clamp ((*box)[i].y, 0.f, 1.f);
+          }
+        if (convex (q))
+          request.corners = q;
+        place_chart = false;
+      }
+  }
+
+  void
   begin_chart ()
   {
     invalidate ();
+    corner = -1;
     claim.reset ();
     if (!gtk_expander_get_expanded (GTK_EXPANDER (chart_box)))
       return;
     auto p = c.find<s> (id);
     if (!p)
       return;
-    request.corners
-        = convex (p->checker_box) ? p->checker_box : checker_request{}.corners;
+    place_chart = !convex (p->checker_box);
+    request.corners = place_chart ? checker_request{}.corners : p->checker_box;
+    if (!c.find (id)->enabled
+        && (c.actions.send (c.editor.id (), set_enabled{ id, true })
+                == action_result::rejected
+            || !bound))
+      return;
     if (!c.take_canvas)
       return;
     auto weak = weak_from_this ();
@@ -853,6 +934,22 @@ struct controls : std::enable_shared_from_this<controls>
             {
               auto self = weak.lock ();
               return self && self->move (phase, at, frame);
+            },
+          .hover =
+              [weak] (std::optional<pointer_sample> at,
+                      const canvas_frame &frame)
+            {
+              if (auto self = weak.lock (); self && self->bound)
+                {
+                  const auto view = frame.project (self->id);
+                  const int hit
+                      = at && view ? self->nearest (*at, frame, *view) : -1;
+                  if (std::exchange (self->corner, hit) != hit)
+                    {
+                      self->claim->set_cursor (hit >= 0 ? "none" : nullptr);
+                      self->claim->redraw ();
+                    }
+                }
             },
           .overlay =
               [weak] (GtkSnapshot *snapshot, const canvas_frame &frame)
@@ -867,12 +964,41 @@ struct controls : std::enable_shared_from_this<controls>
                 gtk_expander_set_expanded (GTK_EXPANDER (self->chart_box),
                                            false);
             } });
+    fit_chart ();
   }
 
   void
   checker ()
   {
     auto &host = gtk::attach<checker_host> (root);
+    if (c.analyze)
+      host.request = [weak = weak_from_this ()] (
+                         const checker_request &chart,
+                         std::function<void (checker_reading)> receive)
+        {
+          if (auto self = weak.lock (); self && self->bound)
+            {
+              if (self->cancel_chart)
+                self->cancel_chart ();
+              // storing a new box schedules a frame for that edit
+              auto start = [weak, chart, receive = std::move (receive)]
+                {
+                  if (const auto panel = weak.lock ())
+                    panel->cancel_chart = panel->c.analyze (
+                        panel->id, measurement_grid::preview,
+                        checker_analysis (chart),
+                        [receive] (const typed_settings *result)
+                          {
+                            if (result)
+                              receive (result->as<checker_reading> ());
+                          });
+                };
+              if (self->accepted)
+                start ();
+              else
+                self->after_frame = std::move (start);
+            }
+        };
     host.illuminant = [weak = weak_from_this ()] (std::optional<triple> white)
       {
         if (auto self = weak.lock (); self && self->bound)
@@ -1245,8 +1371,29 @@ channelmixerrgb_panel (const panel_context &c, instance_id id)
 {
   auto self = std::make_shared<controls> (c, id);
   self->build ();
-  return { self->root, [self] { self->unbind (); }, [self] (const instance &i)
-             { self->refresh (i.params.as<channelmixerrgb_settings> ()); },
-           self->fields.at ("adaptation"), [self] { self->reset (); } };
+  panel_content panel{
+    self->root, [self] { self->unbind (); }, [self] (const instance &i)
+      { self->refresh (i.params.as<channelmixerrgb_settings> ()); },
+    self->fields.at ("adaptation"), [self] { self->reset (); }
+  };
+  panel.preview = [self] (const view_frame *frame)
+    {
+      self->accepted = bool (frame);
+      if (frame)
+        {
+          self->fit_chart ();
+          if (auto start = std::exchange (self->after_frame, {}))
+            start ();
+        }
+    };
+  panel.reading = [self] (const typed_settings *result)
+    {
+      auto &host = *gtk::attached<calibration::checker_host> (self->root);
+      if (result)
+        host.illuminant (result->as<std::optional<calibration::triple>> ());
+      else
+        host.invalidate ();
+    };
+  return panel;
 }
 }

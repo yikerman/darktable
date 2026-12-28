@@ -114,6 +114,15 @@ colorequal (device_chain &chain, const image_buffer &image,
       s[3], s[4], s[5], s[6], s[7]);
 }
 
+static colorequal_hsb
+_read (device_chain &chain, const image_buffer &luv, float white, int x, int y)
+{
+  auto value = chain.array<float> ({ 3 });
+  chain.submit (kernels::colorequal_hsb, luv, white, x, y, value);
+  chain.read_host (value);
+  return { (*value) (0), (*value) (1), (*value) (2) };
+}
+
 colorequal_hsb
 colorequal_cursor (device_chain &chain, const image_buffer &image,
                    const colorequal_settings &p,
@@ -122,10 +131,38 @@ colorequal_cursor (device_chain &chain, const image_buffer &image,
   if (!contains (image.bounds (), { x, y, 1, 1 }))
     throw std::invalid_argument ("cursor outside the image");
   const guidance guide (chain, image, p, context);
-  auto value = chain.array<float> ({ 3 });
-  chain.submit (kernels::colorequal_hsb, guide.luv, guide.white, x, y, value);
-  chain.read_host (value);
-  return { (*value) (0), (*value) (1), (*value) (2) };
+  return _read (chain, guide.luv, guide.white, x, y);
+}
+
+typed_settings
+colorequal_analyze (device_chain &chain, const image_buffer &image,
+                    const bound_operation &op,
+                    const operation_context &context,
+                    const memory_budget &budget, std::stop_token stop)
+{
+  auto scratch = op.memory (context.frame);
+  // the chain charges the Luv plane and keeps it charged after publication
+  scratch.managed_bytes_per_pixel = 0;
+  const auto bounds = image.bounds ();
+  const auto held = budget.reserve (
+      scratch.bytes (std::size_t (bounds.width) * bounds.height), stop);
+  const guidance guide (chain, image, op.settings.as<colorequal_settings> (),
+                        context);
+  chain.read_host (guide.luv);
+  return typed_settings (colorequal_preview{ guide.luv, guide.white });
+}
+
+std::optional<colorequal_hsb>
+colorequal_preview::at (pixel_point point) const
+{
+  const auto x = std::floor (point.x + .5), y = std::floor (point.y + .5);
+  const auto bounds = luv.bounds ();
+  if (!(x >= bounds.x && x < bounds.x + bounds.width && y >= bounds.y
+        && y < bounds.y + bounds.height))
+    return {};
+  device_stats stats{ backend::cpu };
+  device_chain host (stats, memory_budget (3 * sizeof (float)), {});
+  return _read (host, luv, white, int (x), int (y));
 }
 
 std::optional<colorequal_pick>

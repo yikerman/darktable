@@ -93,6 +93,25 @@ _draw (const paint_context &ctx, const mapping_palette &palette, int n)
     }
 }
 
+using palette_result = std::pair<mapping_palette, memory_budget::claim>;
+
+typed_settings
+_palette (device_chain &, const image_buffer &lab, const bound_operation &op,
+          const operation_context &, const memory_budget &budget,
+          std::stop_token stop)
+{
+  using palette = mapping_palette;
+  const auto count = op.settings.as<params> ().n;
+  auto keep = budget.reserve (
+      sizeof (palette) + count * sizeof (mapping_cluster), stop);
+  // distribution and scan use at most 64 partial histograms
+  const auto scratch = budget.reserve (
+      sizeof (float) * (66 * palette::bins + 65 * 4 + 10 * palette::limit),
+      stop);
+  return typed_settings (
+      palette_result{ acquire_palette (lab, count, stop), std::move (keep) });
+}
+
 struct controls
 {
   panel_context context;
@@ -104,6 +123,7 @@ struct controls
   gtk::connections links{};
   gtk::source resize{};
   std::array<GtkWidget *, 2> grids{};
+  std::function<void ()> cancel{};
 
   void
   finish (bool cancel)
@@ -140,26 +160,37 @@ struct controls
       return;
     pending = std::make_shared<const edit_session::snapshot> (
         context.editor.current ());
-    request (id, *pending, before->n,
-             [this, source, weak = std::weak_ptr (pending)] (
-                 std::optional<mapping_palette> palette)
-               {
-                 const auto ticket = weak.lock ();
-                 if (!ticket)
-                   return;
-                 pending.reset ();
-                 if (!palette || *ticket != context.editor.current ())
-                   return;
-                 auto p = context.find<params> (id);
-                 if (!p)
-                   return;
-                 (source ? p->source : p->target) = std::move (*palette);
-                 auto *store = context.preferences;
-                 const auto result = context.actions.send (
-                     context.editor.id (), replace_settings{ id, *p });
-                 if (source && store && result != action_result::rejected)
-                   _remember (*store, *p);
-               });
+    const auto receive = [this, source, weak = std::weak_ptr (pending)] (
+                             std::optional<mapping_palette> palette)
+      {
+        const auto ticket = weak.lock ();
+        if (!ticket)
+          return;
+        pending.reset ();
+        if (!palette || *ticket != context.editor.current ())
+          return;
+        auto p = context.find<params> (id);
+        if (!p)
+          return;
+        (source ? p->source : p->target) = std::move (*palette);
+        auto *store = context.preferences;
+        const auto result = context.actions.send (context.editor.id (),
+                                                  replace_settings{ id, *p });
+        if (source && store && result != action_result::rejected)
+          _remember (*store, *p);
+      };
+    if (request)
+      return request (id, *pending, before->n, receive);
+    if (cancel)
+      cancel ();
+    cancel = context.analyze (
+        id, measurement_grid::native, _palette,
+        [receive] (const typed_settings *result)
+          {
+            receive (result
+                         ? std::optional (result->as<palette_result> ().first)
+                         : std::nullopt);
+          });
   }
 };
 
@@ -176,6 +207,8 @@ _panel (const panel_context &context, instance_id id, palette_request request,
     {
       s->links.clear ();
       s->resize = {};
+      if (s->cancel)
+        s->cancel ();
       s->pending.reset ();
       s->finish (true);
       unbind ();
@@ -210,8 +243,8 @@ _panel (const panel_context &context, instance_id id, palette_request request,
       gtk_widget_set_tooltip_text (
           button, i == 0 ? _ ("analyze this image as a source image")
                          : _ ("analyze this image as a target image"));
-      gtk_widget_set_sensitive (button, bool (s->request));
-      if (s->request)
+      gtk_widget_set_sensitive (button, s->request || context.analyze);
+      if (s->request || context.analyze)
         s->links.push_back (
             gtk::connect (button, "clicked", [s, i] { s->acquire (i == 0); }));
       gtk_box_append (buttons, button);
@@ -236,7 +269,11 @@ _panel (const panel_context &context, instance_id id, palette_request request,
     {
       refresh (item);
       if (s->pending && *s->pending != s->context.editor.current ())
-        s->pending.reset ();
+        {
+          s->pending.reset ();
+          if (s->cancel)
+            s->cancel ();
+        }
       s->value = item.params.as<params> ();
       for (auto *grid : s->grids)
         gtk_widget_queue_draw (grid);

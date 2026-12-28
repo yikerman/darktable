@@ -6,7 +6,7 @@
 */
 
 #include "ops/denoiseprofile/panel.hpp"
-#include "ops/denoiseprofile/settings.h"
+#include "ops/denoiseprofile/process.h"
 #include "ui/panels/denoise_graph.hpp"
 
 #include <format>
@@ -52,6 +52,20 @@ _auto_name (const input_facts &facts, bool compensate)
   return text;
 }
 
+typed_settings
+_variance (device_chain &chain, const image_buffer &input,
+           const bound_operation &op, const operation_context &context,
+           const memory_budget &budget, std::stop_token stop)
+{
+  // sum_channels has a partial for each row on CPU, each column on a device
+  const auto lines = chain.target () == backend::cpu ? input.bounds ().height
+                                                     : input.bounds ().width;
+  const auto scratch = budget.reserve (
+      2 * 3 * sizeof (float) * (std::size_t (lines) + 1), stop);
+  return typed_settings (
+      denoiseprofile_variance (chain, input, op.settings.as<s> (), context));
+}
+
 struct controls
 {
   panel_context context;
@@ -62,6 +76,7 @@ struct controls
   std::vector<noise_profile> manual{};
   gtk::connections links{};
   bool attached = true;
+  std::function<void ()> cancel{};
   bool measure
       = context.preferences && context.preferences->get (show_variance);
   const input_facts &
@@ -278,9 +293,34 @@ denoiseprofile_panel (const panel_context &context, instance_id id)
       fields.refresh (item);
       state->refresh (item.params.as<s> (), fields);
     };
+  if (context.analyze)
+    fields.preview = [state, panel = fields.widget] (const view_frame *frame)
+      {
+        if (auto cancel = std::exchange (state->cancel, {}))
+          cancel ();
+        denoiseprofile_reading (panel, {});
+        if (!frame || !state->context.preferences
+            || !state->context.preferences->get (show_variance))
+          return;
+        const auto *item = state->context.find (state->id);
+        if (!item || !item->enabled
+            || item->params.as<s> ().mode != denoise_mode::variance)
+          return;
+        state->cancel = state->context.analyze (
+            state->id, measurement_grid::native, _variance,
+            [panel] (const typed_settings *result)
+              {
+                if (result)
+                  denoiseprofile_reading (panel,
+                                          result->as<std::array<float, 3>> ());
+              });
+      };
   fields.unbind
       = [state, panel = fields.widget, unbind = std::move (fields.unbind)]
     {
+      if (state->cancel)
+        state->cancel ();
+      denoiseprofile_reading (panel, {});
       state->attached = false;
       state->links.clear ();
       state->graph.unbind ();

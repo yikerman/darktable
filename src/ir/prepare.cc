@@ -89,7 +89,7 @@ _steps (prepared_stage &stage, const stage_inputs &needed,
       const bool candidate = needed.candidates.contains (item.id) && !bypass;
       const bool apply = item.enabled && !bypass
                          && !stage.key.excluded.contains (item.params.name)
-                         && (!options.mask_view () || candidate);
+                         && (!options.view || candidate);
       const auto &op = stage.image.operations ()[i];
       auto change
           = apply ? op.geometry (stage.frame) : unchanged (stage.frame.bounds);
@@ -135,7 +135,7 @@ camera_levels (const valid_edit &image, operation_frame original)
 // which step computes, reads and releases each mask and measurement
 static void
 _dependencies (prepared_stage &stage, const stage_inputs &needed,
-               const render_options &options, bool root)
+               const render_options &options, bool root, bool before)
 {
   const auto &image = *stage.image;
   std::map<instance_id, std::size_t> position;
@@ -178,7 +178,7 @@ _dependencies (prepared_stage &stage, const stage_inputs &needed,
                           && (step.frame.raster
                               || (item.blend_enabled && item.has_blend ()));
       if (step.apply && item.blend_enabled && id
-          && !(root && options.mask_view () && options.view->id == item.id))
+          && !(root && options.view && options.view->id == item.id))
         last.at (*id) = std::max (last.at (*id), step.index);
     }
   for (auto [id, i] : last)
@@ -190,7 +190,9 @@ _dependencies (prepared_stage &stage, const stage_inputs &needed,
                      const bool inspect = root && options.channel
                                           && options.channel->id
                                                  == image.stack[step.index].id;
-                     return !inspect && !step.candidate
+                     return !(before
+                              && step.index == position.at (*options.through))
+                            && !inspect && !step.candidate
                             && step.produce.empty ()
                             && step.measurements.empty ();
                    });
@@ -262,11 +264,14 @@ _output (prepared_stage &stage, const render_options &options)
 
 prepared_render
 prepare_render (request_ptr request,
-                const std::function<operation_frame (const edit &)> &original)
+                const std::function<operation_frame (const edit &)> &original,
+                bool before)
 {
   prepared_render plan{ std::move (request) };
   const auto &closure = plan.request->closure;
   const auto &options = plan.request->options;
+  if (before && !options.through)
+    throw std::invalid_argument ("missing input stage");
   const sample_format rgb{ color_model::rgb,
                            options.format.role == channel_role::padding
                                ? channel_role::padding
@@ -291,7 +296,13 @@ prepare_render (request_ptr request,
           = stage.steps.empty ()
                 ? (image.input.kind == input_kind::rgb ? rgb : sample_format{})
                 : stage.steps.back ().output;
-      _dependencies (stage, needed, options, root);
+      _dependencies (stage, needed, options, root, root && before);
+      if (root && before)
+        {
+          plan.probe = std::move (stage.steps.back ());
+          stage.steps.pop_back ();
+          stage.frame = plan.probe->frame;
+        }
       for (auto &step : stage.steps)
         {
           if (!step.candidate)

@@ -57,7 +57,7 @@ prepared_photo prepare_photo (request_ptr request,
                               const decoded_image &original,
                               const decode_admission &admit = {},
                               const decode_admission &analysis = {},
-                              std::stop_token stop = {});
+                              std::stop_token stop = {}, bool before = false);
 // the windows are those of render_input, or none for complete frames
 render_input prepare_input (const prepared_stage &stage,
                             const decoded_image &input,

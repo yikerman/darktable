@@ -183,10 +183,7 @@ struct panel : std::enable_shared_from_this<panel>
             {
               if (const auto s = weak.lock ();
                   s && s->view && s->context.find (s->id))
-                {
-                  options.view = view_of<settings> (s->id, *s->view);
-                  options.through = s->id;
-                }
+                options.view = view_of<settings> (s->id, *s->view);
             },
           .ended =
               [weak]

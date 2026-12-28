@@ -5,7 +5,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
-#include "fit.h"
+#include "structure.h"
 #include "ui/gtk_ffi.hpp"
 #include "ui/gui/guides.hpp"
 #include "ui/gui/module_defaults.hpp"
@@ -42,6 +42,12 @@ struct fit_request
   bool control, shift;
 };
 
+struct scan_request
+{
+  valid_edit edit;
+  bool edges, detail;
+};
+
 struct motion
 {
   pixel_point from, last;
@@ -68,13 +74,13 @@ struct controls : std::enable_shared_from_this<controls>
   GtkWidget *box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 4);
   GtkWidget *specific = nullptr;
   GtkWidget *message = gtk_label_new (nullptr);
-  std::array<GtkWidget *, 3> toggles{};
+  std::array<GtkWidget *, 3> toggles{}, fit_buttons{};
   GtkWidget *crop = nullptr, *lens = nullptr;
   GtkWidget *show = nullptr;
   guide_kind grid = guide_kind::thirds;
   std::vector<std::pair<GtkWidget *, float s::*>> sliders;
   std::optional<gesture> active;
-  bool invalid = false;
+  bool invalid = false, portrait = false;
   gtk::connections links;
   std::shared_ptr<canvas_claim> claim;
   std::optional<motion> drag;
@@ -82,10 +88,10 @@ struct controls : std::enable_shared_from_this<controls>
   guides lines;
   std::optional<pixel_point> hover;
   double radius = 5;
-  request_ptr shown;
-  std::optional<job<guides>> analysis;
+  memory_budget::claim line_storage;
+  std::function<void ()> analysis;
+  std::optional<scan_request> waiting;
   std::optional<fit_request> pending;
-  gtk::wakeup done{ [this] { received (); } };
 
   controls (const panel_context &context, instance_id id)
       : c (context), id (id)
@@ -123,11 +129,8 @@ struct controls : std::enable_shared_from_this<controls>
   void
   refresh (const s &p)
   {
-    if (analysis && shown && shown->closure.root != c.editor.current ())
-      {
-        cancel ();
-        notice ();
-      }
+    if (waiting && waiting->edit != c.editor.current ())
+      cancel ();
     for (auto [slider, field] : sliders)
       bauhaus::set_value (slider, p.*field);
     if (crop)
@@ -193,17 +196,8 @@ struct controls : std::enable_shared_from_this<controls>
       range.reset
           = display_value (spec, module_defaults (c, s::name, id).get (key));
     range.logarithmic = field == &s::f_length || field == &s::aspect;
-    const char *label = spec.label;
-    const auto b = bounds ();
-    if (b.width < b.height)
-      {
-        if (field == &s::lensshift_v)
-          label = N_ ("lens shift (horizontal)");
-        if (field == &s::lensshift_h)
-          label = N_ ("lens shift (vertical)");
-      }
     auto *w = bauhaus::slider (
-        _ (label), range, range.reset,
+        _ (spec.label), range, range.reset,
         [weak = weak_from_this (), field] (drag_phase phase, double v)
           {
             if (auto self = weak.lock ())
@@ -256,11 +250,17 @@ struct controls : std::enable_shared_from_this<controls>
   void
   cancel ()
   {
-    if (analysis)
-      analysis->cancel ();
-    analysis.reset ();
+    waiting.reset ();
     pending.reset ();
     drag.reset ();
+    if (auto stop = std::exchange (analysis, {}))
+      stop ();
+    if (tool == mode::automatic)
+      {
+        lines = guides{};
+        line_storage.reset ();
+        notice ();
+      }
   }
 
   void
@@ -274,6 +274,8 @@ struct controls : std::enable_shared_from_this<controls>
     for (int i = 0; i < 3; ++i)
       gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (toggles[i]),
                                     i + 1 == int (tool));
+    for (auto *button : fit_buttons)
+      gtk_widget_set_sensitive (button, tool != mode::none);
     lines.clear ();
     if (auto p = current ())
       refresh (*p);
@@ -293,17 +295,25 @@ struct controls : std::enable_shared_from_this<controls>
   }
 
   void
-  received ()
+  received (const typed_settings *data)
   {
-    auto completed = take_finished (analysis);
-    if (!completed || !current () || !shown
-        || shown->closure.root != c.editor.current ())
+    analysis = {};
+    const auto request = std::exchange (pending, {});
+    if (!current () || tool != mode::automatic)
       return;
-    lines = completed->get ();
+    if (!data)
+      {
+        notice (_ ("data pending - please repeat"));
+        return;
+      }
+    const auto &result = data->as<ashift_detection> ();
+    drag.reset ();
+    line_storage = result.retained;
+    lines = result.lines;
     redraw ();
     if (lines.empty ())
       notice (_ ("not enough structure for automatic correction"));
-    else if (const auto request = std::exchange (pending, {}))
+    else if (request)
       fit (*request);
     else
       notice ();
@@ -312,31 +322,65 @@ struct controls : std::enable_shared_from_this<controls>
   void
   analyze (bool edges, bool detail)
   {
-    if (!shown || !c.workers || shown->closure.root != c.editor.current ())
+    const auto *item = c.find (id);
+    if (!item || !c.analyze)
       {
-        notice (_ ("data pending - please repeat"));
+        received (nullptr);
         return;
       }
     notice (_ ("detecting structure"));
-    analysis = c.workers->submit (
-        [source = shown, original = c.original, id = id, edges,
-         detail] (std::stop_token stop)
+    if (!item->enabled)
+      {
+        if (c.actions.send (c.editor.id (), set_enabled{ id, true })
+            == action_result::rejected)
+          return received (nullptr);
+        if (bound)
+          waiting = scan_request{ c.editor.current (), edges, detail };
+        return;
+      }
+    analysis = c.analyze (
+        id, measurement_grid::preview,
+        [raw = c.original->facts.mosaic (), edges,
+         detail] (device_chain &chain, const image_buffer &input,
+                  const bound_operation &, const operation_context &context,
+                  const memory_budget &budget, std::stop_token stop)
           {
-            render_options options{};
-            options.through = id;
-            options.unframed.insert (id);
-            options.grid = source->options.grid;
-            options.filters = source->options.filters;
-            options.region
-                = photo_bounds (*source->closure.root, *original, options);
-            const auto request = capture_request (
-                source->closure.root, source->closure.resources, options);
-            auto plan = prepare_photo (request, *original, {}, {}, stop);
-            const auto input = evaluate_photo (plan).pixels;
-            return ashift_structure (input.pixels, original->facts.mosaic (),
-                                     edges, detail, stop);
+            return typed_settings (
+                ashift_structure (chain, input, present (context.frame.native),
+                                  raw, edges, detail, budget, stop));
           },
-        done.remote ());
+        [weak = weak_from_this ()] (const typed_settings *data)
+          {
+            if (const auto self = weak.lock (); self && self->bound)
+              self->received (data);
+          });
+  }
+
+  void
+  orient (pixel_rect frame)
+  {
+    if (portrait == (frame.width < frame.height))
+      return;
+    portrait = frame.width < frame.height;
+    for (auto [slider, field] : sliders)
+      if (field == &s::lensshift_h || field == &s::lensshift_v)
+        bauhaus::set_label (slider, (field == &s::lensshift_h) != portrait
+                                        ? _ ("lens shift (horizontal)")
+                                        : _ ("lens shift (vertical)"));
+  }
+
+  void
+  preview (const view_frame *frame)
+  {
+    if (frame)
+      orient (frame->request->options.region);
+    else if (analysis)
+      cancel ();
+    if (waiting && frame && frame->request->closure.root == waiting->edit)
+      {
+        const auto next = std::exchange (waiting, {});
+        analyze (next->edges, next->detail);
+      }
   }
 
   void
@@ -350,14 +394,17 @@ struct controls : std::enable_shared_from_this<controls>
     if (index < 3)
       {
         const auto m = mode (index + 1);
-        select (tool == m ? mode::none : m);
+        const bool repeat = m == mode::automatic && (control || shift);
+        select (tool == m && !repeat ? mode::none : m);
         if (tool == mode::automatic)
           analyze (control, shift);
       }
     else
       {
         const fit_request request{ ashift_axis (index - 3), control, shift };
-        if (lines.empty ())
+        if (analysis || waiting)
+          pending = request;
+        else if (lines.empty ())
           {
             select (mode::automatic);
             pending = request;
@@ -431,10 +478,7 @@ struct controls : std::enable_shared_from_this<controls>
               [weak]
             {
               if (auto self = weak.lock ())
-                {
-                  self->cancel ();
-                  self->shown.reset ();
-                }
+                self->cancel ();
             },
           .secondary_drag = move });
   }
@@ -445,7 +489,7 @@ struct controls : std::enable_shared_from_this<controls>
     const auto project = frame.project (id);
     if (!project)
       return;
-    shown = frame.image->request;
+    const auto &shown = frame.image->request;
     const auto &map = frame.map;
     const auto b = map.bounds;
     const auto origin = map.forward ({ b.x - .5, b.y - .5 });
@@ -707,6 +751,11 @@ struct controls : std::enable_shared_from_this<controls>
     auto *button = index < 3 ? gtk_toggle_button_new () : gtk_button_new ();
     if (index < 3)
       toggles[index] = button;
+    else
+      {
+        fit_buttons[index - 3] = button;
+        gtk_widget_set_sensitive (button, false);
+      }
     gtk_widget_set_hexpand (button, true);
     gtk_widget_add_css_class (button, "flat");
     gtk_accessible_update_property (GTK_ACCESSIBLE (button),
@@ -849,6 +898,7 @@ struct controls : std::enable_shared_from_this<controls>
           }
         slider (manual, "lensshift_v", &s::lensshift_v);
         slider (manual, "lensshift_h", &s::lensshift_h);
+        orient (bounds ());
         slider (manual, "shear", &s::shear);
         lens = chooser (manual, "mode", false);
         specific = gtk_box_new (GTK_ORIENTATION_VERTICAL, 4);
@@ -885,7 +935,6 @@ struct controls : std::enable_shared_from_this<controls>
                                          {
                                            claim.reset ();
                                            cancel ();
-                                           shown.reset ();
                                          }));
       }
     gtk_label_set_wrap (GTK_LABEL (message), true);
@@ -901,7 +950,6 @@ struct controls : std::enable_shared_from_this<controls>
     links.clear ();
     claim.reset ();
     cancel ();
-    shown.reset ();
     unbind_input (box);
     for (auto &[slider, field] : sliders)
       bauhaus::set_change (slider, {});
@@ -929,17 +977,23 @@ _panel (const panel_context &context, instance_id id, bool quick)
                              state->select (mode::none);
                          } };
   if (!quick)
-    panel.focus = [state] (bool on)
-      {
-        if (on)
-          state->take ();
-        else
-          {
-            state->claim.reset ();
-            state->cancel ();
-            state->shown.reset ();
-          }
-      };
+    {
+      panel.preview = [state] (const view_frame *frame)
+        {
+          if (state->bound)
+            state->preview (frame);
+        };
+      panel.focus = [state] (bool on)
+        {
+          if (on)
+            state->take ();
+          else
+            {
+              state->claim.reset ();
+              state->cancel ();
+            }
+        };
+    }
   return panel;
 }
 }

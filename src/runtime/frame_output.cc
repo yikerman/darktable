@@ -581,8 +581,7 @@ make_frame (const render_request &request, const evaluated_image &image)
   const auto &options = request.options;
   const auto &display = options.display;
   const auto &view = request.options.view;
-  if (display && view && view->monitor_codes
-      && view->id == request.options.through)
+  if (display && view && view->monitor_codes)
     {
       // keep the exact codes for the monitor and a linear copy for sampling
       const auto space = DT_COLORSPACE_LIN_REC2020;

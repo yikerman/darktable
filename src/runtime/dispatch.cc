@@ -17,6 +17,16 @@ render_dispatch::render_dispatch (execution_options options)
     throw std::invalid_argument ("unavailable render configuration");
 }
 
+typed_settings
+render_dispatch::analyze (request_ptr request, const decoded_image &original,
+                          const input_analysis &reduce, std::stop_token stop,
+                          tile_stats *stats) const
+{
+  return analyze_tiled (
+      std::move (request), original, reduce, work,
+      { options.edge, options.edge, false, stats, options.device }, stop);
+}
+
 evaluated_image
 render_dispatch::render (request_ptr request, const decoded_image &original,
                          std::stop_token stop, render_stats *stats)

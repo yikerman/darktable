@@ -6,7 +6,7 @@
 */
 
 #include "ir/edit_codec.h"
-#include "ops/ashift/fit.h"
+#include "ops/ashift/structure.h"
 #include "tests/unit/OP_crop/labels.h"
 
 using namespace dt;
@@ -151,15 +151,27 @@ _structure ()
     for (int x = -3; x < 177; ++x)
       for (int c = 0; c < 4; ++c)
         rgb (x, y, c) = .1f;
-  check (ashift_structure (rgb, false, false, false).empty ());
+  const memory_budget budget (8 << 20);
+  device_stats stats{ backend::cpu };
+  device_chain chain (stats, budget, {});
+  check (
+      ashift_structure (chain, rgb, rgb.bounds (), false, false, false, budget)
+          .lines.empty ());
   for (int y = 20; y < 100; ++y)
     for (int x = 24; x < 135; ++x)
       for (int c = 0; c < 3; ++c)
         rgb (x, y, c) = .8f;
+  const auto result = ashift_structure (chain, rgb, rgb.bounds (), false,
+                                        false, false, budget);
+  const auto &rectangle = result.lines;
+  check (std::ranges::count (rectangle, true, &ashift_guide::relevant) == 4);
+  check (std::ranges::none_of (rectangle, &ashift_guide::selected));
   for (bool detail : { false, true })
     for (bool edges : { false, true })
       {
-        const auto lines = ashift_structure (rgb, true, edges, detail);
+        const auto found = ashift_structure (chain, rgb, rgb.bounds (), true,
+                                             edges, detail, budget);
+        const auto &lines = found.lines;
         check (lines.size () >= 4);
         check (std::ranges::any_of (lines,
                                     [] (const auto &l)

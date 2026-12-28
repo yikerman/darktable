@@ -340,7 +340,8 @@ struct panel_stack::state : std::enable_shared_from_this<state>
   }
 
   void
-  publish (const operation_readings &readings)
+  publish (const operation_readings &readings,
+           const view_frame *frame = nullptr)
   {
     for (auto &r : rows)
       {
@@ -351,6 +352,8 @@ struct panel_stack::state : std::enable_shared_from_this<state>
                                            : nullptr);
         if (r.content.reading)
           r.content.reading (value);
+        if (r.content.preview)
+          r.content.preview (frame);
       }
   }
 
@@ -1744,6 +1747,9 @@ panel_stack::panel_stack (GtkBox *parent, catalog_store &store,
   binding->context.pick = std::move (pick);
   binding->context.pick_area = std::move (pick_area);
   binding->context.sample = std::move (hooks.sample);
+  binding->context.analyze = std::move (hooks.analyze);
+  binding->context.pick_input = std::move (hooks.pick_input);
+  binding->context.canvas_free = std::move (hooks.canvas_free);
   if (workers)
     binding->document.emplace (
         binding->image, original, *workers,
@@ -1797,9 +1803,10 @@ panel_stack::focused () const
 }
 
 void
-panel_stack::publish (const operation_readings &readings)
+panel_stack::publish (const operation_readings &readings,
+                      const view_frame *frame)
 {
-  binding->publish (readings);
+  binding->publish (readings, frame);
 }
 
 void

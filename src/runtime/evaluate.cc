@@ -482,6 +482,9 @@ struct stage_run
         const grid_map map (stage.frame.bounds, 1, options.grid);
         resize (map, readings.empty () ? region : map.bounds ());
       }
+    if (plan.probe && plan.probe->op.spec->model == color_model::lab)
+      current = rgb_to_lab (chain, window_of (chain, current, region),
+                            image.working);
     auto plane = options.plane ? planes.at (*options.plane) : selection;
     for (std::size_t i = 0; i < readings.size (); ++i)
       if (!wanted[i].through)

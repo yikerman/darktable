@@ -103,6 +103,8 @@ struct prepared_render
   std::optional<typed_settings> view{}; // of render_options::view
   backend device = backend::cpu;
   std::stop_token stop{};
+  // for input analysis, the final operation is a consumer of the prefix
+  std::optional<prepared_step> probe{};
 };
 
 // index in the authored stack. disabled ordinary steps do not end the suffix
@@ -118,5 +120,6 @@ sensor_levels camera_levels (const valid_edit &image,
 // the result
 prepared_render
 prepare_render (request_ptr request,
-                const std::function<operation_frame (const edit &)> &original);
+                const std::function<operation_frame (const edit &)> &original,
+                bool before = false);
 }

@@ -67,6 +67,8 @@ using observation_receiver = std::function<void (const observation *)>;
 using module_sample = std::function<std::function<void ()> (
     measurement_request, sample_extent, observation_receiver)>;
 
+using analysis_receiver = std::function<void (const typed_settings *)>;
+
 struct panel_layers
 {
   const document_session *document = nullptr;
@@ -109,6 +111,15 @@ struct panel_context
   std::function<void (GtkWidget *)> cancel_pick{};
   std::function<bool ()> force_pan{};
   std::function<bool (instance_id, const char *)> may_display_mask{};
+  // only an accepted preview may publish. cancel before unbinding
+  std::function<std::function<void ()> (instance_id, measurement_grid,
+                                        input_analysis, analysis_receiver)>
+      analyze{};
+  std::function<void (GtkWidget *, instance_id, sample_extent,
+                      std::function<input_analysis (pixel_rect)>,
+                      analysis_receiver)>
+      pick_input{};
+  std::function<bool ()> canvas_free{};
   graph_sizing graph (const setting<int> &height) const;
   graph_sizing graph (instance_id id) const;
   bool linear_histogram () const;
@@ -155,6 +166,7 @@ struct panel_content
       samples{};
   std::function<void (const slider_profile &)> display{};
   std::function<void (bool)> focus{};
+  std::function<void (const view_frame *)> preview{};
 };
 
 void draw_input_histogram (const paint_context &ctx,
@@ -199,6 +211,9 @@ struct module_hooks
   decltype (panel_context::force_pan) force_pan{};
   decltype (panel_context::may_display_mask) may_display_mask{};
   std::function<bool (instance_id)> editing_mask{};
+  decltype (panel_context::analyze) analyze{};
+  decltype (panel_context::pick_input) pick_input{};
+  decltype (panel_context::canvas_free) canvas_free{};
   module_layouts *layouts = nullptr;
   std::function<void (GtkWidget *)> layout_menu{};
   std::function<void (GtkWidget *, GtkWidget *,
@@ -263,7 +278,8 @@ public:
   GtkWidget *field (instance_id id, std::string_view key) const;
   std::optional<instance_id> focused () const;
   bool expanded (instance_id id) const;
-  void publish (const operation_readings &readings);
+  void publish (const operation_readings &readings,
+                const view_frame *frame = nullptr);
   void zoom (double scale);
   void display (const bound_target &device);
   void samples (std::span<const picker_values> working,

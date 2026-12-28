@@ -382,6 +382,7 @@ extern const operation_spec channelmixerrgb_spec = operation_definition<s>{
                  : nullptr;
     },
   .unique = calibration::adapts,
+  .reading = reading_domain::summary,
   .presets = _presets (),
   .upgrades = { _from_d65 }
 };

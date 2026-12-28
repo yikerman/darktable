@@ -279,6 +279,16 @@ private:
   GtkWidget *scope;
   GtkDropDown *mode;
   std::optional<exposure_suggestion> suggestion;
+  struct input_task
+  {
+    request_id frame;
+    valid_edit snapshot;
+    instance_id instance;
+    measurement_grid grid;
+    analysis_receiver receive;
+    std::optional<job<typed_settings>> pending;
+  };
+  std::vector<std::shared_ptr<input_task>> analyses;
   struct sample_target
   {
     measurement_request measurement;
@@ -295,6 +305,11 @@ private:
     GdkModifierType modifiers{};
     std::function<void ()> canceled{};
     std::optional<request_id> preview{};
+    std::function<input_analysis (pixel_rect)> reduce{};
+    analysis_receiver reduced{};
+    std::function<void ()> cancel_input{};
+    bool switching = false;
+    void cancel ();
   };
   std::shared_ptr<sample_target> picker;
   std::shared_ptr<canvas_claim> sampling;
@@ -336,7 +351,13 @@ private:
   void refresh_readings ();
   void update_texture (screen &s);
   void select_scope ();
-  void arm (picker_control control, prepare_sample prepare);
+  std::function<void ()> analyze (instance_id id, measurement_grid grid,
+                                  input_analysis reduce,
+                                  analysis_receiver receive);
+  void finish_analyses ();
+  void arm (picker_control control, prepare_sample prepare,
+            std::function<input_analysis (pixel_rect)> reduce = {},
+            analysis_receiver receive = {});
   void measure_sample (GdkModifierType modifiers = {});
   void finish_sample ();
   std::function<void ()> start_sample (measurement_request measurement,

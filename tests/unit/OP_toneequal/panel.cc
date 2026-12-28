@@ -144,7 +144,7 @@ main ()
     gtk_toggle_button_set_active (mask, true);
     render_options options;
     adjust_view (room->canvas (), options);
-    check (options.through == id
+    check (!options.through
            && options.view
                   == view_of<toneequal_settings> (id, toneequal_view{ true }));
     gtk_toggle_button_set_active (mask, false);

@@ -109,6 +109,15 @@ channelmixerrgb (device_chain &chain, const image_buffer &input,
 {
   using namespace calibration;
   const auto &profile = working_profile (context.working);
+  const auto input_traits = context.frame.facts->traits ();
+  const auto camera = input_traits.color_sensor ()
+                              && input_traits.color == sensor_color::as_shot
+                              && (context.reading
+                                  || p.illuminant == scene_illuminant::as_shot)
+                          ? camera_illuminant (context)
+                          : std::nullopt;
+  if (context.reading)
+    context.reading->emplace (camera);
   auto to_pcs = matrix_of (profile.to_xyz);
   auto next = p;
   if (p.adaptation != calibration_space::rgb
@@ -117,11 +126,7 @@ channelmixerrgb (device_chain &chain, const image_buffer &input,
     {
       // the sensor and v1 settings use D65, the mixer and ICC profile use D50
       const bool recorded = p.illuminant == scene_illuminant::as_shot;
-      const auto xyz = recorded
-                           ? (context.frame.facts->traits ().color_sensor ()
-                                  ? camera_illuminant (context)
-                                  : std::nullopt)
-                           : light_of (p.x, p.y, 1. - p.x - p.y);
+      const auto xyz = recorded ? camera : light_of (p.x, p.y, 1. - p.x - p.y);
       next.illuminant = scene_illuminant::pipeline;
       if (xyz)
         {

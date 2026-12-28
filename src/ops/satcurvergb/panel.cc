@@ -315,11 +315,8 @@ struct controls : std::enable_shared_from_this<controls>
             {
               if (const auto *entry = context.find (id);
                   entry && entry->enabled)
-                {
-                  o.view
-                      = view_of<satcurvergb_settings> (id, satcurvergb_view{});
-                  o.through = id;
-                }
+                o.view
+                    = view_of<satcurvergb_settings> (id, satcurvergb_view{});
             },
           .ended = [this] { gtk_toggle_button_set_active (mask, false); } });
     if (claim && claim->active ())

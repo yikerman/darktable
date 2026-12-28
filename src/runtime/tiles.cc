@@ -538,27 +538,25 @@ struct tile_job
 };
 
 evaluated_image
-_evaluate_tiled (const request_ptr &request, const decoded_image &original,
-                 const memory_budget &budget, tile_options options,
-                 std::stop_token stop)
+_render (prepared_photo &photo, const decoded_image &original,
+         const memory_budget &budget, tile_options &options,
+         std::stop_token stop)
 {
-  check_canceled (stop);
-  if (options.width <= 0 || options.height <= 0)
-    throw std::invalid_argument ("invalid tile size");
+  const auto &request = photo.plan.request;
   const auto &settings = request->options;
   const auto region = settings.region;
   const auto full = photo_bounds (*request->closure.root, original, settings);
+  if (photo.plan.probe
+      && (region != full || photo.plan.probe->moves ()
+          || photo.plan.probe->input.model != color_model::rgb))
+    throw std::invalid_argument (
+        "analysis requires the complete operation input");
   if (intersection (region, full) != region)
     throw std::invalid_argument ("tile region outside photograph");
 
   std::vector<memory_budget::claim> pending;
   const auto admit = [&] (std::size_t bytes)
     { pending.push_back (budget.reserve (bytes, stop)); };
-  std::vector<memory_budget::claim> reductions;
-  auto photo = prepare_photo (
-      request, original, admit, [&] (std::size_t bytes)
-        { reductions.push_back (budget.reserve (bytes, stop)); }, stop);
-  reductions.clear ();
   const auto &stage = photo.plan.stages.back ();
   tile_job job{ original, budget, options, stop };
   auto &stats = job.stats;
@@ -581,7 +579,10 @@ _evaluate_tiled (const request_ptr &request, const decoded_image &original,
     job.resolve (photo.plan, support.start, admit);
   const bool mask = settings.format.role == channel_role::coverage;
   const auto format
-      = settings.format.model == color_model::cmyk
+      = photo.plan.probe
+                && photo.plan.probe->op.spec->model == color_model::lab
+            ? sample_format{ color_model::lab, channel_role::alpha }
+        : settings.format.model == color_model::cmyk
                 || settings.format.model == color_model::xyz
             ? sample_format{ color_model::rgb, channel_role::alpha }
             : settings.format;
@@ -782,6 +783,72 @@ _evaluate_tiled (const request_ptr &request, const decoded_image &original,
     *options.stats = stats;
   return result;
 }
+
+auto
+_with_photo (const request_ptr &request, const decoded_image &original,
+             const memory_budget &budget, tile_options options,
+             std::stop_token stop, bool before, const auto &finish)
+{
+  check_canceled (stop);
+  if (options.width <= 0 || options.height <= 0)
+    throw std::invalid_argument ("invalid tile size");
+  return budget.evaluate (
+      [&] (const memory_budget &work)
+        {
+          std::vector<memory_budget::claim> pending, reductions;
+          auto photo = prepare_photo (
+              request, original, [&] (std::size_t bytes)
+                { pending.push_back (work.reserve (bytes, stop)); },
+              [&] (std::size_t bytes)
+                { reductions.push_back (work.reserve (bytes, stop)); }, stop,
+              before);
+          reductions.clear ();
+          auto result = _render (photo, original, work, options, stop);
+          return finish (photo.plan, work, std::move (result));
+        },
+      stop);
+}
+}
+
+typed_settings
+analyze_tiled (request_ptr request, const decoded_image &original,
+               const input_analysis &reduce, const memory_budget &budget,
+               tile_options options, std::stop_token stop)
+{
+  const auto &settings = request->options;
+  if (!settings.through || settings.view || settings.channel || settings.plane
+      || !settings.measurements.empty () || settings.resize_early
+      || settings.format.model != color_model::rgb)
+    throw std::invalid_argument ("invalid input analysis");
+  return _with_photo (
+      request, original, budget, options, stop, true,
+      [&] (const prepared_render &plan, const memory_budget &work,
+           const evaluated_image &image)
+        {
+          const auto &probe = *plan.probe;
+          const auto &input = image.pixels;
+          auto context
+              = context_of (plan, plan.stages.back (), probe, input.bounds ());
+          context.frame.native = context.frame.bounds;
+          context.frame.bounds = tag<space::input> (input.bounds ());
+          context.frame.scale = input.grid ().scale;
+          auto result = run_device (options.device, work, stop,
+                                    [&] (device_chain &chain)
+                                      {
+                                        return reduce (chain, input, probe.op,
+                                                       context, work, stop);
+                                      });
+          if (options.stats)
+            {
+              options.stats->submitted += result.stats.submitted;
+              options.stats->uploaded += result.stats.uploaded;
+              options.stats->downloaded += result.stats.downloaded;
+              if (result.stats.retry_code)
+                options.stats->retry_code = result.stats.retry_code;
+            }
+          check_canceled (stop);
+          return std::move (result.pixels);
+        });
 }
 
 evaluated_image
@@ -789,9 +856,8 @@ evaluate_tiled (request_ptr request, const decoded_image &original,
                 const memory_budget &budget, tile_options options,
                 std::stop_token stop)
 {
-  return budget.evaluate (
-      [&] (const memory_budget &work)
-        { return _evaluate_tiled (request, original, work, options, stop); },
-      stop);
+  return _with_photo (request, original, budget, options, stop, false,
+                      [] (const prepared_render &, const memory_budget &,
+                          evaluated_image result) { return result; });
 }
 }

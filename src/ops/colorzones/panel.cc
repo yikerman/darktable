@@ -184,7 +184,6 @@ struct controls : std::enable_shared_from_this<controls>
   std::optional<int> resizing{};
   std::optional<viewport> panning{};
   bool bound = true, hover = false, creating = false;
-  sample_extent extent{};
   int axis = 0, selected = -1;
   zone_axis selection{};
   viewport view{};
@@ -364,7 +363,7 @@ struct controls : std::enable_shared_from_this<controls>
   void
   pick (bool edit, sample_extent size)
   {
-    const bool off = pending && edit == creating && size == extent;
+    const bool off = pending && edit == creating;
     close ();
     const auto *item = context.find (id);
     if (off || !services.pick || !item)
@@ -374,12 +373,11 @@ struct controls : std::enable_shared_from_this<controls>
                == action_result::rejected)
       return;
     creating = edit;
-    extent = size;
     gtk_widget_add_css_class (edit ? create : picker, "active");
     pending
         = std::make_shared<edit_session::snapshot> (context.editor.current ());
     auto stop = services.pick (
-        id, extent, edit,
+        id, size, edit,
         [this, weak = std::weak_ptr (pending),
          edit] (const picker_values *value, GdkModifierType mods)
           {
@@ -419,7 +417,8 @@ struct controls : std::enable_shared_from_this<controls>
       }
     if (context.may_display_mask
         && !context.may_display_mask (
-            id, _ ("cannot display masks when the blending mask is displayed")))
+            id,
+            _ ("cannot display masks when the blending mask is displayed")))
       return close ();
     stop_pick ();
     if (!item->enabled
@@ -782,19 +781,21 @@ struct controls : std::enable_shared_from_this<controls>
       }
     links.push_back (gtk::connect (create, "clicked", [this]
                                      { pick (true, sample_extent::area); }));
-    links.push_back (gtk::connect (picker, "clicked", [this]
-                                     { pick (false, sample_extent::point); }));
+    links.push_back (gtk::connect (
+        picker, "clicked",
+        [this]
+          {
+            auto *seat = gdk_display_get_default_seat (
+                gtk_widget_get_display (picker));
+            auto *keyboard = seat ? gdk_seat_get_keyboard (seat) : nullptr;
+            const bool area = keyboard
+                              && (gdk_device_get_modifier_state (keyboard)
+                                  & GDK_CONTROL_MASK);
+            pick (false, area ? sample_extent::area : sample_extent::point);
+          }));
     bind_input (picker, { .secondary = [this] (pointer_sample)
                             { pick (false, sample_extent::area); },
-                          .capture = true,
-                          .press =
-                              [this] (pointer_sample p)
-                            {
-                              if (p.modifiers != GDK_CONTROL_MASK)
-                                return false;
-                              pick (false, sample_extent::area);
-                              return true;
-                            } });
+                          .capture = true });
   }
 };
 }

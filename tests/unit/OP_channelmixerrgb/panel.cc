@@ -284,11 +284,20 @@ main ()
           };
         _check (!gtk_widget_get_sensitive (accept));
         activate ("validate");
-        _check (validating == true && read () == hue);
+        auto placed = hue;
+        placed.checker_box = checker_request{}.corners;
+        _check (validating == true && read () == placed);
+        const auto placed_edit = editor.current ();
+        const auto entries = editor.revisions ().size ();
+        save ();
+        activate ("validate");
+        _check (editor.current () == placed_edit
+                && editor.revisions ().size () == entries);
         respond ();
         _check (report () && !gtk_widget_get_sensitive (accept));
         activate ("recompute");
-        _check (validating == false && !report ());
+        _check (validating == false && !report ()
+                && editor.current () == placed_edit);
         checker.invalidate ();
         respond ();
         _check (!report () && !gtk_widget_get_sensitive (accept));
@@ -301,7 +310,10 @@ main ()
         activate ("recompute");
         respond ();
         activate ("accept");
-        _check (read () != hue && convex (read ().checker_box));
+        _check (read () != placed
+                && read ().checker_box == placed.checker_box);
+        undo_one ();
+        _check (read () == placed);
         undo_one ();
         _check (read () == hue);
         _check (panels.reset (id));

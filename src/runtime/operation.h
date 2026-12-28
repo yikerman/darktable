@@ -72,6 +72,11 @@ using operation_kernel
     = image_buffer (device_chain &, const image_buffer &,
                     const typed_settings &, const operation_context &);
 
+// reduces the complete input in the operation's own model on a worker
+using input_analysis = std::function<typed_settings (
+    device_chain &, const image_buffer &, const bound_operation &,
+    const operation_context &, const memory_budget &, std::stop_token)>;
+
 // REPORT measures the complete, unblended input in the operation's own model
 using operation_report
     = typed_settings (device_chain &, const image_buffer &,

@@ -41,6 +41,7 @@ struct checker_reading
   checker_request request;
   std::vector<std::array<float, 4>> sums;
   dt_colorspaces_color_profile_type_t working;
+  memory_budget::claim held{};
 };
 
 struct checker_result
@@ -57,6 +58,7 @@ checker_reading read_checker (device_chain &chain, const image_buffer &pixels,
                               const channelmixerrgb_settings &p,
                               const operation_context &context,
                               const checker_request &request);
+input_analysis checker_analysis (checker_request request);
 checker_result solve_checker (const checker_reading &reading,
                               const channelmixerrgb_settings &p);
 xy match_light (const transform &t, cmsVEC3 input, cmsVEC3 goal, bool mix);

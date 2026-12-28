@@ -659,7 +659,7 @@ darkroom::set_panels (std::span<const panel_definition> next)
       bind_panels ();
       const auto result = primary.view->accepted ();
       if (result && primary.view->current (result->id))
-        modules->publish (result->frame->readings);
+        modules->publish (result->frame->readings, result.get ());
     }
 }
 
@@ -682,6 +682,11 @@ darkroom::bind_panels ()
     };
   hooks.history_compare = [this] (GtkBox *row, const valid_edit &step)
     { return comparison->history_compare (row, step); };
+  hooks.canvas_free = [this]
+    {
+      return current () && gtk_widget_get_mapped (primary.canvas.get ())
+             && canvas_free (primary.canvas.get ());
+    };
   hooks.force_pan = [this] { return canvas_bypassed (primary.canvas.get ()); };
   hooks.cancel_pick = [this] (GtkWidget *button)
     {
@@ -699,6 +704,21 @@ darkroom::bind_panels ()
               if (modules)
                 request (primary);
             });
+    };
+  hooks.analyze = [this] (instance_id id, measurement_grid grid,
+                          input_analysis reduce, analysis_receiver receive)
+    { return analyze (id, grid, std::move (reduce), std::move (receive)); };
+  hooks.pick_input
+      = [this] (GtkWidget *button, instance_id id, sample_extent extent,
+                std::function<input_analysis (pixel_rect)> reduce,
+                analysis_receiver receive)
+    {
+      arm ({ .button = button,
+             .id = id,
+             .space = measurement_space::working,
+             .extent = extent,
+             .grid = measurement_grid::preview },
+           {}, std::move (reduce), std::move (receive));
     };
   hooks.sample = [this] (auto request, auto extent, auto receive)
     { return start_sample (request, extent, std::move (receive)); };
@@ -1016,13 +1036,111 @@ darkroom::observe (std::vector<measurement_request> measurements,
     request (s);
 }
 
+std::function<void ()>
+darkroom::analyze (instance_id id, measurement_grid grid,
+                   input_analysis reduce, analysis_receiver receive)
+{
+  const auto image = current ();
+  const auto frame = image ? primary.view->accepted () : nullptr;
+  const auto unavailable = [&] () -> std::function<void ()>
+    {
+      receive (nullptr);
+      return {};
+    };
+  if (!frame || !primary.view->current (frame->id))
+    return unavailable ();
+  const auto &doc = image->document;
+  const auto &snapshot = frame->request->closure.root;
+  const auto draft = doc.editor.with_instance (id);
+  if (!draft || snapshot != doc.editor.current ())
+    return unavailable ();
+  render_options options{};
+  options.through = id;
+  if (grid == measurement_grid::preview)
+    {
+      options.grid = frame->request->options.grid;
+      options.unframed = frame->request->options.unframed;
+    }
+  else
+    options.purpose = render_purpose::export_file;
+  const auto &item = present (find_instance (**draft, id));
+  if (operation (item.params.name).reframes ())
+    options.unframed.insert (id);
+  options.filters = frame->request->options.filters;
+  options.variables = frame->request->options.variables;
+  const auto input = primary.input;
+  options.region = photo_bounds (**draft, *input, options);
+  auto request = capture_request (*draft, doc.resources, std::move (options));
+  auto pending = workers.submit (
+      [request, input, engine = execution,
+       reduce = std::move (reduce)] (std::stop_token stop)
+        { return engine->analyze (request, *input, reduce, stop); },
+      progress.remote ());
+  if (!pending)
+    return unavailable ();
+  auto task = std::make_shared<input_task> (
+      frame->id, snapshot, id, grid, std::move (receive), std::move (pending));
+  analyses.push_back (task);
+  return [weak = std::weak_ptr (task)]
+    {
+      if (auto t = weak.lock (); t && t->pending)
+        {
+          t->receive = {};
+          t->pending->cancel ();
+        }
+    };
+}
+
+void
+darkroom::finish_analyses ()
+{
+  // publishing a palette can synchronously replace panels and start more jobs
+  for (const auto &task : std::exchange (analyses, {}))
+    {
+      auto done = take_finished (task->pending);
+      if (!done)
+        {
+          analyses.push_back (task);
+          continue;
+        }
+      if (!task->receive)
+        continue;
+      const auto image = current ();
+      std::optional<typed_settings> result;
+      if (image && image->document.editor.id () == task->frame.session
+          && image->document.editor.current () == task->snapshot
+          && image->document.editor.control (task->instance)
+          && (task->grid == measurement_grid::native
+              || primary.view->current (task->frame))
+          && done->status () != job_status::canceled)
+        try
+          {
+            result = done->get ();
+          }
+        catch (const std::exception &error)
+          {
+            report (error.what ());
+          }
+      task->receive (result ? &*result : nullptr);
+    }
+}
+
+void
+darkroom::sample_target::cancel ()
+{
+  if (auto old = std::exchange (pending, {}))
+    old->cancel ();
+  if (auto cancel = std::exchange (cancel_input, {}))
+    cancel ();
+}
+
 void
 darkroom::clear_sample ()
 {
   auto abandoned = std::exchange (picker, {});
-  if (abandoned && abandoned->pending)
-    abandoned->pending->cancel ();
-  if (abandoned && abandoned->prepare)
+  if (abandoned)
+    abandoned->cancel ();
+  if (abandoned && (abandoned->prepare || abandoned->reduce))
     {
       if (abandoned->button)
         gtk_widget_unset_state_flags (abandoned->button.get (),
@@ -1035,6 +1153,8 @@ darkroom::clear_sample ()
     sampling->redraw ();
   if (abandoned && abandoned->receive)
     abandoned->receive (nullptr);
+  if (abandoned && abandoned->reduced)
+    abandoned->reduced (nullptr);
   if (abandoned && abandoned->canceled)
     abandoned->canceled ();
 }
@@ -1056,7 +1176,7 @@ darkroom::take_canvas ()
         .ended =
             [this]
           {
-            if (picker && picker->prepare)
+            if (picker && (picker->prepare || picker->reduce))
               clear_sample ();
             else
               gtk_drop_down_set_selected (mode, 0);
@@ -1110,11 +1230,14 @@ struct remembered_pick
 }
 
 void
-darkroom::arm (picker_control control, prepare_sample prepare)
+darkroom::arm (picker_control control, prepare_sample prepare,
+               std::function<input_analysis (pixel_rect)> reduce,
+               analysis_receiver receive)
 {
   auto *button = control.button;
   if (picker && picker->button.get () == button
-      && picker->extent == control.extent)
+      && (picker->extent == control.extent
+          || control.grid == measurement_grid::preview))
     return clear_sample ();
   clear_sample ();
   take_canvas ();
@@ -1133,6 +1256,8 @@ darkroom::arm (picker_control control, prepare_sample prepare)
   selection = saved->get (control.extent);
   picker->button = button;
   picker->prepare = std::move (prepare);
+  picker->reduce = std::move (reduce);
+  picker->reduced = std::move (receive);
   picker->paired = control.paired;
   picker->canceled = std::move (control.canceled);
   picker->unmap = gtk::connect (button, "unmap", [this] { clear_sample (); });
@@ -1145,11 +1270,7 @@ void
 darkroom::measure_sample (GdkModifierType modifiers)
 {
   const auto current = picker;
-  if (current->pending)
-    {
-      current->pending->cancel ();
-      current->pending.reset ();
-    }
+  current->cancel ();
   current->modifiers = modifiers;
   const auto frame = primary.view->accepted ();
   const auto &doc = shown->edit->document;
@@ -1194,6 +1315,13 @@ darkroom::measure_sample (GdkModifierType modifiers)
       if (current->button)
         gtk::attached<remembered_pick> (current->button.get ())
             ->get (current->extent) = *selection;
+    }
+  if (current->reduce)
+    {
+      current->cancel_input
+          = analyze (id, measurement_grid::preview,
+                     current->reduce (measurement.region), current->reduced);
+      return;
     }
   // an edit uses native samples, without preview marks, even if proof or zoom
   // changes
@@ -1359,6 +1487,12 @@ darkroom::pick (drag_phase phase, pointer_sample p, const canvas_frame &frame)
         clear_sample ();
       return false;
     }
+  if (picker && picker->switching)
+    {
+      if (phase == drag_phase::end)
+        picker->switching = false;
+      return true;
+    }
   const auto r = frame.map.bounds;
   const auto position = frame.map.reverse ({ p.x, p.y });
   pixel_point point{ (position.x + .5 - r.x) / r.width,
@@ -1367,10 +1501,21 @@ darkroom::pick (drag_phase phase, pointer_sample p, const canvas_frame &frame)
     {
       if (point.x < 0 || point.y < 0 || point.x >= 1 || point.y >= 1)
         return false;
-      if (picker && picker->pending)
+      if (picker)
+        picker->cancel ();
+      // edit pickers own the modifiers at release
+      if (picker && picker->button && p.modifiers == GDK_CONTROL_MASK
+          && picker->measurement.grid == measurement_grid::preview)
         {
-          picker->pending->cancel ();
-          picker->pending.reset ();
+          picker->switching = true;
+          picker->extent = picker->extent == sample_extent::point
+                               ? sample_extent::area
+                               : sample_extent::point;
+          selection = gtk::attached<remembered_pick> (picker->button.get ())
+                          ->get (picker->extent);
+          sampling->redraw ();
+          measure_sample ();
+          return true;
         }
       selection = sample_box{ point, point };
     }
@@ -1452,7 +1597,7 @@ darkroom::refresh_readings ()
             }
         }
   if (modules)
-    modules->publish (readings);
+    modules->publish (readings, result.get ());
   if (picker && picker->waiting)
     measure_sample (picker->modifiers);
   if (result->frame->observations.empty ())
@@ -1629,7 +1774,7 @@ bool
 darkroom::busy () const
 {
   return (comparison && comparison->busy ()) || (samples && samples->busy ())
-         || primary.rescale || second.rescale || info
+         || primary.rescale || second.rescale || info || !analyses.empty ()
          || (picker && (picker->pending || picker->waiting)) || panel_request
          || images.requested () || images.saving () || depart
          || (modules && modules->loading_recipe ())
@@ -1766,6 +1911,8 @@ darkroom::poll ()
           report (e.what ());
         }
     }
+  if (!analyses.empty ())
+    finish_analyses ();
   if (picker && picker->pending)
     finish_sample ();
   bool arrived = false;

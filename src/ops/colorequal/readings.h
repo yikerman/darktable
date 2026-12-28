@@ -17,6 +17,18 @@ struct colorequal_hsb
   float hue, saturation, brightness;
 };
 
+struct colorequal_preview
+{
+  image_buffer luv;
+  float white;
+  std::optional<colorequal_hsb> at (pixel_point point) const;
+};
+
+typed_settings colorequal_analyze (device_chain &, const image_buffer &,
+                                   const bound_operation &,
+                                   const operation_context &,
+                                   const memory_budget &, std::stop_token);
+
 struct colorequal_pick
 {
   float mean, minimum, maximum; // turns from red, wrapping across zero

@@ -7,10 +7,8 @@
 
 #pragma once
 
-#include "core/buffer.h"
 #include "settings.h"
 #include <span>
-#include <stop_token>
 
 namespace dt::ops
 {
@@ -30,9 +28,6 @@ enum class ashift_axis
 
 std::vector<ashift_guide> ashift_guides (const ashift_settings &p,
                                          bool rectangle, pixel_rect bounds);
-std::vector<ashift_guide> ashift_structure (const image_buffer &input,
-                                            bool raw, bool edges, bool detail,
-                                            std::stop_token stop = {});
 float ashift_straighten (pixel_point from, pixel_point to);
 
 std::optional<ashift_settings> ashift_fit (ashift_settings p,

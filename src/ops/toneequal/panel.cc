@@ -434,11 +434,8 @@ _take (const std::shared_ptr<panel> &state)
                 && gtk_toggle_button_get_active (GTK_TOGGLE_BUTTON (s->mask)))
               if (const auto *item = s->context.find (s->id);
                   item && item->enabled)
-                {
-                  o.view = view_of<toneequal_settings> (
-                      s->id, toneequal_view{ true });
-                  o.through = s->id;
-                }
+                o.view = view_of<toneequal_settings> (s->id,
+                                                      toneequal_view{ true });
           },
         .ended =
             [weak]

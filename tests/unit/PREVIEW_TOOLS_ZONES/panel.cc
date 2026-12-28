@@ -167,6 +167,27 @@ main ()
   _send ("mouseup 1");
   _wait (ready);
   check (green != blue && blue != histogram);
+  _send (at (1) + "keydown ctrl click 1 keyup ctrl");
+  _wait ([&] { return ready () && _graph (graph) != blue; });
+  const auto area = _graph (graph);
+  check (active (picker) && area != blue && area != green);
+  _send (at (0) + "keydown ctrl click 1 keyup ctrl");
+  _wait ([&] { return ready () && _graph (graph) == blue; });
+  check (active (picker) && editor.current () == initial);
+  click (picker);
+  check (!active (picker));
+  const auto over_picker
+      = move (picker, { gtk_widget_get_width (picker) * .5,
+                        gtk_widget_get_height (picker) * .5 });
+  _send (over_picker + "keydown ctrl click 1");
+  _wait ([&] { return ready () && active (picker); });
+  _send ("keyup ctrl");
+  _wait (ready);
+  check (_graph (graph) == area);
+  click (picker);
+  check (!active (picker));
+  click (picker);
+  check (active (picker));
   auto *samples = room.color_picker ();
   auto *header = gtk_widget_get_first_child (samples);
   click (gtk_widget_get_first_child (header));

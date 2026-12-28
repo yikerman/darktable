@@ -35,6 +35,11 @@ public:
   evaluated_image render (request_ptr request, const decoded_image &original,
                           std::stop_token stop = {},
                           render_stats *stats = nullptr);
+  // complete input of options.through, on the requested grid
+  typed_settings analyze (request_ptr request, const decoded_image &original,
+                          const input_analysis &reduce,
+                          std::stop_token stop = {},
+                          tile_stats *stats = nullptr) const;
   [[nodiscard]] memory_budget::claim
   reserve (std::size_t bytes, std::stop_token stop) const
   {

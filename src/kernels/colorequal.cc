@@ -307,6 +307,59 @@ _mapped_xyz (Expr h, Expr s, Expr b, Expr white,
   return xyz;
 }
 
+class Cursor : public Generator<Cursor>
+{
+public:
+  Input<Buffer<float, 3>> background{ "background" };
+  Input<int> encoded{ "encoded" };
+  Input<float> hue{ "hue" }, saturation{ "saturation" },
+      brightness{ "brightness" };
+  Input<Buffer<float, 1>[3]> curves{ "curves" };
+  Input<Buffer<float, 1>> gamut{ "gamut" };
+  Input<float[9]> matrix{ "matrix" };
+  Output<Buffer<float, 1>> output{ "output" };
+
+  void
+  generate ()
+  {
+    Var c;
+    dt::interleaved_rgba (background);
+    RDom area (background.dim (0).min (), background.dim (0).extent (),
+               background.dim (1).min (), background.dim (1).extent ());
+    const auto code = [&] (int k)
+      {
+        const Expr v = background (area.x, area.y, k);
+        return clamp (select (encoded != 0, v, dt::encode_srgb (v)), 0.f, 1.f);
+      };
+    const Expr luma = sum (.3f * code (0) + .59f * code (1) + .11f * code (2));
+    const Expr count
+        = background.dim (0).extent () * background.dim (1).extent ();
+    const Expr outline = select (luma > .5f * count, 0.f, 1.f);
+
+    // the cursor illustrates the unfiltered curve correction at the sampled
+    // hue
+    const Expr h = hue + dt::lookup_gamut (curves[0], hue);
+    const Expr s = max (
+        0.f,
+        saturation * (1.f + 2.f * (dt::lookup_gamut (curves[1], hue) - 1.f)));
+    const Expr b
+        = max (0.f, brightness
+                        * (1.f
+                           + 8.f * saturation
+                                 * (dt::lookup_gamut (curves[2], hue) - 1.f)));
+    const auto before = dt::transform (
+        matrix, _mapped_xyz (hue, saturation, brightness, 1.f, gamut));
+    const auto after
+        = dt::transform (matrix, _mapped_xyz (h, s, b, 1.f, gamut));
+    const Expr linear = mux (
+        c, { before[0], before[1], before[2], after[0], after[1], after[2] });
+    output (c)
+        = select (c == 6, outline, clamp (dt::encode_srgb (linear), 0.f, 1.f));
+    output.dim (0).set_bounds (0, 7);
+    output.bound (c, 0, 7).unroll (c);
+  }
+};
+
 class Gradient : public Generator<Gradient>
 {
 public:
@@ -486,6 +539,7 @@ HALIDE_REGISTER_GENERATOR (Prepare<false>, dt_colorequal_input)
 HALIDE_REGISTER_GENERATOR (Prepare<true>, dt_colorequal_prefilter)
 HALIDE_REGISTER_GENERATOR (Readout, dt_colorequal_hsb)
 HALIDE_REGISTER_GENERATOR (HueRange, dt_colorequal_range)
+HALIDE_REGISTER_GENERATOR (Cursor, dt_colorequal_cursor)
 HALIDE_REGISTER_GENERATOR (Gradient, dt_colorequal_gradient)
 HALIDE_REGISTER_GENERATOR (ColorEqual<false>, dt_colorequal)
 HALIDE_REGISTER_GENERATOR (ColorEqual<true>, dt_colorequal_guided)
