@@ -17,19 +17,6 @@ namespace dt
 {
 namespace shortcuts
 {
-const field_spec *
-field (const shortcut_target &target)
-{
-  if (const auto *op = find_operation (target.operation))
-    for (const auto &spec : op->fields)
-      if (!spec.hidden && spec.key == target.name
-          && (std::holds_alternative<float> (spec.initial)
-              || std::holds_alternative<std::int32_t> (spec.initial)
-              || std::holds_alternative<bool> (spec.initial)))
-        return &spec;
-  return nullptr;
-}
-
 std::vector<shortcut_effect>
 effects_for (const shortcut_target &target)
 {

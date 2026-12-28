@@ -7,6 +7,7 @@
 
 #include "ui/gui/accelerators.hpp"
 #include "ui/gtk_ffi.hpp"
+#include "ui/gui/shortcuts.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -15,6 +16,19 @@
 
 namespace dt
 {
+const field_spec *
+shortcuts::field (const shortcut_target &target)
+{
+  if (const auto *op = find_operation (target.operation))
+    for (const auto &spec : op->fields)
+      if (!spec.hidden && spec.key == target.name
+          && (std::holds_alternative<float> (spec.initial)
+              || std::holds_alternative<std::int32_t> (spec.initial)
+              || std::holds_alternative<bool> (spec.initial)))
+        return &spec;
+  return nullptr;
+}
+
 const field_spec &
 slider_spec (std::string_view name, std::string_view key)
 {

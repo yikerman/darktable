@@ -9,11 +9,13 @@
 
 #include "catalog/edit_style.h"
 #include "session/edit_switch.h"
+#include "ui/gtk_ffi.hpp"
 #include "ui/gui/accelerators.hpp"
 #include "ui/gui/desktop/curve.h"
 #include "ui/gui/desktop/dialogs.h"
 #include "ui/gui/display.hpp"
 #include "ui/gui/presenter.hpp"
+#include "ui/libs/module_layouts.hpp"
 
 namespace dt
 {
@@ -188,10 +190,43 @@ struct module_hooks
   std::function<void ()> request_readings{};
   std::function<void ()> redraw_canvas{};
   const ops::harmony_panel_services *harmony = nullptr;
+  module_layouts *layouts = nullptr;
+  std::function<void (GtkWidget *)> layout_menu{};
+  std::function<void (const std::string &)> report{};
   std::function<void ()> create_style{};
   std::function<void (GtkBox *)> history_layout{};
   std::function<GtkToggleButton *(GtkBox *, const valid_edit &)>
       history_compare{};
+};
+
+class module_groups
+{
+public:
+  module_groups (GtkBox *parent, module_layouts &layouts,
+                 std::function<void (GtkWidget *)> menu,
+                 std::function<void ()> filter,
+                 std::function<void ()> activate);
+  ~module_groups ();
+  module_groups (const module_groups &) = delete;
+  void rebuild ();
+  void show (module_tab tab);
+  void manage ();
+  void search ();
+  bool quick () const;
+  bool visible (std::string_view name, bool enabled, bool in_history,
+                const std::string &label = {}) const;
+  void reveal (std::string_view operation);
+
+private:
+  module_layouts &layouts;
+  GtkBox *tabs;
+  GtkWidget *entry;
+  GtkWidget *presets;
+  std::function<void ()> filter;
+  std::string query, forced;
+  std::map<module_tab, GtkToggleButton *> buttons;
+  gtk::connections links, group_links;
+  void sync ();
 };
 
 class panel_stack

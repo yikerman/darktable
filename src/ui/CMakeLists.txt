@@ -35,7 +35,7 @@ target_link_libraries(dt_guides PUBLIC dt_settings PRIVATE dt_bauhaus)
 add_library(dt_control STATIC panels/imageop_gui.cc)
 target_link_libraries(dt_control PUBLIC dt_bauhaus dt_action)
 
-add_library(dt_quick STATIC gui/accelerators.cc libs/modulegroups.cc)
+add_library(dt_quick STATIC gui/accelerators.cc libs/quick_access.cc)
 target_link_libraries(dt_quick PUBLIC dt_control)
 
 get_property(sources GLOBAL PROPERTY DT_PANEL_SOURCES)
