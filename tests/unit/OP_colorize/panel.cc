@@ -5,6 +5,8 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "tests/unit/COLOR_BOUNDARY/check.h"
+#include "tests/unit/support/operations.h"
 #include "tests/unit/support/profile.h"
 #include "ui/panels/operation_gui.hpp"
 
@@ -122,12 +124,39 @@ main ()
   sample ({ .18f, .18f, .18f });
   if (values ().get ("hue") != 0 || values ().get ("saturation") != 0)
     return 12;
+  const auto neutral = editor.current ();
   g_signal_emit_by_name (quick_picker, "clicked");
   // preserve the hue of extended sRGB (-.1292, .4845292, 1.121871)
   sample ({ -.01f, .2f, 1.3f });
   if (std::abs (values ().get ("hue") - .58490616f) > 1e-5f
       || values ().get ("saturation") != 1)
     return 13;
+
+  const auto tint = editor.current ();
+  auto lab = image_buffer::allocate (
+      { 0, 0, 1, 1 }, { color_model::lab, channel_role::alpha });
+  lab (0, 0, 0) = 50;
+  lab (0, 0, 1) = lab (0, 0, 2) = 0;
+  lab (0, 0, 3) = 1;
+  const auto verify
+      = [&] (const valid_edit &root, const char *percent, double lightness)
+    {
+      check_text (sat, percent);
+      const auto result = cases::apply (root->stack.front ().params, lab,
+                                        backend::cpu, memory_budget{ 4096 });
+      cases::close (result.pixels (0, 0, 0), lightness, 4e-6);
+    };
+  // D50 L* for linear Rec.709 (0, .8 * (4 - 6 * hue), .8) and neutral .4
+  verify (tint, "100%", 64.147717);
+  actions.send (editor.id (), undo{});
+  cases::check (editor.current () == neutral);
+  verify (neutral, "0%", 69.469531);
+  actions.send (editor.id (), redo{});
+  cases::check (editor.current () == tint && doc.save (store, events));
+  const auto reopened
+      = document_session::open (store, version).editor.current ();
+  cases::check (*reopened == *tint);
+  verify (reopened, "100%", 64.147717);
 
   bauhaus::reset (hue);
   if (values ().get ("hue") != 0 || values ().get ("source_mix") != 87)

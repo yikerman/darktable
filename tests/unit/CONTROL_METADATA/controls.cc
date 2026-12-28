@@ -5,6 +5,8 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "ops/denoiseprofile/settings.h"
+#include "tests/unit/COLOR_BOUNDARY/check.h"
 #include "tests/unit/support/gtk_x11.h"
 #include "tests/unit/support/profile.h"
 #include "ui/gtk_ffi.hpp"
@@ -17,6 +19,7 @@
 #include <source_location>
 
 using namespace dt;
+using cases::check;
 
 static void
 _send (const std::string &input)
@@ -86,7 +89,7 @@ main ()
   auto start = defaults ("colorize");
   start.fields.at ("hue") = .1234567f;
   start.fields.at ("saturation") = .8765432f;
-  actions.send (editor.id (), add_instance{ { id, start } });
+  actions.send (editor.id (), add_instance{ { id, start, false } });
   {
     panel_stack panels (host, store, image, events, {}, 0, editor_panels (),
                         {});
@@ -107,14 +110,18 @@ main ()
         _send ("key " + keys);
         _wait ([&] { return !editor.dragging (); });
       };
+    const auto disabled = editor.current ();
     typed (slider, "3 Escape");
-    if (values () != start)
+    if (editor.current () != disabled || disabled->stack.front ().enabled)
       return 1;
     auto expected = start;
     typed (slider, "1 2 3 comma 2 5 Return");
     expected.fields.at ("hue") = float (123.25 / 360.);
-    if (values () != expected)
+    if (values () != expected || !editor.current ()->stack.front ().enabled)
       return 2;
+    actions.send (editor.id (), undo{});
+    check (editor.current () == disabled);
+    actions.send (editor.id (), redo{});
     typed (sat, "7 8 Return");
     expected.fields.at ("saturation") = .78f;
     if (values () != expected || !image->document.save (store, events)
@@ -130,6 +137,7 @@ main ()
                             actions)
         || values ().get ("hue") != float (5. / 360))
       return 5;
+    actions.send (editor.id (), set_enabled{ id, false });
     const auto before = editor.current ();
     graphene_rect_t r;
     if (!gtk_widget_compute_bounds (track, GTK_WIDGET (window), &r))
@@ -137,12 +145,28 @@ main ()
     const int scale = gtk_widget_get_scale_factor (track);
     const int x = scale * (r.origin.x + r.size.width / 2);
     const int y = scale * (r.origin.y + r.size.height / 2);
-    _send (std::format (
-        "search --onlyvisible --name ^dt-metadata$ mousemove --window %1 {} "
-        "{} mousedown 1 mousemove_relative 30 0 mouseup 1",
-        x - 30, y));
+    const auto drag = [&] (int distance)
+      {
+        return std::format ("search --onlyvisible --name ^dt-metadata$ "
+                            "mousemove --window %1 {} "
+                            "{} mousedown 1 mousemove_relative {} 0",
+                            x - distance, y, distance);
+      };
+    _send (drag (65));
+    _wait (
+        [&]
+          {
+            return editor.dragging ()
+                   && editor.current ()->stack.front ().enabled;
+          });
+    check (editor.accepted () == before);
+    _send ("key Escape mouseup 1");
+    _wait ([&] { return !editor.dragging (); });
+    check (editor.current () == before);
+    _send (drag (30) + " mouseup 1");
     _wait ([&] { return !editor.dragging () && editor.current () != before; });
-    if (std::abs (values ().get ("hue") - .5f) > .005
+    if (!editor.current ()->stack.front ().enabled
+        || std::abs (values ().get ("hue") - .5f) > .005
         || actions.send (editor.id (), undo{}) != action_result::changed
         || before != editor.current ())
       return 7;
@@ -226,5 +250,90 @@ main ()
                               "u", 1u);
   if (values () != custom)
     return 12;
+  input_facts facts{};
+  facts.make = "Canon";
+  facts.model = "EOS-1Ds";
+  facts.iso = 200;
+  auto pixels = image_buffer::allocate (
+      { 0, 0, 8, 8 }, { color_model::rgb, channel_role::alpha });
+  const auto source
+      = std::make_shared<decoded_image> (source_id{}, facts, pixels);
+  for (const auto name :
+       { "bilateral", "exposure", "satcurvergb", "denoiseprofile" })
+    {
+      actions.send (editor.id (), delete_instance{ id });
+      const std::string_view op = name;
+      const auto params = defaults (name);
+      check (actions.send (editor.id (), add_instance{ { id, params, false } })
+             == action_result::changed);
+      const auto disabled = editor.current ();
+      panel_stack panels (host, store, image, events, {}, 0, editor_panels (),
+                          {}, {}, {}, source);
+      check (panels.focus (id));
+      gtk_test_widget_wait_for_draw (panels.control (id));
+      check (editor.current () == disabled);
+      if (op == "bilateral")
+        {
+          auto *red = bauhaus::entry (panels.field (id, "red"));
+          gtk_spin_button_set_value (red, .75);
+          check (values ().get ("red") == .75f
+                 && gtk_spin_button_get_value (red) == .75);
+        }
+      else if (op == "exposure")
+        {
+          check (actions.send (editor.id (),
+                               set_exposure{ id, exposure_field::ev, 0 })
+                     == action_result::unchanged
+                 && editor.current () == disabled);
+          const exposure_shortcut step{
+            GDK_KEY_e, {}, { id, exposure_field::ev }, 1
+          };
+          check (
+              activate_shortcut ({ &step, 1 }, step.key, {}, editor, actions));
+          check (values ().get ("ev") == .05f
+                 && gtk_spin_button_get_value (
+                        bauhaus::entry (panels.control (id)))
+                        == .05f);
+        }
+      else
+        {
+          auto *chooser = GTK_DROP_DOWN (panels.control (id));
+          if (op == "satcurvergb")
+            {
+              gtk_drop_down_set_selected (chooser, 0);
+              check (values ().get<std::int32_t> ("formula") == 0);
+            }
+          else
+            {
+              gtk_drop_down_set_selected (chooser, 2);
+              check (values ().as<ops::denoiseprofile_settings> ().profile
+                     == ops::noise_profiles (facts)[1].noise);
+            }
+        }
+      check (editor.current ()->stack.front ().enabled && values () != params);
+      actions.send (editor.id (), undo{});
+      check (editor.current () == disabled);
+      if (op == "satcurvergb")
+        {
+          auto *row = gtk_widget_get_parent (panels.control (id));
+          auto *section = GTK_EXPANDER (gtk_widget_get_next_sibling (row));
+          gtk_expander_set_expanded (section, true);
+          auto *filter = GTK_CHECK_BUTTON (
+              gtk_widget_get_first_child (gtk_expander_get_child (section)));
+          gtk_check_button_set_active (filter, true);
+          check (editor.current ()->stack.front ().enabled
+                 && values ().get<bool> ("use_guided_filter"));
+          actions.send (editor.id (), undo{});
+          check (editor.current () == disabled
+                 && !gtk_check_button_get_active (filter));
+        }
+      if (op == "bilateral")
+        {
+          check (panels.reset (id) && editor.current ()->stack.front ().enabled
+                 && values () == params);
+          actions.send (editor.id (), undo{});
+          check (editor.current () == disabled);
+        }
+    }
   gtk_window_destroy (window);
 }

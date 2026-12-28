@@ -6,6 +6,7 @@
 */
 
 #include "ops/negadoctor/pick.h"
+#include "tests/unit/COLOR_BOUNDARY/check.h"
 #include "tests/unit/RECIPES/menu.h"
 #include "tests/unit/support/operations.h"
 #include "tests/unit/support/profile.h"
@@ -104,6 +105,7 @@ main ()
     stale ({ { { .42f, .32f, .21f }, {}, {} } });
     if (read () != negadoctor_settings{})
       return 7;
+    const auto unpicked = editor.current ();
     receive ({ { { .5f, .2f, .1f }, { 0, 0, 0 }, { 1, 1, 1 } } });
     const auto loaded = save ();
     if (value ("dmax") != 6 || read ().dmax != 6 || loaded.get ("dmax") != 6)
@@ -112,10 +114,20 @@ main ()
         { 0, 0, 1, 1 }, { color_model::rgb, channel_role::alpha });
     for (int c = 0; c < 4; ++c)
       input (0, 0, c) = .01f;
-    const auto out
-        = cases::apply (loaded, input, backend::cpu, memory_budget{ 4096 });
-    if (std::abs (out.pixels (0, 0, 0) - .14014636) > 1e-6)
-      return 9;
+    const auto print = [&] (const operation_values &p)
+      {
+        const auto out
+            = cases::apply (p, input, backend::cpu, memory_budget{ 4096 });
+        return out.pixels (0, 0, 0);
+      };
+    cases::close (print (loaded), .14014636, 1e-6);
+    actions.send (editor.id (), undo{});
+    cases::check (editor.current () == unpicked
+                  && value ("dmax") == read ().dmax);
+    cases::close (print (read ()), .67832177, 1e-6);
+    actions.send (editor.id (), redo{});
+    cases::check (value ("dmax") == 6 && loaded == read ());
+    cases::close (print (read ()), .14014636, 1e-6);
     const picker_values sample{ { .24f, .09f, .07f },
                                 { .01f, .01f, .01f },
                                 { .9f, .4f, .2f } };
@@ -152,6 +164,26 @@ main ()
     gtk_notebook_set_current_page (tabs, 2);
     check_pick (field ("black"), film_pick::black);
     check_pick (field ("ev"), film_pick::exposure);
+    // at zero bias and paper black, a channel at or above the film
+    // base gives a nonpositive denominator for the entire exposure pick
+    const negadoctor_settings clear{ .base = { 1, 1, 1 },
+                                     .offset = 0,
+                                     .black = 0 };
+    actions.send (editor.id (), replace_settings{ id, clear });
+    actions.send (editor.id (), set_enabled{ id, false });
+    const auto disabled = editor.current ();
+    for (const float red : { 1.f, 1.5f })
+      {
+        const std::array area{ red, .1f, .01f };
+        g_signal_emit_by_name (gtk_widget_get_last_child (field ("ev")),
+                               "clicked");
+        receive ({ { area, area, area } });
+        cases::check (editor.current () == disabled
+                      && value ("ev") == clear.ev);
+      }
+    actions.send (editor.id (), undo{});
+    cases::check (editor.current ()->stack.front ().enabled
+                  && read () == clear);
     gtk_notebook_set_current_page (tabs, 0);
     for (const auto &choice : operation ("negadoctor").presets)
       {

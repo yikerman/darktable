@@ -8,6 +8,7 @@
 #include "ops/rgblevels/settings.h"
 #include "runtime/analysis.h"
 #include "session/prepare_import.h"
+#include "tests/unit/support/operations.h"
 #include "tests/unit/support/profile.h"
 #include "ui/gtk_ffi.hpp"
 #include "ui/libs/modulegroups.hpp"
@@ -137,23 +138,69 @@ main ()
                           == 0;
                  });
   _check (point);
+  const auto pick = [&] (GtkWidget *button, float red)
+    {
+      g_signal_emit_by_name (button, "clicked");
+      _check (receive && extent == sample_extent::point
+              && request.kind == measurement_kind::picker);
+      const observation reading{ request,
+                                 { color_model::rgb, channel_role::alpha },
+                                 {},
+                                 picker_values{ { red, .45f, .7f }, {}, {} } };
+      std::exchange (receive, {}) (&reading);
+    };
   for (const float red : { 1.3f, -.1f, .5f })
     {
-      g_signal_emit_by_name (point, "clicked");
-      _check (bool (receive));
-      const observation rejected{ request,
-                                  { color_model::rgb, channel_role::alpha },
-                                  {},
-                                  picker_values{
-                                      { red, .45f, .7f }, {}, {} } };
-      std::exchange (receive, {}) (&rejected);
+      pick (point, red);
       _check (editor.current () == before && !get ().enabled);
+    }
+  for (const auto &empty :
+       { measured_range{}, measured_range{ std::pair{ .25f, .25f } },
+         measured_range{ std::pair{ 1.5f, 2.f } } })
+    {
+      gtk_toggle_button_set_active (region, true);
+      const observation flat{
+        request, { color_model::rgb, channel_role::alpha }, {}, empty
+      };
+      std::exchange (receive, {}) (&flat);
+      _check (editor.current () == before
+              && !gtk_toggle_button_get_active (region));
     }
   _check (send (redo{}) == action_result::changed
           && editor.current () == adjusted);
   _check (image->document.save (store, events));
   _check (*document_session::open (store, images.front ()).editor.current ()
           == *adjusted);
+
+  // off-graph handles remain part of the curve. a midpoint of .5
+  // on [-.5,1.5] gives a linear transfer mapping zero to .25
+  pick (gtk_widget_get_prev_sibling (point), -.5f);
+  const auto black = editor.current ();
+  pick (gtk_widget_get_next_sibling (point), 1.5f);
+  const auto hdr = editor.current ();
+  auto wide = p;
+  wide.levels[1] = { -.5f, .5f, 1.5f };
+  _check (get ().params == wide && send (undo{}) == action_result::changed
+          && editor.current () == black
+          && send (redo{}) == action_result::changed
+          && editor.current () == hdr);
+  refresh (panel);
+  gtk_test_widget_wait_for_draw (panel.widget);
+  _check (image->document.save (store, events));
+  const auto reopened
+      = document_session::open (store, images.front ()).editor.current ();
+  _check (*reopened == *hdr);
+  auto input = image_buffer::allocate (
+      { 0, 0, 1, 1 }, { color_model::rgb, channel_role::alpha });
+  for (int c = 0; c < 4; ++c)
+    input (0, 0, c) = c == 3 ? 1 : 0;
+  const auto rendered
+      = cases::apply (present (find_instance (*reopened, id)).params, input,
+                      backend::cpu, memory_budget{ 4096 });
+  _check (rendered.pixels (0, 0, 1) == .25f);
+  _check (send (undo{}) == action_result::changed
+          && send (undo{}) == action_result::changed
+          && editor.current () == adjusted);
 
   const auto values
       = std::make_shared<std::uint32_t[]> (scope_counts::bins * 4);
@@ -165,14 +212,7 @@ main ()
     }
   panel.input_histogram (nullptr);
 
-  g_signal_emit_by_name (point, "clicked");
-  _check (receive && extent == sample_extent::point
-          && request.kind == measurement_kind::picker);
-  const observation sampled{ request,
-                             { color_model::rgb, channel_role::alpha },
-                             {},
-                             picker_values{ { .375f, .45f, .7f }, {}, {} } };
-  std::exchange (receive, {}) (&sampled);
+  pick (point, .375f);
   p.levels[1][1] = .375f;
   _check (get ().params == p);
 

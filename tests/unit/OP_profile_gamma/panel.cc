@@ -83,6 +83,13 @@ _panel (const cases::profile &paths, bool raw)
     check (actions.send (editor.id (), set_enabled{ id, false })
            == action_result::changed);
     check (position () == before + int (raw));
+    const auto disabled = editor.current ();
+    gtk_drop_down_set_selected (mode, 1);
+    check (position () == before && read ().mode == ops::transfer_mode::gamma
+           && present (find_instance (*editor.current (), id)).enabled);
+    actions.send (editor.id (), undo{});
+    check (editor.current () == disabled
+           && gtk_drop_down_get_selected (mode) == 0);
     actions.send (editor.id (), undo{});
     check (position () == before);
 
@@ -97,8 +104,26 @@ _panel (const cases::profile &paths, bool raw)
 
     const auto set_safety = [&] (double percent)
       { gtk_spin_button_set_value (bauhaus::entry (safety), percent); };
-    set_safety (-100);
-    check (read ().dynamic_range == .01f && read ().shadows_range == 0);
+    const auto shown = [] (GtkWidget *field)
+      { return gtk_spin_button_get_value (bauhaus::entry (field)); };
+    const auto initial = editor.current ();
+    for (const float invalid : { -101.f, 101.f })
+      {
+        const auto malformed
+            = profile_gamma_settings{ .security_factor = invalid };
+        check (actions.send (editor.id (), replace_settings{ id, malformed })
+                   == action_result::rejected
+               && editor.current () == initial);
+      }
+    set_safety (101);
+    check (shown (safety) == 100 && shown (black) == -10 && shown (range) == 20
+           && read ().dynamic_range == 20 && read ().shadows_range == -10);
+    actions.send (editor.id (), undo{});
+    check (editor.current () == initial);
+    set_safety (-101);
+    check (read ().dynamic_range == .01f && read ().shadows_range == 0
+           && shown (safety) == -100 && shown (range) == .01
+           && shown (black) == 0);
     check (image->document.save (store, events));
     auto saved = document_session::open (store, version);
     check (*saved.editor.current () == *editor.current ());
@@ -161,7 +186,9 @@ _panel (const cases::profile &paths, bool raw)
     set_safety (0);
     pick (auto_tune);
     pending ({ { sample.mean, sample.mean, sample.mean } });
-    check (read ().grey_point == 25 && read ().dynamic_range == .01f);
+    check (read ().grey_point == 25 && read ().dynamic_range == .01f
+           && shown (gray) == 25 && shown (black) == 0
+           && shown (range) == .01);
     pick (gray);
     const auto first = pending;
     pick (black);
