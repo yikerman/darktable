@@ -314,7 +314,6 @@ extern const operation_spec filmicrgb_spec = operation_definition<s>{
   .memory = _memory,
   .uses_target = true,
   .order = 46,
-  .presets = { { N_ ("scene-referred default"), scene_filmic (0) } },
   .view = parameters<filmicrgb_view> (
       { { "mask", &filmicrgb_view::mask,
           N_ ("display highlight reconstruction mask") } }),

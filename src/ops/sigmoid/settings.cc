@@ -141,8 +141,7 @@ extern const operation_spec sigmoid_spec = operation_definition<s>{
   .uses_target = true,
   .order = 45.3,
   .presets
-  = { { N_ ("scene-referred default"), {} },
-      { N_ ("neutral gray"), { .contrast = 1.22f, .skew = .65f } },
+  = { { N_ ("neutral gray"), { .contrast = 1.22f, .skew = .65f } },
       { N_ ("ACES 100-nit like"),
         { .contrast = 1.6f, .skew = -.2f, .hue = 0 } },
       { N_ ("Reinhard"),

@@ -878,13 +878,13 @@ struct panel_stack::state : std::enable_shared_from_this<state>
                          { s.preset (id, preset, name); }),
                   selected });
           };
-        if (spec.scene_default && context.facts.sensor
-            && chosen < pixel_workflow::display)
+        if (const auto *name = workflow_preset_label (spec, chosen);
+            name && !initial.name.empty ())
           {
-            partial_settings scene{ initial, {}, true, preset_blend{} };
+            partial_settings preset{ initial, {}, true, preset_blend{} };
             for (const auto &[key, value] : initial.fields)
-              scene.keys.push_back (key);
-            add (N_ ("scene-referred default"), std::move (scene));
+              preset.keys.push_back (key);
+            add (name, std::move (preset));
           }
         for (const auto &choice : spec.presets)
           {

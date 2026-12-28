@@ -166,16 +166,15 @@ main ()
     for (const auto &choice : spec.presets)
       {
         auto *menu = panels.menu (id);
-        const auto caption
-            = std::string_view (choice.label) == "scene-referred default"
-                  ? "scene-referred default (default)"
-                  : choice.label;
-        _check (menu && cases::activate_preset (menu, caption));
+        _check (menu && cases::activate_preset (menu, choice.label));
         const auto expected
             = preset (spec.name, choice).as<sigmoid_settings> ();
         matches (expected);
         visible (expected.method == sigmoid_method::per_channel);
       }
+    _check (cases::activate_preset (panels.menu (id),
+                                    "scene-referred default (default)"));
+    matches ({});
     gtk_drop_down_set_selected (base, int (custom.base));
     gtk_spin_button_set_value (red, 25);
     gtk_drop_down_set_selected (method, int (sigmoid_method::rgb_ratio));

@@ -64,7 +64,6 @@ _presets ()
                .toe_power = 1.61f,
                .preserve_hue = 0,
                .primaries = agx_primaries::smooth () } },
-           { N_ ("scene-referred default"), {} },
            { N_ ("smooth"), { .primaries = agx_primaries::smooth () } } };
 }
 

@@ -177,9 +177,13 @@ main (int argc, char **argv)
   if (valid_operation (filmicrgb_settings{ .reconstruct_feather = 0 }))
     return 4;
   const auto &spec = operation ("filmicrgb");
-  if (spec.presets.size () != 1
-      || preset ("filmicrgb", spec.presets.front ()).as<filmicrgb_settings> ()
-             != scene_filmic (0))
+  preset_context raw{};
+  raw.kind = input_kind::bayer;
+  raw.scene = true;
+  raw.exposure_bias = -.3f;
+  const operation_values sensor{ spec.name, spec.preferred (raw) };
+  if (!spec.presets.empty () || sensor.get ("black_point_source") != -7.5f
+      || sensor.get ("white_point_source") != 4.8f)
     return 5;
   const auto wide = bind_target (
       { DT_COLORSPACE_LIN_REC2020, "", DT_INTENT_PERCEPTUAL, 0, 203 });

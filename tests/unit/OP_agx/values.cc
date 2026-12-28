@@ -285,7 +285,7 @@ main (int argc, char **argv)
     }
 
   const auto &spec = operation ("agx");
-  _check (spec.uses_target && spec.presets.size () == 7);
+  _check (spec.uses_target && spec.presets.size () == 6);
   for (const auto &preset : spec.presets)
     {
       const operation_values values{ "agx", preset.fields };

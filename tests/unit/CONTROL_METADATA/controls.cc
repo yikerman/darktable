@@ -21,6 +21,7 @@
 #include <fstream>
 #include <glib/gi18n.h>
 #include <source_location>
+#include <utility>
 
 using namespace dt;
 using cases::check;
@@ -425,6 +426,60 @@ main ()
                  && values () == params);
           actions.send (editor.id (), undo{});
           check (editor.current () == disabled);
+        }
+    }
+  settings_store preferences (paths.home / "workflows");
+  for (const auto &[choice, mapper] :
+       { std::pair{ pixel_workflow::filmic, std::string_view ("filmicrgb") },
+         { pixel_workflow::sigmoid, "sigmoid" },
+         { pixel_workflow::agx, "agx" },
+         { pixel_workflow::spektrafilm, "spektrafilm" },
+         { pixel_workflow::display, "" },
+         { pixel_workflow::none, "" } })
+    {
+      preferences.set (workflow_choice, int (choice));
+      set_workflow (store, choice);
+      for (const std::string_view name :
+           { "filmicrgb", "agx", "sigmoid", "spektrafilm", "exposure",
+             "channelmixerrgb", "basecurve" })
+        {
+          actions.send (editor.id (), delete_instance{ id });
+          auto params = defaults (name);
+          if (name == "filmicrgb")
+            params.fields.at ("white_point_source") = 6.f;
+          check (actions.send (editor.id (),
+                               add_instance{ { id, params, false } })
+                 == action_result::changed);
+          const auto before = editor.current ();
+          panel_stack panels (host, store, image, events, {}, 0,
+                              editor_panels (), {}, {}, {}, {}, {},
+                              { .preferences = &preferences });
+          check (panels.focus (id));
+          gtk_test_widget_wait_for_draw (GTK_WIDGET (host));
+          auto *menu = panels.menu (id);
+          check (
+              menu && !cases::activate_preset (menu, "scene-referred default")
+              && !cases::activate_preset (menu, "display-referred default"));
+          const bool scene = cases::activate_preset (
+              menu, "scene-referred default (default)");
+          check (scene
+                 == (!mapper.empty ()
+                     && (name == mapper || name == "exposure"
+                         || name == "channelmixerrgb")));
+          const bool display = !scene
+                               && cases::activate_preset (
+                                   menu, "display-referred default (default)");
+          check (
+              display
+              == (choice == pixel_workflow::display && name == "basecurve"));
+          if (scene || display)
+            {
+              check (editor.current ()->stack.front ().enabled
+                     && values () == defaults (name));
+              check (actions.send (editor.id (), undo{})
+                     == action_result::changed);
+            }
+          check (editor.current () == before);
         }
     }
   gtk_window_destroy (window);

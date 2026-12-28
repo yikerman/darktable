@@ -6,6 +6,7 @@
 */
 
 #include "ui/gui/presets.hpp"
+#include "ops/channelmixerrgb/settings.h"
 #include "ui/gtk_ffi.hpp"
 #include "ui/gui/desktop/input.h"
 
@@ -54,6 +55,19 @@ const setting<int> workflow_choice{
   {},
   welcome_page::workflow
 };
+
+const char *
+workflow_preset_label (const operation_spec &spec, pixel_workflow choice)
+{
+  if (spec.workflow == choice
+      || (choice < pixel_workflow::display
+          && (spec.scene_default
+              || std::string_view (spec.name)
+                     == channelmixerrgb_settings::name)))
+    return choice == pixel_workflow::display ? N_ ("display-referred default")
+                                             : N_ ("scene-referred default");
+  return nullptr;
+}
 
 void
 prepare_presets (std::span<menu_action> entries, bool builtin)
@@ -659,8 +673,11 @@ struct preset_list
           gtk::attach<recipe_name> (row, operation, name);
         gtk_list_box_append (list, GTK_WIDGET (row));
       };
+    const auto chosen = workflow (store);
     for (const auto *spec : operations ())
       {
+        if (const auto *name = workflow_preset_label (*spec, chosen))
+          add (spec->name, spec->label, _ (name), true);
         for (const auto &preset : spec->presets)
           add (spec->name, spec->label, _ (preset.label), true);
         for (const auto &name : preset_names (store, spec->name))

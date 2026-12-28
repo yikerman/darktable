@@ -283,14 +283,14 @@ _stored ()
   _check (!valid_operation (rejected));
 
   const auto &spec = operation ("sigmoid");
-  _check (spec.presets.size () == 5);
+  _check (spec.presets.size () == 4);
   constexpr std::array<sigmoid_settings, 3> trio{
     { { .contrast = 1.22f, .skew = .65f },
       { .contrast = 1.6f, .skew = -.2f, .hue = 0 },
       { .contrast = 1, .method = sigmoid_method::rgb_ratio, .hue = 0 } }
   };
   for (std::size_t n = 0; n < std::size (trio); ++n)
-    _check (preset (spec.name, spec.presets[n + 1]).as<sigmoid_settings> ()
+    _check (preset (spec.name, spec.presets[n]).as<sigmoid_settings> ()
             == trio[n]);
   const auto smooth
       = preset (spec.name, spec.presets.back ()).as<sigmoid_settings> ();
