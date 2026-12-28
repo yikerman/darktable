@@ -111,15 +111,34 @@ main ()
     auto *row = gtk_widget_get_parent (GTK_WIDGET (choice));
     auto *pick = gtk_widget_get_next_sibling (GTK_WIDGET (choice));
     auto *add = gtk_widget_get_next_sibling (pick);
-    auto *mode = GTK_DROP_DOWN (gtk_widget_get_next_sibling (row));
-    auto *controls = gtk_widget_get_next_sibling (GTK_WIDGET (mode));
-    auto *grid = gtk_widget_get_prev_sibling (row);
-    auto *load = gtk_widget_get_prev_sibling (grid);
+    auto *grid = gtk_widget_get_first_child (gtk_widget_get_parent (row));
+    auto *controls = gtk_widget_get_next_sibling (row);
+    auto *target = gtk_widget_get_next_sibling (controls);
+    auto *load = gtk_widget_get_next_sibling (target);
+    if (!GTK_IS_DRAWING_AREA (grid)
+        || gtk_widget_get_next_sibling (grid) != row || !GTK_IS_BUTTON (load)
+        || g_strcmp0 (gtk_button_get_label (GTK_BUTTON (load)),
+                      "load chart calibration"))
+      return 31;
+    auto *mode = GTK_DROP_DOWN (target);
     auto *lightness = gtk_widget_get_first_child (controls);
     offset = gtk_widget_get_next_sibling (lightness);
     auto *b = gtk_widget_get_next_sibling (offset);
     auto *saturation = gtk_widget_get_next_sibling (b);
-    gtk_test_widget_wait_for_draw (grid);
+    if (!saturation || gtk_widget_get_next_sibling (saturation))
+      return 32;
+    const auto square_cells = [&] (int columns, int rows)
+      {
+        _wait (
+            [&]
+              {
+                const auto width = gtk_widget_get_width (grid);
+                return width > 0
+                       && gtk_widget_get_height (grid)
+                              == width * rows / columns;
+              });
+      };
+    square_cells (6, 4);
     gtk_test_accessible_assert_property (
         GTK_ACCESSIBLE (choice), GTK_ACCESSIBLE_PROPERTY_LABEL, "patch");
     if (!gtk_widget_grab_focus (GTK_WIDGET (choice)))
@@ -210,8 +229,9 @@ main ()
         || patches ().back ().source != chart::lab{ 45, 0, 0 }
         || gtk_drop_down_get_selected (choice) != 24)
       return 15;
+    square_cells (7, 7);
     actions.send (editor.id (), undo{});
-    gtk_test_widget_wait_for_draw (grid);
+    square_cells (6, 4);
     g_signal_emit_by_name (pick, "clicked");
     callback ({ { { 40, 3, 4 }, {}, {} } });
     pointer (2, 0, "keydown Shift_L click 1 keyup Shift_L");
@@ -246,9 +266,15 @@ main ()
       std::ofstream output (file);
       chart::write_csv (output, fitted);
     }
-    gtk_test_widget_wait_for_draw (load);
-    send_at (load, .5, .5, "click 1 mousemove 0 0");
-    _wait ([] { return _chooser (); });
+    const auto open_chart = [&]
+      {
+        if (!gtk_widget_grab_focus (load))
+          g_error ("could not focus chart loader");
+        _send ("search --onlyvisible --name ^dt-colorchecker$ "
+               "windowfocus --sync key space");
+        _wait ([] { return _chooser (); });
+      };
+    open_chart ();
     auto *dialog = _chooser ();
     gtk_test_widget_wait_for_draw (GTK_WIDGET (dialog));
     _send ("search --onlyvisible --name '^load chart calibration$' "
@@ -266,6 +292,8 @@ main ()
                != *editor.current ())
       return 20;
     const auto loaded = editor.current ();
+    gtk_adjustment_set_value (gtk_scrolled_window_get_vadjustment (scroll), 0);
+    gtk_test_widget_wait_for_draw (grid);
     for (int i : { 1, 0 })
       {
         pointer (i, 0, "click 3");
@@ -284,9 +312,7 @@ main ()
     if (editor.current () != loaded)
       return 24;
     g_signal_emit_by_name (pick, "clicked");
-    gtk_test_widget_wait_for_draw (load);
-    send_at (load, .5, .5, "click 1 mousemove 0 0");
-    _wait ([] { return _chooser (); });
+    open_chart ();
     g_object_ref (offset);
   }
   _wait ([] { return !_chooser (); });

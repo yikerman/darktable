@@ -144,16 +144,15 @@ struct controls : std::enable_shared_from_this<controls>
 {
   panel_context context;
   instance_id id;
-  GtkWidget *ratio, *automatic, *tool;
+  GtkWidget *ratio, *automatic;
   bool bound = true;
   std::shared_ptr<canvas_claim> claim;
   std::optional<handle> hovered;
   std::optional<drag_start> active;
 
   controls (const panel_context &context, instance_id id, GtkWidget *ratio,
-            GtkWidget *automatic, GtkWidget *tool)
-      : context (context), id (id), ratio (ratio), automatic (automatic),
-        tool (tool)
+            GtkWidget *automatic)
+      : context (context), id (id), ratio (ratio), automatic (automatic)
   {
   }
 
@@ -313,12 +312,9 @@ struct controls : std::enable_shared_from_this<controls>
   }
 
   void
-  take (bool wanted, bool activate)
+  take (bool wanted)
   {
     if (!bound || wanted == bool (claim))
-      return;
-    const auto *p = context.find (id);
-    if (!p)
       return;
     if (!wanted)
       {
@@ -327,8 +323,8 @@ struct controls : std::enable_shared_from_this<controls>
         hovered.reset ();
         return;
       }
-    if (activate && !p->enabled)
-      context.actions.send (context.editor.id (), set_enabled{ id, true });
+    if (!context.take_canvas || !context.find (id))
+      return;
     const auto call = [weak = weak_from_this ()] (auto fn)
       {
         return [weak, fn] (auto &&...args)
@@ -352,12 +348,7 @@ struct controls : std::enable_shared_from_this<controls>
           .view = call (
               [] (controls &s, render_options &options)
                 { unframe (options, *s.context.editor.current (), s.id); }),
-          .ended = call (
-              [] (controls &s)
-                {
-                  gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (s.tool),
-                                                false);
-                }) });
+          .ended = call ([] (controls &s) { s.take (false); }) });
   }
 
   void
@@ -377,6 +368,7 @@ vignette_panel (const panel_context &context, instance_id id)
   auto *box = GTK_BOX (panel.widget);
   auto *heading = gtk_label_new (C_ ("section", "position / form"));
   gtk_widget_add_css_class (heading, "heading");
+  gtk_label_set_ellipsize (GTK_LABEL (heading), PANGO_ELLIPSIZE_END);
   gtk_box_insert_child_after (box, heading,
                               field_control (panel, "saturation"));
 
@@ -388,11 +380,8 @@ vignette_panel (const panel_context &context, instance_id id)
   gtk::attach<field_address> (automatic, id, auto_field->key);
   gtk_box_insert_child_after (box, automatic, field_control (panel, "shape"));
 
-  auto *tool = gtk_toggle_button_new_with_label (_ ("edit vignette"));
-  gtk_widget_set_visible (tool, bool (context.take_canvas));
-  gtk_box_append (box, tool);
   auto state = std::make_shared<controls> (
-      context, id, field_control (panel, "whratio"), automatic, tool);
+      context, id, field_control (panel, "whratio"), automatic);
   state->refresh (present (context.find (id)));
   const auto weak = std::weak_ptr (state);
   gtk::on (automatic, "toggled",
@@ -401,48 +390,24 @@ vignette_panel (const panel_context &context, instance_id id)
                if (const auto s = weak.lock ())
                  s->set_automatic ();
              });
-  gtk::on (panel.widget, "unmap",
-           [weak]
+  return { .widget = panel.widget,
+           .unbind =
+               [state, release = std::move (panel.unbind)]
              {
-               if (const auto s = weak.lock (); s && s->bound)
-                 gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (s->tool),
-                                               false);
-             });
-  gtk::on (tool, "toggled",
-           [weak]
+               state->unbind ();
+               release ();
+             },
+           .refresh =
+               [state,
+                refresh = std::move (panel.refresh)] (const instance &item)
              {
-               if (const auto s = weak.lock ())
-                 s->take (gtk_toggle_button_get_active (
-                              GTK_TOGGLE_BUTTON (s->tool)),
-                          true);
-             });
-  return {
-    .widget = panel.widget,
-    .unbind =
-        [state, release = std::move (panel.unbind)]
-      {
-        state->unbind ();
-        release ();
-      },
-    .refresh =
-        [state, refresh = std::move (panel.refresh)] (const instance &item)
-      {
-        if (state->bound)
-          {
-            refresh (item);
-            state->refresh (item);
-          }
-      },
-    .primary = panel.primary,
-    .focus =
-        [state] (bool on)
-      {
-        if (state->context.take_canvas)
-          {
-            state->take (on, false);
-            gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (state->tool), on);
-          }
-      }
-  };
+               if (state->bound)
+                 {
+                   refresh (item);
+                   state->refresh (item);
+                 }
+             },
+           .primary = panel.primary,
+           .focus = [state] (bool on) { state->take (on); } };
 }
 }

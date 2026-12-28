@@ -56,6 +56,7 @@ struct checker : std::enable_shared_from_this<checker>
   bool absolute = false, updating = false, attached = true;
   patch initial;
   gtk::connections links;
+  gtk::source resize;
 
   checker (const panel_context &context, instance_id id)
       : context (context), id (id)
@@ -71,6 +72,15 @@ struct checker : std::enable_shared_from_this<checker>
   rows () const
   {
     return patches.size () > 24 ? 7 : 4;
+  }
+
+  void
+  fit_grid ()
+  {
+    const auto width = gtk_widget_get_width (grid);
+    if (width)
+      gtk_drawing_area_set_content_height (GTK_DRAWING_AREA (grid),
+                                           width * rows () / columns ());
   }
 
   std::optional<std::size_t>
@@ -259,10 +269,10 @@ struct checker : std::enable_shared_from_this<checker>
           }
         gtk_drop_down_set_model (choice, G_LIST_MODEL (strings));
         g_object_unref (strings);
-        gtk_widget_set_size_request (grid, 128, next.size () > 24 ? 184 : 128);
         updating = false;
       }
     patches = std::move (next);
+    fit_grid ();
     selected = patches.empty () ? 0 : std::min (selected, patches.size () - 1);
     display ();
   }
@@ -421,6 +431,7 @@ struct checker : std::enable_shared_from_this<checker>
     cancel_dialog (load);
     finish (true);
     unbind_input (grid);
+    resize = {};
     links.clear ();
   }
 };
@@ -433,14 +444,15 @@ colorchecker_panel (const panel_context &context, instance_id id)
   auto s = std::make_shared<checker> (context, id);
   auto *box = GTK_BOX (panel.widget);
   s->load = gtk_button_new_with_label (_ ("load chart calibration"));
-  gtk_box_append (box, s->load);
   const auto connect = [&] (auto *emitter, const char *signal, auto run)
     { s->links.push_back (gtk::connect (emitter, signal, std::move (run))); };
   connect (s->load, "clicked", [s = s.get ()] { s->open (); });
 
-  s->grid = drawing_area (_ ("color patches"), 128, 128,
+  s->grid = drawing_area (_ ("color patches"), 128, 85,
                           [s] (const paint_context &ctx) { s->paint (ctx); });
   gtk_box_append (box, s->grid);
+  connect (s->grid, "resize", [s = s.get ()]
+             { s->resize = gtk::idle ([s] { s->fit_grid (); }); });
   auto *click = gtk_gesture_click_new ();
   gtk_gesture_single_set_button (GTK_GESTURE_SINGLE (click), 0);
   connect (click, "pressed",
@@ -501,9 +513,10 @@ colorchecker_panel (const panel_context &context, instance_id id)
           gtk_label_set_text (s->status, "");
           s->display ();
         });
-  gtk_box_append (box, mode);
   s->controls = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 4));
   gtk_box_append (box, GTK_WIDGET (s->controls));
+  gtk_box_append (box, mode);
+  gtk_box_append (box, s->load);
   s->status = GTK_LABEL (gtk_label_new (nullptr));
   gtk_label_set_wrap (s->status, true);
   gtk_box_append (box, GTK_WIDGET (s->status));

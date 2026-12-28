@@ -88,12 +88,44 @@ _drag_crop (desktop &d)
   check (options.unframed.contains (id));
   check (d.run ("undo"));
   check (d.run ("undo") && editor.current () == initial);
+  const auto before_focus = editor.revisions ().size ();
   check (panels.toggle ("vignette", {}));
-  auto *edit = button (room.page (panel_page::modules), "edit vignette");
-  check (edit && gtk_toggle_button_get_active (GTK_TOGGLE_BUTTON (edit)));
+  const auto vignette = panels.focused ().value ();
+  check (!editor.control (vignette)->enabled);
+  const auto center = canvas_mapping (canvas)->forward (
+      { .5 * chart_region.width, .5 * chart_region.height });
+  const graphene_point_t from{ float (center.x), float (center.y) };
+  graphene_point_t to;
+  check (
+      gtk_widget_compute_point (canvas, GTK_WIDGET (d.window ()), &from, &to));
+  const int scale = gtk_widget_get_scale_factor (canvas);
+  const auto hover_center = [&]
+    {
+      gtk_test_widget_wait_for_draw (canvas);
+      send (std::format ("mousemove --window %1 {} {} sleep 0.05 "
+                         "mousemove --window %1 {} {}",
+                         int (to.x * scale) + 20, int (to.y * scale) + 20,
+                         int (to.x * scale), int (to.y * scale)));
+      wait (
+          [&]
+            {
+              auto *cursor = gtk_widget_get_cursor (canvas);
+              return cursor
+                     && g_strcmp0 (gdk_cursor_get_name (cursor), "move") == 0;
+            });
+    };
+  hover_center ();
+  check (panels.toggle ("exposure", {}));
+  check (!gtk_widget_get_cursor (canvas)
+         && !canvas_key (canvas, GDK_KEY_Escape, {}));
+  check (panels.focus (vignette));
+  hover_center ();
   check (panels.toggle ("vignette", {}));
-  check (!gtk_toggle_button_get_active (GTK_TOGGLE_BUTTON (edit)));
-  check (editor.current () == initial);
+  check (!gtk_widget_get_cursor (canvas)
+         && !canvas_key (canvas, GDK_KEY_Escape, {}));
+  check (editor.current () == initial
+         && editor.revisions ().size () == before_focus
+         && !editor.control (vignette)->enabled && !editor.dragging ());
 }
 
 static void

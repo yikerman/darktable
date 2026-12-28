@@ -11,6 +11,7 @@
 #include "ui/panels/operation_gui.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <fstream>
 
@@ -53,6 +54,26 @@ main ()
   const auto values = [&] { return *context.find<operation_values> (id); };
   auto *ratio = field_control (panel, "whratio");
   auto *check = GTK_CHECK_BUTTON (gtk_widget_get_prev_sibling (ratio));
+  const auto field
+      = [&] (const char *key) { return field_control (panel, key); };
+  auto *heading = gtk_widget_get_next_sibling (field ("saturation"));
+  if (!GTK_IS_LABEL (heading)
+      || g_strcmp0 (gtk_label_get_text (GTK_LABEL (heading)),
+                    "position / form"))
+    return 13;
+  auto *child = gtk_widget_get_first_child (panel.widget);
+  for (auto *control :
+       std::array{ field ("scale"), field ("falloff_scale"),
+                   field ("brightness"), field ("saturation"), heading,
+                   field ("center_x"), field ("center_y"), field ("shape"),
+                   GTK_WIDGET (check), ratio, field ("dithering") })
+    {
+      if (child != control)
+        return 14;
+      child = gtk_widget_get_next_sibling (child);
+    }
+  if (child)
+    return 15;
   auto *entry = bauhaus::entry (ratio);
   if (!gtk_widget_get_focusable (bauhaus::track (ratio))
       || !gtk_widget_is_sensitive (ratio))
