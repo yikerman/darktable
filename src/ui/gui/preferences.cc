@@ -23,21 +23,12 @@ namespace dt
 namespace
 {
 std::vector<setting_choice>
-_choices ()
+_output_choices ()
 {
   std::vector<setting_choice> list;
   for (auto [type, name] : files::profiles)
-    if (files::output_choice (type, false))
+    if (files::output_choice (type, false) && type != DT_COLORSPACE_FILE)
       list.push_back ({ type, name });
-  return list;
-}
-
-std::vector<setting_choice>
-_output_choices ()
-{
-  auto list = _choices ();
-  std::erase_if (list,
-                 [] (const auto &c) { return c.value == DT_COLORSPACE_FILE; });
   return list;
 }
 
@@ -84,11 +75,30 @@ const setting<int> cache{ "processing",
                           65536 };
 
 const setting<int> monitor{
-  "display", "type", N_ ("profile"), DT_COLORSPACE_LIN_REC709,
-  0,         0,      _choices ()
+  "display", "type", N_ ("profile"),    DT_COLORSPACE_LIN_REC709,
+  0,         0,      _output_choices ()
 };
+const setting<int> monitor_source{
+  "ui_last",
+  "display_profile_source",
+  N_ ("method to use for getting the display profile"),
+  int (display_profile_source::all),
+  0,
+  0,
+  { { int (display_profile_source::all), N_ ("all"), "all" },
+    { int (display_profile_source::xatom), N_ ("xatom"), "xatom" },
+    { int (display_profile_source::colord), N_ ("colord"), "colord" } }
+};
+const setting<int> second_source{ "ui_last",
+                                  "display2_profile_source",
+                                  N_ ("second display profile source"),
+                                  monitor_source.initial,
+                                  0,
+                                  0,
+                                  monitor_source.choices };
 const setting<std::string> monitor_icc{
-  "display", "profile", N_ ("ICC file"), {}, {}, {}, {}, file_choice::open
+  "ui_last", "display_profile_file", N_ ("display profile file"), {}, {}, {},
+  {},        file_choice::open
 };
 const setting<int> intent{ "display",
                            "intent",
@@ -158,15 +168,20 @@ _apply_processing (desk &d)
 void
 _apply_display (desk &d)
 {
-  const auto &s = d.settings ();
-  auto target = files::bind_profile (
-      { dt_colorspaces_color_profile_type_t (s.get (monitor)), "",
-        dt_iop_color_intent_t (s.get (intent)), s.get (bpc),
-        float (s.get (peak)) },
-      s.get (monitor_icc));
-  if (target.model != color_model::rgb)
-    throw std::invalid_argument (_ ("the display requires RGB"));
-  d.set_monitor (std::move (target));
+  auto &s = d.settings ();
+  if (s.text ("display", "type") == std::to_string (DT_COLORSPACE_FILE))
+    {
+      s.set (monitor_icc, s.text ("ui_last", "display_profile_file",
+                                  s.text ("display", "profile")));
+      s.set_text ("display", "type", std::to_string (monitor.initial));
+    }
+  auto target
+      = bind_target ({ dt_colorspaces_color_profile_type_t (s.get (monitor)),
+                       "", dt_iop_color_intent_t (s.get (intent)), s.get (bpc),
+                       float (s.get (peak)) });
+  d.set_monitor (
+      std::move (target), display_profile_source (s.get (monitor_source)),
+      display_profile_source (s.get (second_source)), s.get (monitor_icc));
 }
 
 void
@@ -363,7 +378,7 @@ extern const part preferences{
         _apply_processing },
       { "display",
         N_ ("display"),
-        { &monitor, &monitor_icc, &intent, &bpc, &peak },
+        { &monitor_source, &monitor_icc, &monitor, &intent, &bpc, &peak },
         _apply_display },
       { "interface",
         N_ ("interface"),

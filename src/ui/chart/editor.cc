@@ -13,6 +13,7 @@
 #include "ui/dtgtk/paint.hpp"
 #include "ui/gtk_ffi.hpp"
 #include "ui/gui/desktop/dialogs.h"
+#include "ui/gui/display.hpp"
 #include "ui/gui/presenter.hpp"
 #include "ui/gui/workspace.hpp"
 
@@ -122,6 +123,18 @@ struct pane
   std::optional<sheet> *page;
   quad starting{};
   unsigned selected = 0;
+  std::optional<job<render_frame>> pending{};
+  gtk::wakeup ready{
+    [this]
+      {
+        if (auto work = take_finished (pending))
+          {
+            g_autoptr (GdkTexture) texture = frame_texture (work->get ());
+            gtk_picture_set_paintable (picture, GDK_PAINTABLE (texture));
+            gtk_widget_queue_draw (area);
+          }
+      }
+  };
 
   canvas_transform
   mapping (const sheet &image) const
@@ -136,21 +149,22 @@ struct pane
   }
 
   void
-  refresh ()
+  cancel ()
   {
-    if (!*page)
-      {
-        gtk_picture_set_paintable (picture, nullptr);
-        return;
-      }
-    const auto &rgb = (*page)->rgb;
-    const auto target = bind_target (
-        { DT_COLORSPACE_LIN_REC709, "", DT_INTENT_PERCEPTUAL, 0, 203 });
-    auto *texture
-        = frame_texture ({ rgb, target, {}, DT_COLORSPACE_LIN_REC709 });
-    gtk_picture_set_paintable (picture, GDK_PAINTABLE (texture));
-    g_object_unref (texture);
-    gtk_widget_queue_draw (area);
+    if (pending)
+      pending->cancel ();
+    pending.reset ();
+  }
+
+  void
+  refresh (work_queue &workers, const bound_target &target)
+  {
+    cancel ();
+    gtk_picture_set_paintable (picture, nullptr);
+    if (*page)
+      pending = workers.submit ([rgb = (*page)->rgb, target] (std::stop_token)
+                                  { return display_rgb (rgb, target); },
+                                ready.remote ());
   }
 
   void
@@ -241,8 +255,16 @@ struct editor
   GtkWidget *sizing[2]{};
   unsigned limit = 24;
   work_queue workers;
+  std::optional<window_display> display;
   std::optional<job<result>> task;
   gtk::wakeup measured{ [this] { finish (); } };
+
+  void
+  present ()
+  {
+    source.refresh (workers, display->output ().device);
+    reference.refresh (workers, display->output ().device);
+  }
 
   void
   report_message (const char *text)
@@ -253,8 +275,7 @@ struct editor
   void
   refresh ()
   {
-    source.refresh ();
-    reference.refresh ();
+    present ();
     gtk_widget_set_visible (reference.overlay,
                             current.doc.reference.has_value ());
     for (int i = 0; i < 2; ++i)
@@ -467,12 +488,22 @@ struct editor
     if (task)
       task->cancel ();
     task.reset ();
+    source.cancel ();
+    reference.cancel ();
     cancel_dialog (body);
   }
 
   explicit editor (GtkApplication *app, bool lab)
   {
     window = open_window (app, "darktable-chart");
+    display.emplace (window,
+                     bind_target ({ DT_COLORSPACE_LIN_REC709, "",
+                                    DT_INTENT_RELATIVE_COLORIMETRIC, 0, 203 }),
+                     [this] (const display_output &previous)
+                       {
+                         if (display->output ().device != previous.device)
+                           present ();
+                       });
     auto *paned = GTK_PANED (gtk_paned_new (GTK_ORIENTATION_VERTICAL));
     auto shell = show_workspace (window, GTK_WIDGET (paned));
     shell.show_sidebar (shell.left, false);

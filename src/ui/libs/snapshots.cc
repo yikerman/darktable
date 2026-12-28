@@ -390,7 +390,7 @@ struct snapshot_panel::state : std::enable_shared_from_this<state>
               _ ("wait for the preview before taking a snapshot"));
         options.variables = frame->request->options.variables;
       }
-    options.display = display_targets{ room.primary.display->output ().image,
+    options.display = display_targets{ room.primary.output.image,
                                        room.simulation, room.simulate_paper };
     saved.push_back (std::make_shared<const snapshot> (
         resolve_authored (root, doc.resources), std::move (options), input,

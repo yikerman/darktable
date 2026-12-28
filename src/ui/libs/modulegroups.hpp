@@ -12,6 +12,7 @@
 #include "ui/gui/accelerators.hpp"
 #include "ui/gui/desktop/curve.h"
 #include "ui/gui/desktop/dialogs.h"
+#include "ui/gui/display.hpp"
 #include "ui/gui/presenter.hpp"
 
 namespace dt
@@ -145,6 +146,7 @@ struct panel_content
   std::function<void (std::span<const picker_values>,
                       std::span<const picker_values>)>
       samples{};
+  std::function<void (const slider_profile &)> display{};
 };
 
 void draw_input_histogram (const paint_context &ctx,
@@ -209,6 +211,7 @@ public:
   bool expanded (instance_id id) const;
   void publish (const operation_readings &readings);
   void zoom (double scale);
+  void display (const bound_target &device);
   void samples (std::span<const picker_values> working,
                 std::span<const picker_values> lab);
   GtkBox *mask_tools () const;

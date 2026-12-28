@@ -30,7 +30,8 @@ public:
   // called from the canvas's snapshot. false draws nothing: the caller has
   // to show the texture itself, as while the first description is pending
   bool draw (GtkSnapshot *snapshot, GdkTexture *texture,
-             const render_frame &frame, const graphene_rect_t &target);
+             const render_frame &frame, const graphene_rect_t &target,
+             pixel_point origin, double zoom);
   void hide ();
 
 private:

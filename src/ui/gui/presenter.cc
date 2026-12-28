@@ -54,6 +54,7 @@ struct canvas_state
   std::shared_ptr<const decoded_image> original{};
   std::function<void ()> refresh;
   std::function<void (double)> scale_changed{};
+  gtk::connection density{};
   canvas_claim *owner = nullptr;
   struct grab
   {
@@ -151,34 +152,110 @@ _refresh (GtkWidget *widget)
 }
 }
 
-std::shared_ptr<cairo_surface_t>
-texture_surface (GdkTexture *texture)
+namespace
 {
-  const int w = gdk_texture_get_width (texture),
-            h = gdk_texture_get_height (texture);
-  std::shared_ptr<cairo_surface_t> result (
-      cairo_image_surface_create (CAIRO_FORMAT_ARGB32, w, h),
+struct DtSnapshotArea
+{
+  GtkDrawingArea parent;
+};
+using DtSnapshotAreaClass = GtkDrawingAreaClass;
+G_DEFINE_FINAL_TYPE (DtSnapshotArea, dt_snapshot_area, GTK_TYPE_DRAWING_AREA)
+
+void
+dt_snapshot_area_class_init (DtSnapshotAreaClass *type)
+{
+  GTK_WIDGET_CLASS (type)->snapshot
+      = gtk::entry<+[] (GtkWidget *widget, GtkSnapshot *snapshot)
+                     {
+                       if (const auto *draw
+                           = gtk::attached<snapshot_draw> (widget))
+                         (*draw) (snapshot, gtk_widget_get_width (widget),
+                                  gtk_widget_get_height (widget),
+                                  gtk_widget_get_scale_factor (widget));
+                     }>;
+}
+
+void
+dt_snapshot_area_init (DtSnapshotArea *)
+{
+}
+}
+
+GtkWidget *
+snapshot_area (const char *label, int width, int height, snapshot_draw draw,
+               GtkAccessibleRole role)
+{
+  auto *widget = GTK_WIDGET (g_object_new (
+      dt_snapshot_area_get_type (), "accessible-role", role, "content-width",
+      width, "content-height", height, nullptr));
+  gtk_accessible_update_property (GTK_ACCESSIBLE (widget),
+                                  GTK_ACCESSIBLE_PROPERTY_LABEL, label, -1);
+  gtk::attach<snapshot_draw> (widget, std::move (draw));
+  gtk_widget_set_overflow (widget, GTK_OVERFLOW_HIDDEN);
+  return widget;
+}
+
+static GdkTexture *
+_texture (int width, int height, std::size_t stride, GBytes *bytes,
+          GdkMemoryFormat format, GdkColorState *color)
+{
+  g_autoptr (GdkMemoryTextureBuilder) builder
+      = gdk_memory_texture_builder_new ();
+  gdk_memory_texture_builder_set_width (builder, width);
+  gdk_memory_texture_builder_set_height (builder, height);
+  gdk_memory_texture_builder_set_stride (builder, stride);
+  gdk_memory_texture_builder_set_bytes (builder, bytes);
+  gdk_memory_texture_builder_set_format (builder, format);
+  gdk_memory_texture_builder_set_color_state (builder, color);
+  return gdk_memory_texture_builder_build (builder);
+}
+
+void
+snapshot_raster (GtkSnapshot *snapshot, int width, int height, int scale,
+                 const std::function<void (cairo_t *)> &draw)
+{
+  const std::shared_ptr<cairo_surface_t> surface (
+      cairo_image_surface_create (CAIRO_FORMAT_ARGB32, width * scale,
+                                  height * scale),
       cairo_surface_destroy);
-  if (cairo_surface_status (result.get ()) != CAIRO_STATUS_SUCCESS)
+  cairo_surface_set_device_scale (surface.get (), scale, scale);
+  {
+    const std::unique_ptr<cairo_t, decltype (&cairo_destroy)> cr (
+        cairo_create (surface.get ()), cairo_destroy);
+    draw (cr.get ());
+  }
+  cairo_surface_flush (surface.get ());
+  if (cairo_surface_status (surface.get ()) != CAIRO_STATUS_SUCCESS)
     throw std::bad_alloc ();
-  auto *download = gdk_texture_downloader_new (texture);
-  gdk_texture_downloader_set_format (download, GDK_MEMORY_DEFAULT);
-  auto *srgb = gdk_color_state_get_srgb ();
-  gdk_texture_downloader_set_color_state (download, srgb);
-  gdk_color_state_unref (srgb);
-  gdk_texture_downloader_download_into (
-      download, cairo_image_surface_get_data (result.get ()),
-      cairo_image_surface_get_stride (result.get ()));
-  gdk_texture_downloader_free (download);
-  cairo_surface_mark_dirty (result.get ());
-  return result;
+  const auto stride = cairo_image_surface_get_stride (surface.get ());
+  g_autoptr (GBytes) bytes
+      = gtk::bytes (cairo_image_surface_get_data (surface.get ()),
+                    std::size_t (stride) * height * scale, surface);
+  g_autoptr (GdkColorState) srgb = gdk_color_state_get_srgb ();
+  g_autoptr (GdkTexture) texture = _texture (
+      width * scale, height * scale, stride, bytes, GDK_MEMORY_DEFAULT, srgb);
+  const auto area = GRAPHENE_RECT_INIT (0, 0, float (width), float (height));
+  gtk_snapshot_append_texture (snapshot, texture, &area);
+}
+
+render_frame
+display_rgb (const image_buffer &rgb, const bound_target &device)
+{
+  render_frame frame{ rgb,
+                      bind_target ({ DT_COLORSPACE_LIN_REC709, "",
+                                     DT_INTENT_RELATIVE_COLORIMETRIC, 0,
+                                     203 }),
+                      display_targets{ device }, DT_COLORSPACE_LIN_REC709 };
+  if (device.profile)
+    frame.monitor_codes = encode_frame (frame);
+  return frame;
 }
 
 GdkTexture *
 frame_texture (const render_frame &frame)
 {
-  // GDK's surfaces are untagged: they pass sRGB codes to the monitor, or
-  // to the compositor, unchanged. codes for a monitor profile go the same way
+  // LCMS already produced the monitor codes. sRGB preserves them on an
+  // unmanaged desktop
   const auto &pixels
       = frame.monitor_codes ? *frame.monitor_codes : frame.pixels;
   if (pixels.format ()
@@ -186,7 +263,7 @@ frame_texture (const render_frame &frame)
     throw std::invalid_argument ("display requires straight RGBA");
   const auto bounds = pixels.bounds ();
   const auto *host = &pixels (bounds.x, bounds.y);
-  GdkColorState *color;
+  g_autoptr (GdkColorState) color = nullptr;
   if (frame.monitor_codes)
     color = gdk_color_state_get_srgb ();
   else
@@ -207,24 +284,22 @@ frame_texture (const render_frame &frame)
   const auto stride = pixels.row_stride () * sizeof (float);
   const auto length
       = (bounds.height - 1) * stride + bounds.width * 4 * sizeof (float);
-  auto *bytes = gtk::bytes (host, length, pixels);
-  auto *builder = gdk_memory_texture_builder_new ();
-  gdk_memory_texture_builder_set_width (builder, bounds.width);
-  gdk_memory_texture_builder_set_height (builder, bounds.height);
-  gdk_memory_texture_builder_set_stride (builder, stride);
-  gdk_memory_texture_builder_set_bytes (builder, bytes);
-  gdk_memory_texture_builder_set_format (builder,
-                                         GDK_MEMORY_R32G32B32A32_FLOAT);
-  gdk_memory_texture_builder_set_color_state (builder, color);
-  gdk_color_state_unref (color);
-  auto *texture = gdk_memory_texture_builder_build (builder);
-  g_bytes_unref (bytes);
-  g_object_unref (builder);
-  return texture;
+  g_autoptr (GBytes) bytes = gtk::bytes (host, length, pixels);
+  return _texture (bounds.width, bounds.height, stride, bytes,
+                   GDK_MEMORY_R32G32B32A32_FLOAT, color);
 }
 
 namespace
 {
+static double
+_density (GtkWidget *widget)
+{
+  if (auto *native = gtk_widget_get_native (widget))
+    if (auto *surface = gtk_native_get_surface (native))
+      return gdk_surface_get_scale (surface);
+  return gtk_widget_get_scale_factor (widget);
+}
+
 static void
 _snapshot (GtkWidget *widget, GtkSnapshot *snapshot)
 {
@@ -273,12 +348,12 @@ _snapshot (GtkWidget *widget, GtkSnapshot *snapshot)
 #ifdef DT_WAYLAND
   if (!state.layer
       || !state.layer->draw (snapshot, state.texture.get (), *state.presented,
-                             rect))
+                             rect, map->origin, map->scale))
 #endif
     {
       // scale quantized values directly to device pixels, without an
       // intermediate logical-pixel raster on the Cairo renderer
-      const auto device = gtk_widget_get_scale_factor (widget);
+      const auto device = _density (widget);
       if (map->scale * device > 1 && state.original)
         {
           gtk_snapshot_save (snapshot);
@@ -359,8 +434,7 @@ _scale_changed (GtkWidget *widget)
     moved ();
   if (const auto &notify = _state (widget).scale_changed)
     if (const auto map = canvas_mapping (widget))
-      notify (map->scale * map->grid.scale
-              * gtk_widget_get_scale_factor (widget));
+      notify (map->scale * map->grid.scale * _density (widget));
 }
 
 static void
@@ -388,8 +462,6 @@ dt_canvas_init (DtCanvas *canvas)
 {
   auto *widget = GTK_WIDGET (canvas);
   gtk::attach<canvas_state> (widget);
-  gtk::on (widget, "notify::scale-factor",
-           [widget] { _scale_changed (widget); });
   gtk_widget_set_overflow (widget, GTK_OVERFLOW_HIDDEN);
   gtk_widget_set_focusable (widget, true);
   gtk_widget_set_hexpand (widget, true);
@@ -399,6 +471,14 @@ dt_canvas_init (DtCanvas *canvas)
              {
                auto &state = _state (self);
                state.view->show ();
+               auto *surface
+                   = gtk_native_get_surface (gtk_widget_get_native (self));
+               state.density = gtk::connect (surface, "notify::scale",
+                                             [self]
+                                               {
+                                                 _scale_changed (self);
+                                                 gtk_widget_queue_draw (self);
+                                               });
 #ifdef DT_WAYLAND
                if (wayland_layer::supported (gtk_widget_get_display (self)))
                  state.layer = std::make_unique<wayland_layer> (self);
@@ -408,6 +488,7 @@ dt_canvas_init (DtCanvas *canvas)
            [] (GtkWidget *self)
              {
                auto &state = _state (self);
+               state.density = {};
                state.hide ();
 #ifdef DT_WAYLAND
                state.layer.reset ();
@@ -437,8 +518,7 @@ _factor (GtkWidget *canvas, pixel_rect bounds, sample_grid grid)
       factor = std::max (sx, sy);
       break;
     case zoom_mode::fixed:
-      factor = state.zoom.scale
-               / (grid.scale * gtk_widget_get_scale_factor (canvas));
+      factor = state.zoom.scale / (grid.scale * _density (canvas));
       break;
     }
   return factor;
@@ -449,8 +529,7 @@ canvas_grid (GtkWidget *canvas, pixel_rect native)
 {
   if (!gtk_widget_get_width (canvas) || !gtk_widget_get_height (canvas))
     return {};
-  const auto device
-      = _factor (canvas, native, {}) * gtk_widget_get_scale_factor (canvas);
+  const auto device = _factor (canvas, native, {}) * _density (canvas);
   return { std::min (1., device) };
 }
 
@@ -465,7 +544,7 @@ canvas_mapping (GtkWidget *canvas)
   const auto &pixels = state.displayed->frame->pixels;
   const auto bounds = pixels.bounds ();
   double factor = _factor (canvas, bounds, pixels.grid ());
-  const auto device = gtk_widget_get_scale_factor (canvas);
+  const auto device = _density (canvas);
   const bool exact = std::abs (factor * device - 1) < 1e-8;
   if (exact)
     factor = 1. / device;
@@ -567,8 +646,7 @@ canvas_magnification (GtkWidget *canvas)
 {
   auto zoom = _state (canvas).zoom;
   if (const auto map = canvas_mapping (canvas))
-    zoom.scale
-        = map->scale * map->grid.scale * gtk_widget_get_scale_factor (canvas);
+    zoom.scale = map->scale * map->grid.scale * _density (canvas);
   return zoom;
 }
 
@@ -631,7 +709,7 @@ struct viewport
     const auto &image = _state (canvas).displayed->frame->pixels;
     fit = std::min (width / image.bounds ().width,
                     height / image.bounds ().height)
-          * image.grid ().scale * gtk_widget_get_scale_factor (canvas);
+          * image.grid ().scale * _density (canvas);
   }
   double
   constrain (double old, double value, bool locked) const

@@ -988,10 +988,8 @@ struct scopes::state : std::enable_shared_from_this<state>
   }
 
   void
-  draw (const paint_context &paint)
+  draw (cairo_t *cr, int w, int h)
   {
-    auto *cr = paint.cr;
-    const int w = paint.width, h = paint.height;
     const int part = selected == mode::split ? w / 2 : w;
     cairo_set_source_rgb (cr, .37, .37, .37);
     cairo_paint (cr);
@@ -1279,12 +1277,15 @@ struct scopes::state : std::enable_shared_from_this<state>
       if (get (group, "vectorscope") == spaces[i])
         type = scope_space (i);
 
-    area = drawing_area (_ ("RGB scope"), 140, height,
-                         [weak = weak_from_this ()] (const paint_context &p)
-                           {
-                             if (auto s = weak.lock ())
-                               s->draw (p);
-                           });
+    area = snapshot_area (_ ("RGB scope"), 140, height,
+                          [weak = weak_from_this ()] (GtkSnapshot *snapshot,
+                                                      int w, int h, int scale)
+                            {
+                              if (auto s = weak.lock ())
+                                snapshot_raster (snapshot, w, h, scale,
+                                                 [&] (cairo_t *cr)
+                                                   { s->draw (cr, w, h); });
+                            });
     gtk_overlay_set_child (overlay.get (), area);
     tools = gtk_box_new (GTK_ORIENTATION_VERTICAL, 1);
     gtk_widget_set_valign (tools, GTK_ALIGN_START);

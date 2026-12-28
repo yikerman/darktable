@@ -9,6 +9,7 @@
 #include "catalog/activity.h"
 #include "catalog/library.h"
 #include "ui/gui/desktop/input.h"
+#include "ui/gui/preferences_dialogs.hpp"
 #include "ui/views/darkroom.hpp"
 #include "ui/views/preview.hpp"
 
@@ -172,10 +173,13 @@ desk::desk (GtkApplication *app, options options)
       host.get (), preference,
       [this] (const display_output &previous)
         {
-          const auto &next = screen->output ();
-          if (next.device != previous.device || next.scale != previous.scale)
+          if (screen->output ().device != previous.device
+              || screen->output ().scale != previous.scale)
             refresh_display ();
-        });
+          else if (auto *room = editor ())
+            room->set_monitor (preference, secondary_source);
+        },
+      source);
 
   collection.refresh (database);
   collection.observe ([this] { changed (); });
@@ -967,6 +971,7 @@ desk::refresh_display ()
     strip->set_loader (thumbnails ());
   if (shown.display)
     shown.display ();
+  utilities->display ();
 }
 
 void
@@ -980,13 +985,65 @@ desk::set_engine (std::shared_ptr<render_dispatch> next)
 }
 
 void
-desk::set_monitor (bound_target next)
+desk::set_monitor (bound_target next, display_profile_source primary,
+                   display_profile_source secondary, const std::string &file)
+{
+  if (profile)
+    profile->cancel ();
+  profile.reset ();
+  source = primary;
+  secondary_source = secondary;
+  prefer (std::move (next));
+  if (file.empty ())
+    return;
+  profile = queue.submit (
+      [file, settings = preference.settings] (
+          std::stop_token) mutable -> std::optional<bound_target>
+        {
+          settings.type = DT_COLORSPACE_FILE;
+          try
+            {
+              auto target = files::bind_profile (settings, file);
+              if (target.model == color_model::rgb)
+                return target;
+            }
+          catch (const std::invalid_argument &)
+            {
+            }
+          return {};
+        },
+      loaded_profile.remote ());
+}
+
+void
+desk::accept_profile ()
+{
+  auto ready = take_finished (profile);
+  if (!ready || !host)
+    return;
+  if (auto target = ready->get ())
+    prefer (std::move (*target));
+  else
+    {
+      g_autofree char *text = g_strdup_printf (
+          _ ("display profile file `%s' is unusable, using the system's "
+             "display profile"),
+          settings ().text ("ui_last", "display_profile_file").c_str ());
+      report (text, severity::warning);
+    }
+}
+
+void
+desk::prefer (bound_target next)
 {
   preference = std::move (next);
   if (!screen)
     return;
-  screen->prefer (preference);
-  refresh_display ();
+  const auto previous = screen->output ();
+  screen->prefer (preference, source);
+  // the second window can still need a new preference on a managed primary
+  if (previous == screen->output () && editor ())
+    editor ()->set_monitor (preference, secondary_source);
 }
 
 module_hooks
@@ -1086,7 +1143,7 @@ desk::close ()
 bool
 desk::busy () const
 {
-  return pending || board.busy () || (shown.busy && shown.busy ())
+  return pending || profile || board.busy () || (shown.busy && shown.busy ())
          || (table () && table ()->busy ());
 }
 }

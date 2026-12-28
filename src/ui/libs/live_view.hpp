@@ -15,7 +15,7 @@ namespace dt::camera
 {
 struct live_view
 {
-  using surface = std::shared_ptr<cairo_surface_t>;
+  using surface = std::shared_ptr<GdkTexture>;
   surface image, reference;
   std::optional<scope_counts> histogram;
   unsigned rotation = 0, side = 0, mode = 0, guide = 0;
@@ -24,7 +24,7 @@ struct live_view
 
   void show (const render_frame &frame);
   void compare (const render_frame &frame);
-  void paint (const paint_context &ctx);
+  void paint (GtkSnapshot *snapshot, int width, int height, int scale);
   void scope (const paint_context &ctx) const;
   void drag (drag_phase phase, pointer_sample p);
   void reset_zoom ();

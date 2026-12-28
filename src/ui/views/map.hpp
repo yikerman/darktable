@@ -28,6 +28,7 @@ public:
   GtkWidget *canvas () const;
   geo::viewport viewport () const;
   void refresh ();
+  void set_loader (thumb_table::loader load);
   bool busy () const;
   void local_tiles (std::filesystem::path directory);
   void load_track (std::filesystem::path path);

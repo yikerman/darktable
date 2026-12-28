@@ -24,37 +24,6 @@ namespace
 {
 using namespace printing;
 
-struct DtSheet
-{
-  GtkWidget parent;
-};
-
-using DtSheetClass = GtkWidgetClass;
-G_DEFINE_FINAL_TYPE (DtSheet, dt_sheet, GTK_TYPE_WIDGET)
-
-struct sheet_content
-{
-  std::function<void (GtkSnapshot *)> draw;
-};
-
-void
-_snapshot (GtkWidget *widget, GtkSnapshot *snapshot)
-{
-  if (const auto *content = gtk::attached<sheet_content> (widget))
-    content->draw (snapshot);
-}
-
-void
-dt_sheet_class_init (DtSheetClass *type)
-{
-  type->snapshot = gtk::entry<_snapshot>;
-}
-
-void
-dt_sheet_init (DtSheet *)
-{
-}
-
 struct canvas_map
 {
   double left, top, scale;
@@ -123,8 +92,9 @@ struct print_view::state : std::enable_shared_from_this<state>
   gtk::owned<GtkBox> side
       = gtk::hold (GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 8)));
   GtkWidget *root = gtk_box_new (GTK_ORIENTATION_VERTICAL, 6);
-  GtkWidget *canvas
-      = GTK_WIDGET (g_object_new (dt_sheet_get_type (), nullptr));
+  GtkWidget *canvas = snapshot_area (_ ("print preview"), 240, 240,
+                                     [this] (GtkSnapshot *s, int, int, int)
+                                       { snapshot (s); });
   GtkLabel *status = GTK_LABEL (gtk_label_new (nullptr));
   GtkBox *notice = GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 8));
   GtkLabel *warning = GTK_LABEL (gtk_label_new (nullptr));
@@ -175,13 +145,7 @@ struct print_view::state : std::enable_shared_from_this<state>
     gtk_widget_set_focusable (canvas, true);
     gtk_widget_set_hexpand (canvas, true);
     gtk_widget_set_vexpand (canvas, true);
-    gtk_widget_set_size_request (canvas, 240, 240);
     gtk_widget_set_name (canvas, "print-page");
-    gtk_accessible_update_property (GTK_ACCESSIBLE (canvas),
-                                    GTK_ACCESSIBLE_PROPERTY_LABEL,
-                                    _ ("print preview"), -1);
-    gtk::attach<sheet_content> (canvas,
-                                [this] (GtkSnapshot *s) { snapshot (s); });
     gtk_label_set_max_width_chars (warning, 52);
     gtk_label_set_wrap_mode (warning, PANGO_WRAP_WORD_CHAR);
     gtk_widget_set_hexpand (GTK_WIDGET (warning), true);
@@ -320,7 +284,7 @@ struct print_view::state : std::enable_shared_from_this<state>
       unbind_transfer (strip->widget ());
     strip.reset ();
     controls.reset ();
-    gtk::detach<sheet_content> (canvas);
+    gtk::detach<snapshot_draw> (canvas);
     g_object_unref (root);
   }
 

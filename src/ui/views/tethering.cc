@@ -8,6 +8,7 @@
 #include "ui/views/tethering.hpp"
 #include "ui/gtk_ffi.hpp"
 #include "ui/gui/preferences_dialogs.hpp"
+#include "ui/gui/presenter.hpp"
 #include "ui/libs/live_view.hpp"
 
 #include <algorithm>
@@ -989,13 +990,13 @@ struct tether_view::state : std::enable_shared_from_this<state>
     auto *picture = _box (center, GTK_ORIENTATION_VERTICAL);
     gtk_widget_set_hexpand (GTK_WIDGET (picture), true);
     info = _label (picture);
-    canvas
-        = drawing_area (_ ("tethered photograph"), 180, 130,
-                        [weak = weak_from_this ()] (const paint_context &ctx)
-                          {
-                            if (auto s = weak.lock ())
-                              s->display.paint (ctx);
-                          });
+    canvas = snapshot_area (_ ("tethered photograph"), 180, 130,
+                            [weak = weak_from_this ()] (
+                                GtkSnapshot *snapshot, int w, int h, int scale)
+                              {
+                                if (auto s = weak.lock ())
+                                  s->display.paint (snapshot, w, h, scale);
+                              });
     gtk_widget_set_vexpand (canvas, true);
     gtk_widget_set_hexpand (canvas, true);
     gtk_widget_set_focusable (canvas, true);
@@ -1151,12 +1152,16 @@ struct tether_view::state : std::enable_shared_from_this<state>
         run ([] (state &s)
                { s.control.download (_selected (s.card, s.objects)); }));
 
-    scope = drawing_area (_ ("RGB histogram"), 180, 95,
-                          [weak = weak_from_this ()] (const paint_context &ctx)
-                            {
-                              if (auto s = weak.lock ())
-                                s->display.scope (ctx);
-                            });
+    scope = snapshot_area (
+        _ ("RGB histogram"), 180, 95,
+        [weak = weak_from_this ()] (GtkSnapshot *snapshot, int w, int h,
+                                    int scale)
+          {
+            if (auto s = weak.lock ())
+              snapshot_raster (
+                  snapshot, w, h, scale, [&] (cairo_t *cr)
+                    { s->display.scope ({ cr, w, h, scale, {}, {} }); });
+          });
     auto *shown = files::group (panel, _ ("live view settings"));
     focus = _box (shown, hosted ? GTK_ORIENTATION_VERTICAL
                                 : GTK_ORIENTATION_HORIZONTAL);

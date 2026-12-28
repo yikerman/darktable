@@ -288,11 +288,12 @@ main ()
   check (verify (dense, codes));
 
   // one image pixel on one device pixel, at any whole device position
-  dense.show (request, 1440, 1200, [] (int x, int y)
+  dense.show (request, 1400, 1200, [] (int x, int y)
                 { return (x + y) % 2 ? rgb{ 1, 1, 1 } : rgb{ 0, 0, 0 }; });
   fit_canvas (dense.canvas);
-  zoom_canvas (dense.canvas, { 0, 0 },
-               1 / (1.5 * canvas_mapping (dense.canvas)->scale));
+  set_magnification (dense.canvas, { zoom_mode::fixed, 1. });
+  check (std::abs (canvas_mapping (dense.canvas)->scale * dense.scale - 1.)
+         < 1e-9);
   for (int device : { 31, 32, 40 })
     {
       const auto map = canvas_mapping (dense.canvas).value ();

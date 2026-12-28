@@ -68,7 +68,10 @@ darkroom::darkroom (editor_host place, catalog_store &store,
 {
   gtk_widget_set_hexpand (GTK_WIDGET (center.get ()), true);
   gtk_box_append (stage.get (), GTK_WIDGET (center.get ()));
-  follow_display (primary);
+  if (host.output)
+    primary.output = *host.output;
+  else
+    follow_display (primary);
   proof_label = gtk_drawing_area_new ();
   gtk::attach<std::string> (proof_label);
   gtk::draw (
@@ -723,6 +726,7 @@ darkroom::bind_panels ()
     last_id = std::max (last_id, item.id.value);
   auto hooks = host.modules;
   hooks.preferences = host.preferences;
+  hooks.monitor = [this] { return primary.output.device; };
   hooks.harmony = graphs->services ();
   hooks.redraw_canvas
       = [this] { gtk_widget_queue_draw (primary.canvas.get ()); };
@@ -998,26 +1002,36 @@ darkroom::set_engine (std::shared_ptr<render_dispatch> engine)
 }
 
 void
-darkroom::set_monitor (bound_target preference)
+darkroom::set_monitor (bound_target preference,
+                       display_profile_source secondary)
 {
-  for (auto *s : { &primary, &second })
-    {
-      s->monitor = preference;
-      if (s->display)
-        s->display->prefer (preference);
-    }
+  if (host.output)
+    present_on (primary, *host.output);
+  else
+    primary.display->prefer (preference);
+  second.source = secondary;
+  second.monitor = std::move (preference);
+  if (second.display)
+    second.display->prefer (second.monitor, secondary);
+}
+
+void
+darkroom::present_on (screen &s, const display_output &output)
+{
+  const auto previous = std::exchange (s.output, output);
+  if (&s == &primary && modules && previous.device != output.device)
+    modules->display (output.device);
+  if (s.view && output.image != previous.image)
+    request (s);
 }
 
 void
 darkroom::follow_display (screen &s)
 {
   s.display = std::make_unique<window_display> (
-      s.window.get (), s.monitor,
-      [this, &s] (const display_output &previous)
-        {
-          if (s.view && s.display->output ().image != previous.image)
-            request (s);
-        });
+      s.window.get (), s.monitor, [this, &s] (const display_output &)
+        { present_on (s, s.display->output ()); }, s.source);
+  present_on (s, s.display->output ());
 }
 
 void
@@ -1555,8 +1569,8 @@ darkroom::request (screen &s)
         if (reading.kind == measurement_kind::histogram
             || reading.kind == measurement_kind::waveform)
           reading.region = options.region;
-      options.display = display_targets{ s.display->output ().image,
-                                         simulation, simulate_paper };
+      options.display
+          = display_targets{ s.output.image, simulation, simulate_paper };
       std::erase_if (s.readings,
                      [&] (const auto &reading)
                        {

@@ -237,6 +237,7 @@ struct panel_stack::state : std::enable_shared_from_this<state>
       reveal; // set while the pages are placed elsewhere
   module_hooks hooks;
   std::vector<row> rows;
+  slider_profile sliders;
   recipe_name last_preset;
   std::optional<color_document> document;
   std::vector<color_row> colors;
@@ -1036,6 +1037,9 @@ struct panel_stack::state : std::enable_shared_from_this<state>
     gtk::on (enabled, "toggled", std::move (toggle));
     auto projection
         = def && def->quick ? def->quick (context, id) : panel_content{};
+    for (const auto *panel : { &content, &projection })
+      if (panel->display)
+        panel->display (sliders);
     bind_presets (content.widget);
     bind_presets (projection.widget);
     if (projection.widget)
@@ -1221,6 +1225,8 @@ panel_stack::panel_stack (GtkBox *parent, catalog_store &store,
     { return document.own (std::move (asset)); };
   binding->context.asset = [&document = binding->image->document] (asset_id id)
     { return document.resources.assets.at (id); };
+  if (hooks.monitor)
+    binding->sliders = slider_profile (hooks.monitor ());
   binding->context.layers
       = { &binding->image->document, std::move (hooks.current_photo),
           std::move (hooks.monitor),
@@ -1295,6 +1301,16 @@ panel_stack::samples (std::span<const picker_values> working,
   for (const auto &r : binding->rows)
     if (r.content.samples)
       r.content.samples (working, lab);
+}
+
+void
+panel_stack::display (const bound_target &device)
+{
+  binding->sliders = slider_profile (device);
+  for (const auto &r : binding->rows)
+    for (const auto *panel : { &r.content, &r.quick })
+      if (panel->display)
+        panel->display (binding->sliders);
 }
 
 void

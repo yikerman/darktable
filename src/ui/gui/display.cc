@@ -6,6 +6,9 @@
 */
 
 #include "ui/gui/display.hpp"
+#include "codecs/icc.h"
+#include "codecs/output_tags.h"
+#include "runtime/point.h"
 #include "ui/gtk_ffi.hpp"
 #include "ui/platform/display.hpp"
 
@@ -15,6 +18,49 @@
 
 namespace dt
 {
+slider_profile::slider_profile (const bound_target &device)
+{
+  // the compositor takes the whole GTK interface in sRGB
+  if (!device.profile
+      && (device.linear_rgb || device.settings.type == DT_COLORSPACE_SRGB))
+    return;
+  const auto primaries = delivery_primaries (device);
+  const auto bytes = output_icc (device);
+  if (!primaries || !bytes)
+    return;
+  const auto icc = icc::open (*bytes);
+  decltype (curves) inverse;
+  std::size_t c = 0;
+  for (auto tag : { cmsSigRedTRCTag, cmsSigGreenTRCTag, cmsSigBlueTRCTag })
+    {
+      const auto *curve
+          = static_cast<const cmsToneCurve *> (cmsReadTag (icc.get (), tag));
+      if (!curve)
+        return;
+      auto &trc = inverse[c++];
+      trc.reset (cmsReverseToneCurve (curve), cmsFreeToneCurve);
+      if (!trc)
+        return;
+    }
+  curves = std::move (inverse);
+  from_srgb = matrix_between (working_profile (DT_COLORSPACE_LIN_REC709),
+                              *primaries);
+}
+
+GdkRGBA
+slider_profile::encode (double r, double g, double b) const
+{
+  const auto code = [this] (int c, double value)
+    {
+      if (curves[c])
+        return cmsEvalToneCurveFloat (curves[c].get (), value);
+      return float (value <= .0031308
+                        ? 12.92 * value
+                        : 1.055 * std::pow (value, 1. / 2.4) - .055);
+    };
+  return { code (0, r), code (1, g), code (2, b), 1 };
+}
+
 double
 settled_headroom (double peak)
 {

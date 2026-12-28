@@ -27,34 +27,30 @@ namespace
 {
 using geo::point;
 using geo::screen_point;
-using surface = std::shared_ptr<cairo_surface_t>;
+using texture = gtk::owned<GdkTexture>;
 
-surface
+texture
 _decode (const std::string &bytes)
 {
-  g_autoptr (GBytes) data = g_bytes_new_static (bytes.data (), bytes.size ());
+  g_autoptr (GBytes) data = g_bytes_new (bytes.data (), bytes.size ());
   g_autoptr (GError) error = nullptr;
-  g_autoptr (GdkTexture) texture = gdk_texture_new_from_bytes (data, &error);
-  if (!texture)
+  texture image (gdk_texture_new_from_bytes (data, &error));
+  if (!image)
     throw std::runtime_error (error->message);
-  return texture_surface (texture);
+  return image;
 }
 
 void
-_draw (cairo_t *cr, const surface &image, double x, double y, double side)
+_draw (GtkSnapshot *snapshot, const texture &image, double x, double y,
+       double side)
 {
-  const int w = cairo_image_surface_get_width (image.get ()),
-            h = cairo_image_surface_get_height (image.get ());
+  const int w = gdk_texture_get_width (image.get ()),
+            h = gdk_texture_get_height (image.get ());
   const double scale = side / std::max (w, h);
-  cairo_save (cr);
-  cairo_translate (cr, x + (side - w * scale) * .5,
-                   y + (side - h * scale) * .5);
-  cairo_scale (cr, scale, scale);
-  cairo_set_source_surface (cr, image.get (), 0, 0);
-  cairo_pattern_set_extend (cairo_get_source (cr), CAIRO_EXTEND_PAD);
-  cairo_rectangle (cr, 0, 0, w, h);
-  cairo_fill (cr);
-  cairo_restore (cr);
+  graphene_rect_t bounds;
+  graphene_rect_init (&bounds, x + (side - w * scale) * .5,
+                      y + (side - h * scale) * .5, w * scale, h * scale);
+  gtk_snapshot_append_texture (snapshot, image.get (), &bounds);
 }
 
 bool
@@ -68,7 +64,7 @@ _ready (const auto &work)
 // ticket revokes publication even if the worker finishes after cancellation
 template <typename Key, typename Result> struct pictures
 {
-  std::map<Key, surface> images;
+  std::map<Key, texture> images;
   std::map<Key, job<Result>> requests;
 
   void
@@ -318,9 +314,8 @@ struct map_view::state : std::enable_shared_from_this<state>
         [&] (const thumbnail_result &result)
           {
             if (!browse.current (result.ticket->cell))
-              return surface{};
-            g_autoptr (GdkTexture) image = frame_texture (result.frame);
-            return texture_surface (image);
+              return texture{};
+            return texture (frame_texture (result.frame));
           },
         fail);
     request ();
@@ -1024,12 +1019,12 @@ struct map_view::state : std::enable_shared_from_this<state>
   {
     auto weak = weak_from_this ();
     auto *box = _row (GTK_BOX (root));
-    canvas = drawing_area (
+    canvas = snapshot_area (
         _ ("photo map"), 180, 140,
-        [weak] (const paint_context &ctx)
+        [weak] (GtkSnapshot *snapshot, int w, int h, int)
           {
             if (auto self = weak.lock ())
-              self->draw (ctx);
+              self->draw (snapshot, w, h);
           },
         GTK_ACCESSIBLE_ROLE_GROUP);
     gtk_widget_set_hexpand (canvas, true);
@@ -1149,9 +1144,10 @@ struct map_view::state : std::enable_shared_from_this<state>
   }
 
   void
-  draw (const paint_context &ctx) const
+  draw (GtkSnapshot *snapshot, int w, int h) const
   {
-    auto *cr = ctx.cr;
+    const auto area = GRAPHENE_RECT_INIT (0, 0, float (w), float (h));
+    auto *cr = gtk_snapshot_append_cairo (snapshot, &area);
     cairo_set_source_rgb (cr, .14, .17, .19);
     cairo_paint (cr);
     for (const auto &tile : view.tiles ())
@@ -1159,7 +1155,7 @@ struct map_view::state : std::enable_shared_from_this<state>
         const auto xy = tile.corner;
         auto it = tiles.images.find (tile.id);
         if (it != tiles.images.end () && it->second)
-          _draw (cr, it->second, xy.x, xy.y, tile.side);
+          _draw (snapshot, it->second, xy.x, xy.y, tile.side);
         else
           {
             cairo_set_source_rgb (cr, .18, .23, .25);
@@ -1175,6 +1171,8 @@ struct map_view::state : std::enable_shared_from_this<state>
             cairo_show_text (cr, label.c_str ());
           }
       }
+    cairo_destroy (cr);
+    cr = gtk_snapshot_append_cairo (snapshot, &area);
     cairo_set_line_width (cr, 2);
     cairo_set_source_rgb (cr, .3, .92, .85);
     for (std::size_t i = 0; i < areas.size (); ++i)
@@ -1206,15 +1204,19 @@ struct map_view::state : std::enable_shared_from_this<state>
           }
         cairo_stroke (cr);
       }
+    cairo_destroy (cr);
+    for (const auto &marker : markers)
+      if (const auto it = thumbs.images.find (marker.versions.front ());
+          it != thumbs.images.end () && it->second)
+        _draw (snapshot, it->second, marker.position.x - 28,
+               marker.position.y - 64, 56);
+    cr = gtk_snapshot_append_cairo (snapshot, &area);
     for (const auto &marker : markers)
       {
         const auto p = marker.position;
         const auto selected = std::ranges::any_of (
             marker.versions,
             [&] (auto id) { return browse.selection ().contains (id); });
-        if (const auto it = thumbs.images.find (marker.versions.front ());
-            it != thumbs.images.end () && it->second)
-          _draw (cr, it->second, p.x - 28, p.y - 64, 56);
         if (selected)
           cairo_set_source_rgb (cr, 1, .66, .20);
         else
@@ -1262,7 +1264,8 @@ struct map_view::state : std::enable_shared_from_this<state>
         caption (coords, 21);
       }
     if (std::holds_alternative<geo::openstreetmap> (source))
-      caption ("© OpenStreetMap contributors", ctx.height - 10);
+      caption ("© OpenStreetMap contributors", h - 10);
+    cairo_destroy (cr);
   }
 };
 
@@ -1297,6 +1300,15 @@ void
 map_view::refresh ()
 {
   data->refresh ();
+}
+void
+map_view::set_loader (thumb_table::loader load)
+{
+  data->thumbs.clear ();
+  data->loader = std::move (load);
+  data->strip->set_loader (data->loader);
+  data->request ();
+  gtk_widget_queue_draw (data->canvas);
 }
 bool
 map_view::busy () const

@@ -123,28 +123,29 @@ const std::array patterns{
                         "$(FILE_FOLDER)/$(FILE.NAME)_upscale" }
 };
 
-using surface = std::shared_ptr<cairo_surface_t>;
-surface
-_surface (const image_buffer &pixels)
-{
-  auto settings = DT_COLOR_TARGET_NONE;
-  settings.type = DT_COLORSPACE_LIN_REC709;
-  render_frame frame{ pixels, bind_target (settings), {}, settings.type };
-  g_autoptr (GdkTexture) texture = frame_texture (frame);
-  return texture_surface (texture);
-}
-
 struct restore_panel : std::enable_shared_from_this<restore_panel>
 {
   desk &host;
   settings_store &store;
   GtkWidget *box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 4),
-            *book = gtk_notebook_new (), *canvas = gtk_drawing_area_new (),
+            *book = gtk_notebook_new (), *canvas = nullptr,
             *process = gtk_button_new_with_label (_ ("process")),
             *notice = gtk_label_new (""),
             *output = gtk_box_new (GTK_ORIENTATION_VERTICAL, 2),
             *stamp = nullptr, *wide = nullptr, *pattern = gtk_entry_new ();
-  std::array<surface, 2> comparison;
+  std::array<gtk::owned<GdkTexture>, 2> comparison;
+  std::optional<restoration_preview> preview;
+  std::optional<job<std::array<render_frame, 2>>> rendering;
+  gtk::wakeup loaded{ [this]
+                        {
+                          if (auto ready = take_finished (rendering))
+                            {
+                              const auto frames = ready->get ();
+                              comparison[0].reset (frame_texture (frames[0]));
+                              comparison[1].reset (frame_texture (frames[1]));
+                              gtk_widget_queue_draw (canvas);
+                            }
+                        } };
   double split = .5, zoom = 1;
   std::optional<job<restoration_preview>> pending;
   gtk::wakeup done{ [this] { finish (); } };
@@ -198,8 +199,8 @@ struct restore_panel : std::enable_shared_from_this<restore_panel>
       pending->cancel ();
     pending.reset ();
     delay = {};
-    comparison = {};
-    gtk_widget_queue_draw (canvas);
+    preview.reset ();
+    display ();
     gtk_widget_set_sensitive (process, false);
     const int task = store.get (page);
     gtk_widget_set_visible (output, task != 0);
@@ -245,9 +246,8 @@ struct restore_panel : std::enable_shared_from_this<restore_panel>
       {
         try
           {
-            auto result = work->get ();
-            comparison = { _surface (result.before), _surface (result.after) };
-            gtk_widget_queue_draw (canvas);
+            preview = work->get ();
+            display ();
             gtk_widget_set_sensitive (process, true);
             message ("");
           }
@@ -258,30 +258,46 @@ struct restore_panel : std::enable_shared_from_this<restore_panel>
       }
   }
   void
-  draw (cairo_t *cr, int w, int h)
+  display ()
+  {
+    if (rendering)
+      rendering->cancel ();
+    rendering.reset ();
+    comparison = {};
+    gtk_widget_queue_draw (canvas);
+    if (preview)
+      rendering = host.workers ().submit (
+          [images = *preview, target = host.output ().device] (std::stop_token)
+            {
+              return std::array{ display_rgb (images.before, target),
+                                 display_rgb (images.after, target) };
+            },
+          loaded.remote ());
+  }
+  void
+  draw (GtkSnapshot *snapshot, int w, int h)
   {
     if (!comparison[0])
       return;
     for (int i = 0; i < 2; ++i)
       {
         auto *image = comparison[i].get ();
-        double width = cairo_image_surface_get_width (image),
-               height = cairo_image_surface_get_height (image);
-        double scale = zoom * std::min (w / width, h / height);
-        cairo_save (cr);
-        cairo_rectangle (cr, i ? w * split : 0, 0, w * (i ? 1 - split : split),
-                         h);
-        cairo_clip (cr);
-        cairo_translate (cr, (w - width * scale) * .5,
-                         (h - height * scale) * .5);
-        cairo_scale (cr, scale, scale);
-        cairo_set_source_surface (cr, image, 0, 0);
-        cairo_paint (cr);
-        cairo_restore (cr);
+        const double width = gdk_texture_get_width (image),
+                     height = gdk_texture_get_height (image);
+        const double scale = zoom * std::min (w / width, h / height);
+        graphene_rect_t clip, area;
+        graphene_rect_init (&clip, i ? w * split : 0, 0,
+                            w * (i ? 1 - split : split), h);
+        graphene_rect_init (&area, (w - width * scale) * .5,
+                            (h - height * scale) * .5, width * scale,
+                            height * scale);
+        gtk_snapshot_push_clip (snapshot, &clip);
+        gtk_snapshot_append_texture (snapshot, image, &area);
+        gtk_snapshot_pop (snapshot);
       }
-    cairo_set_source_rgba (cr, 1, 1, 1, .85);
-    cairo_rectangle (cr, w * split, 0, 1, h);
-    cairo_fill (cr);
+    const GdkRGBA white{ 1, 1, 1, .85f };
+    const auto bar = GRAPHENE_RECT_INIT (float (w * split), 0, 1, float (h));
+    gtk_snapshot_append_color (snapshot, &white, &bar);
   }
   GtkWidget *
   choice (const setting<int> &s)
@@ -354,16 +370,15 @@ struct restore_panel : std::enable_shared_from_this<restore_panel>
                           store.set (page, int (tab));
                           update ();
                         }));
-    gtk_widget_set_size_request (canvas, -1, 160);
+    canvas = snapshot_area (
+        _ ("restoration preview"), 0, 160,
+        [weak = weak_from_this ()] (GtkSnapshot *snapshot, int w, int h, int)
+          {
+            if (auto self = weak.lock ())
+              self->draw (snapshot, w, h);
+          });
     gtk_widget_set_tooltip_text (
         canvas, _ ("drag to compare with the original, scroll to zoom"));
-    gtk::draw (GTK_DRAWING_AREA (canvas),
-               [weak = weak_from_this ()] (GtkDrawingArea *, cairo_t *cr,
-                                           int w, int h)
-                 {
-                   if (auto self = weak.lock ())
-                     self->draw (cr, w, h);
-                 });
     bind_input (
         canvas,
         { .drag =
@@ -433,7 +448,10 @@ _build (desk &d)
 {
   auto panel = std::make_shared<restore_panel> (d);
   panel->build ();
-  return { panel->box, panel, [panel] { panel->update (); } };
+  return { .widget = panel->box,
+           .owner = panel,
+           .update = [panel] { panel->update (); },
+           .display = [panel] { panel->display (); } };
 }
 }
 

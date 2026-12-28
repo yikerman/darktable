@@ -33,6 +33,7 @@ struct panel_instance
       update{}; // the collection, selection or current photograph changed
   std::function<void ()> reset{};
   panel_presets presets{};
+  std::function<void ()> display{};
 };
 
 struct panel_spec
@@ -65,6 +66,7 @@ public:
   void open (const std::string &view);
   void close (); // drop every widget
   void update ();
+  void display ();
 
   bool reveal (std::string_view name); // show and expand it
   void show (std::string_view name, bool visible);

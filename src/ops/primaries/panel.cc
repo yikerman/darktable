@@ -31,30 +31,28 @@ constexpr std::array controls{
 };
 
 cmsVEC3
-display_primary (const primary_triangle &triangle, std::size_t index,
+display_primary (const slider_profile &profile,
+                 const primary_triangle &triangle, std::size_t index,
                  double hue, double desaturation)
 {
   const auto &srgb = working_profile (DT_COLORSPACE_LIN_REC709);
   auto rgb = applied (matrix_of (srgb.from_xyz),
                       primary_xyz (triangle.rotated (index, hue, 1)));
   const auto offset = -std::min (0., std::ranges::min (rgb.n)) + desaturation;
-  const auto peak = std::ranges::max (rgb.n) + offset;
   for (auto &channel : rgb.n)
-    channel = (channel + offset) / peak;
+    channel += offset;
+  // desaturate in sRGB before fitting the actual display gamut
+  rgb = applied (matrix_of (profile.from_srgb), rgb);
+  const auto low = std::min (0., std::ranges::min (rgb.n));
+  const auto peak = std::ranges::max (rgb.n) - low;
+  for (auto &channel : rgb.n)
+    channel = (channel - low) / peak;
   return rgb;
-}
-
-float
-encode (double linear)
-{
-  return float (linear <= .0031308
-                    ? 12.92 * linear
-                    : 1.055 * std::pow (linear, 1. / 2.4) - .055);
 }
 
 template <class Color>
 void
-paint (GtkWidget *slider, Color at)
+paint (const slider_profile &profile, GtkWidget *slider, Color at)
 {
   std::vector<bauhaus::stop> stops;
   constexpr int count = 20;
@@ -63,8 +61,7 @@ paint (GtkWidget *slider, Color at)
       const double position = double (i) / (count - 1);
       const auto rgb = at (position);
       stops.push_back (
-          { position,
-            { encode (rgb.n[0]), encode (rgb.n[1]), encode (rgb.n[2]), 1 } });
+          { position, profile.encode (rgb.n[0], rgb.n[1], rgb.n[2]) });
     }
   bauhaus::set_gradient (slider, std::move (stops));
 }
@@ -79,46 +76,50 @@ build (const panel_context &context, instance_id id, bool quick)
     GtkWidget *hue, *purity;
     float previous_hue = 0;
   };
-  std::vector<swatches> gradients;
+  struct palette
+  {
+    slider_profile profile;
+    dt_colorspaces_color_profile_type_t previous = DT_COLORSPACE_NONE;
+    std::vector<swatches> gradients;
+  };
+  auto colors = std::make_shared<palette> ();
   for (const auto &fields : controls)
     if (auto *hue = field_control (panel, fields.hue))
-      gradients.push_back (
+      colors->gradients.push_back (
           { fields, hue, field_control (panel, fields.purity) });
 
-  panel.refresh
-      = [refresh = std::move (panel.refresh), &editor = context.editor,
-         gradients = std::move (gradients),
-         previous = DT_COLORSPACE_NONE] (const instance &item) mutable
+  const auto repaint
+      = [&editor = context.editor, colors] (const instance &item)
     {
-      refresh (item);
       const auto working = editor.current ()->working;
-      const auto changed = working != previous;
-      previous = working;
+      const auto changed
+          = std::exchange (colors->previous, working) != working;
+      const auto &profile = colors->profile;
       const primary_triangle triangle (working_profile (working));
-      for (auto &[fields, hue, purity, previous_hue] : gradients)
+      for (auto &[fields, hue, purity, previous_hue] : colors->gradients)
         {
           const auto &range
               = slider_spec (primaries_settings::name, fields.hue);
           if (changed)
-            paint (hue,
+            paint (profile, hue,
                    [&] (double t)
                      {
                        return display_primary (
-                           triangle, fields.primary,
+                           profile, triangle, fields.primary,
                            std::lerp (range.min, range.max, t), .4);
                      });
           const auto angle = item.params.get (fields.hue);
           if (purity && (changed || angle != previous_hue))
             {
-              const auto rgb
-                  = display_primary (triangle, fields.primary, angle, 0);
+              const auto rgb = display_primary (profile, triangle,
+                                                fields.primary, angle, 0);
               const auto &limits
                   = slider_spec (primaries_settings::name, fields.purity);
               const auto tint = fields.purity == controls.back ().purity;
               const auto start = limits.min + (tint ? 0. : 1.);
               const auto span = (limits.max - limits.min) * (tint ? 5. : 1.);
               paint (
-                  purity,
+                  profile, purity,
                   [&] (double t)
                     {
                       const auto amount = std::min (start + t * span, 1.);
@@ -129,6 +130,20 @@ build (const panel_context &context, instance_id id, bool quick)
             }
           previous_hue = angle;
         }
+    };
+  panel.display = [colors, repaint, &editor = context.editor,
+                   id] (const slider_profile &profile)
+    {
+      colors->profile = profile;
+      colors->previous = DT_COLORSPACE_NONE;
+      if (const auto *item = find_instance (*editor.current (), id))
+        repaint (*item);
+    };
+  panel.refresh
+      = [refresh = std::move (panel.refresh), repaint] (const instance &item)
+    {
+      refresh (item);
+      repaint (item);
     };
   panel.refresh (present (context.find (id)));
   return panel;

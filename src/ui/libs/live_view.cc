@@ -11,7 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <glib/gi18n.h>
-#include <numbers>
+#include <variant>
 
 namespace dt::camera
 {
@@ -20,49 +20,33 @@ namespace
 constexpr struct
 {
   const char *label;
-  cairo_operator_t op;
-} modes[] = { { N_ ("normal"), CAIRO_OPERATOR_OVER },
+  std::variant<GskBlendMode, cairo_operator_t> op;
+} modes[] = { { N_ ("normal"), GSK_BLEND_MODE_DEFAULT },
               { N_ ("xor"), CAIRO_OPERATOR_XOR },
               { N_ ("add"), CAIRO_OPERATOR_ADD },
               { N_ ("saturate"), CAIRO_OPERATOR_SATURATE },
-              { N_ ("multiply"), CAIRO_OPERATOR_MULTIPLY },
-              { N_ ("screen"), CAIRO_OPERATOR_SCREEN },
-              { N_ ("overlay"), CAIRO_OPERATOR_OVERLAY },
-              { N_ ("darken"), CAIRO_OPERATOR_DARKEN },
-              { N_ ("lighten"), CAIRO_OPERATOR_LIGHTEN },
-              { N_ ("color dodge"), CAIRO_OPERATOR_COLOR_DODGE },
-              { N_ ("color burn"), CAIRO_OPERATOR_COLOR_BURN },
-              { N_ ("hard light"), CAIRO_OPERATOR_HARD_LIGHT },
-              { N_ ("soft light"), CAIRO_OPERATOR_SOFT_LIGHT },
-              { N_ ("difference"), CAIRO_OPERATOR_DIFFERENCE },
-              { N_ ("exclusion"), CAIRO_OPERATOR_EXCLUSION },
-              { N_ ("HSL hue"), CAIRO_OPERATOR_HSL_HUE },
-              { N_ ("HSL saturation"), CAIRO_OPERATOR_HSL_SATURATION },
-              { N_ ("HSL color"), CAIRO_OPERATOR_HSL_COLOR },
-              { N_ ("HSL luminosity"), CAIRO_OPERATOR_HSL_LUMINOSITY } };
+              { N_ ("multiply"), GSK_BLEND_MODE_MULTIPLY },
+              { N_ ("screen"), GSK_BLEND_MODE_SCREEN },
+              { N_ ("overlay"), GSK_BLEND_MODE_OVERLAY },
+              { N_ ("darken"), GSK_BLEND_MODE_DARKEN },
+              { N_ ("lighten"), GSK_BLEND_MODE_LIGHTEN },
+              { N_ ("color dodge"), GSK_BLEND_MODE_COLOR_DODGE },
+              { N_ ("color burn"), GSK_BLEND_MODE_COLOR_BURN },
+              { N_ ("hard light"), GSK_BLEND_MODE_HARD_LIGHT },
+              { N_ ("soft light"), GSK_BLEND_MODE_SOFT_LIGHT },
+              { N_ ("difference"), GSK_BLEND_MODE_DIFFERENCE },
+              { N_ ("exclusion"), GSK_BLEND_MODE_EXCLUSION },
+              { N_ ("HSL hue"), GSK_BLEND_MODE_HUE },
+              { N_ ("HSL saturation"), GSK_BLEND_MODE_SATURATION },
+              { N_ ("HSL color"), GSK_BLEND_MODE_COLOR },
+              { N_ ("HSL luminosity"), GSK_BLEND_MODE_LUMINOSITY } };
 
-live_view::surface
-_surface (const render_frame &frame)
+graphene_rect_t
+_center (double w, double h)
 {
-  g_autoptr (GdkTexture) texture = frame_texture (frame);
-  return texture_surface (texture);
-}
-
-void
-_draw (cairo_t *cr, const live_view::surface &surface, double scale,
-       double opacity)
-{
-  const auto w = cairo_image_surface_get_width (surface.get ()),
-             h = cairo_image_surface_get_height (surface.get ());
-  cairo_save (cr);
-  cairo_scale (cr, scale, scale);
-  cairo_translate (cr, -.5 * w, -.5 * h);
-  cairo_rectangle (cr, 0, 0, w, h);
-  cairo_clip (cr);
-  cairo_set_source_surface (cr, surface.get (), 0, 0);
-  cairo_pattern_set_extend (cairo_get_source (cr), CAIRO_EXTEND_PAD);
-  cairo_paint_with_alpha (cr, opacity);
-  cairo_restore (cr);
+  graphene_rect_t area;
+  graphene_rect_init (&area, -.5 * w, -.5 * h, w, h);
+  return area;
 }
 }
 
@@ -78,7 +62,7 @@ live_view::operators ()
 void
 live_view::show (const render_frame &frame)
 {
-  image = _surface (frame);
+  image = { frame_texture (frame), g_object_unref };
   histogram.reset ();
   for (auto &reading : frame.observations)
     if (reading.request.kind == measurement_kind::histogram)
@@ -88,7 +72,7 @@ live_view::show (const render_frame &frame)
 void
 live_view::compare (const render_frame &frame)
 {
-  reference = _surface (frame);
+  reference = { frame_texture (frame), g_object_unref };
 }
 
 void
@@ -128,74 +112,120 @@ live_view::drag (drag_phase phase, pointer_sample p)
 }
 
 void
-live_view::paint (const paint_context &ctx)
+live_view::paint (GtkSnapshot *snapshot, int width, int height, int density)
 {
   if (!image)
     return;
-  auto *cr = ctx.cr;
-  double w = cairo_image_surface_get_width (image.get ()),
-         h = cairo_image_surface_get_height (image.get ());
+  const double iw = gdk_texture_get_width (image.get ()),
+               ih = gdk_texture_get_height (image.get ());
+  double w = iw, h = ih;
   if (rotation % 2)
     std::swap (w, h);
-  const double fit = std::min (ctx.width / w, ctx.height / h);
-  const double scale = zoom ? std::max (2 * fit, 1. / ctx.scale) : fit;
+  const double fit = std::min (width / w, height / h);
+  const double scale = zoom ? std::max (2 * fit, 1. / density) : fit;
   w *= scale;
   h *= scale;
   const auto limit = [] (double size, double screen)
     { return .5 * std::max (0., size - screen); };
-  const auto horizontal = limit (w, ctx.width),
-             vertical = limit (h, ctx.height);
+  const auto horizontal = limit (w, width), vertical = limit (h, height);
   dx = std::clamp (dx, -horizontal, horizontal);
   dy = std::clamp (dy, -vertical, vertical);
-  const auto cx = .5 * ctx.width + dx, cy = .5 * ctx.height + dy;
-  cairo_save (cr);
-  cairo_translate (cr, cx, cy);
-  cairo_save (cr);
-  if (mirror)
-    cairo_scale (cr, -1, 1);
-  cairo_rotate (cr, rotation * std::numbers::pi / 2);
-  _draw (cr, image, scale, 1);
-  cairo_restore (cr);
-
-  if (reference)
+  const auto cx = .5 * width + dx, cy = .5 * height + dy;
+  const graphene_point_t center (cx, cy);
+  const auto photo = [&] (GtkSnapshot *scene)
     {
-      const auto ratio
-          = std::min (w / cairo_image_surface_get_width (reference.get ()),
-                      h / cairo_image_surface_get_height (reference.get ()));
-      const auto rw = ratio * cairo_image_surface_get_width (reference.get ());
-      const auto rh
-          = ratio * cairo_image_surface_get_height (reference.get ());
-      const bool along_y = side % 2;
+      gtk_snapshot_save (scene);
+      gtk_snapshot_translate (scene, &center);
+      if (mirror)
+        gtk_snapshot_scale (scene, -1, 1);
+      gtk_snapshot_rotate (scene, rotation * 90);
+      const auto rect = _center (iw * scale, ih * scale);
+      gtk_snapshot_append_texture (scene, image.get (), &rect);
+      gtk_snapshot_restore (scene);
+    };
+  const bool along_y = side % 2;
+  double rw = 0, rh = 0;
+  if (!reference)
+    photo (snapshot);
+  else
+    {
+      rw = gdk_texture_get_width (reference.get ());
+      rh = gdk_texture_get_height (reference.get ());
+      const auto ratio = std::min (w / rw, h / rh);
+      rw *= ratio;
+      rh *= ratio;
       span = along_y ? rh : rw;
       origin = (along_y ? cy : cx) - span / 2;
-      const double edge = (divide - .5) * span;
-      const auto line = [&]
+      const auto overlay = [&] (GtkSnapshot *scene)
         {
-          cairo_move_to (cr, along_y ? -rw / 2 : edge,
-                         along_y ? edge : -rh / 2);
-          cairo_line_to (cr, along_y ? rw / 2 : edge, along_y ? edge : rh / 2);
+          gtk_snapshot_save (scene);
+          gtk_snapshot_translate (scene, &center);
+          const auto rect = _center (rw, rh);
+          if (split)
+            {
+              auto clip = rect;
+              const auto from = side < 2 ? -.5 * span : (divide - .5) * span;
+              const auto size = side < 2 ? divide * span : (1 - divide) * span;
+              (along_y ? clip.origin.y : clip.origin.x) = from;
+              (along_y ? clip.size.height : clip.size.width) = size;
+              gtk_snapshot_push_clip (scene, &clip);
+            }
+          gtk_snapshot_push_opacity (scene, opacity);
+          gtk_snapshot_append_texture (scene, reference.get (), &rect);
+          gtk_snapshot_pop (scene);
+          if (split)
+            gtk_snapshot_pop (scene);
+          gtk_snapshot_restore (scene);
         };
-      cairo_save (cr);
-      if (split)
+      if (const auto *blend = std::get_if<GskBlendMode> (&modes[mode].op))
         {
-          const auto from = side < 2 ? -.5 * span : edge;
-          const auto size = side < 2 ? divide * span : (1 - divide) * span;
-          if (along_y)
-            cairo_rectangle (cr, -rw / 2, from, rw, size);
-          else
-            cairo_rectangle (cr, from, -rh / 2, size, rh);
-          cairo_clip (cr);
+          gtk_snapshot_push_blend (snapshot, *blend);
+          photo (snapshot);
+          gtk_snapshot_pop (snapshot);
+          overlay (snapshot);
+          gtk_snapshot_pop (snapshot);
         }
-      cairo_set_operator (cr, modes[mode].op);
-      _draw (cr, reference, ratio, opacity);
-      cairo_restore (cr);
-      if (split)
+      else
         {
-          line ();
-          cairo_set_line_width (cr, 1.5);
-          cairo_set_source_rgba (cr, .9, .9, .9, .85);
-          cairo_stroke (cr);
+          // GSK blend modes do not include saturate, add or xor
+          snapshot_raster (
+              snapshot, width, height, density,
+              [&] (cairo_t *cr)
+                {
+                  auto *scene = gtk_snapshot_new ();
+                  photo (scene);
+                  g_autoptr (GskRenderNode) base
+                      = gtk_snapshot_free_to_node (scene);
+                  gsk_render_node_draw (base, cr);
+                  scene = gtk_snapshot_new ();
+                  overlay (scene);
+                  g_autoptr (GskRenderNode) top
+                      = gtk_snapshot_free_to_node (scene);
+                  if (top)
+                    {
+                      cairo_push_group (cr);
+                      gsk_render_node_draw (top, cr);
+                      cairo_pop_group_to_source (cr);
+                      cairo_set_operator (
+                          cr, std::get<cairo_operator_t> (modes[mode].op));
+                      cairo_paint (cr);
+                    }
+                });
         }
+    }
+  if (!guide && !(reference && split))
+    return;
+  const auto bounds = GRAPHENE_RECT_INIT (0, 0, float (width), float (height));
+  auto *cr = gtk_snapshot_append_cairo (snapshot, &bounds);
+  cairo_translate (cr, cx, cy);
+  cairo_set_source_rgba (cr, .9, .9, .9, .85);
+  if (reference && split)
+    {
+      const double edge = (divide - .5) * span;
+      cairo_move_to (cr, along_y ? -rw / 2 : edge, along_y ? edge : -rh / 2);
+      cairo_line_to (cr, along_y ? rw / 2 : edge, along_y ? edge : rh / 2);
+      cairo_set_line_width (cr, 1.5);
+      cairo_stroke (cr);
     }
   if (guide)
     {
@@ -209,10 +239,9 @@ live_view::paint (const paint_context &ctx)
           cairo_line_to (cr, w / 2, h * f);
         }
       cairo_set_line_width (cr, 1);
-      cairo_set_source_rgba (cr, .9, .9, .9, .6);
       cairo_stroke (cr);
     }
-  cairo_restore (cr);
+  cairo_destroy (cr);
 }
 
 void

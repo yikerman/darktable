@@ -12,6 +12,7 @@
 #include <array>
 #include <functional>
 #include <gtk/gtk.h>
+#include <lcms2.h>
 #include <memory>
 #include <optional>
 
@@ -30,6 +31,19 @@ struct display_output
   std::optional<display_gamut> gamut{};
 
   bool operator== (const display_output &) const = default;
+};
+
+// Bauhaus ramps use the monitor matrix and its per-channel TRCs. LUT
+// monitors use sRGB for controls only (common/iop_profile.c in 568e41788a)
+struct slider_profile
+{
+  slider_profile () = default;
+  explicit slider_profile (const bound_target &device);
+  std::array<float, 9> from_srgb{ 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+  GdkRGBA encode (double r, double g, double b) const;
+
+private:
+  std::array<std::shared_ptr<cmsToneCurve>, 3> curves{};
 };
 
 // headroom the canvases are rendered for, in steps of 1/8 EV rounded down

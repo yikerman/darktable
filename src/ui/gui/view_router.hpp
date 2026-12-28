@@ -219,7 +219,16 @@ public:
   {
     return preference;
   }
-  void set_monitor (bound_target next);
+  void
+  set_monitor (bound_target next,
+               display_profile_source source = display_profile_source::all,
+               display_profile_source secondary = display_profile_source::all,
+               const std::string &file = {});
+  display_profile_source
+  second_source () const
+  {
+    return secondary_source;
+  }
   const display_output &
   output () const
   {
@@ -284,6 +293,12 @@ private:
   action_list commands;
   std::shared_ptr<render_dispatch> execution;
   bound_target preference;
+  display_profile_source source = display_profile_source::all,
+                         secondary_source = display_profile_source::all;
+  std::optional<job<std::optional<bound_target>>> profile;
+  gtk::wakeup loaded_profile{ [this] { accept_profile (); } };
+  void accept_profile ();
+  void prefer (bound_target next);
 
   gtk::weak<GtkWindow> host;
   workspace shell{};

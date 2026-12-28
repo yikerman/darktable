@@ -85,15 +85,7 @@ struct placement
 {
   double scale, left, top; // of the canvas on its surface
   int width, height;       // of the surface
-  graphene_rect_t target;
-
-  bool
-  operator== (const placement &p) const
-  {
-    return scale == p.scale && left == p.left && top == p.top
-           && width == p.width && height == p.height
-           && graphene_rect_equal (&target, &p.target);
-  }
+  bool operator== (const placement &) const = default;
 };
 }
 
@@ -123,6 +115,8 @@ struct wayland_layer::state
     const render_frame *frame;
     light range;
     placement where;
+    pixel_point origin;
+    double zoom;
     bool operator== (const presentation &) const = default;
   };
   std::optional<presentation> shown{};
@@ -144,17 +138,16 @@ struct wayland_layer::state
         wp_color_manager_v1_get_surface (server.colors, surface.get ()));
     // GTK keeps the render node of a canvas that only moved, or whose
     // surface changed scale. its own layout handler has run before this one
-    layout = gtk::connect (
-        gdk_surface_get_frame_clock (parent), "layout",
-        [this]
-          {
-            if (shown && locate (shown->where.target) != shown->where)
-              gtk_widget_queue_draw (canvas);
-          });
+    layout = gtk::connect (gdk_surface_get_frame_clock (parent), "layout",
+                           [this]
+                             {
+                               if (shown && locate () != shown->where)
+                                 gtk_widget_queue_draw (canvas);
+                             });
   }
 
   placement
-  locate (const graphene_rect_t &target) const
+  locate () const
   {
     auto *native = gtk_widget_get_native (canvas);
     const graphene_point_t corner{};
@@ -163,12 +156,8 @@ struct wayland_layer::state
     if (!gtk_widget_compute_point (canvas, GTK_WIDGET (native), &corner, &p))
       return {};
     gtk_native_get_surface_transform (native, &x, &y);
-    return { gdk_surface_get_scale (parent),
-             p.x + x,
-             p.y + y,
-             gdk_surface_get_width (parent),
-             gdk_surface_get_height (parent),
-             target };
+    return { gdk_surface_get_scale (parent), p.x + x, p.y + y,
+             gdk_surface_get_width (parent), gdk_surface_get_height (parent) };
   }
 
   void
@@ -241,15 +230,16 @@ struct wayland_layer::state
         = [&] (double v, auto round) { return int (round (v / unit)) * unit; };
     const auto down = [] (double v) { return std::floor (v); };
     const auto up = [] (double v) { return std::ceil (v); };
-    const auto &t = w.target;
-    const double x0 = std::max ({ 0., w.left, w.left + t.origin.x }),
-                 y0 = std::max ({ 0., w.top, w.top + t.origin.y });
+    const auto bounds_px = next.frame->pixels.bounds ();
+    const auto left = w.left + next.origin.x, top = w.top + next.origin.y;
+    const double x0 = std::max ({ 0., w.left, left }),
+                 y0 = std::max ({ 0., w.top, top });
     const double x1
         = std::min ({ double (w.width), w.left + gtk_widget_get_width (canvas),
-                      w.left + t.origin.x + t.size.width });
+                      left + bounds_px.width * next.zoom });
     const double y1 = std::min ({ double (w.height),
                                   w.top + gtk_widget_get_height (canvas),
-                                  w.top + t.origin.y + t.size.height });
+                                  top + bounds_px.height * next.zoom });
     if (x0 >= x1 || y0 >= y1)
       return false;
     const pixel_rect area{ edge (x0, down), edge (y0, down),
@@ -295,10 +285,9 @@ struct wayland_layer::state
     // zoom
     const auto &pixels = p.frame->pixels;
     const auto r = pixels.bounds ();
-    const double zoom = p.where.target.size.width / r.width,
-                 scale = p.where.scale * zoom;
-    const double x = r.x - (p.where.left + p.where.target.origin.x) / zoom;
-    const double y = r.y - (p.where.top + p.where.target.origin.y) / zoom;
+    const double scale = p.where.scale * p.zoom;
+    const double x = r.x - (p.where.left + p.origin.x) / p.zoom;
+    const double y = r.y - (p.where.top + p.origin.y) / p.zoom;
     auto sampled = image_buffer::allocate (visible, pixels.format ());
     if (dt_hl_resample_cpu (pixels.raw (), 0, 0, x, y, scale, 1, 0,
                             int (std::ceil (2 / std::min (1., scale))),
@@ -336,7 +325,8 @@ wayland_layer::hide ()
 
 bool
 wayland_layer::draw (GtkSnapshot *snapshot, GdkTexture *texture,
-                     const render_frame &frame, const graphene_rect_t &target)
+                     const render_frame &frame, const graphene_rect_t &target,
+                     pixel_point origin, double zoom)
 {
   auto &s = *data;
   const light wanted{ frame.encoding, std::uint32_t (std::ceil (
@@ -351,7 +341,8 @@ wayland_layer::draw (GtkSnapshot *snapshot, GdkTexture *texture,
       hide ();
       return false;
     }
-  const state::presentation next{ &frame, s.active->range, s.locate (target) };
+  const state::presentation next{ &frame, s.active->range, s.locate (), origin,
+                                  zoom };
   if (s.shown != next)
     {
       if (!s.present (next))

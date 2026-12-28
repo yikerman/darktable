@@ -130,8 +130,14 @@ void adjust_view (GtkWidget *canvas, render_options &options);
 bool canvas_key (GtkWidget *canvas, guint key, GdkModifierType modifiers);
 
 GdkTexture *frame_texture (const render_frame &frame);
-// premultiplied sRGB for Cairo display composition
-std::shared_ptr<cairo_surface_t> texture_surface (GdkTexture *texture);
+using snapshot_draw
+    = std::function<void (GtkSnapshot *, int width, int height, int scale)>;
+GtkWidget *snapshot_area (const char *label, int width, int height,
+                          snapshot_draw draw,
+                          GtkAccessibleRole role = GTK_ACCESSIBLE_ROLE_IMG);
+void snapshot_raster (GtkSnapshot *snapshot, int width, int height, int scale,
+                      const std::function<void (cairo_t *)> &draw);
+render_frame display_rgb (const image_buffer &rgb, const bound_target &device);
 GtkWidget *image_canvas (const char *label, std::shared_ptr<render_view> view,
                          std::shared_ptr<const decoded_image> original = {},
                          std::function<void ()> refresh = {});

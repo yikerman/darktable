@@ -95,7 +95,14 @@ _display (const bound_target &monitor)
   live.compare (reference);
   auto *surface = cairo_image_surface_create (CAIRO_FORMAT_ARGB32, 100, 100);
   auto *cr = cairo_create (surface);
-  const paint_context ctx{ cr, 100, 100, 1, {}, {} };
+  const auto paint = [&]
+    {
+      auto *snapshot = gtk_snapshot_new ();
+      live.paint (snapshot, 100, 100, 1);
+      g_autoptr (GskRenderNode) node = gtk_snapshot_free_to_node (snapshot);
+      _require (node);
+      gsk_render_node_draw (node, cr);
+    };
   auto at = [&] (int x)
     {
       std::uint32_t color;
@@ -107,20 +114,20 @@ _display (const bound_target &monitor)
                    sizeof (color));
       return color;
     };
-  live.paint (ctx);
+  paint ();
   auto pixel = at (10);
   const int red = (pixel >> 16) & 255, blue = pixel & 255;
   _require ((pixel >> 24) == 255 && !((pixel >> 8) & 255)
             && std::abs (red - 127.5) <= .5 && std::abs (blue - 127.5) <= .5);
   live.split = true;
-  live.paint (ctx);
+  paint ();
   _require ((at (80) & 0xfffeffff) == 0xfffe0000 && at (20) == pixel);
   live.drag (drag_phase::begin, { 50, 30 });
   live.drag (drag_phase::update, { 90, 30 });
-  live.paint (ctx);
+  paint ();
   _require (at (80) == pixel);
   live.drag (drag_phase::cancel, {});
-  live.paint (ctx);
+  paint ();
   _require ((at (80) & 0xfffeffff) == 0xfffe0000 && live.divide == .5);
   const auto ops = live_view::operators ();
   _require (ops.size () == 19);
@@ -130,7 +137,7 @@ _display (const bound_target &monitor)
       live.rotation = i % 4;
       live.side = (i + 1) % 4;
       live.mirror = i % 2;
-      live.paint (ctx);
+      paint ();
       _require (cairo_status (cr) == CAIRO_STATUS_SUCCESS);
     }
   _require (reference.pixels (0, 0, 3) == .5f

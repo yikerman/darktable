@@ -60,6 +60,7 @@ struct colorbalancergb_settings
 struct colorbalancergb_view
 {
   std::int32_t mask = 1, size = 8;
+  float scale = 1;
   std::array<float, 3> first{ 1, 1, 1 }, second{ .18f, .18f, .18f };
 };
 }

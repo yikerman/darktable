@@ -57,8 +57,9 @@ colorbalancergb (device_chain &chain, const image_buffer &input,
       p.chroma_shadows, p.chroma_midtones, p.chroma_highlights,
       p.saturation_shadows, p.saturation_midtones, p.saturation_highlights,
       p.brilliance_shadows, p.brilliance_midtones, p.brilliance_highlights,
-      context.view ? view.mask : 0, view.size, bounds.x, bounds.y,
-      view.first[0], view.first[1], view.first[2], view.second[0],
-      view.second[1], view.second[2]);
+      float (view.size * input.grid ().scale / view.scale),
+      context.view ? view.mask : 0, bounds.x, bounds.y, view.first[0],
+      view.first[1], view.first[2], view.second[0], view.second[1],
+      view.second[2]);
 }
 }

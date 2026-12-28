@@ -39,6 +39,8 @@ _map (desk &d)
   return { .widget = view->widget (),
            .owner = view,
            .update = [s = _geotagging (d)] { s->refresh (); },
+           .display
+           = [&d, v = view.get ()] { v->set_loader (d.thumbnails ()); },
            .busy = [v = view.get ()] { return v->busy (); } };
 }
 

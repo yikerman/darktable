@@ -472,9 +472,10 @@ struct editing : std::enable_shared_from_this<editing>
               },
             .unavailable = [&d] { d.show ("lighttable"); },
             .preferences = &d.settings (),
-            .hide_masks = [&d] { d.panels ().show ("masks", false); } },
+            .hide_masks = [&d] { d.panels ().show ("masks", false); },
+            .output = &d.output () },
         d.store (), d.events (), d.workers (), d.engine ());
-    room->set_monitor (d.monitor ());
+    room->set_monitor (d.monitor (), d.second_source ());
     room->set_peaking (d.settings ().get (peaking));
     room->assess_second (d.settings ().get (assessment));
     if (d.settings ().get (last_visible))
@@ -538,7 +539,12 @@ _build (desk &d)
   return { .widget = e->room->widget (),
            .owner = view,
            .update = [e] { e->update (); },
-           .display = [e] { e->room->set_monitor (e->owner.monitor ()); },
+           .display =
+               [e]
+             {
+               e->room->set_monitor (e->owner.monitor (),
+                                     e->owner.second_source ());
+             },
            .key = [e] (guint key, GdkModifierType modifiers)
              { return e->room->key (key, modifiers); },
            .busy = [e] { return e->room->busy (); },

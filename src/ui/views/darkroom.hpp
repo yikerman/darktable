@@ -46,6 +46,8 @@ struct editor_host
   std::function<void ()> unavailable{};
   settings_store *preferences = nullptr;
   std::function<void ()> hide_masks{};
+  const display_output *output
+      = nullptr; // the host already follows this window
 };
 
 // the application owns catalog, events and workers. completed edits are saved
@@ -95,7 +97,8 @@ public:
   }
   void set_engine (std::shared_ptr<render_dispatch> engine);
   // the preference of both windows, see window_display
-  void set_monitor (bound_target monitor);
+  void set_monitor (bound_target monitor, display_profile_source secondary
+                                          = display_profile_source::all);
   // scopes measure the whole picture shown
   void observe (std::vector<measurement_request> measurements,
                 bool secondary = false);
@@ -209,6 +212,8 @@ private:
     gtk::weak<GtkWidget> canvas;
     std::shared_ptr<render_view> view;
     bound_target monitor;                     // preference
+    display_profile_source source = display_profile_source::all;
+    display_output output{ monitor, monitor };
     std::unique_ptr<window_display> display{};
     std::vector<measurement_request> readings{};
     struct comparison
@@ -338,6 +343,7 @@ private:
   void request (screen &s);
   void decode_missing ();
   void follow_display (screen &s);
+  void present_on (screen &s, const display_output &output);
   void disconnect ();
 };
 }

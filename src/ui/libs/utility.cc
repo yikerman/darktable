@@ -555,6 +555,14 @@ panel_host::update ()
       p->content->update ();
 }
 
+void
+panel_host::display ()
+{
+  for (auto &p : panels)
+    if (p->content && p->content->display)
+      p->content->display ();
+}
+
 GtkWidget *
 panel_host::widget (std::string_view name) const
 {

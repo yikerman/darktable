@@ -216,8 +216,7 @@ public:
     for (int k = 0; k < 3; ++k)
       rgb[k] = neutral[k] + chroma * delta[k];
     const Expr peak = max (rgb[0], rgb[1], rgb[2]);
-    output (i, c) = dt::encode_srgb (
-        max (mux (c, { rgb[0], rgb[1], rgb[2] }) / peak, 0.f));
+    output (i, c) = max (mux (c, { rgb[0], rgb[1], rgb[2] }) / peak, 0.f);
     output.dim (1).set_bounds (0, 3);
   }
 };
@@ -251,7 +250,8 @@ public:
       global_brilliance{ "global_brilliance" };
   Input<float[3]> chroma{ "chroma" }, saturation{ "saturation" },
       brilliance{ "brilliance" };
-  Input<int> display{ "display" }, size{ "size" }, origin_x{ "origin_x" },
+  Input<float> size{ "size" };
+  Input<int> display{ "display" }, origin_x{ "origin_x" },
       origin_y{ "origin_y" };
   Input<float[3]> checker_1{ "checker_1" }, checker_2{ "checker_2" };
   GeneratorOutput<Buffer<float, 3>> output{ "output" };
@@ -391,8 +391,9 @@ public:
         = Jz ? jz_adjust (xyz, stage (x, y)[3], stage (x, y)[4])
              : ucs_adjust (xyz, stage (x, y)[3], stage (x, y)[4]);
     RGB out = dt::transform (to_pipe, adjusted);
-    const Expr even
-        = (((x - origin_x) / size + (y - origin_y) / size) & 1) == 0;
+    const Expr column = cast<int> (floor ((x - origin_x + .5f) / size));
+    const Expr row = cast<int> (floor ((y - origin_y + .5f) / size));
+    const Expr even = ((column + row) & 1) == 0;
     const Expr amount
         = select (display == 1, mask[0], display == 2, mask[1], mask[2]);
     for (int i = 0; i < 3; i++)

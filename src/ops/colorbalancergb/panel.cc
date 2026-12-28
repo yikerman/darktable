@@ -42,19 +42,21 @@ _section (GtkBox *box, const char *title)
 }
 
 std::vector<bauhaus::stop>
-_gradient (float hue)
+_gradient (const slider_profile &profile, float hue)
 {
-  const auto m = columns (
-      inverse (matrix_of (working_to_lms (DT_COLORSPACE_LIN_REC709))));
-  constexpr int n = 24;
+  const auto m = columns (product (
+      matrix_of (profile.from_srgb),
+      inverse (matrix_of (working_to_lms (DT_COLORSPACE_LIN_REC709)))));
+  constexpr int n = 20;
   Halide::Runtime::Buffer<float, 2> colors (n, 3);
   if (dt_hl_colorbalancergb_gradient_cpu (m[0], m[1], m[2], m[3], m[4], m[5],
                                           m[6], m[7], m[8], hue, colors))
     throw std::runtime_error ("cannot paint color balance gradient");
   std::vector<bauhaus::stop> stops;
   for (int i = 0; i < n; ++i)
-    stops.push_back ({ i / double (n - 1),
-                       { colors (i, 0), colors (i, 1), colors (i, 2), 1 } });
+    stops.push_back (
+        { i / double (n - 1),
+          profile.encode (colors (i, 0), colors (i, 1), colors (i, 2)) });
   return stops;
 }
 
@@ -107,7 +109,8 @@ struct controls
   std::shared_ptr<const edit_session::snapshot> pending{};
   std::shared_ptr<canvas_claim> claim{};
   std::array<GtkToggleButton *, 3> masks{};
-  std::array<GtkWidget *, 4> chroma{};
+  std::array<GtkWidget *, 4> hue{}, chroma{};
+  slider_profile profile{};
   rgb weights{};
   colorbalancergb_view view{};
   bool updating = false;
@@ -130,10 +133,16 @@ struct controls
     pending.reset ();
     weights = p.mask_parameters ();
     gtk_widget_queue_draw (graph);
+    paint_chroma (p);
+  }
+
+  void
+  paint_chroma (const colorbalancergb_settings &p)
+  {
     const std::array hues{ p.global_H, p.shadows_H, p.highlights_H,
                            p.midtones_H };
     for (int i = 0; i < 4; ++i)
-      bauhaus::set_gradient (chroma[i], _gradient (hues[i]));
+      bauhaus::set_gradient (chroma[i], _gradient (profile, hues[i]));
   }
 
   void
@@ -330,14 +339,15 @@ colorbalancergb_panel (const panel_context &context, instance_id id)
                            "brilliance_midtones", "brilliance_highlights" })
     move (key);
   box = page (_ ("4 ways"), _ ("selective color grading"));
-  const auto hues = _gradient (-1);
+  const auto hues = _gradient (s->profile, -1);
   const auto way = [&] (int i, const char *title, const char *lum,
                         const char *hue, const char *color)
     {
       _section (box, title);
       bauhaus::set_gradient (move (lum),
                              { { 0, { 0, 0, 0, 1 } }, { 1, { 1, 1, 1, 1 } } });
-      bauhaus::set_gradient (picker (hue, color), hues);
+      s->hue[i] = picker (hue, color);
+      bauhaus::set_gradient (s->hue[i], hues);
       s->chroma[i] = move (color);
     };
   way (0, _ ("global offset"), "global_Y", "global_H", "global_C");
@@ -458,6 +468,26 @@ colorbalancergb_panel (const panel_context &context, instance_id id)
       if (!item.enabled)
         state->close ();
       state->refresh (item.params.as<colorbalancergb_settings> ());
+    };
+  panel.display = [state] (const slider_profile &profile)
+    {
+      state->profile = profile;
+      const auto hues = _gradient (profile, -1);
+      for (auto *control : state->hue)
+        bauhaus::set_gradient (control, hues);
+      if (auto current
+          = state->context.find<colorbalancergb_settings> (state->id))
+        state->paint_chroma (*current);
+    };
+  panel.zoom = [state] (double scale)
+    {
+      // close-up doubles the checker with the photo (develop.c:3597-3609)
+      const float factor
+          = scale < 2
+                ? scale
+                : std::min (2, gtk_widget_get_scale_factor (state->graph));
+      if (std::exchange (state->view.scale, factor) != factor && state->claim)
+        state->claim->render ();
     };
   panel.unbind = [unbind = std::move (panel.unbind), state]
     {
