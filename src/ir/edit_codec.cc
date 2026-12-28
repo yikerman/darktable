@@ -473,6 +473,11 @@ _parts (IO &io, auto &image)
           _flag (io, item.blend_enabled);
           _flag (io, item.mask_locked);
         }
+      if (io.encoding >= 8)
+        _flag (io, item.name_edited);
+      else if constexpr (std::is_same_v<IO, reader>)
+        // older edits do not distinguish automatic names from authored ones
+        item.name_edited = !item.name.empty ();
     }
 
   _masks (io, image);
@@ -544,6 +549,8 @@ _edit (IO &io, auto &image)
 bool
 _valid (const partial_settings &preset)
 {
+  if (preset.edited_name.size () > 4096 || preset.edited_name.contains ('\0'))
+    return false;
   if (preset.blend)
     {
       const auto &b = *preset.blend;
@@ -589,6 +596,8 @@ _preset (IO &io, auto &preset)
       _flag (io, b.enabled);
       _masks (io, b);
     }
+  if (io.encoding >= 8)
+    _text (io, preset.edited_name, 4096);
 }
 
 template <typename T>

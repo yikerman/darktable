@@ -219,6 +219,7 @@ struct partial_settings
   std::vector<std::string> keys;
   bool enabled = true;
   std::optional<preset_blend> blend{};
+  std::string edited_name{};
 };
 
 [[nodiscard]] edit_change apply_preset (edit image, instance_id target,

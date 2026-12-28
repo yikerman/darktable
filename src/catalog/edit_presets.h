@@ -32,6 +32,7 @@ struct owned_preset
 {
   partial_settings settings;
   revision_resources resources;
+  std::string name{};
 };
 
 // highest priority first, then the newest personal entry, then workflow

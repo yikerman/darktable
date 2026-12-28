@@ -148,6 +148,7 @@ struct instance
   float blend_ev = 0;
   bool blend_enabled = true;
   bool mask_locked = false;
+  bool name_edited = false;
   bool
   has_blend () const
   {

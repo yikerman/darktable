@@ -154,6 +154,15 @@ duplicate_instance (const edit_session &editor, instance_id base)
   return _create (editor, item->params, base, std::move (blend));
 }
 
+static std::string
+_trim (std::string name)
+{
+  constexpr auto space = " \t\n\r\f\v";
+  name.erase (0, name.find_first_not_of (space));
+  name.erase (name.find_last_not_of (space) + 1);
+  return name;
+}
+
 edit_change
 rename_instance (edit image, instance_id target, std::string name)
 {
@@ -165,11 +174,26 @@ rename_instance (edit image, instance_id target, std::string name)
     {
       if (!name.empty ())
         item->enabled = true;
-      constexpr auto space = " \t\n\r\f\v";
-      name.erase (0, name.find_first_not_of (space));
-      name.erase (name.find_last_not_of (space) + 1);
-      item->name = std::move (name);
+      item->name = _trim (std::move (name));
+      item->name_edited = !item->name.empty ();
     }
+  return validate_order (std::move (image));
+}
+
+edit_change
+name_preset (const valid_edit &after, instance_id target, std::string name,
+             bool automatic, const std::string &edited_name)
+{
+  const auto item = std::ranges::find (after->stack, target, &instance::id);
+  if (item == after->stack.end ())
+    return std::unexpected (
+        edit_error{ edit_problem::missing_instance, target });
+  if (!automatic || item->name_edited)
+    return after;
+  edit image = *after;
+  auto &next = image.stack[item - after->stack.begin ()];
+  next.name_edited = !edited_name.empty ();
+  next.name = next.name_edited ? edited_name : _trim (std::move (name));
   return validate_order (std::move (image));
 }
 

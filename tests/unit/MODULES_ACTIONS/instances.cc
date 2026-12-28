@@ -6,6 +6,7 @@
 */
 
 #include "catalog/catalog_facts.h"
+#include "ir/edit_codec.h"
 #include "ops/channelmixerrgb/settings.h"
 #include "ops/scalepixels/settings.h"
 #include "session/edit_action.h"
@@ -82,6 +83,14 @@ _copies ()
   check (fresh.change.after->stack.at (1)
          == instance{
              .id = fresh.id, .params = exposure_settings{}, .name = "2" });
+  const auto alternate
+      = checked (rename_instance (*fresh.change.after, fresh.id, "manual"));
+  const auto authored = checked (rename_instance (*alternate, fresh.id, "2"));
+  check (encode_edit (authored) != encode_edit (fresh.change.after));
+  check (checked (name_preset (authored, fresh.id, "sky", true)) == authored);
+  const auto automatic = decode_edit (encode_edit (fresh.change.after));
+  const auto named = checked (name_preset (automatic, fresh.id, "sky", true));
+  check (named->stack.at (1).name == "sky");
   check (!new_instance (editor, base, defaults ("velvia")));
   check (!duplicate_instance (editor, fresh.id));
   const auto copy = duplicate_instance (editor, base).value ();

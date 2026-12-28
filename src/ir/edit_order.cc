@@ -199,7 +199,8 @@ struct checker
         if (!find_operation (item.params.name))
           return at (edit_problem::unknown_operation, item);
         auto op = bind_operation (item.params);
-        if (!op || !_plain (item.name, 4096))
+        if (!op || !_plain (item.name, 4096)
+            || (item.name_edited && item.name.empty ()))
           return at (edit_problem::settings, item);
         const auto &spec = *op->spec;
         if (spec.single_instance && !singles.insert (&spec).second)
@@ -703,7 +704,10 @@ _copy (edit image, const std::vector<instance> &copies,
           auto &target
               = *std::ranges::find (image.stack, item.id, &instance::id);
           if (!target.name.empty ())
-            item.name = target.name;
+            {
+              item.name = target.name;
+              item.name_edited = target.name_edited;
+            }
           if (target.mask_locked)
             {
               item.coverage = target.coverage;
@@ -1058,6 +1062,7 @@ overwrite_operations (edit fresh, const valid_edit &destination,
                                item.mask_locked && item.enabled });
           dest = &missing.back ();
           dest->name = item.name;
+          dest->name_edited = item.name_edited;
         }
       else if (!missing.empty ())
         insertions.emplace (dest->id, std::exchange (missing, {}));

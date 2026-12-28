@@ -32,8 +32,14 @@ authored_photo ()
                    DT_INTENT_RELATIVE_COLORIMETRIC, 1, 203 };
   image.output_profile = asset_id{ { 0x41, 7 } };
   image.stack = {
-    { id (1), exposure_settings{ 1.25f, -.125f, false, 30, -2, true, false },
-      true, mask_id{ 1 }, .75f, DEVELOP_BLEND_ADD, "sky", 1.5f },
+    { .id = id (1),
+      .params = exposure_settings{ 1.25f, -.125f, false, 30, -2, true, false },
+      .coverage = mask_id{ 1 },
+      .opacity = .75f,
+      .mode = DEVELOP_BLEND_ADD,
+      .name = "sky",
+      .blend_ev = 1.5f,
+      .name_edited = true },
     { id (2),
       operation_values{ "colorize",
                         { { "hue", .125f },

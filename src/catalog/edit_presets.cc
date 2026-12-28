@@ -201,6 +201,8 @@ capture_preset (const valid_edit &root, instance_id target,
   if (!item)
     throw std::invalid_argument ("missing preset instance");
   partial_settings result{ item->params, std::move (keys), item->enabled };
+  if (item->name_edited)
+    result.edited_name = item->name;
   if (blend)
     {
       result.blend = preset_blend{
@@ -270,7 +272,8 @@ automatic_preset (catalog_store &store, std::string_view operation,
     if (matches_preset (_conditions (store, rows.integer (0)), facts))
       {
         owned_preset selected{};
-        selected.settings = load_preset (store, operation, rows.text (1),
+        selected.name = rows.text (1);
+        selected.settings = load_preset (store, operation, selected.name,
                                          &selected.resources);
         return selected;
       }

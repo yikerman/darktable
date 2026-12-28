@@ -86,6 +86,8 @@ main (int argc, char **argv)
 
   auto legacy = cases::read_bytes (fs::path (DT_FIXTURES) / "encoding-4"
                                    / "photo.edit");
+  if (decode_fragment (legacy)->stack != decode_edit (legacy)->stack)
+    return 10;
   const auto side
       = std::ranges::search (legacy, std::string_view ("parametric")).end ()
         + 1;

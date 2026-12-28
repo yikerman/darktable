@@ -464,6 +464,7 @@ change (edit_session &session, edit_actions &actions, const list &changes)
               number (c->contains ("opacity") ? c->at ("opacity") : value (1.))
                   .value_or (-1));
           item.name = get<std::string> (*c, "name");
+          item.name_edited = !item.name.empty ();
           if (before)
             send (add_instance{ std::move (item), before });
           else

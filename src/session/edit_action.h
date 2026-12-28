@@ -72,6 +72,10 @@ new_instance (const edit_session &editor, instance_id base, settings initial);
                                                   instance_id base);
 [[nodiscard]] edit_change rename_instance (edit image, instance_id target,
                                            std::string name);
+[[nodiscard]] edit_change name_preset (const valid_edit &after,
+                                       instance_id target, std::string name,
+                                       bool automatic,
+                                       const std::string &edited_name = {});
 [[nodiscard]] edit_change reset_instance (edit image, instance_id target,
                                           settings initial);
 
