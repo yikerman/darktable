@@ -827,6 +827,28 @@ _child (GtkWidget *drop, GType type)
   g_assert_not_reached ();
 }
 
+static GtkEditable *
+_search_entry (GtkWidget *widget)
+{
+  if (GTK_IS_SEARCH_ENTRY (widget))
+    return GTK_EDITABLE (widget);
+  for (auto *child = gtk_widget_get_first_child (widget); child;
+       child = gtk_widget_get_next_sibling (child))
+    if (auto *entry = _search_entry (child))
+      return entry;
+  return nullptr;
+}
+
+static bool
+_search_matches (GtkStringList *model, int position, std::string_view query)
+{
+  if (query.empty ())
+    return true;
+  g_autofree char *name
+      = g_utf8_casefold (gtk_string_list_get_string (model, position), -1);
+  return std::string_view (name).contains (query);
+}
+
 static void
 _chosen (GtkDropDown *drop)
 {
@@ -1268,53 +1290,51 @@ chooser (const char *label, const std::vector<option> &options, int selected,
                                        GTK_STRING_FILTER_MATCH_MODE_SUBSTRING);
   gtk_drop_down_set_list_factory (dropdown, _factory (label, true).get ());
   gtk_drop_down_set_factory (dropdown, _factory (label, false).get ());
-  auto move = [drop, dropdown] (int steps)
-    {
-      auto *focus = gtk_root_get_focus (gtk_widget_get_root (drop));
-      const char *query
-          = GTK_IS_EDITABLE (focus) && gtk_widget_is_ancestor (focus, drop)
-                ? gtk_editable_get_text (GTK_EDITABLE (focus))
-                : "";
-      g_autofree char *match = g_utf8_casefold (query, -1);
-      auto *model = gtk_drop_down_get_model (dropdown);
-      const int n = int (g_list_model_get_n_items (model));
-      int index = int (gtk_drop_down_get_selected (dropdown));
-      const int direction = steps > 0 ? 1 : -1;
-      for (int i = index + direction; steps && i >= 0 && i < n; i += direction)
-        {
-          if (*match)
-            {
-              g_autofree char *name = g_utf8_casefold (
-                  gtk_string_list_get_string (GTK_STRING_LIST (model), i), -1);
-              if (!std::string_view (name).contains (match))
-                continue;
-            }
-          index = i;
-          steps -= direction;
-        }
-      gtk_drop_down_set_selected (dropdown, index);
-      return true;
-    };
-  auto navigate = [move] (guint key, GdkModifierType mods)
-    {
-      if (mods)
-        return false;
-      switch (key)
-        {
-        case GDK_KEY_Left:
-        case GDK_KEY_Up:
-          return move (-1);
-        case GDK_KEY_Right:
-        case GDK_KEY_Down:
-          return move (1);
-        default:
-          return false;
-        }
-    };
   // GtkDropDown documents the button and popover as its CSS children
   auto *button = _child (drop, GTK_TYPE_BUTTON);
   auto *menu = _child (drop, GTK_TYPE_POPOVER);
   auto *popup = GTK_POPOVER (menu);
+  auto *search = _search_entry (menu);
+  const auto query = [search]
+    {
+      return search && gtk_widget_get_mapped (GTK_WIDGET (search))
+                 ? gtk_editable_get_text (search)
+                 : "";
+    };
+  const int count = int (options.size ());
+  auto move = [dropdown, strings, query, count] (int steps)
+    {
+      g_autofree char *match = g_utf8_casefold (query (), -1);
+      int index = int (gtk_drop_down_get_selected (dropdown));
+      const int direction = steps > 0 ? 1 : -1;
+      for (int i = index + direction; steps && i >= 0 && i < count;
+           i += direction)
+        if (_search_matches (strings, i, match))
+          {
+            index = i;
+            steps -= direction;
+          }
+      gtk_drop_down_set_selected (dropdown, index);
+      return true;
+    };
+  const auto arrow_step = [] (guint key)
+    {
+      switch (key)
+        {
+        case GDK_KEY_Left:
+        case GDK_KEY_KP_Left:
+        case GDK_KEY_Up:
+        case GDK_KEY_KP_Up:
+          return -1;
+        case GDK_KEY_Right:
+        case GDK_KEY_KP_Right:
+        case GDK_KEY_Down:
+        case GDK_KEY_KP_Down:
+          return 1;
+        default:
+          return 0;
+        }
+    };
   gtk_widget_set_focus_on_click (button, false);
   gtk_popover_set_has_arrow (popup, false);
   // a second press at the opening position belongs to the control.
@@ -1326,20 +1346,78 @@ chooser (const char *label, const std::vector<option> &options, int selected,
     double x = 0, y = 0;
   };
   auto &click = gtk::attach<opening> (menu);
-  gtk::on (menu, "closed", [&click] { click = {}; });
+  auto &navigated = gtk::attach<bool> (menu);
+  gtk::on (menu, "closed",
+           [&click, &navigated]
+             {
+               click = {};
+               navigated = false;
+             });
   bind_input (
       menu,
-      { .scroll = [move] (pointer_sample, double dx, double dy)
-          { return move (int (std::abs (dx) > std::abs (dy) ? dx : dy)); },
+      { .scroll =
+            [move, &navigated] (pointer_sample, double dx, double dy)
+          {
+            const int steps = int (std::abs (dx) > std::abs (dy) ? dx : dy);
+            navigated |= steps != 0;
+            return move (steps);
+          },
         .key =
-            [popup, navigate] (guint key, GdkModifierType mods)
+            [=, &navigated] (guint key, GdkModifierType mods)
           {
             if (key == GDK_KEY_Escape)
               {
                 gtk_popover_popdown (popup);
                 return true;
               }
-            return navigate (key, mods);
+            if (mods)
+              return false;
+            switch (key)
+              {
+              case GDK_KEY_Home:
+              case GDK_KEY_KP_Home:
+                navigated = true;
+                return move (-count);
+              case GDK_KEY_End:
+              case GDK_KEY_KP_End:
+                navigated = true;
+                return move (count);
+              case GDK_KEY_Return:
+              case GDK_KEY_KP_Enter:
+                {
+                  auto *focus
+                      = gtk_root_get_focus (gtk_widget_get_root (drop));
+                  if (!navigated && !GTK_IS_EDITABLE (focus))
+                    return false;
+                  auto target = gtk::hold (drop);
+                  // typed search accepts an unambiguous match, as in
+                  // src/bauhaus/bauhaus.c:3996 of color-management-export
+                  if (!navigated && *query ())
+                    {
+                      g_autofree char *match = g_utf8_casefold (query (), -1);
+                      int found = -1;
+                      for (int i = 0; i < count; ++i)
+                        if (_search_matches (strings, i, match))
+                          {
+                            if (found >= 0)
+                              return true;
+                            found = i;
+                          }
+                      if (found < 0)
+                        return true;
+                      gtk_drop_down_set_selected (dropdown, found);
+                    }
+                  gtk_popover_popdown (popup);
+                  return true;
+                }
+              default:
+                if (const int step = arrow_step (key))
+                  {
+                    navigated = true;
+                    return move (step);
+                  }
+                return false;
+              }
           },
         .capture = true,
         .discrete = true,
@@ -1404,7 +1482,12 @@ chooser (const char *label, const std::vector<option> &options, int selected,
                     return move (
                         int (std::abs (dx) > std::abs (dy) ? dx : dy));
                   },
-                .key = navigate,
+                .key =
+                    [arrow_step, move] (guint key, GdkModifierType mods)
+                  {
+                    const int step = arrow_step (key);
+                    return !mods && step && move (step);
+                  },
                 .double_click =
                     [drop, popup] (pointer_sample p)
                   {

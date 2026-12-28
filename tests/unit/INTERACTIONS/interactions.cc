@@ -323,14 +323,20 @@ _popup (GtkWidget *button)
                  { return GTK_IS_POPOVER (w) && gtk_widget_get_mapped (w); });
 }
 
+static GtkWidget *
+_device_menu (GtkWidget *options)
+{
+  auto *menu
+      = find (options, [] (GtkWidget *w) { return GTK_IS_MENU_BUTTON (w); });
+  check (menu);
+  return menu;
+}
+
 static void
 _choose (desk &d, const char *name)
 {
   auto *options = _popup (_proof_button (d));
-  auto *menu
-      = find (options, [] (GtkWidget *w) { return GTK_IS_MENU_BUTTON (w); });
-  check (menu);
-  gtk_menu_button_popup (GTK_MENU_BUTTON (menu));
+  gtk_menu_button_popup (GTK_MENU_BUTTON (_device_menu (options)));
   wait ([&] { return button (options, name); });
   click (options, name);
   _wait (d);
@@ -365,8 +371,27 @@ _profiles (desk &d)
                 { return gtk_widget_has_css_class (w, "bauhaus-slider"); });
   check (intent && bpc && paper && peak);
   check (!gtk_widget_get_mapped (paper) && gtk_widget_get_mapped (peak));
-  _choose (d, "press.icc");
+  auto *menu = _device_menu (options);
+  const auto device = [&] { return d.settings ().text ("proof", "device"); };
+  const auto prior = device ();
+  const bool enabled = room.proofing ();
+  gtk_menu_button_popup (GTK_MENU_BUTTON (menu));
+  wait ([&] { return _popup (menu); });
+  check (device () == prior && room.proofing () == enabled);
+  send ("key Home Down");
+  wait ([&] { return device () == std::to_string (DT_COLORSPACE_ADOBERGB); });
+  send ("key End");
   wait ([&] { return gtk_widget_get_mapped (bpc); });
+  check (room.proofing () && _popup (menu));
+  send ("key Escape");
+  wait ([&] { return !_popup (menu); });
+  check (room.proofing () && gtk_widget_get_mapped (bpc));
+
+  gtk_menu_button_popup (GTK_MENU_BUTTON (menu));
+  wait ([&] { return _popup (menu); });
+  send ("key Home End Return");
+  wait ([&] { return !_popup (menu) && gtk_widget_get_mapped (bpc); });
+  _wait (d);
   check (room.proofing () && !gtk_widget_get_mapped (peak));
   check (gtk_drop_down_get_selected (intent) == DT_INTENT_RELATIVE_COLORIMETRIC
          && gtk_check_button_get_active (GTK_CHECK_BUTTON (bpc))
@@ -527,6 +552,13 @@ _proof (desk &d)
   wait ([&] { return popup (); });
   check (!room.proofing ()
          && !gtk_toggle_button_get_active (GTK_TOGGLE_BUTTON (button)));
+  auto *menu = _device_menu (popup ());
+  gtk_menu_button_popup (GTK_MENU_BUTTON (menu));
+  wait ([&] { return _popup (menu); });
+  check (!room.proofing () && d.settings ().text ("proof", "device").empty ());
+  send ("key Escape");
+  wait ([&] { return !_popup (menu); });
+  check (popup () && !room.proofing ());
   send ("key Escape");
   wait ([&] { return !popup (); });
   send (_at (d, button) + "click 1 mousemove 300 420");

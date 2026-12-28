@@ -316,6 +316,12 @@ _profile_options (desk &d)
   gtk_scrolled_window_set_child (scroll, GTK_WIDGET (list));
   gtk_popover_set_child (popup, GTK_WIDGET (scroll));
   gtk_menu_button_set_popover (choice, GTK_WIDGET (popup));
+  const auto select = [&state, &d, sync] (unsigned index)
+    {
+      state.select (d, index);
+      sync ();
+    };
+  std::vector<GtkWidget *> rows;
   bool printers = false;
   for (unsigned i = 0; i < state.devices.size (); ++i)
     {
@@ -337,14 +343,60 @@ _profile_options (desk &d)
       gtk_label_set_xalign (name, 1);
       gtk_widget_add_css_class (button, "flat");
       gtk_box_append (list, button);
+      rows.push_back (button);
       links.push_back (gtk::connect (button, "clicked",
-                                     [=, &state, &d]
+                                     [choice, select, i]
                                        {
                                          gtk_menu_button_popdown (choice);
-                                         state.select (d, i);
-                                         sync ();
+                                         select (i);
                                        }));
     }
+  bind_input (GTK_WIDGET (popup),
+              { .key =
+                    [rows = std::move (rows), &state,
+                     select] (guint key, GdkModifierType mods)
+                  {
+                    if (mods)
+                      return false;
+                    const int last = int (rows.size ()) - 1;
+                    int index = state.selected == GTK_INVALID_LIST_POSITION
+                                    ? -1
+                                    : int (state.selected);
+                    switch (key)
+                      {
+                      case GDK_KEY_Home:
+                      case GDK_KEY_KP_Home:
+                        index = 0;
+                        break;
+                      case GDK_KEY_End:
+                      case GDK_KEY_KP_End:
+                        index = last;
+                        break;
+                      case GDK_KEY_Left:
+                      case GDK_KEY_KP_Left:
+                      case GDK_KEY_Up:
+                      case GDK_KEY_KP_Up:
+                      case GDK_KEY_Page_Up:
+                      case GDK_KEY_KP_Page_Up:
+                        index = std::max (0, index - 1);
+                        break;
+                      case GDK_KEY_Right:
+                      case GDK_KEY_KP_Right:
+                      case GDK_KEY_Down:
+                      case GDK_KEY_KP_Down:
+                      case GDK_KEY_Page_Down:
+                      case GDK_KEY_KP_Page_Down:
+                        index = std::min (last, index + 1);
+                        break;
+                      default:
+                        return false;
+                      }
+                    gtk_widget_grab_focus (rows[index]);
+                    if (!state.enabled || unsigned (index) != state.selected)
+                      select (index);
+                    return true;
+                  },
+                .capture = true });
   const auto update = [=, &state, &d, &updating]
     {
       if (updating)
@@ -377,8 +429,9 @@ _profile_options (desk &d)
             }
         });
   links.push_back (gtk::connect (body, "unmap",
-                                 [&links, peak]
+                                 [&links, peak, popup]
                                    {
+                                     unbind_input (GTK_WIDGET (popup));
                                      bauhaus::set_change (peak, {});
                                      links.clear ();
                                    }));

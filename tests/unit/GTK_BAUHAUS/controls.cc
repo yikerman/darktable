@@ -84,6 +84,85 @@ _pixel (GtkWidget *widget, int x)
   return pixel;
 }
 
+static void
+_chooser_keys (GtkWindow *window, GtkBox *box)
+{
+  int applied = -1;
+  auto *choice = chooser ("profile",
+                          { { 10, "zero" },
+                            { 11, "blue one" },
+                            { 12, "two" },
+                            { 13, "blue three" },
+                            { 14, "four" },
+                            { 15, "blue five" },
+                            { 16, "six" },
+                            { 17, "seven" },
+                            { 18, "eight" } },
+                          17, [&] (int id) { applied = id; });
+  gtk_box_append (box, choice);
+  auto *popup = gtk_widget_get_last_child (choice);
+  if (!GTK_IS_POPOVER (popup))
+    g_error ("chooser popup is missing");
+  const auto mapped = [&] { return gtk_widget_get_mapped (popup); };
+  const auto open = [&]
+    {
+      gtk_popover_popup (GTK_POPOVER (popup));
+      _wait (mapped);
+    };
+  const auto closed = [&]
+    {
+      _wait ([&] { return !mapped (); });
+      auto *focus = gtk_window_get_focus (window);
+      if (!focus || !gtk_widget_is_ancestor (focus, choice)
+          || gtk_widget_is_ancestor (focus, popup))
+        g_error ("chooser did not regain focus");
+    };
+  const auto expect = [&] (int id)
+    {
+      if (applied != id)
+        g_error ("expected chooser option %d, got %d", id, applied);
+    };
+
+  gtk_test_widget_wait_for_draw (choice);
+  gtk_widget_grab_focus (choice);
+  open ();
+  _send ("key Home Down Down Down Down Return");
+  closed ();
+  expect (14);
+
+  open ();
+  _send ("type BlUe");
+  _send ("key Home Down");
+  _wait ([&] { return applied == 13; });
+  _send ("key End KP_Enter");
+  closed ();
+  expect (15);
+
+  open ();
+  _send ("type three");
+  _send ("key Return");
+  closed ();
+  expect (13);
+
+  open ();
+  _send ("type blue");
+  _send ("key Return x Return BackSpace");
+  _wait (
+      [&]
+        {
+          auto *focus = gtk_window_get_focus (window);
+          return mapped () && GTK_IS_EDITABLE (focus)
+                 && !g_strcmp0 ("blue",
+                                gtk_editable_get_text (GTK_EDITABLE (focus)));
+        });
+  expect (13);
+  _send ("key Home Escape");
+  closed ();
+  expect (11);
+
+  gtk_box_remove (box, choice);
+}
+
 int
 main ()
 {
@@ -347,6 +426,8 @@ main ()
         return 28;
       gtk_box_remove (box, choice);
     }
+
+  _chooser_keys (window, box);
 
   auto *peak = slider (
       "peak", { .min = 203, .max = 10000, .reset = 203, .logarithmic = true },
