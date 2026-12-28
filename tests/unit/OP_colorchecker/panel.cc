@@ -10,8 +10,10 @@
 #include "session/chart/calibration.h"
 #include "tests/unit/RECIPES/menu.h"
 #include "tests/unit/support/profile.h"
+#include "ui/gtk_ffi.hpp"
 #include "ui/panels/operation_gui.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <fstream>
 #include <source_location>
@@ -76,9 +78,47 @@ main ()
   auto image = std::make_shared<bound_image> (store, version, events);
   auto &editor = image->document.editor;
   auto &actions = image->actions;
-  const instance_id id{ 8 };
-  actions.send (editor.id (),
-                add_instance{ { id, defaults ("colorchecker") } });
+  const auto id = editor.prepare (defaults ("colorchecker")).value ();
+  sample_receiver callback;
+  std::function<void ()> cancel;
+  GtkWidget *armed = nullptr;
+  const auto arm = [&] (picker_control control, prepare_sample prepare)
+    {
+      if (control.id == id && control.space == measurement_space::lab)
+        {
+          if (editor.current ()->stack.empty ()
+              || !editor.control (id)->enabled)
+            g_error ("picker needs an enabled stage");
+          armed = control.button;
+          cancel = control.canceled;
+          callback = prepare ();
+        }
+    };
+  {
+    const auto panel = std::ranges::find (editor_panels (),
+                                          std::string_view ("colorchecker"),
+                                          &panel_definition::name);
+    auto dormant = panel->build ({ .editor = editor,
+                                   .actions = actions,
+                                   .events = events,
+                                   .facts = {},
+                                   .pick_area = arm },
+                                 id);
+    auto content = gtk::hold (dormant.widget);
+    auto *button = gtk_widget_get_next_sibling (dormant.primary);
+    if (!editor.untouched ())
+      return 44;
+    g_signal_emit_by_name (button, "clicked");
+    if (armed != button || !cancel || editor.revisions ().size () != 2)
+      return 45;
+    const auto enabled = editor.current ();
+    callback ({ { { 40, 3, 4 }, {}, {} } });
+    cancel ();
+    if (editor.current () != enabled || editor.revisions ().size () != 2)
+      return 46;
+    dormant.unbind ();
+    armed = nullptr;
+  }
   if (field_panel ({ editor, actions, events, {} }, id, true).widget)
     return 30;
   const auto original = editor.current ();
@@ -94,16 +134,15 @@ main ()
   gtk_scrolled_window_set_child (scroll, GTK_WIDGET (host));
   gtk_window_set_default_size (window, 320, 440);
   gtk_window_set_child (window, GTK_WIDGET (scroll));
-  sample_receiver callback;
   GtkWidget *offset;
   {
-    panel_stack panels (
-        host, store, image, events, {}, 0, editor_panels (), {}, {},
-        [&] (picker_control control, prepare_sample prepare)
-          {
-            if (control.id == id && control.space == measurement_space::lab)
-              callback = prepare ();
-          });
+    panel_stack panels (host, store, image, events, {}, 0, editor_panels (),
+                        {}, {}, arm, {}, {},
+                        { .cancel_pick = [&] (GtkWidget *button)
+                            {
+                              if (button == armed)
+                                armed = nullptr;
+                            } });
     gtk_window_present (window);
     if (!panels.focus (id))
       return 1;
@@ -111,15 +150,24 @@ main ()
     auto *row = gtk_widget_get_parent (GTK_WIDGET (choice));
     auto *pick = gtk_widget_get_next_sibling (GTK_WIDGET (choice));
     auto *add = gtk_widget_get_next_sibling (pick);
+    auto *load = gtk_widget_get_next_sibling (add);
     auto *grid = gtk_widget_get_first_child (gtk_widget_get_parent (row));
     auto *controls = gtk_widget_get_next_sibling (row);
     auto *target = gtk_widget_get_next_sibling (controls);
-    auto *load = gtk_widget_get_next_sibling (target);
+    auto *status = gtk_widget_get_next_sibling (target);
     if (!GTK_IS_DRAWING_AREA (grid)
-        || gtk_widget_get_next_sibling (grid) != row || !GTK_IS_BUTTON (load)
-        || g_strcmp0 (gtk_button_get_label (GTK_BUTTON (load)),
+        || gtk_widget_get_next_sibling (grid) != row || !GTK_IS_BUTTON (add)
+        || !GTK_IS_BUTTON (load) || !GTK_IS_LABEL (status)
+        || gtk_widget_get_visible (status) || gtk_widget_is_sensitive (add)
+        || g_strcmp0 (gtk_widget_get_tooltip_text (add), "add")
+        || g_strcmp0 (gtk_widget_get_tooltip_text (load),
                       "load chart calibration"))
       return 31;
+    gtk_test_accessible_assert_property (GTK_ACCESSIBLE (add),
+                                         GTK_ACCESSIBLE_PROPERTY_LABEL, "add");
+    gtk_test_accessible_assert_property (GTK_ACCESSIBLE (load),
+                                         GTK_ACCESSIBLE_PROPERTY_LABEL,
+                                         "load chart calibration");
     auto *mode = GTK_DROP_DOWN (target);
     auto *lightness = gtk_widget_get_first_child (controls);
     offset = gtk_widget_get_next_sibling (lightness);
@@ -152,7 +200,8 @@ main ()
         const auto scale = gtk_widget_get_scale_factor (widget);
         const int x = scale * (bounds.origin.x + u * bounds.size.width);
         const int y = scale * (bounds.origin.y + v * bounds.size.height);
-        _send ("search --onlyvisible --name ^dt-colorchecker$ mousemove "
+        _send ("search --onlyvisible --name ^dt-colorchecker$ windowfocus "
+               "--sync mousemove "
                "--window %1 "
                + std::to_string (x) + " " + std::to_string (y) + " "
                + sequence);
@@ -207,38 +256,92 @@ main ()
       return 10;
 
     g_signal_emit_by_name (pick, "clicked");
-    if (!callback)
+    if (!callback || !gtk_widget_get_visible (status))
       return 11;
     auto stale = callback;
     gtk_drop_down_set_selected (choice, 4);
     stale ({ { expected[2].source, {}, {} } });
-    if (gtk_drop_down_get_selected (choice) != 4)
+    if (armed || gtk_drop_down_get_selected (choice) != 4
+        || gtk_widget_get_visible (status))
       return 12;
-    g_signal_emit_by_name (pick, "clicked");
-    callback ({ { expected[2].source, {}, {} } });
+    const auto sample = [&] (chart::lab reading)
+      {
+        g_signal_emit_by_name (pick, "clicked");
+        callback ({ { reading, {}, {} } });
+      };
+    sample (expected[2].source);
     if (gtk_drop_down_get_selected (choice) != 2
         || *editor.current () != *original)
       return 13;
-    g_signal_emit_by_name (add, "clicked");
-    if (patches ().size () != 24)
-      return 14;
-    g_signal_emit_by_name (pick, "clicked");
-    callback ({ { { 45, 0, 0 }, {}, {} } });
-    g_signal_emit_by_name (add, "clicked");
-    if (patches ().size () != 25
-        || patches ().back ().source != chart::lab{ 45, 0, 0 }
-        || gtk_drop_down_get_selected (choice) != 24)
-      return 15;
-    square_cells (7, 7);
-    actions.send (editor.id (), undo{});
-    square_cells (6, 4);
-    g_signal_emit_by_name (pick, "clicked");
-    callback ({ { { 40, 3, 4 }, {}, {} } });
-    pointer (2, 0, "keydown Shift_L click 1 keyup Shift_L");
-    _wait ([&] { return patches ()[2].source == chart::lab{ 40, 3, 4 }; });
-    if (patches ()[2].reference != patches ()[2].source)
+    constexpr chart::lab color_sample{ 40, -3, 4 };
+    sample (color_sample);
+    if (gtk_widget_is_sensitive (add))
+      return 34;
+    pointer (1, 1, "keydown Control_L click 1 keyup Control_L");
+    _wait ([&] { return gtk_drop_down_get_selected (choice) == 7; });
+    if (armed)
+      return 40;
+    sample (color_sample);
+    pointer (2, 1,
+             "keydown Control_L keydown Shift_L click 1 keyup Shift_L keyup "
+             "Control_L");
+    _wait ([&] { return gtk_drop_down_get_selected (choice) == 8; });
+    if (armed || *editor.current () != *original)
+      return 35;
+
+    constexpr auto shift = "keydown Shift_L click 1 keyup Shift_L";
+    sample (color_sample);
+    pointer (2, 0, shift);
+    _wait ([&] { return patches ()[2].source == color_sample; });
+    if (patches ()[2].reference != color_sample)
       return 16;
     actions.send (editor.id (), undo{});
+
+    pointer (5, 3, "click 3");
+    _wait ([&] { return patches ().size () == 23; });
+    gtk_drop_down_set_selected (choice, 2);
+    gtk_spin_button_set_value (entry, 4.75);
+    const auto edited = editor.current ();
+    auto near = expected[2].source;
+    for (auto &v : near)
+      v += .0008f;
+    const auto rejected = [&] (chart::lab reading, int col)
+      {
+        sample (reading);
+        pointer (col, 0, shift);
+        gtk_test_widget_wait_for_draw (grid);
+        return !gtk_widget_is_sensitive (add) && editor.current () == edited;
+      };
+    if (!rejected (expected[2].source, 2) || !rejected (near, 3)
+        || !rejected ({ 45, 0, 0 }, 4) || !rejected ({ 0, 2, 3 }, 5)
+        || !rejected ({ 45, -.001f, 3 }, 0) || !rejected ({ 45, 2, .001f }, 1))
+      return 14;
+    actions.send (editor.id (), undo{});
+    sample (color_sample);
+    gtk_drop_down_set_selected (mode, 1);
+    if (armed || gtk_widget_is_sensitive (add))
+      return 41;
+    gtk_drop_down_set_selected (mode, 0);
+    sample (color_sample);
+    if (!cancel || !gtk_widget_is_sensitive (add))
+      return 42;
+    cancel ();
+    if (gtk_widget_get_visible (status) || gtk_widget_is_sensitive (add))
+      return 43;
+    sample (color_sample);
+    if (!gtk_widget_grab_focus (add))
+      return 33;
+    _send ("search --onlyvisible --name ^dt-colorchecker$ "
+           "windowfocus --sync key space");
+    _wait ([&] { return patches ().size () == 24; });
+    if (gtk_widget_get_visible (status)
+        || patches ().back ().source != color_sample
+        || gtk_drop_down_get_selected (choice) != 23)
+      return 15;
+    actions.send (editor.id (), undo{});
+    actions.send (editor.id (), undo{});
+    if (*editor.current () != *original)
+      return 36;
 
     for (guint i = 1; i <= 8; ++i)
       {
@@ -256,12 +359,21 @@ main ()
     if (!panels.reset (id) || *editor.current () != reset)
       return 18;
 
+    actions.send (editor.id (), set_enabled{ id, false });
+    const auto before_arm = editor.revisions ().size ();
+    sample (color_sample);
+    const auto reenabled = editor.current ();
+    sample (expected[2].source);
+    cancel ();
+    if (!editor.control (id)->enabled || editor.current () != reenabled
+        || editor.revisions ().size () != before_arm + 1)
+      return 47;
+
     const auto file = paths.home / "calibration.csv";
-    const chart::calibration fitted{ "sample",
-                                     "daylight",
-                                     { { "a", { 30, 0, 0 }, { 35, 2, 3 } },
-                                       { "b", { 100, 0, 0 }, { 100, 0, 0 } } },
-                                     { 0, 0, .5, .45, 1, 1 } };
+    chart::calibration fitted{
+      "sample", "daylight", patches (), { 0, 0, .5, .45, 1, 1 }
+    };
+    fitted.patches.push_back ({ "neutral", { 45, 0, 0 }, { 35, 2, 3 } });
     {
       std::ofstream output (file);
       chart::write_csv (output, fitted);
@@ -274,7 +386,9 @@ main ()
                "windowfocus --sync key space");
         _wait ([] { return _chooser (); });
       };
-    open_chart ();
+    gtk_test_widget_wait_for_draw (load);
+    send_at (load, .5, .5, "click 1");
+    _wait ([] { return _chooser (); });
     auto *dialog = _chooser ();
     gtk_test_widget_wait_for_draw (GTK_WIDGET (dialog));
     _send ("search --onlyvisible --name '^load chart calibration$' "
@@ -283,31 +397,47 @@ main ()
     gtk_editable_set_text (GTK_EDITABLE (gtk_window_get_focus (dialog)),
                            file.c_str ());
     _send ("key Return");
-    _wait ([&] { return !_chooser () && patches ().size () == 2; });
-    if (values ().get<std::vector<float>> ("patches")
-        != ops::checker_values (fitted.patches))
+    _wait ([&] { return !_chooser () && patches ().size () == 25; });
+    if (!gtk_widget_get_visible (status)
+        || values ().get<std::vector<float>> ("patches")
+               != ops::checker_values (fitted.patches))
       return 19;
+    square_cells (7, 7);
     if (!image->document.save (store, events)
         || *document_session::open (store, version).editor.current ()
                != *editor.current ())
       return 20;
     const auto loaded = editor.current ();
+    sample (color_sample);
+    if (!gtk_widget_is_sensitive (add))
+      return 37;
+    send_at (grid, 6.5 / 7, 4.5 / 7, shift);
+    _wait ([&] { return patches ().size () == 26; });
+    if (patches ().back ().source != color_sample
+        || gtk_drop_down_get_selected (choice) != 25)
+      return 38;
+    actions.send (editor.id (), undo{});
+    send_at (grid, 3.5 / 7, 3.5 / 7, "click 3");
+    _wait ([&] { return patches ().size () == 24; });
+    square_cells (6, 4);
     gtk_adjustment_set_value (gtk_scrolled_window_get_vadjustment (scroll), 0);
     gtk_test_widget_wait_for_draw (grid);
-    for (int i : { 1, 0 })
+    for (int i = 23; i >= 0; --i)
       {
-        pointer (i, 0, "click 3");
+        pointer (i % 6, i / 6, "click 3");
         _wait ([&] { return patches ().size () == std::size_t (i); });
       }
     if (gtk_widget_get_sensitive (controls))
       return 22;
-    g_signal_emit_by_name (pick, "clicked");
-    callback ({ { { 0, 0, 0 }, {}, {} } });
+    sample ({ 0, 0, 0 });
+    if (gtk_widget_is_sensitive (add))
+      return 39;
+    sample (color_sample);
     g_signal_emit_by_name (add, "clicked");
     if (!gtk_widget_get_sensitive (controls) || patches ().size () != 1
-        || patches ()[0].source != chart::lab{})
+        || patches ()[0].source != color_sample)
       return 23;
-    for (int i = 0; i < 3; ++i)
+    for (std::size_t i = 0; i <= fitted.patches.size (); ++i)
       actions.send (editor.id (), undo{});
     if (editor.current () != loaded)
       return 24;

@@ -74,6 +74,25 @@ struct checker : std::enable_shared_from_this<checker>
     return patches.size () > 24 ? 7 : 4;
   }
 
+  bool
+  has_empty_cell () const
+  {
+    return std::cmp_less (patches.size (), rows () * columns ());
+  }
+
+  const char *
+  sample_error (const lab &reading) const
+  {
+    for (float v : reading)
+      if (std::abs (v) <= .001f)
+        return _ ("each Lab component must be more than 0.001 from zero");
+    for (const auto &p : patches)
+      if (std::ranges::equal (p.source, reading, [] (float a, float b)
+                                { return std::abs (a - b) < .001f; }))
+        return _ ("this color already has a patch");
+    return nullptr;
+  }
+
   void
   fit_grid ()
   {
@@ -194,7 +213,6 @@ struct checker : std::enable_shared_from_this<checker>
                                             ? GTK_INVALID_LIST_POSITION
                                             : guint (selected));
     gtk_widget_set_sensitive (GTK_WIDGET (controls), !patches.empty ());
-    gtk_widget_set_sensitive (add, sample && patches.size () < checker_limit);
     gtk_widget_queue_draw (grid);
     updating = false;
     const auto p = patches.empty () ? patch{} : patches[selected];
@@ -249,11 +267,25 @@ struct checker : std::enable_shared_from_this<checker>
   }
 
   void
-  refresh (const colorchecker_settings &params)
+  message (const char *text)
+  {
+    gtk_label_set_text (status, text);
+    gtk_widget_set_visible (GTK_WIDGET (status), *text);
+  }
+
+  void
+  clear_sample ()
   {
     ++epoch;
     sample.reset ();
-    gtk_label_set_text (status, "");
+    gtk_widget_set_sensitive (add, false);
+    message ("");
+  }
+
+  void
+  refresh (const colorchecker_settings &params)
+  {
+    clear_sample ();
     auto next = params.patches;
     if (!std::ranges::equal (next, patches, {}, &patch::source,
                              &patch::source))
@@ -283,31 +315,31 @@ struct checker : std::enable_shared_from_this<checker>
     if (active || index >= patches.size ())
       return;
     selected = index;
-    ++epoch;
-    sample.reset ();
-    gtk_label_set_text (status, "");
+    clear_sample ();
     display ();
+  }
+
+  void
+  choose (std::size_t index)
+  {
+    if (context.cancel_pick)
+      context.cancel_pick (pick);
+    select (index);
   }
 
   void
   use_sample (std::size_t index)
   {
-    if (!sample || active)
+    if (!sample || active || sample_error (*sample))
       return;
     auto next = patches;
     if (index >= next.size ())
       {
-        if (next.size () == checker_limit)
+        if (!has_empty_cell ())
           return;
         index = next.size ();
         next.emplace_back ();
       }
-    for (std::size_t i = 0; i < next.size (); ++i)
-      if (i != index && _distance (next[i].source, *sample) < .001)
-        {
-          gtk_label_set_text (status, _ ("this color already has a patch"));
-          return;
-        }
     next[index].source = next[index].reference = *sample;
     if (commit (next))
       select (index);
@@ -330,9 +362,11 @@ struct checker : std::enable_shared_from_this<checker>
     if (!i || active)
       return;
     auto button = gtk_gesture_single_get_current_button (gesture);
-    auto mods = gtk_event_controller_get_current_event_state (
-        GTK_EVENT_CONTROLLER (gesture));
-    if (button == GDK_BUTTON_PRIMARY && (mods & GDK_SHIFT_MASK) && sample)
+    const auto mods = gtk_event_controller_get_current_event_state (
+                          GTK_EVENT_CONTROLLER (gesture))
+                      & gtk_accelerator_get_default_mod_mask ();
+    if (button == GDK_BUTTON_PRIMARY && count == 1 && mods == GDK_SHIFT_MASK
+        && sample)
       use_sample (*i);
     else if (*i < patches.size ())
       {
@@ -340,8 +374,8 @@ struct checker : std::enable_shared_from_this<checker>
           remove (*i);
         else if (button == GDK_BUTTON_PRIMARY)
           {
-            select (*i);
-            if (count == 2)
+            choose (*i);
+            if (count >= 2)
               {
                 auto next = patches;
                 next[*i].reference = next[*i].source;
@@ -354,12 +388,25 @@ struct checker : std::enable_shared_from_this<checker>
   void
   request ()
   {
-    sample.reset ();
-    gtk_label_set_text (status,
-                        _ ("pick a color or drag over an area in the image"));
-    display ();
+    const auto *item = context.find (id);
+    if (!item
+        || (!item->enabled
+            && context.actions.send (context.editor.id (),
+                                     set_enabled{ id, true })
+                   == action_result::rejected))
+      return;
+    clear_sample ();
+    message (_ ("pick a color or drag over an area in the image"));
     context.pick_area (
-        { pick, id, measurement_space::lab },
+        { .button = pick,
+          .id = id,
+          .space = measurement_space::lab,
+          .canceled =
+              [weak = weak_from_this ()]
+            {
+              if (auto s = weak.lock (); s && s->attached)
+                s->clear_sample ();
+            } },
         [this]
           {
             return [weak = weak_from_this (),
@@ -375,9 +422,16 @@ struct checker : std::enable_shared_from_this<checker>
                     s->patches, {}, [&] (const patch &p)
                       { return _distance (p.source, result.mean); });
                 s->selected = nearest - s->patches.begin ();
-                gtk_label_set_text (
-                    s->status,
-                    _ ("shift-click to replace a patch or add this sample"));
+                const auto *error = s->sample_error (result.mean);
+                gtk_widget_set_sensitive (s->add,
+                                          !error && s->has_empty_cell ());
+                if (error)
+                  s->message (error);
+                else
+                  s->message (s->has_empty_cell ()
+                                  ? _ ("shift-click to replace a patch or add "
+                                       "this sample")
+                                  : _ ("shift-click to replace a patch"));
                 s->display ();
               };
           });
@@ -386,6 +440,8 @@ struct checker : std::enable_shared_from_this<checker>
   void
   open ()
   {
+    if (context.cancel_pick)
+      context.cancel_pick (pick);
     const auto ticket = ++epoch;
     choose_files (load, file_choice::open, _ ("load chart calibration"),
                   [weak = weak_from_this (), ticket] (file_reply reply)
@@ -393,7 +449,7 @@ struct checker : std::enable_shared_from_this<checker>
                       auto s = weak.lock ();
                       if (!s || !s->attached || s->epoch != ticket)
                         return;
-                      gtk_label_set_text (s->status, reply.error.c_str ());
+                      s->message (reply.error.c_str ());
                       if (reply.paths.empty ())
                         return;
                       try
@@ -410,14 +466,13 @@ struct checker : std::enable_shared_from_this<checker>
                                 _ ("could not apply chart calibration"));
                           s->select (0);
                           if (!chart.tone.empty ())
-                            gtk_label_set_text (
-                                s->status,
+                            s->message (
                                 _ ("load the same calibration in rgb curve "
                                    "after this operation"));
                         }
                       catch (const std::exception &e)
                         {
-                          gtk_label_set_text (s->status, e.what ());
+                          s->message (e.what ());
                         }
                     });
   }
@@ -443,13 +498,13 @@ colorchecker_panel (const panel_context &context, instance_id id)
   auto panel = field_panel (context, id);
   auto s = std::make_shared<checker> (context, id);
   auto *box = GTK_BOX (panel.widget);
-  s->load = gtk_button_new_with_label (_ ("load chart calibration"));
+  gtk_box_set_spacing (box, 0);
   const auto connect = [&] (auto *emitter, const char *signal, auto run)
     { s->links.push_back (gtk::connect (emitter, signal, std::move (run))); };
-  connect (s->load, "clicked", [s = s.get ()] { s->open (); });
 
   s->grid = drawing_area (_ ("color patches"), 128, 85,
                           [s] (const paint_context &ctx) { s->paint (ctx); });
+  gtk_widget_set_margin_start (s->grid, 7);
   gtk_box_append (box, s->grid);
   connect (s->grid, "resize", [s = s.get ()]
              { s->resize = gtk::idle ([s] { s->fit_grid (); }); });
@@ -479,6 +534,7 @@ colorchecker_panel (const panel_context &context, instance_id id)
                   } });
   auto *row = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 4);
   s->choice = GTK_DROP_DOWN (gtk_drop_down_new (nullptr, nullptr));
+  gtk_widget_add_css_class (GTK_WIDGET (s->choice), "bauhaus-chooser");
   gtk_accessible_update_property (GTK_ACCESSIBLE (s->choice),
                                   GTK_ACCESSIBLE_PROPERTY_LABEL, _ ("patch"),
                                   -1);
@@ -489,17 +545,28 @@ colorchecker_panel (const panel_context &context, instance_id id)
            [s = s.get ()] (GtkDropDown *d)
              {
                if (!s->updating)
-                 s->select (gtk_drop_down_get_selected (d));
+                 s->choose (gtk_drop_down_get_selected (d));
              });
   s->pick = bauhaus::picker_button (_ ("pick"));
   gtk_widget_set_sensitive (s->pick, bool (context.pick_area));
   if (context.pick_area)
     connect (s->pick, "clicked", [s = s.get ()] { s->request (); });
   gtk_box_append (GTK_BOX (row), s->pick);
-  s->add = gtk_button_new_with_label (_ ("add"));
+  const auto button = [row] (const char *icon, const char *label)
+    {
+      auto *w = gtk_button_new_from_icon_name (icon);
+      gtk_widget_add_css_class (w, "flat");
+      gtk_widget_set_tooltip_text (w, label);
+      gtk_accessible_update_property (
+          GTK_ACCESSIBLE (w), GTK_ACCESSIBLE_PROPERTY_LABEL, label, -1);
+      gtk_box_append (GTK_BOX (row), w);
+      return w;
+    };
+  s->add = button ("list-add-symbolic", _ ("add"));
   connect (s->add, "clicked",
-           [s = s.get ()] { s->use_sample (checker_limit); });
-  gtk_box_append (GTK_BOX (row), s->add);
+           [s = s.get ()] { s->use_sample (s->patches.size ()); });
+  s->load = button ("folder-open-symbolic", _ ("load chart calibration"));
+  connect (s->load, "clicked", [s = s.get ()] { s->open (); });
 
   auto *mode = bauhaus::chooser (
       _ ("target color"), { { 0, _ ("relative") }, { 1, _ ("absolute") } }, 0,
@@ -508,15 +575,11 @@ colorchecker_panel (const panel_context &context, instance_id id)
           if (!s->attached)
             return;
           s->absolute = index;
-          ++s->epoch;
-          s->sample.reset ();
-          gtk_label_set_text (s->status, "");
-          s->display ();
+          s->choose (s->selected);
         });
-  s->controls = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 4));
+  s->controls = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 3));
   gtk_box_append (box, GTK_WIDGET (s->controls));
   gtk_box_append (box, mode);
-  gtk_box_append (box, s->load);
   s->status = GTK_LABEL (gtk_label_new (nullptr));
   gtk_label_set_wrap (s->status, true);
   gtk_box_append (box, GTK_WIDGET (s->status));
