@@ -89,6 +89,8 @@ changes (where available).
 
 ## Other Changes
 
+- Fix a crash on exit after processing photos with NVIDIA Vulkan.
+
 - Sample edits at the original image resolution, independent of zoom.
   Screen readouts and scopes follow the displayed image.
 
