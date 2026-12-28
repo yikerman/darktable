@@ -222,7 +222,8 @@ struct partial_settings
 };
 
 [[nodiscard]] edit_change apply_preset (edit image, instance_id target,
-                                        const partial_settings &preset);
+                                        const partial_settings &preset,
+                                        mask_id reserved_through = {});
 
 // a missing destination means the end of the stack
 [[nodiscard]] edit_change

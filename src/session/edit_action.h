@@ -54,6 +54,31 @@ struct apply_revision
 {
   valid_edit before, after;
 };
+
+// preparing an instance does not publish an edit. send change once the user
+// accepts the first setting, using id for the new or reactivated control
+struct instance_edit
+{
+  instance_id id;
+  apply_revision change;
+};
+using instance_change = std::expected<instance_edit, edit_error>;
+
+[[nodiscard]] instance_change activate_operation (const edit_session &editor,
+                                                  settings initial);
+[[nodiscard]] instance_change
+new_instance (const edit_session &editor, instance_id base, settings initial);
+[[nodiscard]] instance_change duplicate_instance (const edit_session &editor,
+                                                  instance_id base);
+[[nodiscard]] edit_change rename_instance (edit image, instance_id target,
+                                           std::string name);
+[[nodiscard]] edit_change reset_instance (edit image, instance_id target,
+                                          settings initial);
+
+bool adapts_scene (const instance &item);
+settings calibration_defaults (const valid_edit &root, bool monochrome,
+                               std::optional<instance_id> resetting = {});
+
 struct select_revision
 {
   edit_session::snapshot root;

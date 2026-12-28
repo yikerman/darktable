@@ -6,13 +6,186 @@
 */
 
 #include "session/edit_action.h"
+#include "ops/channelmixerrgb/settings.h"
 #include "ops/crop/settings.h"
 
 #include <algorithm>
+#include <limits>
+#include <ranges>
 #include <utility>
 
 namespace dt
 {
+bool
+adapts_scene (const instance &item)
+{
+  if (!item.enabled || (item.blend_enabled && item.coverage))
+    return false;
+  const auto p = item.params.find<channelmixerrgb_settings> ();
+  return p && ops::calibration::adapts (*p);
+}
+
+settings
+calibration_defaults (const valid_edit &root, bool monochrome,
+                      std::optional<instance_id> resetting)
+{
+  using s = channelmixerrgb_settings;
+  const auto adapting = [resetting] (const instance &item)
+    { return item.id != resetting && adapts_scene (item); };
+  if (monochrome || std::ranges::any_of (root->stack, adapting))
+    {
+      s mixer{};
+      mixer.illuminant = scene_illuminant::pipeline;
+      mixer.adaptation = ops::calibration_space::rgb;
+      return mixer;
+    }
+  if (root->input.color_sensor ()
+      && root->input.color == sensor_color::as_shot)
+    return s{ .illuminant = scene_illuminant::as_shot };
+  return s{};
+}
+
+static std::string
+_instance_name (const edit &image, std::string_view operation)
+{
+  std::set<std::string_view> names;
+  std::size_t count = 0;
+  for (const auto &item : image.stack)
+    if (item.params.name == operation)
+      {
+        names.insert (item.name);
+        ++count;
+      }
+  if (!count)
+    return {};
+  while (names.contains (std::to_string (count)))
+    ++count;
+  return std::to_string (count);
+}
+
+static instance_change
+_create (const edit_session &editor, settings initial,
+         std::optional<instance_id> base = {},
+         std::optional<preset_blend> blend = {})
+{
+  const auto before = editor.current ();
+  instance_id last{};
+  mask_id reserved{};
+  // redo entries can still have live controls when a new branch starts
+  for (const auto &root : editor.revisions ())
+    {
+      for (const auto &item : root->stack)
+        last = std::max (last, item.id);
+      if (!root->masks.empty ())
+        reserved = std::max (reserved, root->masks.rbegin ()->first);
+    }
+  if (last.value == std::numeric_limits<std::int64_t>::max ())
+    return std::unexpected (edit_error{ edit_problem::identities });
+  const instance_id id{ last.value + 1 };
+  instance item{ .id = id, .params = std::move (initial) };
+  item.name = _instance_name (*before, item.params.name);
+  const auto add = [&] () -> edit_change
+    {
+      if (!base)
+        return insert_default (*before, std::move (item));
+      edit image = *before;
+      const auto source
+          = std::ranges::find (image.stack, *base, &instance::id);
+      if (source == image.stack.end ()
+          || source->params.name != item.params.name)
+        return std::unexpected (
+            edit_error{ edit_problem::missing_instance, base });
+      const auto added = image.stack.insert (source + 1, std::move (item));
+      if (!blend)
+        return validate_order (std::move (image));
+      partial_settings copy{ added->params, {}, true, std::move (blend) };
+      return apply_preset (std::move (image), id, copy, reserved);
+    };
+  return add ().transform (
+      [&] (const valid_edit &next)
+        { return instance_edit{ id, { before, next } }; });
+}
+
+instance_change
+activate_operation (const edit_session &editor, settings initial)
+{
+  const auto before = editor.current ();
+  if (const auto *spec = find_operation (initial.name);
+      spec && spec->single_instance)
+    for (const auto &[index, item] : std::views::enumerate (before->stack))
+      if (item.params.name == initial.name)
+        {
+          edit image = *before;
+          image.stack[index].enabled = true;
+          return validate_order (std::move (image))
+              .transform (
+                  [&] (const valid_edit &next)
+                    { return instance_edit{ item.id, { before, next } }; });
+        }
+  return _create (editor, std::move (initial));
+}
+
+instance_change
+new_instance (const edit_session &editor, instance_id base, settings initial)
+{
+  return _create (editor, std::move (initial), base);
+}
+
+instance_change
+duplicate_instance (const edit_session &editor, instance_id base)
+{
+  const auto root = editor.current ();
+  const auto *item = find_instance (*root, base);
+  if (!item)
+    return std::unexpected (
+        edit_error{ edit_problem::missing_instance, base });
+  preset_blend blend{
+    base,           item->coverage,     {}, item->opacity, item->mode,
+    item->blend_ev, item->blend_enabled
+  };
+  // drawings stay linked, but each copy edits its own groups and ranges
+  // (568e41788a src/develop/masks/masks.c:3513)
+  if (item->coverage)
+    for (const auto id : mask_closure (root->masks, { *item->coverage }))
+      {
+        const auto &form = root->masks.at (id);
+        if (form.producer == base && !drawing (form))
+          blend.masks.emplace (id, form);
+      }
+  return _create (editor, item->params, base, std::move (blend));
+}
+
+edit_change
+rename_instance (edit image, instance_id target, std::string name)
+{
+  const auto item = std::ranges::find (image.stack, target, &instance::id);
+  if (item == image.stack.end ())
+    return std::unexpected (
+        edit_error{ edit_problem::missing_instance, target });
+  if (name != item->name)
+    {
+      if (!name.empty ())
+        item->enabled = true;
+      constexpr auto space = " \t\n\r\f\v";
+      name.erase (0, name.find_first_not_of (space));
+      name.erase (name.find_last_not_of (space) + 1);
+      item->name = std::move (name);
+    }
+  return validate_order (std::move (image));
+}
+
+edit_change
+reset_instance (edit image, instance_id target, settings initial)
+{
+  if (!valid_operation (initial))
+    return std::unexpected (
+        edit_error{ edit_problem::settings, target, {}, initial.name });
+  partial_settings reset{ std::move (initial), {}, true, preset_blend{} };
+  for (const auto &[key, value] : reset.values.fields)
+    reset.keys.push_back (key);
+  return apply_preset (std::move (image), target, reset);
+}
+
 edit_actions::edit_actions (edit_session &session, edit_events &events,
                             exposure_facts facts)
     : session (session), events (events), facts (facts)

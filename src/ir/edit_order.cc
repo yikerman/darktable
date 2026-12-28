@@ -734,7 +734,8 @@ _copy (edit image, const std::vector<instance> &copies,
 }
 
 edit_change
-apply_preset (edit image, instance_id target, const partial_settings &preset)
+apply_preset (edit image, instance_id target, const partial_settings &preset,
+              mask_id reserved_through)
 {
   const auto item = std::ranges::find (image.stack, target, &instance::id);
   if (item == image.stack.end () || item->params.name != preset.values.name)
@@ -759,8 +760,9 @@ apply_preset (edit image, instance_id target, const partial_settings &preset)
   if (blend.masks.empty ())
     return validate_order (std::move (image));
 
-  const auto last
-      = image.masks.empty () ? 0 : image.masks.rbegin ()->first.value;
+  const auto last = std::max (
+      reserved_through.value,
+      image.masks.empty () ? 0 : image.masks.rbegin ()->first.value);
   if (last == std::numeric_limits<std::int64_t>::max ())
     return std::unexpected (edit_error{ edit_problem::identities });
   auto source = *item;
