@@ -80,6 +80,70 @@ _hover (desk &d, GtkWidget *row, int size)
   wait ([&] { return !tooltip (); });
   return bytes;
 }
+
+void
+_resize_list (desk &d, GtkWidget *panel, const std::filesystem::path &config)
+{
+  constexpr auto group = "plugins/lighttable/style";
+  constexpr auto key = "windowheight";
+  auto *widget
+      = find (panel, [] (GtkWidget *w) { return GTK_IS_SCROLLED_WINDOW (w); });
+  check (widget);
+  auto *scroll = GTK_SCROLLED_WINDOW (widget);
+  const auto height = [widget]
+    {
+      int natural;
+      gtk_widget_measure (widget, GTK_ORIENTATION_VERTICAL, -1, nullptr,
+                          &natural, nullptr, nullptr);
+      return natural;
+    };
+  const auto wheel = [&] (const std::string &events)
+    {
+      gtk_test_widget_wait_for_draw (widget);
+      graphene_rect_t bounds;
+      check (gtk_widget_compute_bounds (widget, GTK_WIDGET (d.window ()),
+                                        &bounds));
+      const auto scale = gtk_widget_get_scale_factor (widget);
+      const auto x = int ((bounds.origin.x + 40) * scale);
+      const auto y = int ((bounds.origin.y + 8) * scale);
+      send (std::format ("windowmove -- %1 {} {}", 650 - x, 50 - y));
+      send (std::format ("windowfocus --sync mousemove --window %1 {} {} {}",
+                         x, y, events));
+    };
+  const auto resize = [&] (int button, int count, const char *expected)
+    {
+      wheel (std::format ("keydown Shift keydown Alt click --repeat {} "
+                          "--delay 12 {} keyup Alt keyup Shift",
+                          count, button));
+      wait ([&] { return d.settings ().text (group, key, "") == expected; });
+    };
+
+  const int sparse = height ();
+  wheel ("keydown Shift click 5 keyup Shift keydown Alt click 5 keyup Alt");
+  resize (4, 3, "322");
+  // the reference rounds its 250 px floor to a whole row
+  check (sparse == 260 && height () == sparse);
+  check (posted (d, "never show more than 13 lines"));
+
+  const auto style = load_style (d.store (), "amber");
+  for (int i = 0; i < 80; ++i)
+    save_style (d.store (), std::format ("entry {:02}", i), style.fragment);
+  d.changed ();
+  wait ([&] { return height () == 338; });
+  auto *adjustment = gtk_scrolled_window_get_vadjustment (scroll);
+  wheel ("click 5");
+  wait ([&] { return gtk_adjustment_get_value (adjustment) > 0; });
+  check (d.settings ().text (group, key, "") == "322");
+  resize (4, 15, "1");
+  check (height () == 26);
+  resize (5, 42, "1000");
+  check (height () == 1014);
+  resize (4, 26, "324");
+  check (height () == 338);
+
+  d.settings ().save ();
+  check (settings_store (config).text (group, key, "") == "324");
+}
 }
 
 int
@@ -93,7 +157,8 @@ main ()
   check (g_application_register (G_APPLICATION (app), nullptr, nullptr));
   g_object_set (gtk_settings_get_default (), "gtk-enable-animations", false,
                 nullptr);
-  cases::desktop d (app, paths.database);
+  const auto config = paths.config / "desktop-gtk4.ini";
+  cases::desktop d (app, paths.database, config);
   auto &b = d.browse ();
   const auto original = [&] (int orientation)
     {
@@ -180,4 +245,5 @@ main ()
   check (d.run ("catalog/undo"));
   for (auto id : { first, hidden, last })
     check (stack (id).empty ());
+  _resize_list (d, panel, config);
 }

@@ -5,12 +5,14 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "ui/gui/desktop/input.h"
 #include "ui/gui/preferences_dialogs.hpp"
 #include "ui/gui/presets.hpp"
 #include "ui/gui/view_router.hpp"
 #include "ui/views/darkroom.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <glib/gi18n.h>
 
 namespace dt
@@ -30,6 +32,14 @@ const setting<int> large_extent{
 const setting<int> mode{
   "plugins/lighttable/style", "applymode", N_ ("mode"), 0, 0, 1
 };
+const setting<int> list_height{ "plugins/lighttable/style",
+                                "windowheight",
+                                N_ ("height of the styles list"),
+                                400,
+                                1,
+                                1000 };
+// one logical row in the reference style list at the default text size
+constexpr int list_height_step = 26;
 const setting<bool> ask_delete{ "plugins/lighttable/style",
                                 "ask_before_delete_style",
                                 N_ ("ask before deleting a style"), true };
@@ -58,6 +68,7 @@ struct style_panel
   desk &d;
   GtkBox *box = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 4));
   GtkListBox *list = GTK_LIST_BOX (gtk_list_box_new ());
+  gtk::weak<GtkWidget> scroller;
   GtkWidget *search = gtk_search_entry_new ();
   gtk::owned<GtkWidget> tip;
   GtkWidget *frame = nullptr;
@@ -87,7 +98,12 @@ struct style_panel
   };
 
   explicit style_panel (desk &owner) : d (owner) {}
-  ~style_panel () { cancel (); }
+  ~style_panel ()
+  {
+    if (scroller)
+      unbind_input (scroller.get ());
+    cancel ();
+  }
 
   void
   cancel ()
@@ -398,6 +414,21 @@ struct style_panel
   }
 
   void
+  resize_list (int cap)
+  {
+    const auto round_up = [] (int height)
+      {
+        return (height + list_height_step - 1) / list_height_step
+               * list_height_step;
+      };
+    const int height = round_up (cap);
+    gtk_widget_set_size_request (scroller.get (), -1,
+                                 std::min (height, round_up (250)));
+    gtk_scrolled_window_set_max_content_height (
+        GTK_SCROLLED_WINDOW (scroller.get ()), height);
+  }
+
+  void
   build ()
   {
     auto *root = GTK_WIDGET (box);
@@ -405,11 +436,38 @@ struct style_panel
                                            _ ("filter style names"));
     gtk_widget_set_tooltip_text (search, _ ("filter style names"));
     gtk_box_append (box, search);
-    auto *scroll = gtk_scrolled_window_new ();
-    gtk_widget_set_size_request (scroll, -1, 250);
-    gtk_scrolled_window_set_child (GTK_SCROLLED_WINDOW (scroll),
-                                   GTK_WIDGET (list));
-    gtk_box_append (box, scroll);
+    auto *scroll = GTK_SCROLLED_WINDOW (gtk_scrolled_window_new ());
+    scroller = GTK_WIDGET (scroll);
+    gtk_scrolled_window_set_policy (scroll, GTK_POLICY_NEVER,
+                                    GTK_POLICY_AUTOMATIC);
+    gtk_scrolled_window_set_propagate_natural_height (scroll, true);
+    gtk_scrolled_window_set_child (scroll, GTK_WIDGET (list));
+    resize_list (d.settings ().get (list_height));
+    bind_input (
+        GTK_WIDGET (scroll),
+        { .scroll =
+              [this] (pointer_sample p, double dx, double dy)
+            {
+              if (p.modifiers != (GDK_SHIFT_MASK | GDK_ALT_MASK))
+                return false;
+              const auto steps
+                  = int (std::abs (dx) > std::abs (dy) ? -dx : dy);
+              if (!steps)
+                return false;
+              const int cap = std::clamp (
+                  d.settings ().get (list_height) + list_height_step * steps,
+                  list_height.minimum, list_height.maximum);
+              d.settings ().set (list_height, cap);
+              resize_list (cap);
+              g_autofree char *message
+                  = g_strdup_printf (_ ("never show more than %d lines"),
+                                     1 + cap / list_height_step);
+              d.report (message);
+              return true;
+            },
+          .capture = true,
+          .discrete = true });
+    gtk_box_append (box, GTK_WIDGET (scroll));
     gtk_widget_set_tooltip_text (
         GTK_WIDGET (list), _ ("available styles,\ndouble-click to apply"));
     gtk_list_box_set_selection_mode (list, GTK_SELECTION_MULTIPLE);
