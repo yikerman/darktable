@@ -829,39 +829,63 @@ struct panel_stack::state : std::enable_shared_from_this<state>
     const auto root = *prepared;
     const auto *item = find_instance (*root, id);
     std::vector<menu_action> choices;
+    settings initial;
     if (r->definition && r->definition->defaults)
-      choices.push_back (
-          { _ ("reset"), run ([id] (state &s) { s.reset (id); }) });
+      {
+        initial = r->definition->defaults (context, id);
+        if (!r->header)
+          choices.push_back (
+              { _ ("reset"), run ([id] (state &s) { s.reset (id); }) });
+      }
     const auto facts = read_metadata (store, root->source);
-    const auto names = matching_presets (store, item->params.name, facts);
+    bool has_personal = false;
+    const auto names
+        = matching_presets (store, item->params.name, facts, &has_personal);
     const auto &spec = operation (item->params.name);
     const auto chosen = workflow (store);
     const auto builtin = choices.size ();
-    const auto caption = [&] (std::string label)
+    const auto caption
+        = [&] (std::string label, const partial_settings &preset)
       {
-        if (std::ranges::contains (names, label))
-          label += _ (" (built-in)");
+        if (preset.values == initial
+            && preset.keys.size () == initial.fields.size ()
+            && (!preset.blend
+                || *preset.blend
+                       == preset_blend{ .producer = preset.blend->producer }))
+          label += std::string (" ") + _ ("(default)");
         return label;
       };
     if (!preference (hide_builtins))
       {
+        const preset_blend blend{ {},
+                                  item->coverage,
+                                  {},
+                                  item->opacity,
+                                  item->mode,
+                                  item->blend_ev,
+                                  item->blend_enabled };
+        const auto add = [&] (const char *name, partial_settings preset)
+          {
+            std::string label = _ (name);
+            if (std::ranges::contains (names, label))
+              label += _ (" (built-in)");
+            const bool selected = item->enabled && preset.enabled
+                                  && item->params == preset.values
+                                  && (!preset.blend || *preset.blend == blend);
+            choices.push_back (
+                { caption (std::move (label), preset),
+                  run ([id, name, preset = std::move (preset)] (state &s)
+                         { s.preset (id, preset, name); }),
+                  selected });
+          };
         if (spec.scene_default && context.facts.sensor
             && chosen < pixel_workflow::display)
-          choices.push_back (
-              { caption (_ ("scene-referred default")),
-                run (
-                    [id] (state &s)
-                      {
-                        const auto *r = s.find (id);
-                        auto values = r->definition->defaults (s.context, id);
-                        std::vector<std::string> keys;
-                        for (const auto &[key, value] : values.fields)
-                          keys.push_back (key);
-                        s.preset (id,
-                                  { std::move (values), std::move (keys), true,
-                                    preset_blend{} },
-                                  _ ("scene-referred default"));
-                      }) });
+          {
+            partial_settings scene{ initial, {}, true, preset_blend{} };
+            for (const auto &[key, value] : initial.fields)
+              scene.keys.push_back (key);
+            add (N_ ("scene-referred default"), std::move (scene));
+          }
         for (const auto &choice : spec.presets)
           {
             if ((spec.scene_default
@@ -869,32 +893,39 @@ struct panel_stack::state : std::enable_shared_from_this<state>
                 || !eligible (choice, facts, item->params,
                               image->document.resources))
               continue;
-            choices.push_back ({ caption (_ (choice.label)),
-                                 run (
-                                     [id, &spec, &choice] (state &s)
-                                       {
-                                         s.preset (
-                                             id, builtin_preset (spec, choice),
-                                             choice.label);
-                                       }) });
+            add (choice.label, builtin_preset (spec, choice));
           }
       }
-    sort_presets (std::span (choices).subspan (builtin));
+    prepare_presets (std::span (choices).subspan (builtin), true);
     const auto personal = choices.size ();
     std::string active;
     for (const auto &name : names)
       {
-        choices.push_back (
-            { name, run ([id, name] (state &s) { s.preset (id, name); }) });
         const auto current = load_preset (store, spec.name, name);
-        if (const auto after = apply_preset (*root, id, current);
-            after && **after == *root)
+        const auto after = apply_preset (*root, id, current);
+        const bool selected = item->enabled && after && **after == *root;
+        if (selected)
           active = name;
+        choices.push_back (
+            { caption (name, current),
+              run ([id, name] (state &s) { s.preset (id, name); }),
+              selected });
       }
-    sort_presets (std::span (choices).subspan (personal));
+    prepare_presets (std::span (choices).subspan (personal));
+    const auto commands = choices.size ();
+    auto separator = choices.begin () + personal;
     if (!preference (builtins_first))
-      std::rotate (choices.begin () + builtin, choices.begin () + personal,
-                   choices.end ());
+      {
+        separator = std::rotate (choices.begin () + builtin, separator,
+                                 choices.end ());
+        // the last matching radio item owns the menu's edit actions
+        if (std::ranges::any_of (
+                separator, choices.end (), [] (const menu_action &entry)
+                  { return entry.selected.value_or (false); }))
+          active.clear ();
+      }
+    if (personal > builtin && commands > personal)
+      separator->section = true;
     if (!active.empty ())
       {
         choices.push_back ({ _ ("edit this preset..."),
@@ -918,35 +949,37 @@ struct panel_stack::state : std::enable_shared_from_this<state>
               run ([id] (state &s) { s.edit_personal (id); }) });
         if (last_preset.operation == spec.name
             && std::ranges::contains (names, last_preset.name))
-          choices.push_back (
-              { std::string (_ ("update preset")) + " " + last_preset.name,
-                run ([id, name = last_preset.name] (state &s)
-                       { s.update_personal (id, name); }) });
+          choices.push_back ({ update_preset_label (last_preset.name),
+                               run ([id, name = last_preset.name] (state &s)
+                                      { s.update_personal (id, name); }) });
       }
-    choices.push_back (
-        { _ ("manage presets..."),
-          run (
-              [id] (state &s)
-                {
-                  auto weak = s.weak_from_this ();
-                  std::function<void (const std::string &)> preview;
-                  if (s.compare)
-                    preview = [weak, id] (const auto &name)
-                      {
-                        if (auto p = weak.lock (); p && p->attached)
-                          p->preset (id, name, true);
-                      };
-                  manage_presets (
-                      s.find (id)->menu, s.store,
-                      s.context.find (id)->params.name,
-                      [weak, id] (const auto &name)
+    if (has_personal)
+      choices.push_back (
+          { _ ("manage presets..."),
+            run (
+                [id] (state &s)
+                  {
+                    auto weak = s.weak_from_this ();
+                    std::function<void (const std::string &)> preview;
+                    if (s.compare)
+                      preview = [weak, id] (const auto &name)
                         {
-                          if (auto p = weak.lock ();
-                              p && p->attached && p->find (id))
-                            p->edit_personal (id, name);
-                        },
-                      std::move (preview), s.preference (ask_delete_preset));
-                }) });
+                          if (auto p = weak.lock (); p && p->attached)
+                            p->preset (id, name, true);
+                        };
+                    manage_presets (
+                        s.find (id)->menu, s.store,
+                        s.context.find (id)->params.name,
+                        [weak, id] (const auto &name)
+                          {
+                            if (auto p = weak.lock ();
+                                p && p->attached && p->find (id))
+                              p->edit_personal (id, name);
+                          },
+                        std::move (preview), s.preference (ask_delete_preset));
+                  }) });
+    if (commands > builtin)
+      choices[commands].section = true;
     if (hooks.menu && r->live)
       for (auto &entry : hooks.menu (id))
         choices.push_back (std::move (entry));
@@ -1217,7 +1250,8 @@ struct panel_stack::state : std::enable_shared_from_this<state>
     for (const auto &name : preset_names (store, panel.name))
       choices.push_back ({ name, run ([&panel, name] (state &s)
                                         { s.preset (panel, name); }) });
-    sort_presets (std::span (choices).subspan (1));
+    prepare_presets (std::span (choices).subspan (1));
+    const auto commands = choices.size ();
     choices.push_back (
         { _ ("store new preset..."),
           run (
@@ -1258,6 +1292,8 @@ struct panel_stack::state : std::enable_shared_from_this<state>
                                      s.find (panel)->menu, s.store, panel.name,
                                      {}, {}, s.preference (ask_delete_preset));
                                }) });
+    if (commands > 1)
+      choices[commands].section = true;
     return open_menu (r->menu, std::move (choices),
                       [&panel] (state &s) { return s.reset (panel); });
   }

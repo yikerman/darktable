@@ -7,6 +7,7 @@
 #include "ops/toneequal/panel.hpp"
 #include "tests/unit/DESK/steps.h"
 #include "tests/unit/INPUT/fixtures.h"
+#include "tests/unit/RECIPES/menu.h"
 #include "tests/unit/support/gtk_x11.h"
 #include "tests/unit/support/profile.h"
 #include "ui/gui/shortcuts.hpp"
@@ -65,7 +66,9 @@ main ()
                                          GTK_ACCESSIBLE_PROPERTY_LABEL,
                                          "tone equalizer graph");
     gtk_notebook_set_current_page (tabs, 1);
-    send ("windowfocus --sync windowsize %1 1240 930");
+    const auto scale = gtk_widget_get_scale_factor (area);
+    send (std::format ("windowfocus --sync windowsize %1 {} {}", 1240 * scale,
+                       930 * scale));
     wait (
         [&]
           {
@@ -106,10 +109,6 @@ main ()
             to{};
         check (gtk_widget_compute_point (area, GTK_WIDGET (d.window ()), &from,
                                          &to));
-        const auto scale = gtk_widget_get_scale_factor (area);
-        if (to.x * scale > 1200)
-          send (std::format ("windowmove -- %1 {} 0",
-                             1000 - int (to.x * scale)));
         send (std::format ("mousemove --window %1 {} {}",
                            std::lround (to.x * scale),
                            std::lround (to.y * scale)));
@@ -168,27 +167,27 @@ main ()
         widget, toneequal_reading{ .low = -7, .high = -1 },
         [&] (point_in<space::input>, std::function<void (float)> callback)
           { report = std::move (callback); });
-    send ("mousemove --window %1 610 410");
+    send (
+        std::format ("mousemove --window %1 {} {}", 610 * scale, 410 * scale));
     wait ([&] { return bool (report); });
     report (-4);
     send ("click 4");
     wait ([&] { return settings ().bands[4] > .2f; });
     check (d.run ("undo") && settings () == toneequal_settings{});
-    auto *menu = panels->menu (id);
-    check (menu);
-    auto *model = gtk_popover_menu_get_menu_model (GTK_POPOVER_MENU (menu));
-    for (int i = 0; i < g_menu_model_get_n_items (model); ++i)
+    const auto choose = [&] (const char *name)
       {
-        g_autofree char *label = nullptr;
-        if (g_menu_model_get_item_attribute (model, i, G_MENU_ATTRIBUTE_LABEL,
-                                             "s", &label)
-            && std::string_view (label) == "relight: fill-in")
-          {
-            check (gtk_widget_activate_action (
-                GTK_WIDGET (menu), "prompt.activate", "u", guint (i)));
-            break;
-          }
-      }
+        auto *menu = panels->menu (id);
+        check (menu && activate_preset (menu, name));
+      };
+    choose ("compress shadows/highlights | GF | strong");
+    check (settings ().details == toneequal_filter::guided
+           && settings ().feathering == 500);
+    choose ("compress shadows/highlights | EIGF | strong");
+    check (settings ().details == toneequal_filter::eigf
+           && settings ().feathering == 20);
+    choose ("mask blending | all purposes (default)");
+    check (settings () == toneequal_settings{});
+    choose ("relight: fill-in");
     const auto committed = settings ();
     check (committed.bands[4] == 1.33f);
     auto held = gtk::hold (widget);

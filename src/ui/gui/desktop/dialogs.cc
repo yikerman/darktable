@@ -10,6 +10,7 @@
 #include "ui/gui/desktop/input.h"
 
 #include <glib/gi18n.h>
+#include <map>
 #include <memory>
 #include <utility>
 
@@ -196,6 +197,8 @@ popup_menu (GtkWidget *receiver, std::vector<menu_action> actions,
   p->actions = std::move (actions);
   auto *model = g_menu_new ();
   g_autoptr (GMenu) section = nullptr;
+  // each section owns its own branches, including identically named ones
+  std::map<std::pair<GMenu *, std::string_view>, GMenu *> folders;
   guint selected = GTK_INVALID_LIST_POSITION;
   bool choices = false;
   for (guint i = 0; i < p->actions.size (); ++i)
@@ -220,11 +223,25 @@ popup_menu (GtkWidget *receiver, std::vector<menu_action> actions,
                                          : action.selected ? "prompt.select"
                                                            : "prompt.activate",
                                          "u", i);
-      g_menu_append_item (section ? section : model, item);
+      auto *parent = section ? section : model;
+      for (const auto &name : action.path)
+        {
+          auto &next = folders[{ parent, name }];
+          if (!next)
+            {
+              next = g_menu_new ();
+              g_menu_append_submenu (parent, _literal (name).c_str (),
+                                     G_MENU_MODEL (next));
+              g_object_unref (next);
+            }
+          parent = next;
+        }
+      g_menu_append_item (parent, item);
       g_object_unref (item);
     }
 
-  auto *menu = gtk_popover_menu_new_from_model (G_MENU_MODEL (model));
+  auto *menu = gtk_popover_menu_new_from_model_full (G_MENU_MODEL (model),
+                                                     GTK_POPOVER_MENU_NESTED);
   g_object_unref (model);
   p->popup = menu;
   _attach (p, choices ? g_variant_new_uint32 (selected) : nullptr);

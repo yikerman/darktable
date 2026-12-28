@@ -670,7 +670,7 @@ _presets (GtkWidget *button, desk &d, const panel_presets &presets,
                   },
                 selected });
         }
-      sort_presets (std::span (entries).subspan (start));
+      prepare_presets (std::span (entries).subspan (start), builtin);
       entries[start].section = true;
     };
   const bool first = d.settings ().get (builtins_first);
@@ -681,8 +681,7 @@ _presets (GtkWidget *button, desk &d, const panel_presets &presets,
     {
       const bool update = value.has_value ();
       entries.push_back (
-          { update ? std::string (_ ("update preset")) + " " + name
-                   : _ ("delete this preset"),
+          { update ? update_preset_label (name) : _ ("delete this preset"),
             [=, &d, &last]
               {
                 auto save = [=, &d, &last]

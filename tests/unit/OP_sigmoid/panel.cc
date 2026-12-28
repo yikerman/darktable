@@ -166,7 +166,11 @@ main ()
     for (const auto &choice : spec.presets)
       {
         auto *menu = panels.menu (id);
-        _check (menu && cases::activate_preset (menu, choice.label));
+        const auto caption
+            = std::string_view (choice.label) == "scene-referred default"
+                  ? "scene-referred default (default)"
+                  : choice.label;
+        _check (menu && cases::activate_preset (menu, caption));
         const auto expected
             = preset (spec.name, choice).as<sigmoid_settings> ();
         matches (expected);

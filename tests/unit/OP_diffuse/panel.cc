@@ -6,6 +6,7 @@
 */
 
 #include "ops/diffuse/settings.h"
+#include "tests/unit/RECIPES/menu.h"
 #include "tests/unit/support/profile.h"
 #include "ui/gtk_ffi.hpp"
 #include "ui/libs/modulegroups.hpp"
@@ -130,23 +131,12 @@ main ()
       return 9;
     gtk_test_widget_wait_for_draw (span);
     auto *menu = panels.menu (id);
-    if (!menu)
+    if (!menu || !cases::activate_preset (menu, "lens deblur | medium")
+        || read ().iterations != 16 || read ().radius != 10
+        || actions.send (editor.id (), undo{}) != action_result::changed)
       return 10;
-    auto *model = gtk_popover_menu_get_menu_model (GTK_POPOVER_MENU (menu));
-    bool inpaint = false;
-    for (int index = 0; index < g_menu_model_get_n_items (model); ++index)
-      {
-        g_autofree char *label = nullptr;
-        if (g_menu_model_get_item_attribute (
-                model, index, G_MENU_ATTRIBUTE_LABEL, "s", &label)
-            && std::string_view (label) == "inpaint highlights")
-          {
-            inpaint = gtk_widget_activate_action (
-                GTK_WIDGET (menu), "prompt.activate", "u", guint (index));
-            break;
-          }
-      }
-    if (!inpaint || read ().threshold != 1.41f)
+    if (!cases::activate_preset (panels.menu (id), "inpaint highlights")
+        || read ().threshold != 1.41f)
       return 10;
     if (actions.send (editor.id (), undo{}) != action_result::changed
         || read ().threshold != 0

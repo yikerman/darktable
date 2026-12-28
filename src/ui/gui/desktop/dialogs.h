@@ -22,6 +22,7 @@ struct menu_action
   std::function<void ()> activate;
   std::optional<bool> selected{}; // radio choices in the same menu
   bool section = false;
+  std::vector<std::string> path{};
 };
 
 // the receiver owns one pending interaction. capture action targets by value

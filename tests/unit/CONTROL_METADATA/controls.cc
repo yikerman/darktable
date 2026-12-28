@@ -7,12 +7,16 @@
 
 #include "ops/denoiseprofile/settings.h"
 #include "tests/unit/COLOR_BOUNDARY/check.h"
+#include "tests/unit/RECIPES/menu.h"
 #include "tests/unit/support/gtk_x11.h"
 #include "tests/unit/support/profile.h"
 #include "ui/gtk_ffi.hpp"
+#include "ui/gui/presets.hpp"
+#include "ui/libs/module_layouts.hpp"
 #include "ui/panels/operation_gui.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <fstream>
 #include <glib/gi18n.h>
@@ -57,8 +61,7 @@ _check_menu (panel_stack &panels, instance_id id, guint index,
   if (!g_menu_model_get_item_attribute (model, index, G_MENU_ATTRIBUTE_LABEL,
                                         "s", &label)
       || std::string_view (label) != caption
-      || !gtk_widget_activate_action (GTK_WIDGET (popup), "prompt.activate",
-                                      "u", index))
+      || !cases::activate_preset (popup, caption))
     g_error ("missing preset %s", caption);
 }
 
@@ -198,19 +201,38 @@ main ()
     panel.unbind ();
   }
 
+  std::array matching{ menu_action{ "Zulu|copy", [] {}, true },
+                       menu_action{ "alpha|copy", [] {}, true } };
+  prepare_presets (matching);
+  check (matching.front ().path == std::vector<std::string>{ "alpha" }
+         && matching.front ().selected == true
+         && matching.back ().selected == false);
+
   auto custom = defaults ("lowpass");
   custom.fields.at ("radius") = 77.f;
   save_preset (store, "local contrast mask", { custom, { "radius" } });
+  save_preset (store, "personal|archive|local contrast mask",
+               { custom, { "radius" } });
+  settings_store settings (paths.home / "settings");
+  module_layouts layouts (store, settings);
   gtk::owned<GtkPopover> stale;
   for (const auto *name : { "splittoning", "lowpass" })
     {
+      std::optional<valid_edit> preview;
       actions.send (editor.id (), delete_instance{ id });
       actions.send (editor.id (), add_instance{ { id, defaults (name) } });
       panel_stack panels (host, store, image, events, {}, 0, editor_panels (),
-                          {});
-      panels.focus (id);
+                          [&] (valid_edit next)
+                            { preview = std::move (next); }, {}, {}, {}, {},
+                          { .preferences = &settings, .layouts = &layouts });
+      check (panels.focus (id));
       gtk_test_widget_wait_for_draw (panels.control (id));
       const auto before = editor.current ();
+      const auto choose = [&] (const char *caption)
+        { return cases::activate_preset (panels.menu (id), caption); };
+      if (name == std::string_view ("splittoning"))
+        check (!choose ("manage presets..."));
+      check (!choose ("reset"));
       auto presets = operation (name).presets;
       std::ranges::stable_sort (presets,
                                 [] (const auto &a, const auto &b)
@@ -224,7 +246,7 @@ main ()
       for (guint index = 0; index < presets.size (); ++index)
         {
           const auto &p = presets[index];
-          _check_menu (panels, id, 1 + index,
+          _check_menu (panels, id, index,
                        name == std::string_view ("lowpass")
                            ? "local contrast mask (built-in)"
                            : _ (p.label));
@@ -233,9 +255,55 @@ main ()
               || editor.current () != before)
             return 9;
         }
-      if (name == std::string_view ("lowpass"))
+      if (name == std::string_view ("splittoning"))
         {
-          _check_menu (panels, id, 2, "local contrast mask");
+          constexpr auto hidden = "archive|filtered";
+          const auto &preset = presets.back ();
+          const auto saved = read_document (store, version);
+          save_preset (store, hidden,
+                       builtin_preset (operation (name), preset), {},
+                       { .matching_only = true,
+                         .conditions = { { "make", "Nikon" } } });
+          auto *popup = panels.menu (id);
+          auto *receiver = gtk_widget_get_parent (GTK_WIDGET (popup));
+          const auto next_menu = [&]
+            {
+              auto *menu = gtk_widget_get_last_child (receiver);
+              check (GTK_IS_POPOVER_MENU (menu));
+              return GTK_POPOVER (menu);
+            };
+          check (!cases::activate_preset (popup, hidden)
+                 && cases::activate_preset (popup, "manage presets...")
+                 && cases::activate_preset (next_menu (), hidden)
+                 && cases::activate_preset (next_menu (), "preview"));
+          check (preview
+                 && find_instance (**preview, id)->params
+                        == dt::preset (name, preset)
+                 && editor.current () == before);
+          const auto after = read_document (store, version);
+          check (after.version.head == saved.version.head
+                 && *after.root == *saved.root);
+        }
+      else
+        {
+          auto *popup = panels.menu (id);
+          auto *model
+              = gtk_popover_menu_get_menu_model (GTK_POPOVER_MENU (popup));
+          g_autoptr (GMenuModel) personal
+              = g_menu_model_get_item_link (model, 1, G_MENU_LINK_SECTION);
+          check (personal && g_menu_model_get_n_items (personal) == 2);
+          g_autoptr (GMenuModel) branch
+              = g_menu_model_get_item_link (personal, 1, G_MENU_LINK_SUBMENU);
+          check (branch
+                 && cases::activate_preset (
+                     popup, "personal|archive|local contrast mask"));
+          check (values () == custom
+                 && editor.current ()->stack.front ().name
+                        == "personal|archive|local contrast mask"
+                 && actions.send (editor.id (), undo{})
+                        == action_result::changed);
+          check (cases::activate_preset (panels.menu (id),
+                                         "local contrast mask"));
           if (values () != custom)
             return 10;
           const operation_shortcut hidden{ GDK_KEY_o, GDK_ALT_MASK, id,
@@ -246,10 +314,34 @@ main ()
           stale = gtk::hold (panels.menu (id));
         }
     }
-  gtk_widget_activate_action (GTK_WIDGET (stale.get ()), "prompt.activate",
-                              "u", 1u);
+  check (!cases::activate_preset (stale.get (),
+                                  "local contrast mask (built-in)"));
   if (values () != custom)
     return 12;
+  {
+    actions.send (editor.id (), delete_instance{ id });
+    actions.send (editor.id (),
+                  add_instance{ { id, defaults ("satcurvergb") } });
+    panel_stack panels (host, store, image, events, {}, 0, editor_panels (),
+                        {}, {}, {}, {}, {}, { .preferences = &settings });
+    panels.focus (id);
+    gtk_test_widget_wait_for_draw (panels.control (id));
+    check (cases::activate_preset (panels.menu (id), "gentle saturation"));
+    check (values () != defaults ("satcurvergb"));
+    check (cases::activate_preset (panels.menu (id), "neutral (default)"));
+    check (values () == defaults ("satcurvergb")
+           && editor.current ()->stack.front ().name == "neutral");
+    std::vector<std::string> keys;
+    for (const auto &[key, value] : values ().fields)
+      keys.push_back (key);
+    save_preset (store, "personal|copy",
+                 capture_preset (editor.current (), id, keys, true));
+    settings.set (builtins_first, false);
+    auto *popup = panels.menu (id);
+    check (!cases::activate_preset (popup, "edit this preset...")
+           && cases::activate_preset (popup, "personal|copy (default)"));
+    check (editor.current ()->stack.front ().name == "personal|copy");
+  }
   input_facts facts{};
   facts.make = "Canon";
   facts.model = "EOS-1Ds";

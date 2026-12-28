@@ -12,6 +12,8 @@
 #include <algorithm>
 #include <cmath>
 #include <glib/gi18n.h>
+#include <ranges>
+#include <utility>
 
 namespace dt
 {
@@ -54,8 +56,16 @@ const setting<int> workflow_choice{
 };
 
 void
-sort_presets (std::span<menu_action> entries)
+prepare_presets (std::span<menu_action> entries, bool builtin)
 {
+  // edit and delete use the last matching personal preset in catalog order
+  if (!builtin)
+    {
+      bool matched = false;
+      for (auto &entry : entries | std::views::reverse)
+        if (entry.selected == true)
+          entry.selected = !std::exchange (matched, true);
+    }
   const auto key = [] (const menu_action &entry)
     {
       g_autofree char *folded = g_utf8_casefold (entry.label.c_str (), -1);
@@ -63,6 +73,36 @@ sort_presets (std::span<menu_action> entries)
       return std::string (key);
     };
   std::ranges::stable_sort (entries, {}, key);
+  for (auto &entry : entries)
+    {
+      if (!entry.label.contains ('|'))
+        continue;
+      // spaces in personal names belong to the user
+      g_auto (GStrv) parts = g_strsplit (entry.label.c_str (), "|", -1);
+      for (auto **part = parts; *part; ++part)
+        {
+          const char *text = builtin ? g_strstrip (*part) : *part;
+          if (!*text)
+            {
+              entry.path.clear ();
+              break;
+            }
+          if (part[1])
+            entry.path.emplace_back (text);
+          else
+            entry.label = text;
+        }
+    }
+}
+
+std::string
+update_preset_label (const std::string &name)
+{
+  g_auto (GStrv) parts = g_strsplit (name.c_str (), "|", -1);
+  for (auto **part = parts; *part; ++part)
+    g_strstrip (*part);
+  g_autofree char *caption = g_strjoinv (" | ", parts);
+  return std::string (_ ("update preset")) + " " + caption;
 }
 
 GtkEditable *
@@ -533,7 +573,7 @@ manage_presets (GtkWidget *receiver, catalog_store &store,
                                   } });
               popup_menu (receiver, std::move (menu));
             } });
-  sort_presets (choices);
+  prepare_presets (choices);
   choices.push_back (
       { _ ("import..."),
         [=, &store] { import_recipe_dialog (receiver, store, operation); } });

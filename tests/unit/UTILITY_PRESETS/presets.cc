@@ -116,19 +116,19 @@ _metadata (desk &d, version_id first, version_id second)
   auto *box = d.panels ().widget ("metadata");
   wait ([&] { return gtk_widget_get_mapped (box); });
   _choose (d, editor, "edit this preset...");
-  _name ("mine");
-  check (values ().contains ("mine") && !values ().contains ("credit"));
+  _name ("rights|mine");
+  check (values ().contains ("rights|mine") && !values ().contains ("credit"));
   _choose (d, editor, "CC BY");
   _choose (d, editor, "store new preset...");
-  _name ("mine");
+  _name ("rights|mine");
   click (_dialog ("overwrite preset?"), "no");
-  check (!values ().at ("mine").contains ("rights"));
-  _choose (d, editor, "update preset mine");
+  check (!values ().at ("rights|mine").contains ("rights"));
+  _choose (d, editor, "update preset rights | mine");
   click (_dialog ("update preset?"), "no");
-  check (!values ().at ("mine").contains ("rights"));
-  _choose (d, editor, "update preset mine");
+  check (!values ().at ("rights|mine").contains ("rights"));
+  _choose (d, editor, "update preset rights | mine");
   click (_dialog ("update preset?"), "yes");
-  check (values ().at ("mine").at ("rights")
+  check (values ().at ("rights|mine").at ("rights")
          == "Creative Commons Attribution (CC BY)");
   _choose (d, editor, "reset");
   for (auto id : { first, second })
@@ -144,18 +144,28 @@ _metadata (desk &d, version_id first, version_id second)
   wait ([&] { return !window ("edit preset"); });
   check (values ().size () == 8);
   _select (d, second);
-  _choose (d, editor, "mine");
+  d.settings ().set_text ("modules", "default_presets_first", "0");
+  auto *nested = _menu (d, editor);
+  auto *model = gtk_popover_menu_get_menu_model (GTK_POPOVER_MENU (nested));
+  g_autoptr (GMenuModel) personal
+      = g_menu_model_get_item_link (model, 0, G_MENU_LINK_SECTION);
+  check (personal && g_menu_model_get_n_items (personal) == 1);
+  g_autoptr (GMenuModel) rights
+      = g_menu_model_get_item_link (personal, 0, G_MENU_LINK_SUBMENU);
+  check (rights && !activate_preset (nested, "mine")
+         && activate_preset (nested, "rights|mine"));
+  d.settings ().set_text ("modules", "default_presets_first", "1");
   check (!effective_metadata (d.store (), first).contains ("rights")
          && effective_metadata (d.store (), second).contains ("rights"));
   check (d.run ("catalog/undo"));
   check (d.run ("select/all"));
-  _choose (d, editor, "mine");
+  _choose (d, editor, "rights|mine");
   _choose (d, editor, "delete this preset");
   click (_dialog ("delete preset?"), "no");
-  check (values ().contains ("mine"));
+  check (values ().contains ("rights|mine"));
   _choose (d, editor, "delete this preset");
   click (_dialog ("delete preset?"), "yes");
-  check (!values ().contains ("mine") && d.run ("catalog/undo"));
+  check (!values ().contains ("rights|mine") && d.run ("catalog/undo"));
 }
 
 static void

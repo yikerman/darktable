@@ -23,7 +23,8 @@ void delete_preset (GtkWidget *receiver, catalog_store &store,
                     recipe_name recipe, bool ask,
                     std::function<void ()> changed = {});
 
-void sort_presets (std::span<menu_action> entries);
+void prepare_presets (std::span<menu_action> entries, bool builtin = false);
+std::string update_preset_label (const std::string &name);
 void edit_preset (GtkWidget *receiver, catalog_store &store,
                   const valid_edit &root, instance_id target,
                   const revision_resources &resources,

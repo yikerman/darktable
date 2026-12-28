@@ -179,17 +179,23 @@ recipe_settings (catalog_store &store, std::string_view operation,
 
 std::vector<std::string>
 matching_presets (catalog_store &store, std::string_view operation,
-                  const metadata_fields &facts)
+                  const metadata_fields &facts, bool *has_presets)
 {
   statement rows (store,
                   "SELECT id,name,matching_only FROM styles WHERE operation=? "
                   "ORDER BY name",
                   operation);
   std::vector<std::string> result;
+  bool found = false;
   while (rows.step ())
-    if (!rows.integer (2)
-        || matches_preset (_conditions (store, rows.integer (0)), facts))
-      result.push_back (rows.text (1));
+    {
+      found = true;
+      if (!rows.integer (2)
+          || matches_preset (_conditions (store, rows.integer (0)), facts))
+        result.push_back (rows.text (1));
+    }
+  if (has_presets)
+    *has_presets = found;
   return result;
 }
 

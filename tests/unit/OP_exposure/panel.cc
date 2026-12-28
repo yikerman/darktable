@@ -150,7 +150,9 @@ main ()
             == exposure_settings{ .deflicker = true,
                                   .compensate_highlights = false });
     menu = panels.menu (id);
-    _check (menu && cases::activate_preset (menu, "scene-referred default"));
+    _check (
+        menu
+        && cases::activate_preset (menu, "scene-referred default (default)"));
     _check (read () == default_exposure (true, true, false, .25f));
     auto *mapping = GTK_EXPANDER (gtk_widget_get_next_sibling (black));
     gtk_expander_set_expanded (mapping, true);

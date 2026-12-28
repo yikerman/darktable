@@ -5,6 +5,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "tests/unit/support/gtk_x11.h"
 #include "ui/gui/desktop/dialogs.h"
 #include "ui/gui/workspace.hpp"
 
@@ -73,6 +74,7 @@ main ()
   if (!private_dir)
     return 12;
   const auto file_home = std::filesystem::path (private_dir.get ());
+  g_log_set_writer_func (cases::popup_log, nullptr, nullptr);
   g_set_application_name ("darktable");
   auto *app = gtk_application_new ("org.darktable.test.menus",
                                    G_APPLICATION_NON_UNIQUE);
@@ -101,6 +103,58 @@ main ()
       || gtk_window_get_focus (window) != anchor)
     return 3;
   g_object_unref (menu);
+
+  int result = 0;
+  menu = popup_menu (
+      anchor,
+      { { "literal | command", [&] { result = 1; } },
+        { "same", [&] { result = 2; }, false, true, { "group", "a" } },
+        { "same", [&] { result = 3; }, true, false, { "group", "b" } },
+        { "other", [&] { result = 4; }, false, false, { "group", "a" } },
+        { "same", [&] { result = 5; }, false, true, { "group" } } });
+  auto *model = gtk_popover_menu_get_menu_model (GTK_POPOVER_MENU (menu));
+  if (g_menu_model_get_n_items (model) != 3
+      || !_label (GTK_WIDGET (menu), "literal | command"))
+    return 20;
+  g_autoptr (GMenuModel) section
+      = g_menu_model_get_item_link (model, 1, G_MENU_LINK_SECTION);
+  g_autoptr (GMenuModel) group
+      = g_menu_model_get_item_link (section, 0, G_MENU_LINK_SUBMENU);
+  if (!group || g_menu_model_get_n_items (group) != 2)
+    return 21;
+  g_autoptr (GMenuModel) a
+      = g_menu_model_get_item_link (group, 0, G_MENU_LINK_SUBMENU);
+  g_autoptr (GMenuModel) b
+      = g_menu_model_get_item_link (group, 1, G_MENU_LINK_SUBMENU);
+  if (!a || !b || g_menu_model_get_n_items (a) != 2
+      || g_menu_model_get_n_items (b) != 1)
+    return 22;
+  g_autoptr (GVariant) index = g_menu_model_get_item_attribute_value (
+      b, 0, G_MENU_ATTRIBUTE_TARGET, G_VARIANT_TYPE_UINT32);
+  if (!index || g_variant_get_uint32 (index) != 2
+      || !gtk_widget_activate_action_variant (GTK_WIDGET (menu),
+                                              "prompt.select", index)
+      || result != 3 || gtk_window_get_focus (window) != anchor)
+    return 23;
+
+  menu = popup_menu (
+      anchor, { { "apply", [&] { ++result; }, false, false, { "a_b" } } });
+  if (!_label (GTK_WIDGET (menu), "a_b"))
+    return 24;
+  gtk_test_widget_wait_for_draw (GTK_WIDGET (menu));
+  _send ("xdotool key Right Return");
+  _wait ([&] { return result == 4; }, "nested keyboard activation");
+  if (gtk_window_get_focus (window) != anchor)
+    return 25;
+
+  menu = popup_menu (
+      anchor, { { "never", [&] { ++result; }, false, false, { "more" } } });
+  gtk_test_widget_wait_for_draw (GTK_WIDGET (menu));
+  _send ("xdotool key Right Escape Escape");
+  _wait ([&] { return gtk_window_get_focus (window) == anchor; },
+         "nested keyboard dismissal");
+  if (result != 4)
+    return 26;
 
   auto *choice = popup_menu (anchor, { { "never", [&] { ++changed; } } });
   gtk_popover_popdown (choice);

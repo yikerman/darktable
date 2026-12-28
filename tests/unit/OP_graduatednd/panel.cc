@@ -10,6 +10,7 @@
 #include "tests/unit/INPUT/fixtures.h"
 #include "tests/unit/RECIPES/menu.h"
 #include "tests/unit/support/edits.h"
+#include "tests/unit/support/gtk_x11.h"
 #include "tests/unit/support/profile.h"
 #include "ui/gtk_ffi.hpp"
 
@@ -67,6 +68,7 @@ main ()
   g_autoptr (GtkApplication) app = gtk_application_new (
       "org.darktable.test.graduation", G_APPLICATION_NON_UNIQUE);
   check (g_application_register (G_APPLICATION (app), nullptr, nullptr));
+  g_log_set_writer_func (popup_log, nullptr, nullptr);
   const auto file = paths.output / "test.tif";
   _write (file);
   catalog_store store (paths.database);
@@ -219,18 +221,43 @@ main ()
                    - 360 * .663415f)
          < .02);
   check (gtk_spin_button_get_value (bauhaus::entry (saturation)) == 50);
-  choose ("reset");
+  auto *menu = panels->menu (target);
+  check (menu && !cases::activate_preset (menu, "reset"));
+  auto *header
+      = gtk_widget_get_parent (gtk_widget_get_parent (GTK_WIDGET (menu)));
+  auto *reset = find (header,
+                      [] (GtkWidget *w)
+                        {
+                          const auto *tip = gtk_widget_get_tooltip_text (w);
+                          return GTK_IS_BUTTON (w) && tip
+                                 && std::string_view (tip).starts_with (
+                                     "reset parameters");
+                        });
+  check (reset);
+  auto held_menu = gtk::hold (menu);
+  send ("key Escape");
+  wait ([&] { return !gtk_widget_get_parent (GTK_WIDGET (menu)); });
+  check (gtk_widget_grab_focus (reset));
+  send ("key space");
   const auto defaults = operation_values (graduatednd_settings{});
-  wait (
-      [&]
-        {
-          return find_instance (*editor.current (), target)->params == defaults
-                 && ready ();
-        });
+  const auto reset_done = [&]
+    {
+      return find_instance (*editor.current (), target)->params == defaults
+             && ready ();
+    };
+  wait (reset_done);
   check (gtk_spin_button_get_value (bauhaus::entry (rotation)) == 0
          && gtk_spin_button_get_value (bauhaus::entry (hardness)) == 0
          && gtk_spin_button_get_value (bauhaus::entry (density)) == 1
          && gtk_spin_button_get_value (bauhaus::entry (hue)) == 0);
+  check (d.run ("undo") && current ().hue == .663415f);
+  wait (ready);
+  menu = panels->menu (target);
+  check (menu);
+  wait ([&] { return gtk_widget_get_mapped (GTK_WIDGET (menu)); });
+  send ("key ctrl+r");
+  wait (reset_done);
+  send ("key Escape");
   check (d.run ("undo") && current ().hue == .663415f);
   wait (ready);
   const auto saved = editor.current ();

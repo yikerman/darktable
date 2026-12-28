@@ -1,4 +1,5 @@
 if(BUILD_DESKTOP)
   dt_gtk_test(UTILITY_PRESETS presets.cc TIFF::TIFF)
   dt_desktop(test_UTILITY_PRESETS)
+  dt_gtk_run(UTILITY_PRESETS_2X env GDK_SCALE=2 $<TARGET_FILE:test_UTILITY_PRESETS>)
 endif()

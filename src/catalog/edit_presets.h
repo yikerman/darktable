@@ -19,7 +19,8 @@ recipe_options recipe_settings (catalog_store &store,
                                 std::string_view name);
 std::vector<std::string> matching_presets (catalog_store &store,
                                            std::string_view operation,
-                                           const metadata_fields &facts);
+                                           const metadata_fields &facts,
+                                           bool *has_presets = nullptr);
 partial_settings capture_preset (const valid_edit &root, instance_id target,
                                  std::vector<std::string> keys, bool blend);
 partial_settings builtin_preset (const operation_spec &spec,
