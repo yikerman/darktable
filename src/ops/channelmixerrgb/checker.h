@@ -8,7 +8,10 @@
 #pragma once
 
 #include "ops/channelmixerrgb/prepare.h"
+#include "ops/exposure/edit.h"
 #include "runtime/operation.h"
+
+#include <expected>
 
 namespace dt::ops::calibration
 {
@@ -21,7 +24,7 @@ struct patch
 struct target
 {
   float aspect, radius;
-  int gray;
+  int gray, white;
   std::span<const patch> patches;
 };
 
@@ -42,13 +45,34 @@ struct checker_reading
   std::vector<std::array<float, 4>> sums;
   dt_colorspaces_color_profile_type_t working;
   memory_budget::claim held{};
+  std::optional<cmsMAT3> input_from_xyz{};
+};
+
+struct checker_levels
+{
+  double black, white;
+};
+
+struct checker_error
+{
+  double mean = 0, maximum = 0;
+};
+
+enum class normalization_error
+{
+  upstream,
+  fit
 };
 
 struct checker_result
 {
   std::optional<channelmixerrgb_settings> profile;
   std::vector<float> errors;
-  float mean = 0, maximum = 0;
+  checker_error input{}, balanced{}, output{};
+  std::optional<checker_levels> levels{};
+
+  std::expected<exposure_settings, normalization_error>
+  exposure (const edit &image, instance_id id, exposure_facts facts) const;
 };
 
 bool convex (const std::array<float, 8> &q);

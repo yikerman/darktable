@@ -24,6 +24,7 @@
 #include <cmath>
 #include <format>
 #include <glib/gi18n.h>
+#include <numbers>
 #include <utility>
 
 namespace dt::ops
@@ -119,6 +120,110 @@ _color (xy w)
   const auto level
       = [&] (int j) { return float (std::max (0., rgb.n[j]) / peak); };
   return { level (0), level (1), level (2), 1 };
+}
+
+const char *
+_model (lamp type)
+{
+  return type == lamp::daylight     ? _ ("daylight")
+         : type == lamp::black_body ? _ ("black body")
+                                    : _ ("invalid");
+}
+
+char *
+_normalization (const checker_result &result, const edit &image,
+                instance_id id, exposure_facts facts)
+{
+  const auto exposure = result.exposure (image, id, facts);
+  if (exposure)
+    return g_strdup_printf (
+        _ ("exposure compensation: %+.2f EV\nblack offset: %+.4f"),
+        exposure->ev, exposure->black);
+  if (exposure.error () == normalization_error::upstream)
+    return g_strdup (_ ("not available: exposure has several instances, a "
+                        "mask or blending, or is in automatic mode"));
+  return g_strdup (
+      _ ("not available: the fitted values cannot be set in exposure"));
+}
+
+void
+_report (GtkLabel *label, const checker_result &result, const edit &image,
+         instance_id id, exposure_facts facts)
+{
+  const auto [mean, maximum] = result.output;
+  const auto *quality = mean <= 1.2   ? _ ("very good")
+                        : mean <= 2.3 ? _ ("good")
+                        : mean <= 3.4 ? _ ("passable")
+                                      : _ ("bad");
+  g_autofree char *normalization = _normalization (result, image, id, facts);
+  if (result.profile)
+    {
+      const auto &p = *result.profile;
+      const auto [temperature, model] = correlated_temperature ({ p.x, p.y });
+      g_autofree char *text = g_markup_printf_escaped (
+          _ ("<b>Profile quality report: %s</b>\n"
+             "input ΔE: avg. %.2f; max. %.2f\n"
+             "WB ΔE: avg. %.2f; max. %.2f\n"
+             "output ΔE: avg. %.2f; max. %.2f\n\n"
+             "<b>Profile data</b>\n"
+             "illuminant: %.0f K (%s)\n"
+             "matrix in adaptation space:\n"
+             "<tt>%+.4f  %+.4f  %+.4f\n"
+             "%+.4f  %+.4f  %+.4f\n"
+             "%+.4f  %+.4f  %+.4f</tt>\n\n"
+             "<b>Normalization values</b>\n%s"),
+          quality, result.input.mean, result.input.maximum,
+          result.balanced.mean, result.balanced.maximum, mean, maximum,
+          temperature, _model (model), p.red[0], p.red[1], p.red[2],
+          p.green[0], p.green[1], p.green[2], p.blue[0], p.blue[1], p.blue[2],
+          normalization);
+      gtk_label_set_markup (label, text);
+    }
+  else
+    {
+      g_autofree char *text
+          = g_markup_printf_escaped (_ ("<b>Profile quality report: %s</b>\n"
+                                        "output ΔE: avg. %.2f; max. %.2f\n\n"
+                                        "<b>Normalization values</b>\n%s"),
+                                     quality, mean, maximum, normalization);
+      gtk_label_set_markup (label, text);
+    }
+}
+
+void
+_validate_icon (cairo_t *cr)
+{
+  cairo_move_to (cr, .3, 1);
+  cairo_curve_to (cr, .14, .91, .03, .12, .18, 0);
+  cairo_curve_to (cr, .32, -.08, .69, .37, .97, .68);
+  cairo_close_path (cr);
+  cairo_move_to (cr, .28, .93);
+  cairo_line_to (cr, .37, .25);
+  cairo_line_to (cr, .82, .58);
+  cairo_close_path (cr);
+  cairo_set_fill_rule (cr, CAIRO_FILL_RULE_EVEN_ODD);
+  cairo_fill (cr);
+}
+
+void
+_recompute_icon (cairo_t *cr)
+{
+  cairo_move_to (cr, .65, .1);
+  cairo_line_to (cr, .5, .2);
+  cairo_line_to (cr, .65, .3);
+  cairo_new_sub_path (cr);
+  cairo_arc (cr, .5, .5, .35, -80 * std::numbers::pi / 180,
+             220 * std::numbers::pi / 180);
+  cairo_stroke (cr);
+}
+
+void
+_accept_icon (cairo_t *cr)
+{
+  cairo_move_to (cr, .2, .45);
+  cairo_line_to (cr, .45, .9);
+  cairo_line_to (cr, .9, .2);
+  cairo_stroke (cr);
 }
 
 struct controls : std::enable_shared_from_this<controls>
@@ -713,16 +818,8 @@ struct controls : std::enable_shared_from_this<controls>
             try
               {
                 self->result = solve_checker (reading, *params);
-                const auto mean = self->result->mean;
-                const auto *quality = mean <= 1.2f   ? _ ("very good")
-                                      : mean <= 2.3f ? _ ("good")
-                                      : mean <= 3.4f ? _ ("passable")
-                                                     : _ ("bad");
-                g_autofree char *text = g_markup_printf_escaped (
-                    _ ("<b>Profile quality report: %s</b>\n"
-                       "output ΔE: avg. %.2f; max. %.2f"),
-                    quality, mean, self->result->maximum);
-                gtk_label_set_markup (GTK_LABEL (self->report), text);
+                _report (GTK_LABEL (self->report), *self->result, *edit,
+                         self->id, self->c.facts);
                 gtk_widget_set_sensitive (self->accept,
                                           bool (self->result->profile));
                 if (self->claim)
@@ -963,6 +1060,16 @@ struct controls : std::enable_shared_from_this<controls>
               if (auto self = weak.lock (); self && self->bound)
                 gtk_expander_set_expanded (GTK_EXPANDER (self->chart_box),
                                            false);
+            },
+          .double_click =
+              [weak]
+            {
+              if (auto self = weak.lock (); self && self->bound)
+                {
+                  self->place_chart = true;
+                  self->fit_chart ();
+                  self->invalidate ();
+                }
             } });
     fit_chart ();
   }
@@ -1025,81 +1132,121 @@ struct controls : std::enable_shared_from_this<controls>
         root, gtk_expander_new (_ ("calibrate with a color checker")));
     auto *box = _column ();
     gtk_expander_set_child (GTK_EXPANDER (chart_box), box);
+    gtk_widget_set_tooltip_text (
+        chart_box,
+        _ ("use a color checker target to autoset CAT and channels"));
     request.chart = get (_chart);
     request.strategy = get (_strategy);
     request.scale = get (_scale);
-    _append (box, bauhaus::chooser (
-                      _ (_chart.label),
-                      { { 0, _ ("Xrite ColorChecker 24 pre-2014") },
-                        { 1, _ ("Xrite/Calibrite ColorChecker 24 post-2014") },
-                        { 2, _ ("Datacolor SpyderCheckr 24") },
-                        { 3, _ ("Datacolor SpyderCheckr 48") },
-                        { 4, _ ("Datacolor SpyderCheckr Photo") } },
-                      request.chart,
-                      [weak = weak_from_this ()] (int v)
-                        {
-                          if (auto self = weak.lock (); self && self->bound)
-                            {
-                              self->request.chart = v;
-                              self->save (_chart, v);
-                              self->invalidate ();
-                            }
-                        }));
-    _append (box, bauhaus::chooser (_ (_strategy.label),
-                                    { { 0, _ ("none") },
-                                      { 1, _ ("neutral colors") },
-                                      { 2, _ ("saturated colors") },
-                                      { 3, _ ("skin and soil colors") },
-                                      { 4, _ ("foliage colors") },
-                                      { 5, _ ("sky and water colors") },
-                                      { 6, _ ("average delta E") },
-                                      { 7, _ ("maximum delta E") } },
-                                    request.strategy,
-                                    [weak = weak_from_this ()] (int v)
-                                      {
-                                        if (auto self = weak.lock ();
-                                            self && self->bound)
-                                          {
-                                            self->request.strategy = v;
-                                            self->save (_strategy, v);
-                                            self->invalidate ();
-                                          }
-                                      }));
-    _append (box, bauhaus::slider (
-                      _ (_scale.label), { 0, 1, 0, .5, 3 }, request.scale,
-                      [weak = weak_from_this ()] (drag_phase phase, double v)
-                        {
-                          if (auto self = weak.lock ();
-                              self && self->bound
-                              && (phase == drag_phase::update
-                                  || phase == drag_phase::cancel))
-                            {
-                              self->request.scale = v;
-                              self->save (_scale, v);
-                              self->invalidate ();
-                            }
-                        }));
+    auto *chart_type = _append (
+        box, bauhaus::chooser (
+                 _ (_chart.label),
+                 { { 0, _ ("Xrite ColorChecker 24 pre-2014") },
+                   { 1, _ ("Xrite/Calibrite ColorChecker 24 post-2014") },
+                   { 2, _ ("Datacolor SpyderCheckr 24") },
+                   { 3, _ ("Datacolor SpyderCheckr 48") },
+                   { 4, _ ("Datacolor SpyderCheckr Photo") } },
+                 request.chart,
+                 [weak = weak_from_this ()] (int v)
+                   {
+                     if (auto self = weak.lock (); self && self->bound)
+                       {
+                         self->request.chart = v;
+                         self->save (_chart, v);
+                         self->invalidate ();
+                       }
+                   }));
+    gtk_widget_set_tooltip_text (
+        chart_type, _ ("choose the vendor and the type of your chart"));
+    auto *strategy
+        = _append (box, bauhaus::chooser (_ (_strategy.label),
+                                          { { 0, _ ("none") },
+                                            { 1, _ ("neutral colors") },
+                                            { 2, _ ("saturated colors") },
+                                            { 3, _ ("skin and soil colors") },
+                                            { 4, _ ("foliage colors") },
+                                            { 5, _ ("sky and water colors") },
+                                            { 6, _ ("average delta E") },
+                                            { 7, _ ("maximum delta E") } },
+                                          request.strategy,
+                                          [weak = weak_from_this ()] (int v)
+                                            {
+                                              if (auto self = weak.lock ();
+                                                  self && self->bound)
+                                                {
+                                                  self->request.strategy = v;
+                                                  self->save (_strategy, v);
+                                                  self->invalidate ();
+                                                }
+                                            }));
+    gtk_widget_set_tooltip_text (
+        strategy,
+        _ ("choose the colors that will be optimized with higher priority\n"
+           "neutral colors give the lowest average delta E but a high maximum "
+           "delta E\n"
+           "saturated colors give the lowest maximum delta E but a high "
+           "average delta E\n"
+           "none is a trade-off between both\n"
+           "the others protect specific hues"));
+    auto *scale = _append (
+        box, bauhaus::slider (
+                 _ (_scale.label), { 0, 1, 0, .5, 3 }, request.scale,
+                 [weak = weak_from_this ()] (drag_phase phase, double v)
+                   {
+                     if (auto self = weak.lock ();
+                         self && self->bound
+                         && (phase == drag_phase::update
+                             || phase == drag_phase::cancel))
+                       {
+                         self->request.scale = v;
+                         self->save (_scale, v);
+                         self->invalidate ();
+                       }
+                   }));
+    gtk_widget_set_tooltip_text (
+        scale, _ ("reduce the radius to sample the center of each patch\n"
+                  "useful when perspective correction is imprecise or the "
+                  "frame casts shadows on the patch edges"));
     report = _append (box, gtk_label_new (""));
+    gtk_widget_set_tooltip_text (
+        report, _ ("the delta E is using the CIE 2000 formula"));
     gtk_label_set_wrap (GTK_LABEL (report), true);
     gtk_label_set_xalign (GTK_LABEL (report), 0);
     auto *buttons = _append (box, gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 4));
-    auto button = [&] (const char *label, auto action)
+    gtk_widget_set_halign (buttons, GTK_ALIGN_END);
+    gtk_widget_set_margin_end (buttons, 16);
+    auto button = [&] (const char *label, const char *tip,
+                       void (*icon) (cairo_t *), auto action)
       {
-        auto *b = _append (buttons, gtk_button_new_with_label (label));
+        auto *b = _append (
+            buttons, icon_button (label,
+                                  [icon] (const paint_context &paint)
+                                    {
+                                      cairo_scale (paint.cr, paint.width,
+                                                   paint.height);
+                                      cairo_set_line_width (paint.cr, .075);
+                                      icon (paint.cr);
+                                    }));
+        gtk_widget_set_tooltip_text (b, tip);
         links.push_back (gtk::connect (b, "clicked", action));
         return b;
       };
-    button (_ ("validate"), [this] { solve (true); });
-    button (_ ("recompute"), [this] { solve (false); });
-    accept = button (_ ("accept"),
-                     [this]
-                       {
-                         if (result && result->profile)
-                           {
-                             auto p = *result->profile;
-                             commit (p);
-                           }
-                       });
+    button (_ ("validate"), _ ("check the output delta E"), _validate_icon,
+            [this] { solve (true); });
+    button (_ ("recompute"), _ ("recompute the profile"), _recompute_icon,
+            [this] { solve (false); });
+    accept
+        = button (_ ("accept"),
+                  _ ("accept the computed profile and set it in the module"),
+                  _accept_icon,
+                  [this]
+                    {
+                      if (result && result->profile)
+                        {
+                          auto p = *result->profile;
+                          commit (p);
+                        }
+                    });
     links.push_back (gtk::connect (chart_box, "notify::expanded",
                                    [this] { begin_chart (); }));
   }
@@ -1207,11 +1354,9 @@ struct controls : std::enable_shared_from_this<controls>
       h = gtk_spin_button_get_value (bauhaus::entry (hue));
     bauhaus::set_value (chroma, std::round (r * 10) / 10);
     const auto [t, model] = correlated_temperature (w);
-    const char *label = model == lamp::daylight     ? _ ("daylight")
-                        : model == lamp::black_body ? _ ("black body")
-                                                    : _ ("invalid");
-    const auto text = t && white ? std::format ("CCT: {:.0f} K ({})", t, label)
-                                 : _ ("CCT: undefined");
+    const auto text
+        = t && white ? std::format ("CCT: {:.0f} K ({})", t, _model (model))
+                     : _ ("CCT: undefined");
     gtk_label_set_text (GTK_LABEL (reading), text.c_str ());
     colors[0] = _color (w);
     gtk_widget_queue_draw (patches[0]);

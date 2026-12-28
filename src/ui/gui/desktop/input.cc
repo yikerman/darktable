@@ -181,7 +181,9 @@ _primary (GtkGestureClick *gesture, int count, double x, double y,
                              GTK_EVENT_SEQUENCE_CLAIMED);
       return;
     }
-  state->second_press = state->handlers.double_click && count == 2;
+  state->second_press = state->handlers.double_click && count == 2
+                        && (!state->handlers.double_click_enabled
+                            || state->handlers.double_click_enabled ());
   if (!state->second_press || state->active)
     return;
   gtk_gesture_set_state (GTK_GESTURE (gesture), GTK_EVENT_SEQUENCE_CLAIMED);

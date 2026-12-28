@@ -87,6 +87,7 @@ struct canvas_tool
   // a secondary drag takes precedence over a secondary click
   decltype (drag) secondary_drag{};
   std::function<void (canvas_limits &, const canvas_frame &)> extend{};
+  std::function<void ()> double_click{};
 };
 
 // the one owner of a canvas. another claim, escape, a new photograph or the

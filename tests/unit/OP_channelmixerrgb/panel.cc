@@ -9,6 +9,7 @@
 #include "codecs/input.h"
 #include "core/work_queue.h"
 #include "ops/channelmixerrgb/presets.h"
+#include "ops/exposure/settings.h"
 #include "runtime/analysis.h"
 #include "session/prepare_import.h"
 #include "tests/unit/INPUT/fixtures.h"
@@ -86,6 +87,14 @@ main ()
       _check (image->actions.send (editor.id (),
                                    add_default{ { id, defaults (s::name) } })
               == action_result::changed);
+      if (!raw)
+        _check (
+            image->actions.send (
+                editor.id (),
+                add_instance{
+                    { { 43 }, exposure_settings{ .ev = 1, .black = .125f } },
+                    id })
+            == action_result::changed);
       const auto read = [&]
         { return find_instance (*editor.current (), id)->params.as<s> (); };
       const auto undo_one = [&]
@@ -259,6 +268,7 @@ main ()
             checker_reading data{ request, {}, editor.current ()->working };
             const auto convert
                 = matrix_of (working_profile (data.working).from_xyz);
+            data.input_from_xyz = convert;
             for (const auto &patch : chart (request.chart).patches)
               {
                 cmsCIEXYZ xyz;
@@ -270,46 +280,69 @@ main ()
               }
             respond = [receiver, data] { receiver (data); };
           };
-        const auto activate = [&] (const char *name)
+        auto *buttons
+            = gtk_widget_get_last_child (gtk_expander_get_child (chart_box));
+        auto *validate = gtk_widget_get_first_child (buttons);
+        auto *recompute = gtk_widget_get_next_sibling (validate);
+        auto *accept = gtk_widget_get_last_child (buttons);
+        const auto activate = [] (GtkWidget *action, const char *name)
           {
-            auto *label = _find (root, name);
-            _check (label != nullptr);
-            g_signal_emit_by_name (gtk_widget_get_parent (label), "clicked");
+            gtk_test_accessible_assert_property (
+                action, GTK_ACCESSIBLE_PROPERTY_LABEL, name);
+            _check (GTK_IS_DRAWING_AREA (
+                gtk_button_get_child (GTK_BUTTON (action))));
+            g_signal_emit_by_name (action, "clicked");
           };
-        auto *accept = gtk_widget_get_parent (_find (root, "accept"));
+        const auto text = [&]
+          {
+            auto *report = gtk_widget_get_prev_sibling (buttons);
+            return std::string_view (gtk_label_get_text (GTK_LABEL (report)));
+          };
         const auto report = [&]
           {
-            return _find (root, "Profile quality report: very good\noutput "
-                                "ΔE: avg. 0.00; max. 0.00");
+            return text ().starts_with ("Profile quality report: very good")
+                   && text ().contains ("output ΔE: avg. 0.00; max. 0.00")
+                   && text ().contains (
+                       "Normalization values\nexposure compensation:")
+                   && text ().contains ("black offset:");
           };
         _check (!gtk_widget_get_sensitive (accept));
-        activate ("validate");
+        activate (validate, "validate");
         auto placed = hue;
         placed.checker_box = checker_request{}.corners;
         _check (validating == true && read () == placed);
         const auto placed_edit = editor.current ();
         const auto entries = editor.revisions ().size ();
         save ();
-        activate ("validate");
+        activate (validate, "validate");
         _check (editor.current () == placed_edit
                 && editor.revisions ().size () == entries);
         respond ();
-        _check (report () && !gtk_widget_get_sensitive (accept));
-        activate ("recompute");
+        _check (report () && !gtk_widget_get_sensitive (accept)
+                && !text ().contains ("input ΔE")
+                && !text ().contains ("Profile data"));
+        if (!raw)
+          _check (text ().contains (
+              "exposure compensation: +1.00 EV\nblack offset: +0.1250"));
+        activate (recompute, "recompute");
         _check (validating == false && !report ()
                 && editor.current () == placed_edit);
         checker.invalidate ();
         respond ();
         _check (!report () && !gtk_widget_get_sensitive (accept));
-        activate ("recompute");
+        activate (recompute, "recompute");
         illuminate (triple{ 1, 1, 1 });
         respond ();
-        _check (report () && gtk_widget_get_sensitive (accept));
+        _check (report () && gtk_widget_get_sensitive (accept)
+                && text ().contains ("input ΔE: avg. 0.00; max. 0.00")
+                && text ().contains ("WB ΔE: avg. 0.00; max. 0.00")
+                && text ().contains ("Profile data\nilluminant:")
+                && text ().contains ("matrix in adaptation space:\n+1.0000"));
         checker.invalidate ();
         _check (!report () && !gtk_widget_get_sensitive (accept));
-        activate ("recompute");
+        activate (recompute, "recompute");
         respond ();
-        activate ("accept");
+        activate (accept, "accept");
         _check (read () != placed
                 && read ().checker_box == placed.checker_box);
         undo_one ();

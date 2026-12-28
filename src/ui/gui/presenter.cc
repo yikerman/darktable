@@ -1067,6 +1067,8 @@ bind_canvas (GtkWidget *canvas, std::shared_ptr<render_view> view,
                             std::exp2 (-dy * .01), constrained);
             return true;
           },
+        .double_click = [canvas] (pointer_sample)
+          { _state (canvas).tool ()->double_click (); },
         .middle =
             [canvas] (pointer_sample p)
           {
@@ -1087,6 +1089,12 @@ bind_canvas (GtkWidget *canvas, std::shared_ptr<render_view> view,
           {
             pinch_canvas (canvas, { p.x, p.y }, factor,
                           !(p.modifiers & GDK_CONTROL_MASK));
+          },
+        .double_click_enabled =
+            [canvas]
+          {
+            const auto &s = _state (canvas);
+            return !s.bypass && s.tool ()->double_click && _frame (canvas);
           } });
 }
 

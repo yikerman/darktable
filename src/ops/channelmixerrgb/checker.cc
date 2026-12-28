@@ -5,9 +5,12 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "codecs/input.h"
 #include "kernels/checker_patches.h"
 #include "ops/channelmixerrgb/checker_data.h"
 #include "runtime/camera.h"
+#include "runtime/camera_profile.h"
+#include "runtime/point.h"
 
 #include <algorithm>
 #include <cmath>
@@ -18,12 +21,13 @@ namespace dt::ops::calibration
 const target &
 chart (int index)
 {
-  static constexpr std::array targets{ target{ 2.f / 3, .055f, 21, classic },
-                                       target{ 2.f / 3, .055f, 21, passport },
-                                       target{ 2.f / 3, .035f, 3, spyder24 },
-                                       target{ 2.f / 3, .035f, 27, spyder48 },
-                                       target{ 106.f / 150, .059f, 27,
-                                               photo } };
+  static constexpr std::array targets{
+    target{ 2.f / 3, .055f, 21, 18, classic },
+    target{ 2.f / 3, .055f, 21, 18, passport },
+    target{ 2.f / 3, .035f, 3, 0, spyder24 },
+    target{ 2.f / 3, .035f, 27, 24, spyder48 },
+    target{ 106.f / 150, .059f, 27, 24, photo }
+  };
   return targets.at (index);
 }
 
@@ -65,6 +69,55 @@ project (const cmsMAT3 &model, xy point)
 {
   const auto v = applied (model, { { point.x, point.y, 1 } });
   return { float (v.n[0] / v.n[2]), float (v.n[1] / v.n[2]) };
+}
+
+// exposure and black level are fitted in the original RGB primaries
+static std::optional<cmsMAT3>
+_input_matrix (const operation_context &context)
+{
+  const auto *facts = context.frame.facts;
+  const auto working = matrix_of (working_profile (context.working).from_xyz);
+  if (!facts)
+    return working;
+  const auto from_working = [&] (const auto &columns) -> std::optional<cmsMAT3>
+    {
+      const auto matrix = matrix_of (columns);
+      cmsMAT3 reverse;
+      if (!_cmsMAT3inverse (&matrix, &reverse))
+        return {};
+      return product (reverse, working);
+    };
+  if (context.camera)
+    {
+      const auto &colors = context.camera->colors;
+      if (const auto *m = std::get_if<camera_profile::linear> (&colors))
+        return from_working (*m);
+      if (const auto *m = std::get_if<camera_profile::encoded> (&colors))
+        return from_working (m->matrix);
+      return {};
+    }
+  if (facts->raw ())
+    {
+      if (facts->fourth)
+        return {};
+      return from_working (camera_to_working (context));
+    }
+  const bool assigned = facts->assigned.type != DT_COLORSPACE_NONE;
+  const auto type = assigned ? facts->assigned.type : facts->encoding;
+  const auto &icc = assigned ? facts->assigned.icc : facts->embedded_profile;
+  if (facts->samples != color_model::rgb)
+    return {};
+  if (icc)
+    {
+      if (const auto m = delivery_primaries ({ {}, icc, color_model::rgb }))
+        return matrix_of (m->from_xyz);
+      return {};
+    }
+  if (!assigned && facts->cicp == DT_COLORSPACE_XYZ)
+    return matrix_of (cicp_xyz ().from_xyz);
+  if (type == DT_COLORSPACE_NONE)
+    return working;
+  return from_working (input_to_working (type, context.working));
 }
 
 checker_reading
@@ -128,6 +181,7 @@ read_checker (device_chain &chain, const image_buffer &pixels,
       rows);
   chain.read_host (sums);
   checker_reading result{ request, {}, context.working };
+  result.input_from_xyz = _input_matrix (context);
   result.sums.reserve (n);
   for (int i = 0; i < n; ++i)
     std::copy_n (sums->data () + 4 * i, 4,
@@ -230,6 +284,74 @@ _weight (int strategy, const cmsCIELab &ref, double error)
     }
 }
 
+// fit reference = (observed - black) / (white - black) in the input space
+// so both endpoints can be taken back through a preceding exposure
+static std::optional<checker_levels>
+_levels (const cmsMAT3 &input, std::span<const cmsVEC3> observed,
+         std::span<const cmsVEC3> reference, double white_scale)
+{
+  double x_mean = 0, y_mean = 0, variance = 0, covariance = 0;
+  int n = 0;
+  for (size_t k = 0; k < observed.size (); ++k)
+    {
+      const auto x = applied (input, observed[k]);
+      const auto y = applied (input, reference[k]);
+      for (int j = 0; j < 3; ++j)
+        {
+          const double dx = x.n[j] - x_mean;
+          x_mean += dx / ++n;
+          y_mean += (y.n[j] - y_mean) / n;
+          variance += dx * (x.n[j] - x_mean);
+          covariance += dx * (y.n[j] - y_mean);
+        }
+    }
+  if (!(variance > 0 && covariance > 0))
+    return {};
+  const double range = variance / covariance;
+  const double black = x_mean - y_mean * range;
+  return checker_levels{ black / white_scale, (black + range) / white_scale };
+}
+
+std::expected<exposure_settings, normalization_error>
+checker_result::exposure (const edit &image, instance_id id,
+                          exposure_facts facts) const
+{
+  std::optional<exposure_settings> prior;
+  for (const auto &item : image.stack)
+    {
+      if (item.id == id)
+        break;
+      if (!item.enabled || !item.params.is<exposure_settings> ())
+        continue;
+      const auto settings = item.params.as<exposure_settings> ();
+      if (prior || settings.deflicker
+          || (item.blend_enabled && item.has_blend ()))
+        return std::unexpected (normalization_error::upstream);
+      prior = settings;
+    }
+  if (!levels)
+    return std::unexpected (normalization_error::fit);
+  auto [black, white] = *levels;
+  auto next
+      = prior.value_or (exposure_settings{ .compensate_highlights = false });
+  if (prior)
+    {
+      const auto transform = resolve_exposure (next, facts);
+      black = black / transform.scale + transform.black;
+      white = white / transform.scale + transform.black;
+    }
+  const auto bias = exposure_compensation (next, facts);
+  if (next.gain_after_black)
+    white = black + (white - black) * std::exp2 (bias);
+  if (!(white > 0))
+    return std::unexpected (normalization_error::fit);
+  next.ev = -std::log2 (white) - (next.gain_after_black ? 0 : bias);
+  next.black = black;
+  if (!valid_operation (next))
+    return std::unexpected (normalization_error::fit);
+  return next;
+}
+
 checker_result
 solve_checker (const checker_reading &reading,
                const channelmixerrgb_settings &p)
@@ -239,6 +361,7 @@ solve_checker (const checker_reading &reading,
   const auto &working = working_profile (reading.working);
   const auto to_xyz = matrix_of (working.to_xyz);
   std::vector<cmsVEC3> reference, observed;
+  double white_scale = 1;
   for (size_t k = 0; k < target.patches.size (); ++k)
     {
       const auto &[r, g, b, n] = reading.sums.at (k);
@@ -254,11 +377,24 @@ solve_checker (const checker_reading &reading,
           const double norm = _cmsVEC3length (&sample);
           if (!(norm > 0))
             throw std::invalid_argument ("empty chart patch");
+          const auto scale = _cmsVEC3length (&reference.back ()) / norm;
+          if (k == size_t (target.white))
+            white_scale = scale;
           for (auto &v : sample.n)
-            v *= _cmsVEC3length (&reference.back ()) / norm;
+            v *= scale;
         }
     }
   checker_result result{};
+  if (reading.input_from_xyz)
+    result.levels
+        = _levels (*reading.input_from_xyz, observed, reference, white_scale);
+  const auto measure = [&] (checker_error &summary, size_t k)
+    {
+      const auto e = _error (target.patches[k].reference, observed[k]);
+      summary.mean += e / observed.size ();
+      summary.maximum = std::max (summary.maximum, e);
+      return e;
+    };
   if (!request.validate)
     {
       auto next = p;
@@ -268,6 +404,8 @@ solve_checker (const checker_reading &reading,
       next.illuminant = scene_illuminant::manual;
       next.x = white.x;
       next.y = white.y;
+      if (const auto t = correlated_temperature (white).temperature)
+        next.temperature = t;
       next.checker_box = request.corners;
       const auto t = prepare (next, working);
       // three weighted least-squares fits share the same normal matrix
@@ -275,9 +413,11 @@ solve_checker (const checker_reading &reading,
       for (size_t k = 0; k < observed.size (); ++k)
         {
           auto &sample = observed[k];
+          measure (result.input, k);
           sample = balanced (t, sample, false);
           const auto &ref = target.patches[k].reference;
-          const auto w = _weight (request.strategy, ref, _error (ref, sample));
+          const auto w
+              = _weight (request.strategy, ref, measure (result.balanced, k));
           const auto source = applied (t.from_xyz, sample),
                      dest = applied (t.from_xyz, reference[k]);
           for (int i = 0; i < 3; ++i)
@@ -312,12 +452,7 @@ solve_checker (const checker_reading &reading,
             = applied (t.to_xyz, applied (mix, applied (t.from_xyz, sample)));
     }
   for (size_t k = 0; k < observed.size (); ++k)
-    {
-      const auto e = float (_error (target.patches[k].reference, observed[k]));
-      result.errors.push_back (e);
-      result.mean += e / observed.size ();
-      result.maximum = std::max (result.maximum, e);
-    }
+    result.errors.push_back (measure (result.output, k));
   return result;
 }
 }

@@ -54,12 +54,21 @@ _write (const std::filesystem::path &path, bool swap)
 }
 
 GtkWidget *
-_button (GtkWidget *root, std::string_view label)
+_button (GtkWidget *root, const char *label)
 {
   if (GTK_IS_BUTTON (root))
-    if (const auto *s = gtk_button_get_label (GTK_BUTTON (root));
-        s && label == s)
-      return root;
+    {
+      const auto *s = gtk_button_get_label (GTK_BUTTON (root));
+      if (s && std::string_view (s) == label)
+        return root;
+      if (!s)
+        {
+          g_autofree char *mismatch = gtk_test_accessible_check_property (
+              GTK_ACCESSIBLE (root), GTK_ACCESSIBLE_PROPERTY_LABEL, label, -1);
+          if (!mismatch)
+            return root;
+        }
+    }
   for (auto *child = gtk_widget_get_first_child (root); child;
        child = gtk_widget_get_next_sibling (child))
     if (auto *b = _button (child, label))
@@ -88,6 +97,30 @@ _wait (darkroom &room,
 }
 
 void
+_second_press (GtkWidget *canvas)
+{
+  g_autoptr (GListModel) all = gtk_widget_observe_controllers (canvas);
+  GtkGestureClick *click = nullptr;
+  GtkGestureDrag *drag = nullptr;
+  for (guint i = 0; i < g_list_model_get_n_items (all); ++i)
+    {
+      g_autoptr (GObject) item = G_OBJECT (g_list_model_get_item (all, i));
+      if (!GTK_IS_GESTURE_SINGLE (item)
+          || gtk_gesture_single_get_button (GTK_GESTURE_SINGLE (item))
+                 != GDK_BUTTON_PRIMARY)
+        continue;
+      if (GTK_IS_GESTURE_DRAG (item))
+        drag = GTK_GESTURE_DRAG (item);
+      if (GTK_IS_GESTURE_CLICK (item))
+        click = GTK_GESTURE_CLICK (item);
+    }
+  check (click && drag);
+  g_signal_emit_by_name (click, "pressed", 2, 20., 20.);
+  g_signal_emit_by_name (drag, "drag-begin", 20., 20.);
+  g_signal_emit_by_name (drag, "drag-end", 2., 2.);
+}
+
+void
 _test (GtkWindow *window, const cases::profile &paths)
 {
   catalog_store store (paths.database);
@@ -112,7 +145,8 @@ _test (GtkWindow *window, const cases::profile &paths)
         = channelmixerrgb_settings{ .illuminant = scene_illuminant::pipeline,
                                     .adaptation = calibration_space::rgb,
                                     .red = { 0, 1, 0 },
-                                    .green = { 1, 0, 0 } },
+                                    .green = { 1, 0, 0 },
+                                    .checker_box = checker_request{}.corners },
         .opacity = 0 },
       { mapping, colormapping_settings{ .n = 1 }, false },
       { { 4 }, flip_settings{ orientation::right } },
@@ -184,6 +218,9 @@ _test (GtkWindow *window, const cases::profile &paths)
       return present (find_instance (*editor.current (), mixer))
           .params.as<channelmixerrgb_settings> ();
     };
+  const auto before = editor.current ();
+  _second_press (room.canvas ());
+  check (editor.current () == before);
   auto expected = calibration ();
   // the 80 x 120 rotated frame loses 10 columns and 15 rows at each edge
   expected.checker_box = { 25.f / 120, .75f, 25.f / 120, .25f,
@@ -200,13 +237,28 @@ _test (GtkWindow *window, const cases::profile &paths)
   expected.checker_box = placed.checker_box;
   check (expected == placed);
   const auto saved = editor.current ();
+  _second_press (room.canvas ());
+  check (std::string_view (gtk_label_get_text (report)).empty ());
+  check (editor.current () == saved);
   g_signal_emit_by_name (validate, "clicked");
   _wait (room);
   check (editor.current () == saved);
   room.observe ({});
   check (std::string_view (gtk_label_get_text (report)).empty ());
   _wait (room);
-  gtk_expander_set_expanded (controls, false);
+  int starts = 0, ends = 0;
+  const auto replacement = claim_canvas (
+      room.canvas (),
+      { .drag = [&] (drag_phase phase, pointer_sample, const canvas_frame &)
+          {
+            starts += phase == drag_phase::begin;
+            ends += phase == drag_phase::end;
+            return true;
+          } });
+  check (!gtk_expander_get_expanded (controls));
+  _second_press (room.canvas ());
+  check (starts == 1 && ends == 1);
+  replacement->release ();
   auto *acquire
       = _button (gtk_widget_get_parent (room.panels ()->control (mapping)),
                  "acquire as source");

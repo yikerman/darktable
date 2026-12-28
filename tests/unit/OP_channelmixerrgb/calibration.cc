@@ -202,6 +202,55 @@ _mixer (backend target)
 }
 
 static void
+_exposure ()
+{
+  constexpr instance_id id{ 3 };
+  edit image;
+  const exposure_facts facts{ .camera_bias = .5f, .highlight_bias = 1.5f };
+  checker_result result{};
+  const auto fit = [&] { return result.exposure (image, id, facts); };
+  image.stack = { { { 1 }, exposure_settings{}, false },
+                  { id, s{} },
+                  { { 4 }, exposure_settings{} } };
+  _check (fit () == std::unexpected (normalization_error::fit));
+  result.levels = checker_levels{ .125, .5 };
+  auto next = fit ();
+  _check (next && next->ev == 1 && next->black == .125f);
+
+  // a completely normalized chart must recover either version of the
+  // original exposure slider, including the camera corrections
+  result.levels = checker_levels{ 0, 1 };
+  auto &prior = image.stack.front ();
+  prior.enabled = true;
+  for (bool legacy : { false, true })
+    {
+      const exposure_settings settings{ .ev = 1,
+                                        .black = .125f,
+                                        .compensate_bias = true,
+                                        .gain_after_black = legacy };
+      prior.params = settings;
+      _check (fit () == settings);
+    }
+  prior.opacity = .5f;
+  _check (fit () == std::unexpected (normalization_error::upstream));
+  prior.blend_enabled = false;
+  _check (fit ().has_value ());
+  prior.params = exposure_settings{ .deflicker = true };
+  _check (fit () == std::unexpected (normalization_error::upstream));
+  prior.params = exposure_settings{};
+  image.stack.insert (image.stack.begin (),
+                      instance{ { 2 }, exposure_settings{} });
+  _check (fit () == std::unexpected (normalization_error::upstream));
+  image.stack = { { id, s{} } };
+  for (auto invalid : { checker_levels{ -1, 0 }, checker_levels{ 0, 0x1p-19 },
+                        checker_levels{ -2, 1 } })
+    {
+      result.levels = invalid;
+      _check (fit () == std::unexpected (normalization_error::fit));
+    }
+}
+
+static void
 _checker (backend target)
 {
   constexpr auto working = DT_COLORSPACE_LIN_REC2020;
@@ -211,6 +260,7 @@ _checker (backend target)
       const auto &table = chart (index);
       checker_request request{ .chart = index };
       checker_reading reading{ request, {}, working };
+      reading.input_from_xyz = matrix_of (profile.from_xyz);
       for (const auto &patch : table.patches)
         {
           cmsCIEXYZ xyz;
@@ -224,12 +274,44 @@ _checker (backend target)
         {
           reading.request.strategy = i;
           auto result = solve_checker (reading, s{});
-          _check (result.profile && result.maximum < .02);
+          _check (result.profile && result.output.maximum < .02
+                  && result.input.maximum < .001
+                  && result.balanced.maximum < .02);
+          _check (result.levels && std::abs (result.levels->black) < 1e-5
+                  && std::abs (result.levels->white - 1) < 1e-5);
           _roundtrip (*result.profile);
         }
       reading.request.validate = true;
       auto validation = solve_checker (reading, s{});
-      _check (!validation.profile && validation.maximum < .001);
+      _check (!validation.profile && validation.output.maximum < .001);
+      // a different exposure and sample count per patch leave the profile
+      // unchanged. the white patch alone sets its absolute exposure.
+      constexpr std::array white{ 18u, 18u, 0u, 24u, 24u };
+      auto uneven = reading;
+      uneven.request.validate = false;
+      for (size_t k = 0; k < uneven.sums.size (); ++k)
+        {
+          auto &sample = uneven.sums[k];
+          sample[3] = k + 1;
+          for (int j = 0; j < 3; ++j)
+            sample[j] *= sample[3] * (k == white[index] ? .5f : .125f);
+        }
+      const auto dim = solve_checker (uneven, s{ .temperature = 3200 });
+      _check (dim.levels && std::abs (dim.levels->white - .5) < 1e-5
+              && dim.input.maximum < .001 && dim.output.maximum < .02);
+      _check (
+          dim.profile
+          && dim.profile->temperature
+                 == correlated_temperature (light (*dim.profile)).temperature);
+      for (auto &sample : reading.sums)
+        for (int j = 0; j < 3; ++j)
+          sample[j] = .5f * sample[j] + .125f;
+      const auto offset = solve_checker (reading, s{});
+      _check (offset.levels && std::abs (offset.levels->black - .125) < 1e-5
+              && std::abs (offset.levels->white - .625) < 1e-5
+              && offset.output.mean > 1);
+      std::ranges::fill (reading.sums, std::array{ 0.f, 0.f, 0.f, 1.f });
+      _check (!solve_checker (reading, s{}).levels);
     }
   auto pixels = image_buffer::allocate (
       { -11, 5, 400, 300 }, { color_model::rgb, channel_role::alpha });
@@ -265,6 +347,22 @@ _checker (backend target)
                           ? reading.sums[k][c]
                           : 0.f));
     }
+  auto assigned = context;
+  auto facts = *context.frame.facts;
+  assigned.frame.facts = &facts;
+  facts.encoding = DT_COLORSPACE_SRGB;
+  facts.assigned.type = DT_COLORSPACE_LIN_REC2020;
+  const auto chosen = read_checker (chain, pixels, s{}, assigned, request);
+  _check (chosen.input_from_xyz.has_value ());
+  const auto red = applied (*chosen.input_from_xyz,
+                            { { .6734748178, .2790405552, -.0019327097 } });
+  _check (std::abs (red.n[0] - 1) < 1e-5 && std::abs (red.n[1]) < 1e-5
+          && std::abs (red.n[2]) < 1e-5);
+  facts.assigned = {};
+  facts.encoding = DT_COLORSPACE_LAB;
+  facts.samples = color_model::lab;
+  _check (
+      !read_checker (chain, pixels, s{}, assigned, request).input_from_xyz);
   reading.sums[0][3] = 0;
   try
     {
@@ -286,5 +384,6 @@ main (int argc, char **argv)
                           : backend::opencl;
   _settings ();
   _mixer (target);
+  _exposure ();
   _checker (target);
 }
