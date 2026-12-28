@@ -89,6 +89,11 @@ changes (where available).
 
 ## Other Changes
 
+- Add SVG and PNG watermarks with text, font, color, alignment and
+  sizing controls. Selected custom artwork stays with the edit.
+
+- Complete variable names in the watermark and export panels.
+
 - Fix a crash on exit after processing photos with NVIDIA Vulkan.
 
 - Sample edits at the original image resolution, independent of zoom.
