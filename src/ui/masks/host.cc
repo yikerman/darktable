@@ -52,6 +52,8 @@ mask_editor::configure ()
       width = preferences->get (masks::dock_width);
       focused_row = preferences->get (masks::focus_row);
       show_notes = preferences->get (masks::notes);
+      defaults.sticky = !preferences->get (masks::forget_opacity);
+      reset_opacity ();
       expanded = !preferences->get (masks::folded)
                  && (position != masks::placement::embedded
                      || (item () && mask_active (*item ())));
@@ -125,7 +127,8 @@ mask_editor::options (GtkWidget *anchor)
   gtk_widget_set_size_request (GTK_WIDGET (box), 340, -1);
   gtk_popover_set_child (pop, GTK_WIDGET (box));
   gtk_box_append (box, gtk_label_new (_ ("interface options")));
-  auto check = [&] (const setting<bool> &key, bool &value, action apply)
+  auto check = [&] (const setting<bool> &key, bool &value, action apply,
+                    bool inverted = false)
     {
       auto *w
           = GTK_CHECK_BUTTON (gtk_check_button_new_with_label (_ (key.label)));
@@ -133,11 +136,11 @@ mask_editor::options (GtkWidget *anchor)
       gtk_check_button_set_active (w, value);
       options_links.push_back (
           gtk::connect (w, "toggled",
-                        [this, w, &key, &value, apply]
+                        [this, w, &key, &value, apply, inverted]
                           {
                             value = gtk_check_button_get_active (w);
                             if (preferences)
-                              preferences->set (key, value);
+                              preferences->set (key, value != inverted);
                             apply ();
                           }));
       gtk_box_append (box, GTK_WIDGET (w));
@@ -200,6 +203,9 @@ mask_editor::options (GtkWidget *anchor)
             });
       gtk_box_append (box, layout);
     }
+  check (
+      masks::forget_opacity, defaults.sticky, [this] { reset_opacity (); },
+      true);
   check (masks::notes, show_notes, [this] { update (); });
   gtk_popover_popup (pop);
 }
@@ -264,7 +270,24 @@ mask_editor::mount_dock ()
                                   gtk_paned_get_position (split));
             }));
     }
+  const auto leave = [this] { canvas_hint (canvas, ""); };
+  const auto hint = [this] (bool folded)
+    {
+      const auto *op = item ();
+      std::string name
+          = op ? _ (operation (op->params.name).label) : _ ("blend mask");
+      if (op && !op->name.empty ())
+        name += " (" + op->name + ")";
+      g_autofree char *message = g_markup_printf_escaped (
+          !folded ? _ ("%s: blend mask panel - click to hide")
+          : op && mask_active (*op)
+              ? _ ("%s: blend mask - active, click to show the panel here")
+              : _ ("%s: blend mask - off, click to show the panel here"),
+          name.c_str ());
+      canvas_hint (canvas, message);
+    };
   gtk_widget_set_cursor_from_name (handle, "col-resize");
+  links.push_back (gtk::connect (handle, "unmap", leave));
   bind_input (handle,
               { .drag =
                     [this, initial = 0, start = 0., moved = false] (
@@ -301,6 +324,8 @@ mask_editor::mount_dock ()
                           preferences->set (masks::dock_width, width);
                       }
                   },
+                .motion = [hint] (pointer_sample) { hint (false); },
+                .leave = leave,
                 .capture = true });
   for (bool side : { false, true })
     {
@@ -322,7 +347,10 @@ mask_editor::mount_dock ()
                                                              right);
                                          fold (false);
                                        }));
-      bind_input (pin, { .secondary
+      links.push_back (gtk::connect (pin, "unmap", leave));
+      bind_input (pin, { .motion = [hint] (pointer_sample) { hint (true); },
+                         .leave = leave,
+                         .secondary
                          = [this, pin] (pointer_sample) { options (pin); } });
     }
 }

@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <format>
 #include <numbers>
+#include <utility>
 
 namespace dt::ops
 {
@@ -26,6 +27,57 @@ enum class tool
   edit,
   off
 };
+const char *
+_hint (tool mode, warp_handle handle)
+{
+  switch (mode)
+    {
+    case tool::point:
+      return _ (
+          "<b>add point</b>: click and drag\n<b>size</b>: scroll - "
+          "<b>strength</b>: shift+scroll - <b>direction</b>: ctrl+scroll");
+    case tool::line:
+      return _ (
+          "<b>add line</b>: click\n<b>size</b>: scroll - "
+          "<b>strength</b>: shift+scroll - <b>direction</b>: ctrl+scroll");
+    case tool::curve:
+      return _ (
+          "<b>add curve</b>: click\n<b>size</b>: scroll - "
+          "<b>strength</b>: shift+scroll - <b>direction</b>: ctrl+scroll");
+    case tool::edit:
+      break;
+    case tool::off:
+      return "";
+    }
+  switch (handle)
+    {
+    case warp_handle::path:
+      return _ (
+          "<b>add node</b>: ctrl+click - <b>remove path</b>: right-click\n"
+          "<b>toggle line/curve</b>: ctrl+alt+click");
+    case warp_handle::knot:
+      return _ ("<b>move</b>: click and drag - <b>show/hide feathering "
+                "controls</b>: click\n"
+                "<b>autosmooth, cusp, smooth, symmetrical</b>: ctrl+click"
+                " - <b>remove</b>: right-click");
+    case warp_handle::first:
+    case warp_handle::second:
+      return _ ("<b>shape of path</b>: drag");
+    case warp_handle::radius:
+      return _ ("<b>radius</b>: drag");
+    case warp_handle::center:
+      return _ ("<b>hardness (center)</b>: drag");
+    case warp_handle::feather:
+      return _ ("<b>hardness (feather)</b>: drag");
+    case warp_handle::strength:
+      return _ ("<b>strength</b>: drag\n"
+                "<b>linear, grow, and shrink</b>: ctrl+click");
+    case warp_handle::none:
+      return _ ("click to edit nodes");
+    }
+  std::unreachable ();
+}
+
 constexpr float pi = std::numbers::pi_v<float>;
 const setting<double> radius{
   "plugins/darkroom/liquify", "radius", "", 0, 0, 1e8
@@ -654,7 +706,11 @@ struct controls : std::enable_shared_from_this<controls>
                   else
                     s.hot = {};
                   if (s.claim)
-                    s.claim->redraw ();
+                    {
+                      if (p)
+                        s.claim->hint (_hint (s.mode, s.hot.handle));
+                      s.claim->redraw ();
+                    }
                 }),
           .scroll = call ([] (controls &s, pointer_sample p, double, double dy,
                               const canvas_frame &f)

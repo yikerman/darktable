@@ -410,6 +410,8 @@ desk::show_side (panel_side side, bool visible)
       alone = false;
     }
   settings ().set_text (group, _name (side), visible ? "1" : "0");
+  if (side == panel_side::top_toolbar)
+    changed ();
   arrange_sides ();
   toolbar_state ();
 }

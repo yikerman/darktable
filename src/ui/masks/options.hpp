@@ -43,6 +43,10 @@ inline const setting<bool> always{
   "plugins/darkroom/masks", "always_on_panel",
   N_ ("keep the mask panel open beside the canvas"), false
 };
+inline const setting<bool> forget_opacity{
+  "plugins/darkroom/masks", "opacity_not_sticky",
+  N_ ("remember last shape's opacity"), false
+};
 inline const setting<bool> notes{ "plugins/darkroom/masks",
                                   "show_preset_notes",
                                   N_ ("show preset help notes (beginners)"),

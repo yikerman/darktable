@@ -324,6 +324,12 @@ struct controls : std::enable_shared_from_this<controls>
     };
     claim->set_cursor (hovered ? cursors[hovered->y + 1][hovered->x + 1]
                                : nullptr);
+    claim->hint (
+        !hovered ? ""
+        : *hovered == crop_handle{}
+            ? _ ("<b>move</b>: drag, <b>move vertically</b>: shift+drag, "
+                 "<b>move horizontally</b>: ctrl+drag")
+            : _ ("<b>resize</b>: drag, <b>keep aspect ratio</b>: shift+drag"));
     claim->redraw ();
   }
 

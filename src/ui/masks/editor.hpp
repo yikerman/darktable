@@ -146,6 +146,16 @@ private:
   std::optional<drawing> active;
   std::optional<channel_view> channel;
   std::optional<pixel_point> cursor, start;
+  struct
+  {
+    double radius, border, major, minor, fade, angle;
+    double brush, hardness, compression, curvature, opacity;
+    bool sticky = true;
+  } defaults;
+  void shape_settings (bool save);
+  void reset_opacity ();
+  bool adjust_shape (GdkModifierType modifiers, bool up);
+  drawn_shape initial_shape (mask_point origin) const;
   stroke path;
   std::set<std::size_t> sharp;
   std::shared_ptr<canvas_claim> claim;
@@ -239,7 +249,7 @@ private:
   std::optional<row> selected_group () const;
   bool has_elements (std::optional<mask_id> root) const;
   mask_id destination (tree &t) const;
-  void add (mask form);
+  void add (mask form, float opacity = 1);
   void remove ();
   GtkWidget *button (GtkBox *box, const char *icon, const char *label,
                      action run);
@@ -270,6 +280,7 @@ private:
   void finish ();
   void use (tool next);
   void take_canvas ();
+  void hint (const canvas_frame &frame) const;
   void cancel ();
   bool drag (drag_phase phase, pointer_sample p, const canvas_frame &frame);
   bool scroll (pointer_sample p, double dy, const canvas_frame &frame);

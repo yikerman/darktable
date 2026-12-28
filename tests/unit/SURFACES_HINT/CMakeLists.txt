@@ -1,0 +1,5 @@
+if(BUILD_DESKTOP)
+  dt_gtk_test(SURFACES_HINT hints.cc TIFF::TIFF)
+  dt_desktop(test_SURFACES_HINT)
+  dt_gtk_run(SURFACES_HINT_2X env GDK_SCALE=2 $<TARGET_FILE:test_SURFACES_HINT>)
+endif()

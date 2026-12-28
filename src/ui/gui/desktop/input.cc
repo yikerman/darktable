@@ -59,17 +59,19 @@ static pointer_sample
 _sample (GtkEventController *controller, double x, double y)
 {
   pointer_sample point{ x, y };
+  if (GTK_IS_GESTURE_STYLUS (controller))
+    point.source = GDK_SOURCE_PEN;
   if (auto *event = gtk_event_controller_get_current_event (controller))
     {
       point.modifiers = _modifiers (gdk_event_get_modifier_state (event));
-      if (auto *device = gdk_event_get_device (event))
+      if (auto *device = gdk_event_get_device (event);
+          device && point.source != GDK_SOURCE_PEN)
         point.source = gdk_device_get_source (device);
       double pressure;
-      if (gdk_event_get_axis (event, GDK_AXIS_PRESSURE, &pressure))
+      if (point.source == GDK_SOURCE_PEN
+          && gdk_event_get_axis (event, GDK_AXIS_PRESSURE, &pressure))
         point.pressure = pressure;
     }
-  if (GTK_IS_GESTURE_STYLUS (controller))
-    point.source = GDK_SOURCE_PEN;
   return point;
 }
 

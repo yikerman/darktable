@@ -67,6 +67,21 @@ struct canvas_state
       layer; // while mapped, where the compositor converts
 #endif
   bool assessment = false, bypass = false;
+  gtk::weak<GtkLabel> hinter{};
+  std::string hint{}, fallback{};
+
+  void
+  show_hint () const
+  {
+    if (hinter)
+      {
+        if (hint.empty () || bypass)
+          gtk_label_set_text (hinter.get (), fallback.c_str ());
+        else
+          gtk_label_set_markup (hinter.get (), hint.c_str ());
+      }
+  }
+
   canvas_options options{};
   std::function<void ()> moved{};
   std::function<void (GtkSnapshot *, const canvas_frame &)> overlay{};
@@ -638,7 +653,9 @@ set_assessment (GtkWidget *canvas, bool enabled)
 void
 bypass_canvas (GtkWidget *canvas, bool bypass)
 {
-  _state (canvas).bypass = bypass;
+  auto &state = _state (canvas);
+  state.bypass = bypass;
+  state.show_hint ();
 }
 
 bool
@@ -803,6 +820,7 @@ canvas_claim::detach (bool notify) noexcept
   if (state.owner == this)
     {
       state.owner = nullptr;
+      canvas_hint (widget, "");
       if (last->extend)
         _clamp_center (widget);
       gtk_widget_set_cursor (widget, nullptr);
@@ -843,6 +861,35 @@ canvas_claim::set_cursor (const char *name) const
     gtk_widget_set_cursor_from_name (canvas, name);
 }
 
+void
+bind_canvas_hints (GtkWidget *canvas, GtkLabel *label, std::string fallback)
+{
+  auto &state = _state (canvas);
+  if (state.hinter.get () == label && state.fallback == fallback)
+    return;
+  state.hinter = label;
+  state.fallback = std::move (fallback);
+  state.show_hint ();
+}
+
+void
+canvas_hint (GtkWidget *canvas, const char *markup)
+{
+  auto &state = _state (canvas);
+  if (state.hint != markup)
+    {
+      state.hint = markup;
+      state.show_hint ();
+    }
+}
+
+void
+canvas_claim::hint (const char *markup) const
+{
+  if (canvas)
+    canvas_hint (canvas, markup);
+}
+
 std::optional<std::array<mask_point, 4>>
 canvas_claim::corners (instance_id id, double inset) const
 {
@@ -879,6 +926,7 @@ claim_canvas (GtkWidget *canvas, canvas_tool tool)
   std::shared_ptr<canvas_claim> claim (
       new canvas_claim (canvas, std::move (tool)));
   const bool viewed = bool (claim->tool->view);
+  canvas_hint (canvas, "");
   // replace first. the previous tool can claim again from its own end
   if (auto *previous = std::exchange (_state (canvas).owner, claim.get ()))
     {
@@ -992,6 +1040,8 @@ static void
 _hover (GtkWidget *canvas, std::optional<pointer_sample> point)
 {
   const auto tool = _state (canvas).tool ();
+  if (!point)
+    canvas_hint (canvas, "");
   if (const auto frame = _frame (canvas); frame && tool->hover)
     tool->hover (point, *frame);
 }
@@ -1006,6 +1056,7 @@ unbind_canvas (GtkWidget *canvas, bool retain)
   state.overlay = {};
   if (state.owner)
     state.owner->end ();
+  canvas_hint (canvas, "");
   unbind_input (canvas);
   if (!retain)
     state.retained.reset ();

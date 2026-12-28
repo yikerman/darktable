@@ -389,6 +389,10 @@ _take (const std::shared_ptr<panel> &state)
             s->clear_spot ();
             if (!p)
               return;
+            if (s->claim)
+              s->claim->hint (_ ("scroll over image to change tone exposure\n"
+                                 "shift+scroll for large steps; "
+                                 "ctrl+scroll for small steps"));
             if (!s->probe)
               {
                 s->spot = s->sample (*p, frame);

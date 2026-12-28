@@ -107,6 +107,7 @@ public:
   void redraw () const; // the overlay changed
   void render () const; // the view changed
   void set_cursor (const char *name) const;
+  void hint (const char *markup) const;
   // visible image corners inset in preview pixels, normalized to the input
   std::optional<std::array<mask_point, 4>> corners (instance_id id,
                                                     double inset) const;
@@ -139,6 +140,10 @@ private:
 
 [[nodiscard]] std::shared_ptr<canvas_claim> claim_canvas (GtkWidget *canvas,
                                                           canvas_tool tool);
+// tool hints use translated markup. escape any substituted labels
+void bind_canvas_hints (GtkWidget *canvas, GtkLabel *label,
+                        std::string fallback);
+void canvas_hint (GtkWidget *canvas, const char *markup);
 // apply the view of the tool to the next request. see refresh in bind_canvas
 void adjust_view (GtkWidget *canvas, render_options &options);
 // the host routes the keys of its whole window, so the focus can stay on a

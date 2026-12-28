@@ -7,6 +7,9 @@
 
 #include "ui/gui/desktop/theme.h"
 #include "ui/gui/view_router.hpp"
+#include "ui/views/darkroom.hpp"
+
+#include <format>
 
 #include <glib/gi18n.h>
 
@@ -107,6 +110,37 @@ _brand (desk &d)
                        button, "clicked", [&d] { d.run ("about"); })) };
 }
 
+panel_instance
+_hinter (desk &d)
+{
+  auto *label = gtk_label_new ("");
+  gtk_label_set_ellipsize (GTK_LABEL (label), PANGO_ELLIPSIZE_END);
+  gtk_label_set_justify (GTK_LABEL (label), GTK_JUSTIFY_CENTER);
+  gtk_widget_set_hexpand (label, true);
+  gtk_widget_set_vexpand (label, true);
+  return { label,
+           {},
+           [&d, label]
+             {
+               std::string fallback;
+               if (!d.side_visible (panel_side::top_toolbar))
+                 {
+                   const auto &browse = d.browse ();
+                   const auto count = std::format (
+                       "{} / {}", browse.selection ().size (), browse.size ());
+                   g_autofree char *text = g_strdup_printf (
+                       _ ("%s in current collection"), count.c_str ());
+                   fallback = text;
+                 }
+               auto *canvas = d.editor () ? d.editor ()->canvas () : nullptr;
+               if (canvas)
+                 bind_canvas_hints (canvas, GTK_LABEL (label),
+                                    std::move (fallback));
+               else
+                 gtk_label_set_text (GTK_LABEL (label), fallback.c_str ());
+             } };
+}
+
 void
 _choose_panels (const action_call &c)
 {
@@ -168,7 +202,14 @@ extern const part window{
                 .position = 0,
                 .build = _brand,
                 .heading = false,
-                .slot = panel_slot::start } },
+                .slot = panel_slot::start },
+              { .name = "hinter",
+                .label = N_ ("hinter"),
+                .views = { "lighttable", "darkroom", "map", "tethering" },
+                .side = panel_side::header,
+                .position = 1,
+                .build = _hinter,
+                .heading = false } },
   .actions
   = { { "quit",
         N_ ("quit"),

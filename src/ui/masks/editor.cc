@@ -220,6 +220,7 @@ mask_editor::mask_editor (GtkWidget *canvas,
   gtk_widget_set_visible (GTK_WIDGET (error), false);
   body = _box (root.get (), false);
   links.push_back (gtk::connect (panel, "unmap", [this] { cancel (); }));
+  shape_settings (false);
   library = masks::load_presets ();
   if (preferences)
     {
@@ -552,10 +553,15 @@ mask_editor::destination (tree &t) const
 }
 
 void
-mask_editor::add (mask form)
+mask_editor::add (mask form, float opacity)
 {
-  change ([&] (tree &t)
-            { focus_one (t.add (destination (t), std::move (form))); });
+  change (
+      [&] (tree &t)
+        {
+          const auto at = t.add (destination (t), std::move (form));
+          t.edge (at).opacity = opacity;
+          focus_one (at);
+        });
 }
 
 mask_editor::action
@@ -1211,6 +1217,7 @@ mask_editor::toolbar (GtkBox *box)
 void
 mask_editor::cancel ()
 {
+  reset_opacity ();
   resizing.cancel ();
   end (true);
   clear_object ();
@@ -1233,6 +1240,7 @@ mask_editor::cancel ()
 void
 mask_editor::use (tool next)
 {
+  reset_opacity ();
   resizing.cancel ();
   end (true);
   clear_object ();
@@ -1247,8 +1255,109 @@ mask_editor::use (tool next)
   sharp.clear ();
   start.reset ();
   mode = next;
+  if (claim)
+    claim->hint ("");
   take_canvas ();
   update ();
+}
+
+void
+mask_editor::hint (const canvas_frame &frame) const
+{
+  const auto *op = item ();
+  if (!op || op->mask_locked || !binding || *binding != editor.current ())
+    return claim->hint ("");
+  switch (mode)
+    {
+    case tool::pan:
+    case tool::pick:
+      return claim->hint ("");
+    case tool::path:
+      return claim->hint (path.knots.size () < 3
+                              ? _ ("<b>add node</b>: click, <b>add sharp "
+                                   "node</b>: ctrl+click\n"
+                                   "<b>cancel</b>: right-click")
+                              : _ ("<b>add node</b>: click, <b>add sharp "
+                                   "node</b>: ctrl+click\n"
+                                   "<b>finish path</b>: right-click"));
+    case tool::object:
+      return claim->hint (
+          _ ("<b>add</b>: click, <b>subtract</b>: shift+click, "
+             "<b>clear</b>: ctrl+shift+click, <b>apply</b>: right-click"));
+    case tool::brush:
+    case tool::circle:
+    case tool::ellipse:
+    case tool::gradient:
+      {
+        g_autofree char *text = g_strdup_printf (
+            mode == tool::brush
+                ? _ ("<b>size</b>: scroll, <b>hardness</b>: shift+scroll\n"
+                     "<b>opacity</b>: ctrl+scroll (%d%%), <b>rotate</b>: "
+                     "ctrl+drag")
+            : mode == tool::gradient ? _ ("<b>curvature</b>: scroll, "
+                                          "<b>compression</b>: shift+scroll\n"
+                                          "<b>rotation</b>: click+drag, "
+                                          "<b>opacity</b>: ctrl+scroll (%d%%)")
+            : mode == tool::ellipse ? _ ("<b>size</b>: scroll, <b>fade-out "
+                                         "border</b>: shift+scroll\n"
+                                         "<b>rotation</b>: ctrl+shift+scroll, "
+                                         "<b>opacity</b>: ctrl+scroll (%d%%)")
+                                    : _ ("<b>size</b>: scroll, <b>fade-out "
+                                         "border</b>: shift+scroll\n"
+                                         "<b>opacity</b>: ctrl+scroll (%d%%)"),
+            int (std::lround (defaults.opacity * 100)));
+        return claim->hint (text);
+      }
+    case tool::edit:
+      break;
+    }
+  if (!focus)
+    return claim->hint ("");
+  const auto &doc = *editor.current ();
+  const auto &part = doc.masks.at (focus->id);
+  const auto shape = dt::drawing (part);
+  const auto stage = frame.project (part.producer);
+  if (!shape || !stage)
+    return claim->hint ("");
+  const auto hit = masks::locate (*shape, { *stage, frame.map }, *cursor);
+  if (!hit)
+    return claim->hint ("");
+  using enum masks::grip;
+  if (hit->part == node)
+    return claim->hint (
+        _ ("<b>move node</b>: drag, <b>remove node</b>: right-click\n"
+           "<b>switch smooth/sharp mode</b>: ctrl+click"));
+  if (hit->part == inward || hit->part == outward)
+    return claim->hint (_ (
+        "<b>node curvature</b>: drag, <b>move single handle</b>: shift+drag, "
+        "<b>reset curvature</b>: right-click"));
+  if (hit->part == segment)
+    return claim->hint (_ ("<b>move</b>: drag, <b>add node</b>: shift+click"));
+  if (hit->part == rotate)
+    return claim->hint (_ ("<b>rotate</b>: drag"));
+  const auto opacity
+      = focus->parent
+            ? std::get<mask_group> (doc.masks.at (*focus->parent).value)
+                  .members[focus->index]
+                  .opacity
+            : part.opacity;
+  const auto *s = std::get_if<stroke> (&*shape);
+  g_autofree char *text = g_strdup_printf (
+      s && s->closed ? _ ("<b>grow/shrink</b>: scroll, <b>resize</b>: "
+                          "ctrl+shift+scroll\n"
+                          "<b>fade-out border</b>: shift+scroll, "
+                          "<b>opacity</b>: ctrl+scroll (%d%%), "
+                          "<b>rotate</b>: ctrl+drag")
+      : s ? _ ("<b>size</b>: scroll, <b>hardness</b>: shift+scroll\n"
+               "<b>opacity</b>: ctrl+scroll (%d%%), <b>rotate</b>: "
+               "ctrl+drag")
+      : std::holds_alternative<gradient> (*shape)
+          ? _ ("<b>compression</b>: shift+scroll, <b>rotate</b>: ctrl+drag, "
+               "<b>opacity</b>: ctrl+scroll (%d%%)")
+          : _ ("<b>size</b>: scroll, <b>fade-out border</b>: shift+scroll\n"
+               "<b>opacity</b>: ctrl+scroll (%d%%)"),
+      int (opacity * 100));
+  claim->hint (text);
 }
 
 void
@@ -1265,10 +1374,12 @@ mask_editor::take_canvas ()
       { .drag = [this] (drag_phase phase, pointer_sample p,
                         const canvas_frame &f) { return drag (phase, p, f); },
         .hover =
-            [this] (std::optional<pointer_sample> p, const canvas_frame &)
+            [this] (std::optional<pointer_sample> p, const canvas_frame &frame)
           {
             cursor
                 = p ? std::optional (pixel_point{ p->x, p->y }) : std::nullopt;
+            if (cursor)
+              hint (frame);
             gtk_widget_queue_draw (canvas);
           },
         .scroll
@@ -1355,7 +1466,7 @@ mask_editor::close_path ()
       for (std::size_t i = 0; i < path.knots.size (); ++i)
         if (!sharp.contains (i))
           masks::smooth (path, i);
-      add (mask{ *target, path });
+      add (mask{ *target, path }, defaults.opacity);
       use (tool::edit);
     }
   else
@@ -1461,15 +1572,9 @@ mask_editor::drag (drag_phase phase, pointer_sample p,
         }
       else
         {
-          drawn_shape shape = ellipse{ origin, .05f, .05f, 0, .05f };
-          if (mode == tool::ellipse)
-            shape = ellipse{ origin, .05f, .03535f,
-                             std::numbers::pi_v<float> / 2, .05f };
-          if (mode == tool::gradient)
-            shape = gradient{ origin, 0, .5f };
-          if (mode == tool::brush)
-            shape = stroke{};
+          const auto shape = initial_shape (origin);
           const auto at = t.add (destination (t), mask{ *target, 1.f });
+          t.edge (at).opacity = defaults.opacity;
           active = drawing{ view,       origin,
                             shape,      { masks::grip::body },
                             at,         std::move (t.change),
@@ -1493,8 +1598,9 @@ mask_editor::drag (drag_phase phase, pointer_sample p,
     {
       auto &knots = std::get<stroke> (d.shape).knots;
       const mask_knot next{ point,
-                            .05f * std::clamp (float (p.pressure), .01f, 1.f),
-                            .66f };
+                            float (defaults.brush)
+                                * std::clamp (float (p.pressure), .01f, 1.f),
+                            float (defaults.hardness) };
       if (knots.empty () || knots.back () != next)
         knots.push_back (next);
     }
@@ -1509,8 +1615,9 @@ mask_editor::drag (drag_phase phase, pointer_sample p,
         e->rx = e->ry = std::hypot (x, y);
       else
         {
-          e->rx = std::max (.001f, std::abs (y));
-          e->ry = std::max (.001f, std::abs (x));
+          const auto c = std::cos (e->angle), s = std::sin (e->angle);
+          e->rx = std::max (.001f, std::abs (c * x + s * y));
+          e->ry = std::max (.001f, std::abs (c * y - s * x));
         }
     }
   auto &changes = d.changes;
@@ -1525,6 +1632,8 @@ mask_editor::drag (drag_phase phase, pointer_sample p,
         focus_one (d.at);
       const bool repeat = d.mods & GDK_CONTROL_MASK;
       end (!ok);
+      if (ok && mode != tool::edit)
+        reset_opacity ();
       if (!repeat && mode != tool::brush)
         mode = tool::edit;
     }
@@ -1598,13 +1707,140 @@ mask_editor::resize (const stroke &shape, pixel_rect bounds, int value,
         });
 }
 
+void
+mask_editor::shape_settings (bool save)
+{
+  const auto sync = [&] (double &value, const setting<double> &key)
+    {
+      if (!save)
+        value = preferences ? preferences->get (key) : key.initial;
+      else if (preferences)
+        preferences->set (key, value);
+    };
+  const auto circle = "plugins/darkroom/masks/circle";
+  const auto oval = "plugins/darkroom/masks/ellipse";
+  const auto brush = "plugins/darkroom/masks/brush";
+  const auto grad = "plugins/darkroom/masks/gradient";
+  auto &d = defaults;
+  sync (d.opacity, { "plugins/darkroom/masks", "opacity", "", 1, .05, 1 });
+  sync (d.radius, { circle, "size", "", .05, .0005, 1 });
+  sync (d.border, { circle, "border", "", .05, .0005, 1 });
+  sync (d.major, { oval, "radius_a", "", .05, .001, 1 });
+  sync (d.minor, { oval, "radius_b", "", .03535, .00001, 1 });
+  sync (d.fade, { oval, "border", "", .05, .001, 1 });
+  sync (d.angle, { oval, "rotation", "", 90, 0, 360 });
+  sync (d.brush, { brush, "border", "", .05, .00005, .5 });
+  sync (d.hardness, { brush, "hardness", "", .66, .0005, 1 });
+  sync (d.compression, { grad, "compression", "", .5, .0008, 1 });
+  sync (d.curvature, { grad, "curvature", "", 0, -2, 2 });
+}
+
+void
+mask_editor::reset_opacity ()
+{
+  if (!defaults.sticky && defaults.opacity != 1)
+    {
+      defaults.opacity = 1;
+      shape_settings (true);
+    }
+}
+
+drawn_shape
+mask_editor::initial_shape (mask_point origin) const
+{
+  const auto &d = defaults;
+  if (mode == tool::circle)
+    return ellipse{ origin, float (d.radius), float (d.radius), 0,
+                    float (d.border) };
+  if (mode == tool::ellipse)
+    return ellipse{ origin, float (d.major), float (d.minor),
+                    float (d.angle * std::numbers::pi / 180), float (d.fade) };
+  if (mode == tool::gradient)
+    return gradient{ origin, 0, float (d.compression), float (d.curvature) };
+  return stroke{};
+}
+
+bool
+mask_editor::adjust_shape (GdkModifierType modifiers, bool up)
+{
+  if (mode == tool::pan || mode == tool::pick)
+    return false;
+  auto &d = defaults;
+  const auto scale = [up] (double &v, double lower, double upper)
+    { v = std::clamp (up ? v / .97 : v * .97, lower, upper); };
+  if (modifiers == GDK_CONTROL_MASK)
+    {
+      d.opacity = std::clamp (d.opacity + (up ? .05 : -.05), .05, 1.);
+      if (active)
+        std::get<mask_group> (
+            active->changes.changes.at (*active->at.parent).value)
+            .members.at (active->at.index)
+            .opacity = d.opacity;
+    }
+  else if (mode == tool::path)
+    return false;
+  else if (modifiers == (GDK_SHIFT_MASK | GDK_CONTROL_MASK)
+           && mode == tool::ellipse)
+    d.angle = std::fmod (d.angle + (up ? 9 : -9) + 360, 360.);
+  else if (modifiers == GDK_SHIFT_MASK)
+    {
+      if (mode == tool::circle)
+        scale (d.border, .0005, 1);
+      if (mode == tool::ellipse)
+        scale (d.fade, .001, 1);
+      if (mode == tool::gradient)
+        d.compression
+            = std::min (1., std::max (.001, d.compression) * (up ? 1.25 : .8));
+      if (mode == tool::brush)
+        {
+          scale (d.hardness, .0005, 1);
+          if (active)
+            std::get<stroke> (active->shape).knots.back ().hardness
+                = d.hardness;
+        }
+    }
+  else if (!modifiers)
+    {
+      if (mode == tool::circle)
+        scale (d.radius, .0005, 1);
+      if (mode == tool::ellipse)
+        {
+          const auto old = d.major;
+          scale (d.major, .001, 1);
+          d.minor = std::clamp (d.minor * (d.major / old), .00001, 1.);
+        }
+      if (mode == tool::gradient)
+        d.curvature = std::clamp (d.curvature + (up ? .01 : -.01), -2., 2.);
+      if (mode == tool::brush)
+        {
+          scale (d.brush, .00005, .5);
+          if (active)
+            std::get<stroke> (active->shape).knots.back ().radius = d.brush;
+        }
+    }
+  shape_settings (true);
+  return true;
+}
+
 bool
 mask_editor::scroll (pointer_sample p, double dy, const canvas_frame &frame)
 {
-  if (mode == tool::object && dy && item () && !item ()->mask_locked)
+  if (!dy || !item () || item ()->mask_locked)
+    return false;
+  if (mode == tool::object)
     return object_scroll (p, dy);
-  if (!focus || !item () || item ()->mask_locked || mode != tool::edit || token
-      || !binding || *binding != editor.accepted ())
+  if (preferences && preferences->get (masks::scroll_down))
+    dy = -dy;
+  if (mode != tool::edit)
+    {
+      if (!adjust_shape (p.modifiers, dy < 0))
+        return false;
+      cursor = { p.x, p.y };
+      hint (frame);
+      claim->redraw ();
+      return true;
+    }
+  if (!focus || token || !binding || *binding != editor.accepted ())
     return false;
   const auto &part = editor.current ()->masks.at (focus->id);
   auto shape = dt::drawing (part);
@@ -1612,10 +1848,6 @@ mask_editor::scroll (pointer_sample p, double dy, const canvas_frame &frame)
   if (!stage || !shape
       || !masks::locate (*shape, { *stage, frame.map }, { p.x, p.y }))
     return false;
-  if (!dy)
-    return false;
-  if (preferences && preferences->get (masks::scroll_down))
-    dy = -dy;
   const auto *s = std::get_if<stroke> (&*shape);
   if (s && s->closed && !(p.modifiers & (GDK_CONTROL_MASK | GDK_SHIFT_MASK)))
     {
@@ -1760,6 +1992,32 @@ mask_editor::draw (GtkSnapshot *snapshot, const canvas_frame &frame)
             if (selected)
               masks::paint_handles (cr, *shape, { *where, frame.map }, cursor);
           }
+      }
+  if (cursor && !active
+      && (mode == tool::circle || mode == tool::ellipse
+          || mode == tool::gradient || mode == tool::brush))
+    if (const auto where = project_control (frame, editor, *target))
+      {
+        const auto origin
+            = masks::coordinates{ *where, frame.map }.normalize (*cursor);
+        if (mode == tool::brush)
+          {
+            const float r = defaults.brush, h = r * defaults.hardness;
+            trace_shape (cr, ellipse{ origin, r, r }, *where, frame.map);
+            trace_shape (cr, ellipse{ origin, h, h }, *where, frame.map);
+          }
+        else
+          {
+            auto shape = initial_shape (origin);
+            trace_shape (cr, shape, *where, frame.map);
+            if (auto *e = std::get_if<ellipse> (&shape))
+              {
+                e->rx += e->border;
+                e->ry += e->border;
+                trace_shape (cr, shape, *where, frame.map);
+              }
+          }
+        paint_trace (cr);
       }
   cairo_destroy (cr);
 }
