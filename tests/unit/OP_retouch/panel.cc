@@ -6,11 +6,15 @@
 */
 
 #include "ops/exposure/settings.h"
+#include "ops/retouch/settings.h"
 #include "tests/unit/INPUT/fixtures.h"
+#include "tests/unit/OP_crop/labels.h"
 #include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
+#include "ui/gui/settings.hpp"
 #include "ui/views/darkroom.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <source_location>
@@ -76,9 +80,15 @@ GtkWidget *
 _find (GtkWidget *root, const char *label)
 {
   if (GTK_IS_BUTTON (root))
-    if (const auto *text = gtk_button_get_label (GTK_BUTTON (root));
-        text && !std::strcmp (text, label))
-      return root;
+    {
+      if (const auto *text = gtk_button_get_label (GTK_BUTTON (root));
+          text && !std::strcmp (text, label))
+        return root;
+      g_autofree char *mismatch = gtk_test_accessible_check_property (
+          GTK_ACCESSIBLE (root), GTK_ACCESSIBLE_PROPERTY_LABEL, label);
+      if (!mismatch)
+        return root;
+    }
   if (!gtk_widget_get_child_visible (root))
     return nullptr;
   for (auto *w = gtk_widget_get_first_child (root); w;
@@ -114,15 +124,137 @@ _send (const std::string &sequence)
 }
 
 std::string
-_move (GtkWidget *canvas, double x, double y)
+_position (GtkWidget *canvas, graphene_point_t from)
 {
-  const auto p = canvas_mapping (canvas)->forward ({ x, y });
-  const graphene_point_t from{ float (p.x), float (p.y) };
   graphene_point_t to;
   _check (gtk_widget_compute_point (
       canvas, GTK_WIDGET (gtk_widget_get_root (canvas)), &from, &to));
-  return "mousemove --window %1 " + std::to_string (int (to.x)) + " "
-         + std::to_string (int (to.y)) + " ";
+  const int scale = gtk_widget_get_scale_factor (canvas);
+  return "mousemove --window %1 " + std::to_string (int (to.x * scale)) + " "
+         + std::to_string (int (to.y * scale)) + " ";
+}
+
+std::string
+_move (GtkWidget *canvas, double x, double y)
+{
+  const auto p = canvas_mapping (canvas)->forward ({ x, y });
+  return _position (canvas, { float (p.x), float (p.y) });
+}
+
+void
+_first_stroke ()
+{
+  const cases::labels photo (width, height);
+  const auto initial = cases::valid (photo.photo ({}));
+  edit_session editor (initial);
+  const auto id = editor.prepare (defaults ("retouch")).value ();
+  edit_events events;
+  edit_actions actions (editor, events);
+  const auto original = std::make_shared<const decoded_image> (photo.image);
+  const auto canvas = gtk::hold (image_canvas (
+      "retouch", std::make_shared<render_view> (editor.id (), view_id{ 1 }),
+      original));
+  canvas_tool tool;
+  panel_context context{ .editor = editor,
+                         .actions = actions,
+                         .events = events,
+                         .facts = {},
+                         .original = original,
+                         .take_canvas = [&] (canvas_tool t)
+                           {
+                             tool = t;
+                             return claim_canvas (canvas.get (),
+                                                  std::move (t));
+                           } };
+  const auto &definition = *std::ranges::find (
+      editor_panels (), std::string_view ("retouch"), &panel_definition::name);
+  auto panel = definition.build (context, id);
+  const auto body = gtk::hold (panel.widget);
+  auto *brush = _find (body.get (), "brush");
+  gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (brush), true);
+  const auto frame = std::make_shared<view_frame> ();
+  frame->request = photo.request (*initial);
+  const canvas_frame shown{ { { 0, 0, width, height }, {}, { 0, 0 }, 4 },
+                            frame,
+                            original };
+  for (bool cancel : { true, false })
+    {
+      _check (tool.drag (drag_phase::begin, { 80, 80 }, shown));
+      _check (tool.drag (drag_phase::update, { 100, 96 }, shown));
+      _check (editor.control (id)->enabled);
+      _check (tool.drag (cancel ? drag_phase::cancel : drag_phase::end,
+                         { 120, 104 }, shown));
+      if (cancel)
+        _check (editor.current () == initial && editor.untouched ());
+    }
+  const auto after = context.find<ops::retouch_settings> (id);
+  _check (after && after->strokes.size () == 1
+          && editor.revisions ().size () == 2);
+  _check (editor.undo () && editor.current () == initial);
+  panel.unbind ();
+}
+
+void
+_preferences (edit_session &editor, edit_events &events,
+              const std::filesystem::path &file)
+{
+  edit_actions actions (editor, events);
+  const auto &definition = *std::ranges::find (
+      editor_panels (), std::string_view ("retouch"), &panel_definition::name);
+  const auto initial = editor.current ();
+  for (bool reopen : { false, true })
+    {
+      settings_store settings (file);
+      panel_context context{ .editor = editor,
+                             .actions = actions,
+                             .events = events,
+                             .facts = {},
+                             .preferences = &settings };
+      auto content = definition.build (context, retouch);
+      auto *window = GTK_WINDOW (gtk_window_new ());
+      gtk_window_set_title (window, "dt-retouch");
+      gtk_window_set_decorated (window, false);
+      gtk_window_set_default_size (window, 220, 650);
+      gtk_window_set_child (window, content.widget);
+      gtk_window_present (window);
+      _wait ([&] { return gtk_widget_get_mapped (content.widget); });
+      _send ("windowraise windowfocus --sync");
+      gtk_test_widget_wait_for_draw (content.widget);
+      const auto active = [&] (const char *name)
+        {
+          return gtk_toggle_button_get_active (
+              GTK_TOGGLE_BUTTON (_find (content.widget, name)));
+        };
+      _check (active (reopen ? "clone" : "heal"));
+      if (!reopen)
+        {
+          for (const char *name :
+               { "circle", "ellipse", "path", "brush", "heal", "clone", "fill",
+                 "blur", "scale", "masks", "off" })
+            {
+              auto *w = _find (content.widget, name);
+              _check (w && gtk_widget_get_mapped (w)
+                      && gtk_widget_grab_focus (w));
+            }
+          auto *clone = _find (content.widget, "clone");
+          _send (_position (clone, { gtk_widget_get_width (clone) / 2.f,
+                                     gtk_widget_get_height (clone) / 2.f })
+                 + "keydown shift click 1 keyup shift");
+          _wait ([&] { return active ("clone"); });
+          _check (settings.text ("plugins/darkroom/retouch", "default_algo")
+                  == "1");
+          _check (gtk_widget_get_width (content.widget) <= 220);
+          _check (gtk_widget_grab_focus (_find (content.widget, "fill")));
+          _send ("key space");
+          _wait ([&] { return active ("fill"); });
+          content.reset ();
+          _check (active ("clone"));
+          settings.save ();
+        }
+      _check (editor.current () == initial);
+      content.unbind ();
+      gtk_window_destroy (window);
+    }
 }
 }
 
@@ -133,6 +265,7 @@ main ()
   auto *app = gtk_application_new ("org.darktable.test.retouch",
                                    G_APPLICATION_NON_UNIQUE);
   _check (g_application_register (G_APPLICATION (app), nullptr, nullptr));
+  _first_stroke ();
   catalog_store store (paths.database);
   edit_events events;
   work_queue queue{ 2 };
@@ -147,6 +280,7 @@ main ()
                       { light, exposure_settings{ 1 } } };
     doc.editor.apply (cases::valid (initial));
     _check (doc.save (store, events));
+    _preferences (doc.editor, events, paths.config / "settings.ini");
   }
   auto *window = GTK_WINDOW (gtk_application_window_new (app));
   gtk_window_set_title (window, "dt-retouch");

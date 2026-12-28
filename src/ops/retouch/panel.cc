@@ -11,6 +11,7 @@
 #include "runtime/point.h"
 #include "ui/dtgtk/paint.hpp"
 #include "ui/gtk_ffi.hpp"
+#include "ui/gui/settings.hpp"
 #include "ui/masks/options.hpp"
 #include "ui/masks/outline.hpp"
 #include "ui/masks/resize.hpp"
@@ -32,11 +33,104 @@ constexpr const char *algorithm_names[]{ N_ ("clone"), N_ ("heal"),
 constexpr const char *drawing_names[]{ N_ ("circle"), N_ ("ellipse"),
                                        N_ ("path"), N_ ("brush") };
 
+// the preference numbers start at one, while saved strokes start at zero
+const setting<int> default_algorithm{
+  "plugins/darkroom/retouch",
+  "default_algo",
+  N_ ("default algorithm for the retouch module"),
+  2,
+  1,
+  4
+};
+
+// retouch glyphs use the unit square from src/dtgtk/paint.c at 568e41788a
+cairo_t *
+_glyph (const paint_context &ctx)
+{
+  auto *cr = ctx.cr;
+  const double d = std::min (ctx.width, ctx.height) - 1.;
+  cairo_translate (cr, (ctx.width - d) / 2, (ctx.height - d) / 2);
+  cairo_scale (cr, d, d);
+  cairo_set_line_width (cr, .07);
+  return cr;
+}
+
+void
+_drawing (const paint_context &ctx, retouch_drawing kind)
+{
+  auto *cr = _glyph (ctx);
+  switch (kind)
+    {
+    case retouch_drawing::circle:
+    case retouch_drawing::ellipse:
+      cairo_translate (cr, .5, .5);
+      if (kind == retouch_drawing::ellipse)
+        cairo_scale (cr, .707, 1);
+      cairo_arc (cr, 0, 0, .45, 0, 2 * G_PI);
+      break;
+    case retouch_drawing::path:
+      cairo_move_to (cr, .1, .9);
+      cairo_curve_to (cr, .1, .5, .9, .6, .9, .1);
+      cairo_move_to (cr, .5, .5);
+      cairo_line_to (cr, .3, .1);
+      break;
+    case retouch_drawing::brush:
+      cairo_move_to (cr, .35, .7);
+      cairo_line_to (cr, .98, 0);
+      cairo_line_to (cr, .5, .8);
+      cairo_fill (cr);
+      cairo_move_to (cr, 0, 1);
+      cairo_curve_to (cr, .14, .9, .14, .65, .35, .75);
+      cairo_curve_to (cr, .52, .94, .24, 1, 0, 1);
+      break;
+    }
+  cairo_stroke (cr);
+}
+
+void
+_algorithm (const paint_context &ctx, repair kind)
+{
+  auto *cr = _glyph (ctx);
+  switch (kind)
+    {
+    case repair::clone:
+      cairo_arc (cr, .65, .35, .34, 0, 2 * G_PI);
+      cairo_new_sub_path (cr);
+      cairo_arc (cr, .35, .65, .34, 0, 2 * G_PI);
+      break;
+    case repair::heal:
+      cairo_rectangle (cr, 0, 0, 1, 1);
+      cairo_rectangle (cr, .35, .1, .3, .8);
+      for (double x : { .1, .65 })
+        cairo_rectangle (cr, x, .35, .25, .3);
+      cairo_set_fill_rule (cr, CAIRO_FILL_RULE_EVEN_ODD);
+      cairo_fill (cr);
+      return;
+    case repair::fill:
+      cairo_rectangle (cr, .2, .4, .6, .5);
+      cairo_fill (cr);
+      cairo_move_to (cr, .1, .1);
+      cairo_line_to (cr, .2, .1);
+      cairo_line_to (cr, .2, .9);
+      cairo_line_to (cr, .8, .9);
+      cairo_line_to (cr, .8, .1);
+      cairo_line_to (cr, .9, .1);
+      break;
+    case repair::blur:
+      cairo_move_to (cr, .5, .05);
+      cairo_arc (cr, .5, .65, .3, -.2 * G_PI, 1.2 * G_PI);
+      cairo_close_path (cr);
+      cairo_new_sub_path (cr);
+      cairo_arc (cr, .5, .65, .13, .65 * G_PI, 1.2 * G_PI);
+      break;
+    }
+  cairo_stroke (cr);
+}
+
 GtkWidget *
 _row (GtkWidget *box)
 {
   auto *row = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 2);
-  gtk_box_set_homogeneous (GTK_BOX (row), true);
   gtk_box_append (GTK_BOX (box), row);
   return row;
 }
@@ -141,7 +235,8 @@ struct retoucher : std::enable_shared_from_this<retoucher>
   std::optional<gesture> token{};
   bool attached = true, updating = false;
 
-  GtkWidget *count, *bar, *current, *edit;
+  GtkWidget *heading, *count, *bar, *current, *edit;
+  gtk::source confirmation{};
   std::array<GtkWidget *, 4> drawings, algorithms;
   GtkWidget *isolated, *covered, *suppressed, *cut_button, *paste_button;
   GtkWidget *preview, *range, *measured;
@@ -152,6 +247,16 @@ struct retoucher : std::enable_shared_from_this<retoucher>
   retoucher (const panel_context &context, instance_id id)
       : context (context), id (id)
   {
+    restore_algorithm ();
+  }
+
+  void
+  restore_algorithm ()
+  {
+    next.values.algorithm = repair (
+        (context.preferences ? context.preferences->get (default_algorithm)
+                             : default_algorithm.initial)
+        - 1);
   }
 
   const instance *
@@ -327,9 +432,12 @@ struct retoucher : std::enable_shared_from_this<retoucher>
   view (render_options &options) const
   {
     // a source can lie in a part that a later crop hides
-    unframe (options, *context.editor.current (), id);
+    const auto image = context.editor.with_instance (id);
+    if (!image)
+      return;
+    unframe (options, **image, id);
     const auto *entry = item ();
-    if (!entry || !entry->enabled || !(isolate || coverage || suppress))
+    if (!entry->enabled || !(isolate || coverage || suppress))
       return;
     retouch_view shown{ layer, isolate, coverage, suppress };
     if (!automatic)
@@ -343,7 +451,7 @@ struct retoucher : std::enable_shared_from_this<retoucher>
   std::optional<retouch_hit>
   hit (const pointer_sample &p, const canvas_frame &f) const
   {
-    const auto shown = f.project (id);
+    const auto shown = project_control (f, context, id);
     if (!shown)
       return {};
     return hit_stroke (values (), layer, shown->bounds,
@@ -354,7 +462,7 @@ struct retoucher : std::enable_shared_from_this<retoucher>
   secondary (const pointer_sample &p, const canvas_frame &f)
   {
     const auto selected = chosen ();
-    const auto shown = f.project (id);
+    const auto shown = project_control (f, context, id);
     if (motion || tool != mode::edit || !selected || !shown)
       return;
     auto v = values ();
@@ -397,6 +505,8 @@ struct retoucher : std::enable_shared_from_this<retoucher>
       }
     const auto found = hit_stroke (base, layer, bounds, at);
     selected = found ? std::optional (found->index) : std::nullopt;
+    if (selected)
+      next.values.algorithm = base.strokes[*selected].algorithm;
     sync ();
     claim->redraw ();
     if (!found)
@@ -417,13 +527,12 @@ struct retoucher : std::enable_shared_from_this<retoucher>
         finish (true);
         return true;
       }
-    const auto shown = f.project (id);
+    const auto shown = project_control (f, context, id);
     if (phase == drag_phase::begin)
       {
         resizing.cancel ();
-        const auto accepted = context.editor.accepted ();
-        const auto *entry = find_instance (*accepted, id);
-        if (!shown || !item () || !entry)
+        const auto *entry = item ();
+        if (!shown || !entry)
           return false;
         motion = begin (entry->params.as<retouch_settings> (), p,
                         { *shown, f.map });
@@ -510,7 +619,7 @@ struct retoucher : std::enable_shared_from_this<retoucher>
         return true;
       }
     const auto found = hit (p, f);
-    const auto shown = f.project (id);
+    const auto shown = project_control (f, context, id);
     if (!found || !shown)
       return false;
     auto v = values ();
@@ -569,7 +678,7 @@ struct retoucher : std::enable_shared_from_this<retoucher>
         zoom = f.map.scale;
         gtk_widget_queue_draw (bar);
       }
-    const auto shown = f.project (id);
+    const auto shown = project_control (f, context, id);
     if (!shown || !item ())
       return;
     const auto top
@@ -668,13 +777,33 @@ struct retoucher : std::enable_shared_from_this<retoucher>
   }
 
   void
-  set_algorithm (int n)
+  set_algorithm (int n, GdkModifierType modifiers = {})
   {
-    // the choice is for new shapes unless control asks for the selected one
-    if (selected && _control_held (algorithms[n]))
-      change ([n] (auto &s) { s.algorithm = repair (n); });
+    if (!attached || !item ())
+      return;
+    if (modifiers == GDK_CONTROL_MASK && chosen ())
+      {
+        // a change of algorithm must preserve whether the shape has a source
+        if (copies (subject ())
+            == copies (retouch_stroke{ .algorithm = repair (n) }))
+          change ([n] (auto &s) { s.algorithm = repair (n); });
+      }
     else
       next.values.algorithm = repair (n);
+    if (modifiers == GDK_SHIFT_MASK && context.preferences)
+      {
+        context.preferences->set (default_algorithm, n + 1);
+        g_autofree char *message = g_strdup_printf (
+            _ ("default tool changed to %s"), _ (algorithm_names[n]));
+        gtk_label_set_text (GTK_LABEL (heading), message);
+        confirmation = gtk::after (2000,
+                                   [this]
+                                     {
+                                       gtk_label_set_text (
+                                           GTK_LABEL (heading),
+                                           C_ ("section", "retouch tools"));
+                                     });
+      }
     sync ();
     if (claim)
       claim->redraw ();
@@ -868,7 +997,8 @@ struct retoucher : std::enable_shared_from_this<retoucher>
                      + (selected ? std::string (_ (algorithm_names[algorithm]))
                                        + " " + std::to_string (*selected + 1)
                                  : _ ("none")));
-    gtk_widget_set_sensitive (list_tools, selected.has_value ());
+    gtk_widget_set_visible (list_tools, selected.has_value ());
+    gtk_widget_set_visible (opacity, selected.has_value ());
     const auto *e = selected ? std::get_if<ellipse> (&s.shape) : nullptr;
     gtk_widget_set_visible (proportional, e != nullptr);
     press (proportional, e && e->proportional);
@@ -896,21 +1026,25 @@ void
 retoucher::build (GtkWidget *root)
 {
   const auto weak = weak_from_this ();
-  auto *box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 4);
+  auto *box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 1);
   gtk_box_prepend (GTK_BOX (root), box);
   const auto label = [] (GtkWidget *parent)
     {
       auto *w = gtk_label_new (nullptr);
       gtk_label_set_xalign (GTK_LABEL (w), 0);
+      gtk_label_set_ellipsize (GTK_LABEL (w), PANGO_ELLIPSIZE_END);
+      gtk_widget_set_hexpand (w, true);
       gtk_box_append (GTK_BOX (parent), w);
       return w;
     };
-  const auto button = [weak] (GtkWidget *parent, const char *name,
-                              const char *tooltip, auto action)
+  const auto button
+      = [weak] (GtkWidget *parent, const char *name, const char *icon,
+                const char *tooltip, auto action)
     {
-      auto *w = gtk_button_new_with_label (name);
-      if (tooltip)
-        gtk_widget_set_tooltip_text (w, tooltip);
+      auto *w = gtk_button_new_from_icon_name (icon);
+      gtk_accessible_update_property (GTK_ACCESSIBLE (w),
+                                      GTK_ACCESSIBLE_PROPERTY_LABEL, name, -1);
+      gtk_widget_set_tooltip_text (w, tooltip);
       gtk_box_append (GTK_BOX (parent), w);
       gtk::on (w, "clicked",
                [weak, action]
@@ -920,10 +1054,12 @@ retoucher::build (GtkWidget *root)
                  });
       return w;
     };
-  const auto toggle = [weak] (GtkWidget *parent, const char *name,
-                              const char *tooltip, auto action)
+  const auto toggle
+      = [weak] (GtkWidget *parent, const char *name, const char *tooltip,
+                auto action, painter draw = {})
     {
-      auto *w = gtk_toggle_button_new_with_label (name);
+      auto *w = draw ? toggle_button (name, std::move (draw))
+                     : gtk_toggle_button_new_with_label (name);
       gtk_widget_set_tooltip_text (w, tooltip);
       gtk_box_append (GTK_BOX (parent), w);
       gtk::on (w, "toggled",
@@ -937,38 +1073,89 @@ retoucher::build (GtkWidget *root)
       return w;
     };
 
-  count = label (box);
+  const auto section = [&] (GtkWidget *parent, const char *text)
+    {
+      auto *title = label (parent);
+      gtk_label_set_xalign (GTK_LABEL (title), .5);
+      gtk_label_set_text (GTK_LABEL (title), text);
+      gtk_box_append (GTK_BOX (parent),
+                      gtk_separator_new (GTK_ORIENTATION_HORIZONTAL));
+      return title;
+    };
+  heading = section (box, C_ ("section", "retouch tools"));
+  auto *row = _row (box);
+  count = label (row);
   gtk_widget_set_tooltip_text (count,
                                _ ("to add a shape select an algorithm and a "
                                   "shape type and click on the image.\n"
                                   "shapes are added to the current scale"));
-  auto *row = _row (box);
-  edit = toggle (row, _ ("edit"),
-                 _ ("show and edit shapes on the current scale"),
-                 [] (retoucher &s, bool on)
-                   { s.set_tool (on ? mode::edit : mode::off); });
   const char *add[]{ _ ("add circle"), _ ("add ellipse"), _ ("add path"),
                      _ ("add brush") };
   for (int i = 0; i < 4; ++i)
-    drawings[i] = toggle (row, _ (drawing_names[i]), add[i],
-                          [i] (retoucher &s, bool on)
-                            {
-                              s.repeat = _control_held (s.drawings[i]);
-                              s.next.kind = retouch_drawing (i);
-                              s.set_tool (on ? mode::draw : mode::edit);
-                            });
+    drawings[i] = toggle (
+        row, _ (drawing_names[i]), add[i],
+        [i] (retoucher &s, bool on)
+          {
+            s.repeat = _control_held (s.drawings[i]);
+            s.next.kind = retouch_drawing (i);
+            s.set_tool (on ? mode::draw : mode::edit);
+          },
+        [i] (const paint_context &ctx)
+          { _drawing (ctx, retouch_drawing (i)); });
+  edit = toggle (
+      row, _ ("edit"), _ ("show and edit shapes on the current scale"),
+      [] (retoucher &s, bool on) { s.set_tool (on ? mode::edit : mode::off); },
+      [] (const paint_context &ctx)
+        {
+          auto *cr = _glyph (ctx);
+          const std::array dash{ .2, .2 };
+          cairo_set_dash (cr, dash.data (), dash.size (), 0);
+          cairo_arc (cr, .75, .75, .75, 2.8, 1.5 * G_PI);
+          cairo_stroke (cr);
+          cairo_move_to (cr, .4, .1);
+          for (auto [x, y] :
+               std::array<std::pair<double, double>, 6>{ { { .3, .8 },
+                                                           { .55, .72 },
+                                                           { .65, 1 },
+                                                           { .75, .98 },
+                                                           { .65, .68 },
+                                                           { .9, .6 } } })
+            cairo_line_to (cr, x, y);
+          cairo_fill (cr);
+        });
   row = _row (box);
+  gtk_label_set_text (GTK_LABEL (label (row)), _ ("algorithms:"));
   const char *activate[]{ _ ("activate cloning tool"),
                           _ ("activate healing tool"),
                           _ ("activate blur tool"), _ ("activate fill tool") };
-  for (int i = 0; i < 4; ++i)
-    algorithms[i]
-        = toggle (row, _ (algorithm_names[i]),
-                  (std::string (activate[i]) + "\n"
-                   + _ ("ctrl+click to change tool for current form"))
-                      .c_str (),
-                  [i] (retoucher &s, bool) { s.set_algorithm (i); });
+  for (const auto kind :
+       { repair::heal, repair::clone, repair::fill, repair::blur })
+    {
+      const int i = int (kind);
+      auto *w = algorithms[i] = toggle (
+          row, _ (algorithm_names[i]),
+          (std::string (activate[i]) + "\n"
+           + _ ("ctrl+click to change tool for current form") + "\n"
+           + _ ("shift+click to set the tool as default"))
+              .c_str (),
+          [i] (retoucher &s, bool) { s.set_algorithm (i); },
+          [kind] (const paint_context &ctx) { _algorithm (ctx, kind); });
+      bind_input (w, { .capture = true,
+                       .press = [weak, i, w] (pointer_sample p)
+                         {
+                           if (p.modifiers != GDK_CONTROL_MASK
+                               && p.modifiers != GDK_SHIFT_MASK)
+                             return false;
+                           if (const auto s = weak.lock ())
+                             {
+                               gtk_widget_grab_focus (w);
+                               s->set_algorithm (i, p.modifiers);
+                             }
+                           return true;
+                         } });
+    }
 
+  section (box, C_ ("section", "wavelet decompose"));
   current = label (box);
   bar = drawing_area (_ ("current scale"), 140, 32,
                       [weak] (const paint_context &ctx)
@@ -1020,22 +1207,82 @@ retoucher::build (GtkWidget *root)
                       s->toggle (s->isolate, !s->isolate);
                   } });
   row = _row (box);
-  isolated = toggle (row, _ ("scale"), _ ("display wavelet scale"),
-                     [] (retoucher &s, bool on) { s.toggle (s.isolate, on); });
-  covered = toggle (row, _ ("masks"), _ ("display masks"),
-                    [] (retoucher &s, bool on) { s.toggle (s.coverage, on); });
-  suppressed
-      = toggle (row, _ ("off"), _ ("temporarily switch off shapes"),
-                [] (retoucher &s, bool on) { s.toggle (s.suppress, on); });
-  cut_button = toggle (row, _ ("cut"), _ ("cut shapes from current scale"),
-                       [] (retoucher &s, bool on)
-                         {
-                           s.cut = on ? std::optional (s.layer) : std::nullopt;
-                           s.sync ();
-                         });
-  paste_button
-      = button (row, _ ("paste"), _ ("paste cut shapes to current scale"),
-                [] (retoucher &s) { s.paste (); });
+  isolated = toggle (
+      row, _ ("scale"), _ ("display wavelet scale"),
+      [] (retoucher &s, bool on) { s.toggle (s.isolate, on); },
+      [] (const paint_context &ctx)
+        {
+          auto *cr = _glyph (ctx);
+          cairo_rectangle (cr, 0, 0, 1, 1);
+          cairo_stroke (cr);
+          cairo_move_to (cr, .08, 1);
+          cairo_curve_to (cr, .4, .05, .6, .05, 1, 1);
+          cairo_fill (cr);
+        });
+  label (row);
+  cut_button = toggle (
+      row, _ ("cut"), _ ("cut shapes from current scale"),
+      [] (retoucher &s, bool on)
+        {
+          s.cut = on ? std::optional (s.layer) : std::nullopt;
+          s.sync ();
+        },
+      [] (const paint_context &ctx)
+        {
+          auto *cr = _glyph (ctx);
+          for (int i = 0; i < 2; ++i)
+            {
+              cairo_move_to (cr, .01, .35);
+              cairo_line_to (cr, .75, .6);
+              cairo_new_sub_path (cr);
+              cairo_arc (cr, .86, .6, .13, 0, 2 * G_PI);
+              cairo_stroke (cr);
+              cairo_rotate (cr, G_PI_2);
+              cairo_scale (cr, 1, -1);
+            }
+        });
+  paste_button = button (row, _ ("paste"), "go-down-symbolic",
+                         _ ("paste cut shapes to current scale"),
+                         [] (retoucher &s) { s.paste (); });
+  label (row);
+  suppressed = toggle (
+      row, _ ("off"), _ ("temporarily switch off shapes"),
+      [] (retoucher &s, bool on) { s.toggle (s.suppress, on); },
+      [] (const paint_context &ctx)
+        {
+          auto *cr = _glyph (ctx);
+          cairo_arc (cr, .5, .5, .16, 0, 2 * G_PI);
+          cairo_fill (cr);
+          if (ctx.state & GTK_STATE_FLAG_CHECKED)
+            {
+              cairo_move_to (cr, .1, .9);
+              cairo_line_to (cr, .9, .1);
+              cairo_stroke (cr);
+            }
+          cairo_translate (cr, .5, .5);
+          cairo_scale (cr, 1, .55);
+          cairo_arc (cr, 0, 0, .45, 0, 2 * G_PI);
+          cairo_stroke (cr);
+        });
+  covered = toggle (
+      row, _ ("masks"), _ ("display masks"),
+      [] (retoucher &s, bool on)
+        {
+          if (on && s.context.may_display_mask
+              && !s.context.may_display_mask (
+                  s.id, _ ("cannot display masks when the blending mask is "
+                           "displayed")))
+            return s.sync ();
+          s.toggle (s.coverage, on);
+        },
+      [] (const paint_context &ctx)
+        {
+          auto *cr = _glyph (ctx);
+          cairo_rectangle (cr, 0, 0, 1, 1);
+          cairo_arc (cr, .5, .5, .35, 0, 2 * G_PI);
+          cairo_set_fill_rule (cr, CAIRO_FILL_RULE_EVEN_ODD);
+          cairo_fill (cr);
+        });
 
   preview = gtk_box_new (GTK_ORIENTATION_VERTICAL, 2);
   gtk_box_append (GTK_BOX (box), preview);
@@ -1066,17 +1313,19 @@ retoucher::build (GtkWidget *root)
 
   box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 4);
   gtk_box_append (GTK_BOX (root), box);
+  section (box, C_ ("section", "shapes"));
   shape = label (box);
   gtk_widget_set_tooltip_text (shape, _ ("click on a shape to select it,\nto "
                                          "unselect click on an empty space"));
   list_tools = _row (box);
-  button (list_tools, _ ("delete"), _ ("delete this shape"),
-          [] (retoucher &s) { s.remove (); });
-  button (list_tools, _ ("duplicate"), _ ("duplicate this shape"),
-          [] (retoucher &s) { s.duplicate (); });
-  button (list_tools, _ ("up"), _ ("move up"),
+  gtk_box_set_homogeneous (GTK_BOX (list_tools), true);
+  button (list_tools, _ ("delete"), "edit-delete-symbolic",
+          _ ("delete this shape"), [] (retoucher &s) { s.remove (); });
+  button (list_tools, _ ("duplicate"), "edit-copy-symbolic",
+          _ ("duplicate this shape"), [] (retoucher &s) { s.duplicate (); });
+  button (list_tools, _ ("up"), "go-up-symbolic", _ ("move up"),
           [] (retoucher &s) { s.shift (-1); });
-  button (list_tools, _ ("down"), _ ("move down"),
+  button (list_tools, _ ("down"), "go-down-symbolic", _ ("move down"),
           [] (retoucher &s) { s.shift (1); });
   opacity = bauhaus::slider (_ ("mask opacity"),
                              { 0, 100, 0, 100, 1, 0, 100, "%" }, 100,
@@ -1135,6 +1384,7 @@ retoucher::build (GtkWidget *root)
   gtk_color_dialog_set_title (dialog, _ ("select fill color"));
   gtk_color_dialog_set_with_alpha (dialog, false);
   swatch = gtk_color_dialog_button_new (dialog);
+  gtk_widget_set_hexpand (swatch, true);
   gtk_accessible_update_property (GTK_ACCESSIBLE (swatch),
                                   GTK_ACCESSIBLE_PROPERTY_LABEL,
                                   _ ("select fill color"), -1);
@@ -1151,7 +1401,8 @@ retoucher::build (GtkWidget *root)
                  s->apply_color (
                      _chosen (rgba, s->context.editor.current ()->working));
              });
-  auto *picker = button (color, _ ("pick"), _ ("pick fill color from image"),
+  auto *picker = button (color, _ ("pick"), "color-select-symbolic",
+                         _ ("pick fill color from image"),
                          [] (retoucher &s) { s.pick (); });
   gtk_widget_set_sensitive (picker, bool (context.pick));
   brightness = bauhaus::slider (_ ("brightness"),
@@ -1171,7 +1422,10 @@ retoucher::unbind ()
   claim.reset ();
   finish (true);
   attached = false;
+  confirmation = {};
   unbind_input (bar);
+  for (auto *w : algorithms)
+    unbind_input (w);
 }
 }
 
@@ -1182,6 +1436,11 @@ retouch_panel (const panel_context &context, instance_id id)
   auto state = std::make_shared<retoucher> (context, id);
   state->build (panel.widget);
   panel.primary = state->edit;
+  panel.reset = [state]
+    {
+      state->restore_algorithm ();
+      state->sync ();
+    };
   panel.refresh
       = [refresh = std::move (panel.refresh), state] (const instance &item)
     {
