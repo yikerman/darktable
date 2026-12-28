@@ -129,10 +129,9 @@ main ()
   auto *hardness = panels->field (target, "hardness");
   auto *hue = panels->field (target, "hue");
   auto *saturation = panels->field (target, "saturation");
-  auto *tool = button (GTK_WIDGET (d.window ()), "edit graduation");
-  check (rotation && density && hardness && hue && saturation && tool
+  check (rotation && density && hardness && hue && saturation
          && !panels->field (target, "offset"));
-  gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (tool), true);
+  check (panels->focused () == target);
   wait (ready);
   const auto move = [&] (double x, double y)
     {
@@ -237,7 +236,7 @@ main ()
   const auto saved = editor.current ();
 
   auto held = gtk::hold (rotation);
-  gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (tool), true);
+  check (panels->focus (target));
   send (move (.15, .18) + "mousedown 3 sleep .08 " + move (.7, .9));
   run_for (.05);
   check (d.show ("lighttable"));

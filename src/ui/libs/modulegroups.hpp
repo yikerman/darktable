@@ -147,6 +147,7 @@ struct panel_content
                       std::span<const picker_values>)>
       samples{};
   std::function<void (const slider_profile &)> display{};
+  std::function<void (bool)> focus{};
 };
 
 void draw_input_histogram (const paint_context &ctx,

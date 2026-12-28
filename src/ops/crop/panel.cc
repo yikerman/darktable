@@ -135,7 +135,9 @@ struct controls : std::enable_shared_from_this<controls>
   pixel_rect
   input () const
   {
-    return edit_projection (*context.editor.current (), id, picture).bounds;
+    return edit_projection (*checked (context.editor.with_instance (id)), id,
+                            picture)
+        .bounds;
   }
 
   void
@@ -614,13 +616,17 @@ _panel (const panel_context &context, instance_id id, bool quick)
   if (!quick)
     _tools (s);
   s->refresh ();
-  return { s->box, [s] { s->unbind (); },
-           [s] (const instance &)
-             {
-               if (s->attached)
-                 s->refresh ();
-             },
-           s->aspect };
+  panel_content panel{ s->box, [s] { s->unbind (); },
+                       [s] (const instance &)
+                         {
+                           if (s->attached)
+                             s->refresh ();
+                         },
+                       s->aspect };
+  if (s->tool && context.take_canvas)
+    panel.focus = [s] (bool on)
+      { gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (s->tool), on); };
+  return panel;
 }
 }
 

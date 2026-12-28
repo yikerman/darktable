@@ -414,20 +414,30 @@ vignette_panel (const panel_context &context, instance_id id)
                if (const auto s = weak.lock ())
                  s->toggle ();
              });
-  return { panel.widget,
-           [state, release = std::move (panel.unbind)]
-             {
-               state->unbind ();
-               release ();
-             },
-           [state, refresh = std::move (panel.refresh)] (const instance &item)
-             {
-               if (state->bound)
-                 {
-                   refresh (item);
-                   state->refresh (item);
-                 }
-             },
-           panel.primary };
+  return {
+    .widget = panel.widget,
+    .unbind =
+        [state, release = std::move (panel.unbind)]
+      {
+        state->unbind ();
+        release ();
+      },
+    .refresh =
+        [state, refresh = std::move (panel.refresh)] (const instance &item)
+      {
+        if (state->bound)
+          {
+            refresh (item);
+            state->refresh (item);
+          }
+      },
+    .primary = panel.primary,
+    .focus =
+        [state] (bool on)
+      {
+        if (state->context.take_canvas)
+          gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (state->tool), on);
+      }
+  };
 }
 }

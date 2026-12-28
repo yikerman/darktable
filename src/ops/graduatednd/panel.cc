@@ -92,7 +92,6 @@ struct controls : std::enable_shared_from_this<controls>
 {
   panel_context context;
   instance_id id;
-  GtkWidget *button;
   std::shared_ptr<canvas_claim> claim{};
   handle hovered = handle::none;
   struct change
@@ -112,10 +111,7 @@ struct controls : std::enable_shared_from_this<controls>
   std::optional<placement> placed{};
   bool attached = true;
 
-  controls (const panel_context &c, instance_id id, GtkWidget *b)
-      : context (c), id (id), button (b)
-  {
-  }
+  controls (const panel_context &c, instance_id id) : context (c), id (id) {}
 
   void
   send (const graduatednd_settings &p, std::optional<gesture> token = {})
@@ -314,7 +310,7 @@ struct controls : std::enable_shared_from_this<controls>
   void
   leave ()
   {
-    gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (button), false);
+    take (false);
   }
 
   void
@@ -332,8 +328,7 @@ struct controls : std::enable_shared_from_this<controls>
     const auto *item = context.find (id);
     if (!attached || !item)
       return;
-    if (!item->enabled)
-      context.actions.send (context.editor.id (), set_enabled{ id, true });
+
     const auto call = [weak = weak_from_this ()] (auto run)
       {
         return [weak, run] (auto &&...args)
@@ -374,19 +369,12 @@ graduatednd_panel (const panel_context &context, instance_id id)
   add_tint_picker (panel, "hue", "saturation", _ ("pick filter color"));
   if (!context.take_canvas)
     return panel;
-  auto *button = gtk_toggle_button_new_with_label (_ ("edit graduation"));
   gtk_widget_set_tooltip_text (
-      button, _ ("drag an endpoint to rotate, drag the line to move it\n"
-                 "right-drag to draw a line, ctrl+scroll for density, "
-                 "shift+scroll for hardness"));
-  gtk_box_append (GTK_BOX (panel.widget), button);
-  auto s = std::make_shared<controls> (context, id, button);
-  gtk::on (button, "toggled",
-           [weak = std::weak_ptr (s)] (GtkToggleButton *toggle)
-             {
-               if (const auto s = weak.lock (); s && s->attached)
-                 s->take (gtk_toggle_button_get_active (toggle));
-             });
+      panel.widget, _ ("drag an endpoint to rotate, drag the line to move it\n"
+                       "right-drag to draw a line, ctrl+scroll for density, "
+                       "shift+scroll for hardness"));
+  auto s = std::make_shared<controls> (context, id);
+  panel.focus = [s] (bool on) { s->take (on); };
   panel.refresh
       = [s, refresh = std::move (panel.refresh)] (const instance &item)
     {
