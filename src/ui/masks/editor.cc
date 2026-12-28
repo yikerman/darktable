@@ -313,6 +313,18 @@ mask_editor::attach (GtkBox *header, GtkBox *parent, instance_id id)
     };
   h.show
       = button (bar, "view-reveal-symbolic", _ ("show mask"), overlay_toggle);
+  h.suppress = button (
+      bar, "view-conceal-symbolic", _ ("temporarily switch off the mask"),
+      [this]
+        {
+          if (const auto *op = item (); op && op->enabled && mask_active (*op))
+            {
+              suppress = !suppress;
+              take_canvas ();
+              update ();
+            }
+        });
+  gtk_widget_set_sensitive (h.suppress, false);
   h.mark = button (header, "view-reveal-symbolic", _ ("mask applied"),
                    overlay_toggle);
   h.edit = button (bar, "document-edit-symbolic", _ ("edit shapes"),
@@ -398,6 +410,16 @@ mask_editor::enable_mask (bool display)
       return true;
     }
   return !display || op->enabled || send (set_enabled{ op->id, true });
+}
+
+void
+mask_editor::blur (instance_id id)
+{
+  if (target == id && std::exchange (suppress, false))
+    {
+      claim->render ();
+      update ();
+    }
 }
 
 void
@@ -690,6 +712,8 @@ mask_editor::refresh ()
       gtk_widget_set_visible (h.mark, display && on);
       _pressed (h.mark, op.id == target && overlay);
       _pressed (h.show, op.id == target && overlay);
+      gtk_widget_set_sensitive (h.suppress, op.enabled && on);
+      _pressed (h.suppress, op.id == target && suppress && op.enabled && on);
       _pressed (h.edit, op.id == target && mode == tool::edit);
       _pressed (h.solo, op.id == target && solo);
       gtk_widget_set_sensitive (h.show, display && (on || !op.mask_locked));
@@ -732,6 +756,8 @@ mask_editor::refresh ()
     focus = row{ *op->coverage };
   if (!mask_active (*op))
     overlay = false;
+  if (!op->enabled || !mask_active (*op))
+    suppress = false;
   if (!gtk_widget_get_parent (GTK_WIDGET (root.get ())) && expanded
       && position == masks::placement::embedded)
     {
@@ -1198,6 +1224,7 @@ mask_editor::cancel ()
   path = {};
   sharp.clear ();
   overlay = false;
+  suppress = false;
   empty_hint.reset ();
   hide_hint = {};
   claim.reset ();
@@ -1271,6 +1298,8 @@ mask_editor::take_canvas ()
           {
             if (const auto *op = item ())
               {
+                if (suppress && op->enabled && mask_active (*op))
+                  o.suppress_mask = op->id;
                 if (overlay && op->coverage)
                   {
                     o.plane = op->coverage;

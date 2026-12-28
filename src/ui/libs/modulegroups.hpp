@@ -214,6 +214,7 @@ struct module_hooks
   decltype (panel_context::analyze) analyze{};
   decltype (panel_context::pick_input) pick_input{};
   decltype (panel_context::canvas_free) canvas_free{};
+  std::function<void (instance_id)> blur{};
   module_layouts *layouts = nullptr;
   std::function<void (GtkWidget *)> layout_menu{};
   std::function<void (GtkWidget *, GtkWidget *,

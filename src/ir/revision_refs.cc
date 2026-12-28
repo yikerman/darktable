@@ -131,6 +131,8 @@ struct resolver
 
     stage_inputs needed;
     std::vector<mask_id> masks;
+    if (requested)
+      needed.suppress_mask = render->suppress_mask;
     if (requested && render->candidate)
       needed.candidates.insert (*render->candidate);
     if (requested && render->plane)
@@ -148,7 +150,8 @@ struct resolver
           needed.candidates.insert (item->id);
           if (requested && item->id == render->mask_view)
             geometry_only = true;
-          else if (item->coverage && item->blend_enabled)
+          else if (item->coverage && item->blend_enabled
+                   && needed.suppress_mask != item->id)
             masks.push_back (*item->coverage);
         }
 

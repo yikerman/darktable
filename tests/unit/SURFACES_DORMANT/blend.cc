@@ -98,6 +98,83 @@ _draw (darkroom &room)
              masks.at (group.members[0].child).value));
 }
 
+static constexpr auto compare_mask = "temporarily switch off the mask";
+
+static void
+_compare (darkroom &room)
+{
+  const auto &editor = room.current ()->document.editor;
+  const auto root = editor.current ();
+  const auto count = editor.revisions ().size ();
+  const auto target = root->stack.front ().id;
+  const auto shown = [&] (bool secondary = false)
+    {
+      const auto view = room.view (secondary);
+      return view && view->accepted ()
+             && view->current (view->accepted ()->id);
+    };
+  wait (
+      [&]
+        {
+          return shown () && _control (room, compare_mask)
+                 && gtk_widget_is_sensitive (_control (room, compare_mask));
+        });
+  _press (room, compare_mask);
+  wait (
+      [&]
+        {
+          return shown ()
+                 && room.view ()->accepted ()->request->options.suppress_mask
+                        == target;
+        });
+  room.toggle_second ();
+  wait ([&] { return shown (true); });
+  check (!room.view (true)->accepted ()->request->options.suppress_mask);
+  room.set_proof (
+      bind_target ({ DT_COLORSPACE_SRGB, "", DT_INTENT_PERCEPTUAL, 0, 203 }));
+  wait (
+      [&]
+        {
+          return shown ()
+                 && room.view ()
+                        ->accepted ()
+                        ->request->options.display->proof.has_value ();
+        });
+  check (!room.view ()->accepted ()->request->options.suppress_mask);
+  room.set_proof ({});
+  wait (
+      [&]
+        {
+          return shown ()
+                 && room.view ()->accepted ()->request->options.suppress_mask
+                        == target;
+        });
+  room.toggle_second ();
+  _press (room, compare_mask);
+  wait (
+      [&]
+        {
+          return shown ()
+                 && !room.view ()->accepted ()->request->options.suppress_mask;
+        });
+  _press (room, compare_mask);
+  wait (
+      [&]
+        {
+          return shown ()
+                 && room.view ()->accepted ()->request->options.suppress_mask
+                        == target;
+        });
+  check (room.panels ()->toggle ("crop", {}));
+  wait (
+      [&]
+        {
+          return shown ()
+                 && !room.view ()->accepted ()->request->options.suppress_mask;
+        });
+  check (editor.current () == root && editor.revisions ().size () == count);
+}
+
 int
 main ()
 {
@@ -149,6 +226,7 @@ main ()
   check (d.run ("redo") && editor.current () == after);
   check (d.run ("undo") && editor.current () == original);
   _search (d, "color contrast");
+  check (!gtk_widget_is_sensitive (_control (room, compare_mask)));
   _press (room, "enable mask");
   const auto enabled = editor.current ();
   check (enabled->stack.size () == 1 && enabled->stack.front ().enabled
@@ -185,6 +263,7 @@ main ()
          && editor.current () == activated);
   _search (d, "color contrast");
   _draw (room);
+  _compare (room);
   d.close ();
   wait ([&] { return !d.window (); });
 }

@@ -398,7 +398,8 @@ struct stage_run
       current = context.view || !item.blend_enabled || !item.has_blend ()
                     ? *result
                     : blend_scene (chain, current, *result, item, planes,
-                                   step.publish_mask ? &raster : nullptr);
+                                   step.publish_mask ? &raster : nullptr,
+                                   step.suppress_mask);
     if (step.publish_mask && raster)
       masks.emplace (item.id, std::move (*raster));
     for (const auto id : step.release)

@@ -187,7 +187,8 @@ _dependencies (prepared_stage &stage, const stage_inputs &needed,
   for (auto &step : stage.steps)
     {
       const auto &item = image.stack[step.index];
-      const auto id = item.coverage;
+      step.suppress_mask = needed.suppress_mask == item.id;
+      const auto id = step.suppress_mask ? std::nullopt : item.coverage;
       step.publish_mask = root && options.all_masks && step.apply
                           && (step.frame.raster
                               || (item.blend_enabled && item.has_blend ()));

@@ -37,6 +37,7 @@ struct stage_inputs
   std::set<mask_id> masks;
   std::set<instance_id> candidates;
   std::map<instance_id, revision_stage> layers{};
+  std::optional<instance_id> suppress_mask{};
 };
 
 struct revision_closure
@@ -54,6 +55,7 @@ struct render_selection
   bool use_output_profile = true;
   std::optional<instance_id> candidate{};
   std::optional<instance_id> mask_view{};
+  std::optional<instance_id> suppress_mask{};
 };
 
 revision_closure resolve_authored (const valid_edit &root,

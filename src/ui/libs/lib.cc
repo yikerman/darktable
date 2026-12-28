@@ -373,6 +373,8 @@ struct panel_stack::state : std::enable_shared_from_this<state>
     if (previous && previous != id)
       if (auto *r = find (*previous))
         {
+          if (hooks.blur)
+            hooks.blur (*previous);
           gtk_widget_remove_css_class (r->module (), "focused");
           if (std::exchange (r->overlay, false))
             r->content.focus (false);

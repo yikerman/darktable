@@ -56,5 +56,6 @@ make_coverage (device_chain &chain, const mask &part,
 image_buffer blend_scene (device_chain &chain, const image_buffer &input,
                           const image_buffer &candidate, const instance &item,
                           const coverage_planes &planes,
-                          std::optional<image_buffer> *finished = nullptr);
+                          std::optional<image_buffer> *finished = nullptr,
+                          bool suppress_mask = false);
 }

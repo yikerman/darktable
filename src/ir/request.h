@@ -187,6 +187,7 @@ struct render_options
   std::shared_ptr<const output_variables> variables{};
   bool all_masks = false;
   bool resize_early = false;
+  std::optional<instance_id> suppress_mask{};
 
   bool
   mask_view () const

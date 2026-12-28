@@ -286,7 +286,7 @@ image_buffer
 blend_scene (device_chain &chain, const image_buffer &input,
              const image_buffer &candidate, const instance &item,
              const coverage_planes &planes,
-             std::optional<image_buffer> *finished)
+             std::optional<image_buffer> *finished, bool suppress_mask)
 {
   if (!item.enabled)
     return input;
@@ -301,8 +301,9 @@ blend_scene (device_chain &chain, const image_buffer &input,
 
   if (!supports_blend (item.mode, sensor))
     throw std::invalid_argument ("invalid blend mode");
-  const auto plane
-      = item.coverage ? _lookup (input, planes, *item.coverage) : std::nullopt;
+  const auto plane = item.coverage && !suppress_mask
+                         ? _lookup (input, planes, *item.coverage)
+                         : std::nullopt;
   const auto coverage = plane ? _opacity (chain, *plane, item.opacity, false)
                               : _fill (chain, input, item.opacity);
   if (finished)

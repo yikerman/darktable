@@ -47,6 +47,7 @@ public:
   }
 
   void attach (GtkBox *header, GtkBox *body, instance_id id);
+  void blur (instance_id id);
   void place (GtkBox *page, GtkBox *stage = nullptr,
               GtkOverlay *surface = nullptr, std::function<void ()> hide = {});
   void configure ();
@@ -78,7 +79,8 @@ private:
   {
     gtk::weak<GtkBox> body;
     std::shared_ptr<int> lifetime;
-    GtkWidget *lock, *indicator, *mark, *show, *edit, *expand, *toggle, *solo;
+    GtkWidget *lock, *indicator, *mark, *show, *suppress, *edit, *expand,
+        *toggle, *solo;
     gtk::connections links;
   };
   struct drawing
@@ -136,7 +138,7 @@ private:
   std::vector<row> picks;
   std::int64_t last_id = 0;
   tool mode = tool::pan;
-  bool overlay = false, expanded = false, solo = false;
+  bool overlay = false, expanded = false, solo = false, suppress = false;
   std::weak_ptr<const valid_edit> listing;
   std::optional<std::pair<unsigned, float>> empty_hint;
   gtk::source hide_hint;

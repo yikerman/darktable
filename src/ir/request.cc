@@ -141,6 +141,15 @@ capture_request (const valid_edit &root, const revision_resources &available,
       if (channel->from == guide::candidate)
         selection.candidate = channel->id;
     }
+  if (const auto id = options.suppress_mask)
+    {
+      const auto *item = find_instance (*root, *id);
+      if (options.purpose != render_purpose::preview || !options.display
+          || options.display->proof || !item || !item->enabled
+          || !item->blend_enabled || !item->has_blend ())
+        throw std::invalid_argument ("invalid mask comparison");
+      selection.suppress_mask = id;
+    }
   auto closure = resolve_render (root, available, selection);
   const edit &image = *closure.root;
   const auto &stack = image.stack;
@@ -152,6 +161,11 @@ capture_request (const valid_edit &root, const revision_resources &available,
                             &instance::id)
              == end)
     throw std::invalid_argument ("channel outside requested stages");
+  if (options.suppress_mask
+      && std::ranges::find (stack.begin (), end, *options.suppress_mask,
+                            &instance::id)
+             == end)
+    throw std::invalid_argument ("mask comparison outside requested stages");
   for (const auto id : options.unframed)
     {
       const auto item = std::ranges::find (stack, id, &instance::id);

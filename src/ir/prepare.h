@@ -33,6 +33,7 @@ struct prepared_step
   std::vector<std::size_t> measurements{}; // indices in render_options
 
   bool publish_mask = false;
+  bool suppress_mask = false;
   std::optional<grid_map>
       raster_grid{}; // committed on the producer's native frame
   reading_domain reading = reading_domain::none;

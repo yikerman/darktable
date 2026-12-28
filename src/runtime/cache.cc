@@ -200,7 +200,8 @@ make_cache_key (const render_request &request, const decoded_image &original,
                       && !prefix.excluded.contains (item.params.name));
               if (op.enabled && item.blend_enabled)
                 {
-                  op.coverage = item.coverage;
+                  if (needed.suppress_mask != item.id)
+                    op.coverage = item.coverage;
                   op.opacity = item.opacity;
                   op.mode = item.mode;
                   op.blend_ev = item.blend_ev;

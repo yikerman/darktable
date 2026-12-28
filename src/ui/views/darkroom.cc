@@ -749,6 +749,7 @@ darkroom::bind_panels ()
       return masks->displaying (id) || masks->editing (id)
              || (picker && picker->measurement.through == id);
     };
+  hooks.blur = [this] (instance_id id) { masks->blur (id); };
   hooks.blend = [this] (GtkBox *header, GtkBox *body, instance_id id)
     { masks->attach (header, body, id); };
   modules = std::make_unique<panel_stack> (
@@ -1610,7 +1611,8 @@ darkroom::refresh_readings ()
   const auto &editor = photo->document.editor;
   const auto &options = result->request->options;
   if (!options.view && !options.through && !options.channel
-      && !options.show_mask && options.unframed.empty () && !options.uncropped
+      && !options.show_mask && !options.suppress_mask
+      && options.unframed.empty () && !options.uncropped
       && images.untouched ())
     for (const auto &item : editor.current ()->stack)
       if (item.params.is<ops::highlights_settings> ())
@@ -1678,7 +1680,11 @@ darkroom::request (screen &s)
       options.display
           = display_targets{ s.output.image, simulation, simulate_paper };
       if (&s == &primary)
-        adjust_view (s.canvas.get (), options);
+        {
+          adjust_view (s.canvas.get (), options);
+          if (proofing () || s.reference)
+            options.suppress_mask.reset ();
+        }
       const auto frozen = s.reference ? s.reference->variables : nullptr;
       const bool variables
           = !frozen && uses_variables (*root, options.channel);
