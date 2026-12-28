@@ -1,6 +1,6 @@
 dt_test(DEVICE chain.cc)
 dt_device_kernels(test_DEVICE exposure blend_threshold blend_scene histogram_rgb)
-target_link_options(test_DEVICE PRIVATE "-Wl,--wrap=halide_device_sync_global")
+target_link_options(test_DEVICE PRIVATE "-Wl,--wrap=halide_device_sync_global" "-Wl,--wrap=halide_device_release")
 dt_device_tests(DEVICE)
 if("opencl" IN_LIST DT_GPUS)
   add_test(NAME DEVICE_unavailable COMMAND test_DEVICE opencl unavailable)

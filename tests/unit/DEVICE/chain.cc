@@ -12,6 +12,7 @@
 #include "kernels/histogram_rgb.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <string_view>
 
 using namespace dt;
@@ -22,9 +23,24 @@ constexpr pixel_rect bounds{ 7, 13, 35, 17 };
 constexpr sample_format rgba{ color_model::rgb, channel_role::alpha };
 constexpr auto bytes = bounds.width * bounds.height * 4 * sizeof (float);
 int fences = 0;
+int releases = 0;
+int expected_releases = 0;
+const halide_device_interface_t *used = nullptr;
 bool fail_next = false;
 std::size_t held_at_completion = 0;
 const memory_budget pool (1024 * 1024);
+}
+
+extern "C" void
+__real_halide_device_release (void *, const halide_device_interface_t *);
+extern "C" void
+__wrap_halide_device_release (void *context,
+                              const halide_device_interface_t *interface)
+{
+  if (used && used != interface)
+    std::abort ();
+  ++releases;
+  __real_halide_device_release (context, interface);
 }
 
 // inject a deferred device loss only after the actual hardware fence
@@ -34,6 +50,7 @@ extern "C" int
 __wrap_halide_device_sync_global (void *context,
                                   const halide_device_interface_t *interface)
 {
+  used = interface;
   ++fences;
   held_at_completion = pool.used ();
   const int code = __real_halide_device_sync_global (context, interface);
@@ -68,6 +85,16 @@ main (int argc, char **argv)
                           ? backend::vulkan
                           : backend::opencl;
   const bool gpu = target != backend::cpu;
+  expected_releases = int (gpu);
+  if (std::atexit (
+          []
+            {
+              if (releases != expected_releases)
+                std::abort ();
+            }))
+    return 23;
+  backend_built (backend::opencl);
+  backend_built (backend::vulkan);
   if (!backend_built (target))
     return 17;
   constexpr sample_grid grid{ .5, .25, .75 };
@@ -76,6 +103,9 @@ main (int argc, char **argv)
     for (int x = 7; x < 42; ++x)
       for (int c = 0; c < 4; ++c)
         input (x, y, c) = c == 3 ? .75f : (x - y + c) * .125f;
+
+  // a pass-through evaluation can precede lazy driver loading
+  run_device (target, pool, {}, [&] (device_chain &) { return input; });
 
   // even a host-current input whose dirty flag is clear must upload once
   input.raw ()->set_host_dirty (false);
@@ -300,7 +330,7 @@ main (int argc, char **argv)
   // never publish stale host data after a successful earlier dispatch
   input (20, 13, 0) = .125f;
   const auto again = run_device (target, pool, {}, render);
-  if (again.stats.target != target || again.stats.retry_code
+  if (releases || again.stats.target != target || again.stats.retry_code
       || again.pixels (20, 13, 0) != .125f || !input.raw ()->host_dirty ())
     return 16;
 }

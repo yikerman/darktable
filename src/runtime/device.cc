@@ -99,10 +99,39 @@ device_chain::lookup (halide_buffer_t *image, bool output)
   return &entry.view;
 }
 
+// register AOT cleanup after lazy driver loading, so release runs after
+// the last pipeline (HalideRuntime.h:979) and before driver teardown
+static void
+_device_used (backend target, const halide_device_interface_t *interface)
+{
+  struct context
+  {
+    const halide_device_interface_t *api;
+    ~context () { halide_device_release (nullptr, api); }
+  };
+  switch (target)
+    {
+    case backend::cpu:
+      return;
+    case backend::opencl:
+      {
+        static const context opencl{ interface };
+        return;
+      }
+    case backend::vulkan:
+      {
+        static const context vulkan{ interface };
+        return;
+      }
+    }
+}
+
 void
 device_chain::upload (halide_buffer_t &view)
 {
-  check (halide_copy_to_device (nullptr, &view, interface));
+  const int status = halide_copy_to_device (nullptr, &view, interface);
+  _device_used (target (), interface);
+  check (status);
   stats.uploaded += view.number_of_elements () * view.type.bytes ();
 }
 
@@ -183,9 +212,9 @@ device_chain::synchronize ()
 {
   if (!std::exchange (pending, false))
     return 0;
-  return halide_device_sync_global (nullptr, interface)
-             ? halide_error_code_device_sync_failed
-             : 0;
+  const int status = halide_device_sync_global (nullptr, interface);
+  _device_used (target (), interface);
+  return status ? halide_error_code_device_sync_failed : 0;
 }
 
 void
