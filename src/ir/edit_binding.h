@@ -239,10 +239,17 @@ public:
   }
 
   template <class T>
+  bool
+  is () const
+  {
+    return type == &identity<T>;
+  }
+
+  template <class T>
   const T &
   as () const
   {
-    pre (type == &identity<T>);
+    pre (is<T> ());
     return *static_cast<const T *> (data.get ());
   }
 };

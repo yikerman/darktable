@@ -39,6 +39,12 @@ kernel_for (std::string_view name)
                               : erased_kernel<ops::quarter_turn>::run;
 }
 
+operation_report *
+report_for (std::string_view)
+{
+  return nullptr;
+}
+
 operation_resolver *
 resolver_for (std::string_view)
 {

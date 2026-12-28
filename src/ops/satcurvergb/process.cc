@@ -33,13 +33,21 @@ _table (const curve_points &points)
 }
 }
 
+typed_settings
+satcurvergb_report (device_chain &chain, const image_buffer &input,
+                    const satcurvergb_settings &p,
+                    const operation_context &context)
+{
+  return typed_settings (
+      saturation_histogram (chain, input, context.working, p.formula));
+}
+
 image_buffer
 satcurvergb (device_chain &chain, const image_buffer &input,
              const satcurvergb_settings &p, const operation_context &context)
 {
   if (context.reading)
-    context.reading->emplace (
-        saturation_histogram (chain, input, context.working, p.formula));
+    *context.reading = satcurvergb_report (chain, input, p, context);
   const auto sat = _table (p.saturation), bri = _table (p.brilliance);
   const auto neutral = [] (const curve_points &points, const auto &table)
     {

@@ -34,15 +34,22 @@ struct table
 };
 }
 
+typed_settings
+rgbcurve_report (device_chain &chain, const image_buffer &input,
+                 const rgbcurve_settings &settings,
+                 const operation_context &context)
+{
+  return typed_settings (input_histogram (
+      chain, input,
+      settings.compensate_middle_grey ? context.working : DT_COLORSPACE_NONE));
+}
+
 image_buffer
 rgbcurve (device_chain &chain, const image_buffer &input,
           const rgbcurve_settings &settings, const operation_context &context)
 {
   if (context.reading)
-    context.reading->emplace (input_histogram (chain, input,
-                                               settings.compensate_middle_grey
-                                                   ? context.working
-                                                   : DT_COLORSPACE_NONE));
+    *context.reading = rgbcurve_report (chain, input, settings, context);
   auto p = settings;
   p.compensate (false);
   const auto &m = working_profile (context.working).to_xyz;

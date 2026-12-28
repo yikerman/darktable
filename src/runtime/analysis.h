@@ -9,6 +9,7 @@
 
 #include "core/decoded_image.h"
 #include "ir/request.h"
+#include "runtime/lifetime.h"
 
 #include <span>
 
@@ -50,6 +51,8 @@ struct scope_counts
   {
     return { counts.get (), std::size_t (columns) * bins * 4 };
   }
+
+  void hold (memory_budget::claim memory);
 
   // histogram uses one column. waveform columns are relative to the requested
   // region.

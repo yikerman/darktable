@@ -8,6 +8,7 @@
 #include "runtime/tiles.h"
 #include "dt_hl_copy_window_cpu.h"
 #include "runtime/coverage.h"
+#include "runtime/point.h"
 #include "runtime/spatial.h"
 
 #include <algorithm>
@@ -55,9 +56,8 @@ struct footprint
         const auto &step = stage.steps[i];
         const pixel_rect frame = step.change.bounds;
         planes += step.produce.size ();
-        whole |= step.measures_input ()
-                 || (step.candidate && !step.op.spec->analysis
-                     && step.needs_everything ());
+        whole |= step.candidate && !step.op.spec->analysis
+                 && step.needs_everything ();
         reframed += step.moves ();
         for (const auto id : step.produce)
           {
@@ -238,6 +238,20 @@ _copy (const image_buffer &tile, image_buffer &target)
     throw std::runtime_error ("tile assembly failed");
 }
 
+constexpr std::size_t column = scope_counts::bins * 4 * sizeof (std::uint32_t);
+
+std::size_t
+_report_scratch (const prepared_step &step)
+{
+  // histogram partials span 64 rows. the focused hue histogram instead
+  // keeps a floating point accumulator per input column
+  const auto frame = step.frame.bounds;
+  return column
+         * (step.reading == reading_domain::focused_input
+                ? std::size_t (frame.width) + 1
+                : 2 + (std::size_t (frame.height) + 63) / 64);
+}
+
 struct tile_job
 {
   const decoded_image &original;
@@ -379,12 +393,40 @@ struct tile_job
   }
 
   void
-  resolve (prepared_render &plan, const decode_admission &admit)
+  report (prepared_render &plan, std::size_t i)
   {
     auto &stage = plan.stages.back ();
-    for (std::size_t i = 0; i < stage.steps.size (); ++i)
+    auto &step = stage.steps[i];
+    const auto pixels = input (plan, i, step.frame.bounds);
+    const auto scratch = budget.reserve (_report_scratch (step), stop);
+    const auto context = context_of (plan, stage, step, step.change.bounds);
+    const auto read = report_for (step.op.spec->name);
+    auto result = run_device (
+        options.device, budget, stop,
+        [&] (device_chain &chain)
+          {
+            const auto samples
+                = step.op.spec->model == color_model::lab
+                      ? rgb_to_lab (chain, pixels, context.working)
+                      : pixels;
+            return read (chain, samples, step.op.settings, context);
+          });
+    count (result.stats, false);
+    stage.readings.emplace (stage.image->stack[step.index].id,
+                            std::move (result.pixels));
+    step.reading = reading_domain::none;
+  }
+
+  void
+  resolve (prepared_render &plan, std::size_t start,
+           const decode_admission &admit)
+  {
+    auto &stage = plan.stages.back ();
+    for (std::size_t i = start; i < stage.steps.size (); ++i)
       {
         auto &step = stage.steps[i];
+        if (step.measures_input ())
+          report (plan, i);
         const auto &analysis = step.op.spec->analysis;
         if (!step.candidate || !analysis)
           continue;
@@ -497,7 +539,7 @@ _evaluate_tiled (const request_ptr &request, const decoded_image &original,
             && (stage.output
                 || !std::ranges::all_of (settings.measurements, local)));
   if (!whole)
-    job.resolve (photo.plan, admit);
+    job.resolve (photo.plan, support.start, admit);
   const bool mask = settings.format.role == channel_role::coverage;
   const auto format
       = settings.format.model == color_model::cmyk
@@ -542,8 +584,7 @@ _evaluate_tiled (const request_ptr &request, const decoded_image &original,
       // complete in their original order. never restart a scan at a tile
       // boundary.
       stats.whole_frame = true;
-      constexpr std::size_t column
-          = scope_counts::bins * 4 * sizeof (std::uint32_t);
+      std::map<instance_id, memory_budget::claim> reports;
       const auto table = [] (const measurement_request &m) -> std::size_t
         {
           if (m.kind == measurement_kind::waveform)
@@ -564,10 +605,10 @@ _evaluate_tiled (const request_ptr &request, const decoded_image &original,
       for (std::size_t i = support.start; i < stage.steps.size (); ++i)
         if (const auto &s = stage.steps[i]; s.measures_input ())
           {
-            // histogram partials are reduced in stripes of 64 rows
-            host += (1 + (std::size_t (s.frame.bounds.height) + 63) / 64)
-                    * column;
-            device += column;
+            host += _report_scratch (s);
+            device += _report_scratch (s) + column;
+            reports.emplace (stage.image->stack[s.index].id,
+                             budget.reserve (column, stop));
           }
       for (const auto &s : photo.plan.stages)
         {
@@ -619,19 +660,18 @@ _evaluate_tiled (const request_ptr &request, const decoded_image &original,
       job.count (rendered.stats);
       auto &image = rendered.pixels;
       collect (image, support.frames ()[support.start]);
+      for (auto &[id, report] : result.readings)
+        if (report.is<scope_counts> ())
+          {
+            auto scope = report.as<scope_counts> ();
+            scope.hold (std::move (reports.at (id)));
+            report = typed_settings (std::move (scope));
+          }
       result.observations = std::move (image.observations);
       auto held = readings.begin ();
       for (auto &reading : result.observations)
         if (auto *scope = std::get_if<scope_counts> (&reading.values))
-          {
-            struct storage
-            {
-              memory_budget::claim memory;
-              std::shared_ptr<const std::uint32_t[]> data;
-            };
-            auto owner = std::make_shared<storage> (*held++, scope->counts);
-            scope->counts = { owner, owner->data.get () };
-          }
+          scope->hold (std::move (*held++));
     }
   else
     {

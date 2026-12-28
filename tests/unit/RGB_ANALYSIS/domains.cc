@@ -6,12 +6,19 @@
 */
 
 #include "codecs/input.h"
+#include "ops/colorharmonizer/palette.h"
 #include "ops/denoiseprofile/settings.h"
 #include "ops/exposure/settings.h"
 #include "ops/hazeremoval/settings.h"
+#include "ops/rgbcurve/settings.h"
+#include "ops/rgblevels/settings.h"
+#include "ops/satcurvergb/settings.h"
+#include "ops/tonecurve/settings.h"
+#include "ops/toneequal/settings.h"
 #include "runtime/dispatch.h"
 #include "tests/unit/COLOR_BOUNDARY/check.h"
 #include "tests/unit/support/edits.h"
+#include <numeric>
 
 #include <cmath>
 #include <future>
@@ -367,6 +374,107 @@ _wavelets ()
     }
 }
 
+static void
+_reports ()
+{
+  constexpr instance_id levels{ 9 };
+  render_options options{ .region = { 10, 10, 1, 1 }, .readings = { levels } };
+  auto scene = _landscape (1, .95f);
+  scene.image.stack.push_back ({ levels, rgblevels_settings{} });
+  const auto request = scene.request (options);
+  const auto full = evaluate_photo (request, scene.original);
+  const auto measured
+      = evaluate_tiled (request, scene.original, memory_budget (8 << 20));
+  _compare (measured.pixels, full.pixels);
+  const auto counts = [&] (const evaluated_image &result)
+    { return result.readings.at (levels).as<scope_counts> (); };
+  check (std::ranges::equal (counts (measured).values (),
+                             counts (full).values ()));
+  check (std::accumulate (counts (measured).values ().begin (),
+                          counts (measured).values ().end (), 0)
+         == 3 * 321 * 171);
+}
+
+static void
+_panels ()
+{
+  auto p = _landscape (1, .9f);
+  p.image.masks.clear ();
+  p.image.stack
+      = { { { 1 }, rgbcurve_settings{ .compensate_middle_grey = true } },
+          { { 2 }, tonecurve_settings{} },
+          { { 3 }, satcurvergb_settings{} },
+          { { 4 }, colorharmonizer_settings{} },
+          { { 5 }, toneequal_settings{ .details = toneequal_filter::none } } };
+  const auto request
+      = p.request ({ .region = { 2, 3, 3, 4 },
+                     .measurements = { { measurement_kind::picker,
+                                         measurement_space::lab,
+                                         { 245, 32, 6, 5 },
+                                         instance_id{ 2 },
+                                         true } },
+                     .readings = { { 1 }, { 2 }, { 3 }, { 4 }, { 5 } } });
+  const auto whole = evaluate_photo (request, p.original);
+  tile_stats stats;
+  const auto small = evaluate_tiled (
+      request, p.original, memory_budget (8 << 20), { .stats = &stats });
+  check (!stats.whole_frame);
+  _compare (std::get<picker_values> (whole.observations.at (0).values),
+            std::get<picker_values> (small.observations.at (0).values));
+  const auto &a = whole.readings, &b = small.readings;
+  for (int i = 1; i <= 3; ++i)
+    check (std::ranges::equal (a.at ({ i }).as<scope_counts> ().values (),
+                               b.at ({ i }).as<scope_counts> ().values ()));
+  check (a.at ({ 4 }).as<harmony_histogram> ()
+         == b.at ({ 4 }).as<harmony_histogram> ());
+  check (a.at ({ 5 }).as<toneequal_reading> ().histogram
+         == b.at ({ 5 }).as<toneequal_reading> ().histogram);
+}
+
+static void
+_ownership (bool serial)
+{
+  photograph p ({ 0, 0, 64, 64 });
+  constexpr instance_id levels{ 9 };
+  p.image.stack = { { levels, rgblevels_settings{} } };
+  const auto request
+      = p.request ({ .region = { 1, 1, 1, 1 }, .readings = { levels } });
+  const auto key = make_cache_key (*request, p.original);
+  constexpr auto sample = 4 * sizeof (float);
+  constexpr auto histogram = scope_counts::bins * 4 * sizeof (std::uint32_t);
+  const memory_budget work (8 << 20), storage (sample + histogram);
+  render_cache cache (storage);
+  std::optional<scope_counts> table, copy;
+  {
+    const auto result
+        = evaluate_tiled (request, p.original, work, { .serial = serial });
+    check (work.used () == sample + histogram);
+    table = result.readings.at (levels).as<scope_counts> ();
+    check (!render_cache (memory_budget (sample)).publish (key, result));
+    check (cache.publish (key, result));
+    copy = cache.find (key)->readings.at (levels).as<scope_counts> ();
+    check (copy->counts != table->counts
+           && std::ranges::equal (copy->values (), table->values ()));
+    check (storage.used () == sample + histogram);
+    for (const auto kind :
+         { measurement_kind::picker, measurement_kind::histogram,
+           measurement_kind::waveform })
+      {
+        auto sample_options = request->options;
+        sample_options.measurements
+            = { { kind, measurement_space::working, sample_options.region } };
+        const auto hit = cache.reuse (key, *p.request (sample_options));
+        check (hit.has_value () == (kind == measurement_kind::picker));
+      }
+  }
+  cache.clear ();
+  check (work.used () == histogram && storage.used () == histogram);
+  table.reset ();
+  check (work.used () == 0 && storage.used () == histogram);
+  copy.reset ();
+  check (storage.used () == 0);
+}
+
 int
 main (int argc, char **argv)
 {
@@ -375,6 +483,10 @@ main (int argc, char **argv)
       _photograph (argv[1], argv[2]);
       return 0;
     }
+  _reports ();
+  _panels ();
+  _ownership (false);
+  _ownership (true);
   _samples ();
   _domains ();
   _wavelets ();

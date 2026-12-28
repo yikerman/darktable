@@ -1,1 +1,1 @@
-dt_operation(rgblevels PANEL KERNELS rgblevels rgblevels_norm LIBRARIES dt_analysis dt_point)
+dt_operation(rgblevels REPORT PANEL KERNELS rgblevels rgblevels_norm LIBRARIES dt_analysis dt_point)

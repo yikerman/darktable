@@ -96,6 +96,19 @@ deflicker_ev (const raw_histogram &h, float percentile, float target)
                       / (h.white - h.black));
 }
 
+void
+scope_counts::hold (memory_budget::claim memory)
+{
+  struct storage
+  {
+    memory_budget::claim memory;
+    std::shared_ptr<const std::uint32_t[]> data;
+  };
+  auto owner
+      = std::make_shared<storage> (std::move (memory), std::move (counts));
+  counts = { owner, owner->data.get () };
+}
+
 std::uint32_t
 scope_counts::at (int channel, int bin, int column) const
 {

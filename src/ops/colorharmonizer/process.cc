@@ -268,6 +268,14 @@ measure_harmony (device_chain &chain, const image_buffer &input,
   return result;
 }
 
+typed_settings
+colorharmonizer_report (device_chain &chain, const image_buffer &input,
+                        const colorharmonizer_settings &,
+                        const operation_context &context)
+{
+  return typed_settings (measure_harmony (chain, input, context.working));
+}
+
 image_buffer
 colorharmonizer (device_chain &chain, const image_buffer &input,
                  const colorharmonizer_settings &p,
@@ -275,7 +283,7 @@ colorharmonizer (device_chain &chain, const image_buffer &input,
 {
   const auto m = columns (working_to_d65 (context.working));
   if (context.reading)
-    context.reading->emplace (measure_harmony (chain, input, context.working));
+    *context.reading = colorharmonizer_report (chain, input, p, context);
   const auto inv = columns (working_from_d65 (context.working));
   const auto &gamut
       = gamut_boundary (context.working, saturation_formula::ucs);

@@ -1,4 +1,4 @@
-# dt_operation(NAME [PANEL [QUICK]] [RESOLVE|HISTOGRAM|RGB_RESOLVE] [KERNELS kernels] [SOURCES files] [LIBRARIES libraries]
+# dt_operation(NAME [PANEL [QUICK]] [RESOLVE|HISTOGRAM|RGB_RESOLVE] [REPORT] [KERNELS kernels] [SOURCES files] [LIBRARIES libraries]
 #              [PANEL_LIBRARIES libraries])
 # registers src/ops/NAME from its CMakeLists.txt. settings.cc defines
 # extern const operation_spec dt::ops::NAME_spec, process.cc the function
@@ -7,7 +7,7 @@
 # are headless helpers. panel.cc defines
 # dt::ops::NAME_panel, and with QUICK also NAME_quick. The desktop compiles it.
 function(dt_operation name)
-  cmake_parse_arguments(OP "PANEL;QUICK;RESOLVE;HISTOGRAM;RGB_RESOLVE" "" "KERNELS;SOURCES;LIBRARIES;PANEL_LIBRARIES" ${ARGN})
+  cmake_parse_arguments(OP "PANEL;QUICK;RESOLVE;HISTOGRAM;RGB_RESOLVE;REPORT" "" "KERNELS;SOURCES;LIBRARIES;PANEL_LIBRARIES" ${ARGN})
   if(OP_UNPARSED_ARGUMENTS OR NOT name MATCHES "^[a-z][a-z0-9_]*$")
     message(FATAL_ERROR "Invalid operation declaration: ${name}")
   endif()
@@ -16,6 +16,9 @@ function(dt_operation name)
     message(FATAL_ERROR "Duplicate operation: ${name}")
   endif()
   set_property(GLOBAL APPEND PROPERTY DT_OPERATIONS "${name}")
+  if(OP_REPORT)
+    set_property(GLOBAL APPEND PROPERTY DT_REPORTS "${name}")
+  endif()
   if(OP_HISTOGRAM)
     set_property(GLOBAL APPEND PROPERTY DT_METERED "${name}")
   elseif(OP_RGB_RESOLVE)
@@ -50,12 +53,14 @@ function(dt_write_operations specs_file kernels_file)
   get_property(names GLOBAL PROPERTY DT_OPERATIONS)
   get_property(resolved GLOBAL PROPERTY DT_RESOLVED)
   get_property(rgb GLOBAL PROPERTY DT_RGB_RESOLVED)
+  get_property(reported GLOBAL PROPERTY DT_REPORTS)
   get_property(metered GLOBAL PROPERTY DT_METERED)
   set(declarations "")
   set(specs "")
   set(kernels "")
   set(lookups "")
   set(resolvers "")
+  set(reports "")
   set(includes "")
   foreach(name IN LISTS names)
     string(APPEND declarations "extern const operation_spec ${name}_spec;\n")
@@ -63,6 +68,11 @@ function(dt_write_operations specs_file kernels_file)
     string(APPEND kernels "struct ${name}_settings;\n"
       "image_buffer ${name}(device_chain &, const image_buffer &, const ${name}_settings &, const operation_context &);\n")
     string(APPEND lookups "  if(name == \"${name}\") return erased_kernel<ops::${name}>::run;\n")
+  endforeach()
+  foreach(name IN LISTS reported)
+    string(APPEND kernels
+      "typed_settings ${name}_report(device_chain &, const image_buffer &, const ${name}_settings &, const operation_context &);\n")
+    string(APPEND reports "  if(name == \"${name}\") return erased_kernel<ops::${name}_report>::run;\n")
   endforeach()
   foreach(name IN LISTS resolved metered rgb)
     set(input "const image_buffer &, ")
@@ -104,6 +114,10 @@ namespace dt {
 operation_kernel &kernel_for(std::string_view name)
 {
 @lookups@  throw std::invalid_argument(\"unregistered image operation\");
+}
+operation_report *report_for([[maybe_unused]] std::string_view name)
+{
+@reports@  return nullptr;
 }
 operation_resolver *resolver_for([[maybe_unused]] std::string_view name)
 {

@@ -26,12 +26,19 @@ exponent (const level_points &points)
 }
 }
 
+typed_settings
+rgblevels_report (device_chain &chain, const image_buffer &input,
+                  const rgblevels_settings &, const operation_context &)
+{
+  return typed_settings (input_histogram (chain, input));
+}
+
 image_buffer
 rgblevels (device_chain &chain, const image_buffer &input,
            const rgblevels_settings &p, const operation_context &context)
 {
   if (context.reading)
-    context.reading->emplace (input_histogram (chain, input));
+    *context.reading = rgblevels_report (chain, input, p, context);
   auto output
       = chain.allocate (context.window, input.format (), input.grid ());
   const bool linked = p.mode == levels_mode::linked;

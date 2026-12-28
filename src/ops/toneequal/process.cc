@@ -92,6 +92,15 @@ toneequal_apply (device_chain &chain, const image_buffer &input,
                        kernels::toneequal, input, guide, table, int (mask));
 }
 
+typed_settings
+toneequal_report (device_chain &chain, const image_buffer &input,
+                  const toneequal_settings &p,
+                  const operation_context &context)
+{
+  return typed_settings (
+      toneequal_histogram (chain, toneequal_guide (chain, input, p, context)));
+}
+
 image_buffer
 toneequal (device_chain &chain, const image_buffer &input,
            const toneequal_settings &p, const operation_context &context)

@@ -307,8 +307,11 @@ render_cache::publish (const cache_key &key, const evaluated_image &result,
   const auto lanes = k.format.channels () + int (!scalar && result.plane)
                      + int (bool (result.detail))
                      + int (bool (result.channel));
-  const auto bytes = std::size_t (k.region.width) * k.region.height * lanes
-                     * sizeof (float);
+  auto bytes = std::size_t (k.region.width) * k.region.height * lanes
+               * sizeof (float);
+  for (const auto &[id, report] : result.readings)
+    if (report.is<scope_counts> ())
+      bytes += report.as<scope_counts> ().values ().size_bytes ();
   {
     std::lock_guard lock (mutex);
     if (lookup (key))
@@ -334,6 +337,19 @@ render_cache::publish (const cache_key &key, const evaluated_image &result,
       evaluated_image saved{ copy (result.pixels), {} };
       saved.output = result.output;
       saved.readings = result.readings;
+      for (auto &[id, report] : saved.readings)
+        if (report.is<scope_counts> ())
+          {
+            const auto &source = report.as<scope_counts> ();
+            const auto data = source.values ();
+            auto held = budget.reserve (data.size_bytes (), stop);
+            auto table = std::make_shared_for_overwrite<std::uint32_t[]> (
+                data.size ());
+            std::ranges::copy (data, table.get ());
+            scope_counts counts{ source.columns, std::move (table) };
+            counts.hold (std::move (held));
+            report = typed_settings (std::move (counts));
+          }
       if (result.plane)
         saved.plane = scalar ? saved.pixels : copy (*result.plane);
       if (result.channel)
@@ -365,9 +381,11 @@ render_cache::reuse (const cache_key &key, const render_request &request)
   if (!stored)
     return {};
   const auto &readings = request.options.measurements;
+  // scope tables must be charged to the working pool, and filtered picks
+  // can need samples outside the cached rectangle
   for (const auto &m : readings)
-    if (stored->output || m.through || m.denoise
-        || m.space != measurement_space::working
+    if (stored->output || m.through || m.kind != measurement_kind::picker
+        || m.denoise || m.space != measurement_space::working
         || intersection (stored->pixels.bounds (), m.region) != m.region
         || stored->pixels.format ().model != color_model::rgb)
       return {};

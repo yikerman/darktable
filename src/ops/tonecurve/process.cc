@@ -58,12 +58,19 @@ struct tonecurve_tables
 };
 }
 
+typed_settings
+tonecurve_report (device_chain &chain, const image_buffer &input,
+                  const tonecurve_settings &, const operation_context &)
+{
+  return typed_settings (input_histogram (chain, input));
+}
+
 image_buffer
 tonecurve (device_chain &chain, const image_buffer &input,
            const tonecurve_settings &p, const operation_context &context)
 {
   if (context.reading)
-    context.reading->emplace (input_histogram (chain, input));
+    *context.reading = tonecurve_report (chain, input, p, context);
   const auto [lut, high, low] = tonecurve_tables (p);
   const auto &f = high[0];
   auto output

@@ -53,13 +53,18 @@ using operation_kernel
     = image_buffer (device_chain &, const image_buffer &,
                     const typed_settings &, const operation_context &);
 
+// REPORT measures the complete, unblended input in the operation's own model
+using operation_report
+    = typed_settings (device_chain &, const image_buffer &,
+                      const typed_settings &, const operation_context &);
+
 template <auto Function> struct erased_kernel;
-template <class T,
-          image_buffer (*Function) (device_chain &, const image_buffer &,
-                                    const T &, const operation_context &)>
+template <class R, class T,
+          R (*Function) (device_chain &, const image_buffer &, const T &,
+                         const operation_context &)>
 struct erased_kernel<Function>
 {
-  static image_buffer
+  static R
   run (device_chain &chain, const image_buffer &input,
        const typed_settings &settings, const operation_context &context)
   {
@@ -129,6 +134,7 @@ struct erased_resolver<Function>
 
 // from the generated list of src/ops, like operations()
 operation_kernel &kernel_for (std::string_view name);
+operation_report *report_for (std::string_view name);
 operation_resolver *resolver_for (std::string_view name); // or null
 image_buffer apply_operation (device_chain &chain, const image_buffer &input,
                               const bound_operation &op,
