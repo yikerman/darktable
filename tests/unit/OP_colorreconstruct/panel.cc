@@ -43,8 +43,9 @@ main ()
       return present (find_instance (*editor.current (), id))
           .params.as<colorreconstruct_settings> ();
     };
+  constexpr auto preset_name = "warm priorities";
   save_preset (
-      store, "warm priorities",
+      store, preset_name,
       { colorreconstruct_settings{ 85, 12, 40, color_precedence::hue, .125f },
         { "threshold", "spatial", "range", "precedence", "hue" } });
 
@@ -63,9 +64,11 @@ main ()
     auto *range = gtk_widget_get_next_sibling (spatial);
     auto *priority = gtk_widget_get_next_sibling (range);
     hue = gtk_widget_get_next_sibling (priority);
-    if (gtk_widget_get_visible (hue) || !panels.preset (id, "warm priorities")
+    if (gtk_widget_get_visible (hue) || !panels.preset (id, preset_name)
         || !gtk_widget_get_visible (hue)
-        || gtk_spin_button_get_value (bauhaus::entry (hue)) != 45)
+        || gtk_spin_button_get_value (bauhaus::entry (hue)) != 45
+        || present (find_instance (*editor.current (), id)).name
+               != preset_name)
       return 3;
     gtk_test_widget_wait_for_draw (bauhaus::track (hue));
     gtk_test_accessible_assert_property (GTK_ACCESSIBLE (bauhaus::track (hue)),
@@ -83,7 +86,9 @@ main ()
         || actions.send (editor.id (), undo{}) != action_result::changed
         || editor.current () != changed)
       return 6;
-    if (!panels.reset (id) || *editor.current () != *initial
+    auto reset = *initial;
+    std::ranges::find (reset.stack, id, &instance::id)->name = preset_name;
+    if (!panels.reset (id) || *editor.current () != reset
         || gtk_widget_get_visible (hue)
         || actions.send (editor.id (), undo{}) != action_result::changed
         || editor.current () != changed || !gtk_widget_get_visible (hue))

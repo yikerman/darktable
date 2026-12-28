@@ -12,10 +12,12 @@
 #include "tests/unit/support/edits.h"
 #include "tests/unit/support/operations.h"
 
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <source_location>
+#include <utility>
 
 using namespace dt;
 
@@ -140,7 +142,8 @@ main (int argc, char **argv)
     return 7;
   revision_resources available;
   available.originals.emplace (source.id (), source);
-  auto request = capture_request (cases::valid (image), available, { bounds });
+  const auto request
+      = capture_request (cases::valid (image), available, { bounds });
   input_facts facts{};
   facts.decoder = image_decoder::tiff;
   facts.full = facts.active = bounds;
@@ -160,9 +163,8 @@ main (int argc, char **argv)
     for (int x = 0; x < bounds.width; ++x)
       for (int c = 0; c < 4; ++c)
         _expect (tiled.pixels (x, y, c), reference.pixels (x, y, c));
-  // a crop keeps the sampling grid, so both filters have the radius of half
-  // size. the result is taken at full size, with one more sample for its
-  // resampling
+  // crop keeps both bloom instances on the half-size grid. the final resize
+  // adds its own support before the two eight-sample bloom halos
   auto small = image_buffer::allocate (bounds, rgb.format (), { .5 });
   for (int y = 0; y < bounds.height; ++y)
     for (int x = 0; x < bounds.width; ++x)
@@ -172,17 +174,31 @@ main (int argc, char **argv)
       { instance_id{ 2 }, crop_settings{ .1f, .05f, .9f, .95f } });
   image.stack.push_back ({ instance_id{ 3 }, params });
   const decoded_image scaled{ source.id (), facts, small };
-  request = capture_request (cases::valid (image), available,
-                             { { 23, 22, 3, 2 } });
-  const auto center
-      = evaluate_tiled (request, scaled, budget, { 3, 2, false, &stats });
-  if (stats.max_input_pixels != (3 + 2 * (8 + 8 + 1)) * (2 + 2 * (8 + 8 + 1)))
-    return 11;
-  const auto whole = evaluate_photo (request, scaled);
-  for (int y = 22; y < 24; ++y)
-    for (int x = 23; x < 26; ++x)
-      for (int c = 0; c < 4; ++c)
-        _expect (center.pixels (x, y, c), whole.pixels (x, y, c));
+  constexpr pixel_rect region{ 23, 22, 3, 2 };
+  constexpr std::array filters{
+    std::pair{ pixel_filter::bilinear, 1 },
+    std::pair{ pixel_filter::bicubic, 2 },
+    std::pair{ pixel_filter::lanczos2, 2 },
+    std::pair{ pixel_filter::lanczos3, 3 },
+  };
+  for (const auto &[filter, radius] : filters)
+    {
+      const auto cropped = capture_request (
+          cases::valid (image), available,
+          { .region = region, .filters = { .scaling = filter } });
+      const auto center
+          = evaluate_tiled (cropped, scaled, budget,
+                            { region.width, region.height, false, &stats });
+      const auto halo = 8 + 8 + std::size_t (radius);
+      const auto area = (region.width + 2 * halo) * (region.height + 2 * halo);
+      if (stats.max_input_pixels != area)
+        return 11;
+      const auto whole = evaluate_photo (cropped, scaled);
+      for (int y = region.y; y < region.y + region.height; ++y)
+        for (int x = region.x; x < region.x + region.width; ++x)
+          for (int c = 0; c < 4; ++c)
+            _expect (center.pixels (x, y, c), whole.pixels (x, y, c));
+    }
   params.fields.at ("threshold") = 101.f;
   // such settings never reach the operation
   if (valid_operation (params))

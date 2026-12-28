@@ -187,14 +187,21 @@ main (int argc, char **argv)
         const auto request
             = capture_request (valid, available, { region, { scale } });
         const auto reference = evaluate_photo (request, original);
-        const auto unedited
-            = evaluate_photo (capture_request (cases::valid (blank), available,
-                                               { region, { scale } }),
-                              original);
+        const auto unedited_request = capture_request (
+            cases::valid (blank), available, { region, { scale } });
+        const auto unedited = evaluate_photo (unedited_request, original);
         tile_stats stats;
-        const auto tiled = evaluate_tiled (request, original, budget,
-                                           { 19, 17, false, &stats, device });
-        if (!stats.whole_frame || tiled.pixels.bounds () != region)
+        const tile_options tiles{ 19, 17, false, &stats, device };
+        const auto tiled = evaluate_tiled (request, original, budget, tiles);
+        if (!stats.whole_frame || tiled.pixels.bounds () != region
+            || stats.retry_code)
+          return 5;
+        // resampling can round even constant alpha on a fractional grid
+        const auto untouched
+            = evaluate_tiled (unedited_request, original, budget, tiles);
+        if (untouched.pixels.bounds () != region
+            || untouched.pixels.grid () != tiled.pixels.grid ()
+            || stats.retry_code)
           return 5;
         float changed = 0;
         for (int y = region.y; y < region.y + region.height; ++y)
@@ -203,7 +210,7 @@ main (int argc, char **argv)
               for (int c = 0; c < 4; ++c)
                 _expect (tiled.pixels (x, y, c), reference.pixels (x, y, c),
                          device == backend::cpu ? .000001 : .00012);
-              _expect (tiled.pixels (x, y, 3), .625, 0);
+              _expect (tiled.pixels (x, y, 3), untouched.pixels (x, y, 3), 0);
               changed
                   = std::max (changed, std::abs (reference.pixels (x, y, 1)
                                                  - unedited.pixels (x, y, 1)));
