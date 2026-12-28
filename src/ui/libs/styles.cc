@@ -5,6 +5,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "ui/gui/preferences_dialogs.hpp"
 #include "ui/gui/presets.hpp"
 #include "ui/gui/view_router.hpp"
 #include "ui/views/darkroom.hpp"
@@ -16,7 +17,16 @@ namespace dt
 {
 namespace
 {
-constexpr int preview_size = 250;
+const setting<int> preview_size{
+  "plugins/lighttable/style", "preview_size", N_ ("preview size"), 0, 0, 1
+};
+const setting<int> normal_extent{
+  "ui/style", "preview_size", N_ ("max style preview size"), 250, 100, 500
+};
+const setting<int> large_extent{
+  "ui/style", "large_preview_size", N_ ("large style preview size"), 500, 100,
+  800
+};
 const setting<int> mode{
   "plugins/lighttable/style", "applymode", N_ ("mode"), 0, 0, 1
 };
@@ -28,6 +38,21 @@ const setting<bool> hide_preview{ "ui_last", "styles_hide_preview",
 const setting<bool> duplicate{ "ui_last", "styles_create_duplicate",
                                N_ ("create duplicate") };
 
+void
+_preferences (desk &d)
+{
+  files::form form (d.window (), _ ("style preview settings"));
+  gtk_window_set_default_size (form.window, 250, 116);
+  auto *choice = files::choice (form.body, _ (preview_size.label),
+                                { _ ("default"), _ ("large") },
+                                d.settings ().get (preview_size));
+  gtk_widget_set_tooltip_text (
+      GTK_WIDGET (choice), _ ("change size of preview on tooltip of style"));
+  form.accept (
+      _ ("save"), [&d, choice]
+        { d.settings ().set (preview_size, int (files::read (choice))); });
+}
+
 struct style_panel
 {
   desk &d;
@@ -37,7 +62,9 @@ struct style_panel
   gtk::owned<GtkWidget> tip;
   GtkWidget *frame = nullptr;
   GtkPicture *preview = nullptr;
+  int extent;
   std::string hovered;
+  std::shared_ptr<const edit_style> shown;
   GtkCheckButton *hide, *copy;
   GtkWidget *apply, *create, *change, *remove, *send;
   gtk::connections links, rows;
@@ -190,6 +217,12 @@ struct style_panel
       }
     else
       show ();
+    refresh_preview ();
+  }
+
+  void
+  refresh_preview ()
+  {
     if (tip && gtk_widget_get_mapped (tip.get ())
         && std::ranges::contains (names, hovered))
       render ();
@@ -199,41 +232,56 @@ struct style_panel
   tooltip_for (const std::string &name)
   {
     cancel ();
-    const auto style = load_style (d.store (), name);
     const auto description
         = recipe_settings (d.store (), {}, name).description;
     hovered = name;
     tip = gtk::hold (gtk_box_new (GTK_ORIENTATION_VERTICAL, 3));
+    shown = std::make_shared<const edit_style> (load_style (d.store (), name));
     auto *body = GTK_BOX (tip.get ());
-    const auto label = [body] (const std::string &text, bool title)
+    const auto title = [body] (const std::string &text)
       {
-        auto *w = gtk_label_new (text.c_str ());
-        gtk_label_set_max_width_chars (GTK_LABEL (w), 35);
+        g_auto (GStrv) parts = g_strsplit (text.c_str (), "|", -1);
+        for (auto *part = parts; *part; ++part)
+          g_strstrip (*part);
+        g_autofree char *joined = g_strjoinv (" | ", parts);
+        auto *w = gtk_label_new (joined);
+        gtk_label_set_max_width_chars (GTK_LABEL (w), 30);
         gtk_label_set_wrap (GTK_LABEL (w), true);
-        if (title)
-          gtk_widget_add_css_class (w, "heading");
-        else
-          gtk_label_set_xalign (GTK_LABEL (w), 0);
+        gtk_widget_add_css_class (w, "heading");
         gtk_box_append (body, w);
+        gtk_box_append (body, gtk_separator_new (GTK_ORIENTATION_HORIZONTAL));
       };
-    label (name, true);
+    title (name);
     if (!description.empty ())
-      label (description, true);
-    gtk_box_append (body, gtk_separator_new (GTK_ORIENTATION_HORIZONTAL));
-    for (const auto &item : style.fragment->stack)
+      title (description);
+    std::map<std::string_view, int> counts;
+    for (const auto &item : shown->fragment->stack)
       {
-        auto text = std::string (item.enabled ? "● " : "○ ")
-                    + _ (operation (item.params.name).label);
-        if (!item.name.empty ())
-          text += " (" + item.name + ")";
-        label (text, false);
+        const auto index = counts[item.params.name]++;
+        const auto text
+            = std::string (item.enabled ? "● " : "○ ")
+              + _ (operation (item.params.name).label) + " ("
+              + (item.name.empty () ? std::to_string (index) : item.name)
+              + ")";
+        auto *w = gtk_label_new (text.c_str ());
+        gtk_widget_set_halign (w, GTK_ALIGN_START);
+        gtk_widget_set_margin_start (w, 6);
+        gtk_box_append (body, w);
       }
+    const auto &settings = d.settings ();
+    extent = settings.get (settings.get (preview_size) ? large_extent
+                                                       : normal_extent);
     frame = gtk_overlay_new ();
-    gtk_widget_set_size_request (frame, preview_size, preview_size);
+    gtk_widget_set_size_request (frame, extent, extent);
     gtk_widget_set_halign (frame, GTK_ALIGN_CENTER);
     preview = GTK_PICTURE (gtk_picture_new ());
     gtk_overlay_add_overlay (GTK_OVERLAY (frame), GTK_WIDGET (preview));
+    gtk_box_append (body, gtk_separator_new (GTK_ORIENTATION_HORIZONTAL));
     gtk_box_append (body, frame);
+    auto *hint
+        = gtk_label_new (_ ("available styles,\ndouble-click to apply"));
+    gtk_widget_set_halign (hint, GTK_ALIGN_START);
+    gtk_box_append (body, hint);
     dismiss = gtk::connect (body, "unmap", [this] { cancel (); });
     mapped = gtk::connect (body, "map", [this] { render (); });
   }
@@ -249,15 +297,11 @@ struct style_panel
     gtk_widget_set_visible (frame, visible);
     if (!visible)
       return;
-    const auto version = find_version (d.store (), targets.versions.front ());
-    if (!version || !version->head)
-      return;
-    const auto how = d.editor () ? paste_mode::append
-                                 : paste_mode (d.settings ().get (mode));
     // the reference preview has a fixed pixel extent inside a logical square
     const auto scale = gtk_widget_get_scale_factor (frame);
-    gtk_widget_set_margin_end (GTK_WIDGET (preview),
-                               preview_size - preview_size / scale);
+    const int margin = extent - extent / scale;
+    gtk_widget_set_margin_end (GTK_WIDGET (preview), margin);
+    gtk_widget_set_margin_bottom (GTK_WIDGET (preview), margin);
     std::optional<document_data> live;
     if (auto *room = d.editor (); room && room->current ())
       {
@@ -265,17 +309,18 @@ struct style_panel
         live.emplace (doc.version (), doc.editor.current (), doc.resources);
       }
     task = d.workers ().submit (
-        [version = *version, path = d.store ().file (), live,
-         monitor = d.monitor (), engine = d.engine (), name = hovered,
-         how] (std::stop_token stop)
+        [target = targets.versions.front (), path = d.store ().file (), live,
+         monitor = d.output ().device, engine = d.engine (), style = shown,
+         size = extent,
+         filters = preferred_filters (d.settings ())] (std::stop_token stop)
           {
             auto store = catalog_store::read_only (path);
-            auto document = live ? *live : read_document (store, version.id);
+            auto document = live ? *live : read_document (store, target);
             auto &resources = document.resources;
-            const auto style = load_style (store, name);
-            const auto result
-                = checked (preview_styles (store, version.id, document.root,
-                                           { &style, 1 }, how, resources));
+            // a tooltip always appends (src/imageio/imageio.c:1830)
+            const auto result = checked (preview_styles (
+                store, document.version.id, document.root, { style.get (), 1 },
+                paste_mode::append, resources));
             for (auto &[id, binding] : resources.originals)
               if (!binding)
                 {
@@ -289,7 +334,8 @@ struct style_panel
             return render_thumbnail (
                 std::make_shared<const thumbnail_request> (
                     browse_cell{}, document.version, thumbnail_kind::edited,
-                    preview_size, monitor, result, std::move (resources)),
+                    size, monitor, result, std::move (resources), false,
+                    filters),
                 stop, engine);
           },
         complete.remote ());
@@ -357,12 +403,15 @@ struct style_panel
     auto *root = GTK_WIDGET (box);
     gtk_search_entry_set_placeholder_text (GTK_SEARCH_ENTRY (search),
                                            _ ("filter style names"));
+    gtk_widget_set_tooltip_text (search, _ ("filter style names"));
     gtk_box_append (box, search);
     auto *scroll = gtk_scrolled_window_new ();
     gtk_widget_set_size_request (scroll, -1, 250);
     gtk_scrolled_window_set_child (GTK_SCROLLED_WINDOW (scroll),
                                    GTK_WIDGET (list));
     gtk_box_append (box, scroll);
+    gtk_widget_set_tooltip_text (
+        GTK_WIDGET (list), _ ("available styles,\ndouble-click to apply"));
     gtk_list_box_set_selection_mode (list, GTK_SELECTION_MULTIPLE);
     gtk_list_box_set_activate_on_single_click (list, false);
     hide = recipe_check (box, _ (hide_preview.label),
@@ -371,6 +420,9 @@ struct style_panel
                                  _ ("hide preview of style on tooltip"));
     copy = recipe_check (box, _ (duplicate.label),
                          d.settings ().get (duplicate));
+    gtk_widget_set_tooltip_text (
+        GTK_WIDGET (copy),
+        _ ("creates a duplicate of the image before applying style"));
     gtk_widget_set_visible (GTK_WIDGET (copy), !d.editor ());
     links.push_back (gtk::connect (
         copy, "toggled",
@@ -387,6 +439,8 @@ struct style_panel
             d.settings ().set (mode, value);
             refresh ();
           });
+    gtk_widget_set_tooltip_text (chooser,
+                                 _ ("how to handle existing history"));
     gtk_box_append (box, chooser);
     const auto line = [&]
       {
@@ -396,9 +450,11 @@ struct style_panel
         return row;
       };
     auto *row = line ();
-    const auto button = [&] (const char *title, std::function<void ()> run)
+    const auto button
+        = [&] (const char *title, const char *hint, std::function<void ()> run)
       {
         auto *w = gtk_button_new_with_label (title);
+        gtk_widget_set_tooltip_text (w, hint);
         gtk_label_set_ellipsize (
             GTK_LABEL (gtk_button_get_child (GTK_BUTTON (w))),
             PANGO_ELLIPSIZE_END);
@@ -407,14 +463,18 @@ struct style_panel
         return w;
       };
     create = button (_ ("create..."),
+                     _ ("create styles from history stack of selected images"),
                      [this]
                        {
                          auto targets = d.targets (false);
                          std::ranges::reverse (targets.versions);
                          create_from (std::move (targets));
                        });
-    change = button (_ ("edit..."), [this] { edit_selected (selected ()); });
+    change
+        = button (_ ("edit..."), _ ("edit the selected styles in list above"),
+                  [this] { edit_selected (selected ()); });
     remove = button (_ ("remove"),
+                     _ ("removes the selected styles in list above"),
                      [this, root]
                        {
                          const auto selected_names = selected ();
@@ -432,7 +492,7 @@ struct style_panel
                                   erase);
                        });
     row = line ();
-    button (_ ("import..."),
+    button (_ ("import..."), _ ("import styles from files"),
             [this, root]
               {
                 import_recipe_dialog (
@@ -440,6 +500,7 @@ struct style_panel
                     [this] { d.events ().publish (catalog_change{}); });
               });
     send = button (_ ("export..."),
+                   _ ("export the selected styles into files"),
                    [this, root]
                      {
                        std::vector<recipe_name> styles;
@@ -449,7 +510,10 @@ struct style_panel
                                               std::move (styles));
                      });
     row = line ();
-    apply = button (_ ("apply"), [this] { use (selected ()); });
+    apply = button (
+        _ ("apply"),
+        _ ("apply the selected styles in list above to selected images"),
+        [this] { use (selected ()); });
     links.push_back (gtk::connect (list, "row-activated",
                                    [this] (GtkListBox *, GtkListBoxRow *row)
                                      {
@@ -470,7 +534,7 @@ struct style_panel
           {
             d.settings ().set (hide_preview,
                                bool (gtk_check_button_get_active (hide)));
-            show ();
+            refresh_preview ();
           }));
     links.push_back (gtk::connect (
         search, "activate",
@@ -512,7 +576,10 @@ _styles (desk &d)
 {
   auto s = std::make_shared<style_panel> (d);
   s->build ();
-  return { GTK_WIDGET (s->box), s, [s] { s->refresh (); } };
+  return { .widget = GTK_WIDGET (s->box),
+           .owner = s,
+           .update = [s] { s->refresh (); },
+           .display = [s] { s->refresh_preview (); } };
 }
 }
 
@@ -526,7 +593,8 @@ extern const part recipes{
                 .position = 25,
                 .build = _styles,
                 .expanded = false,
-                .help = "module-reference/utility-modules/shared/styles/" } },
+                .help = "module-reference/utility-modules/shared/styles/",
+                .preferences = _preferences } },
   .settings
   = { { "styles", N_ ("styles"), { &ask_delete } },
       { "presets",
