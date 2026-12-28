@@ -162,11 +162,13 @@ public:
 
     RDom p (0, offsets.dim (0).extent () / 2);
     const Expr w = weight (x, y, p);
+    // the accumulator covers whole GPU blocks, including the last partial
+    // block. its center and neighbors need the same boundary rule
     const auto change = [&] (int i)
       {
         return w
                * (src (substitute (q, p.x, u), substitute (q, p.x, v), i)
-                  - input (x, y, i));
+                  - src (x, y, i));
       };
     accum (x, y) = Tuple (0.f, 0.f, 0.f, 0.f);
     accum (x, y)

@@ -201,6 +201,16 @@ main (int argc, char **argv)
        .scattering = 0,
        .shadows = 0,
        .bias = 0 };
+  // a one-column window reflects every horizontal offset onto its center
+  const auto strip = image.crop ({ 5, 7, 1, 9 });
+  const auto narrow = cases::apply (p, strip, device, budget);
+  check (narrow.stats.target == device);
+  for (int y = 7; y < 16; ++y)
+    {
+      close (narrow.pixels (5, y, 0), image (5, y, 0), 1.e-7);
+      check (narrow.pixels (5, y, 3) == image (5, y, 3));
+    }
+
   // unit patch weights, two reflected neighbors and the center
   auto out = apply (p);
   close (out (0, 11, 0), .005 / 3, 1.e-7);
