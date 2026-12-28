@@ -73,6 +73,7 @@ struct photo
   version_info version;
   edit_session::snapshot root;
   revision_resources resources;
+  std::shared_ptr<const output_variables> variables{};
 };
 // the accepted edit, or the current one of a live session
 photo capture (context &c, const version_info &version,

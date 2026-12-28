@@ -226,11 +226,23 @@ darkroom::darkroom (editor_host place, catalog_store &store,
   listener = events.subscribe (
       [this] (const edit_event &event)
         {
-          const auto *change = std::get_if<live_edit> (&event);
-          if (!change || !primary.window || !shown)
+          if (!primary.window || !shown)
             return;
           const auto &document = shown->edit->document;
-          if (change->session != document.editor.id ())
+          if (const auto *update = std::get_if<catalog_change> (&event);
+              update && (shown->variables || shown->loading_variables)
+              && std::ranges::contains (update->versions,
+                                        document.version ().id))
+            {
+              if (auto old = std::exchange (shown->loading_variables, {}))
+                old->cancel ();
+              shown->variables.reset ();
+              request (primary);
+              request (second);
+              return;
+            }
+          const auto *change = std::get_if<live_edit> (&event);
+          if (!change || change->session != document.editor.id ())
             return;
           for (const auto &item : change->root->stack)
             last_id = std::max (last_id, item.id.value);
@@ -1183,6 +1195,7 @@ darkroom::measure_sample (GdkModifierType modifiers)
   render_options options{};
   options.purpose = render_purpose::export_file;
   options.filters = frame->request->options.filters;
+  options.variables = frame->request->options.variables;
   options.through = id;
   const auto bounds = photo_bounds (*root, *input, options);
   // only observations are retained, the requested output need not span the
@@ -1457,7 +1470,8 @@ darkroom::request (screen &s)
   try
     {
       const auto &doc = shown->edit->document;
-      const auto root = s.reference.value_or (doc.editor.current ());
+      const auto root
+          = s.reference ? s.reference->root : doc.editor.current ();
       if (&s == &primary)
         {
           if (samples)
@@ -1470,19 +1484,38 @@ darkroom::request (screen &s)
       decode_missing ();
       // until then the last picture stays
       auto original = pinned ? s.input : shown->originals.find (*root);
-      s.waiting = !original;
+      render_options options{};
+      if (&s == &primary)
+        adjust_view (s.canvas.get (), options);
+      const auto frozen = s.reference ? s.reference->variables : nullptr;
+      const bool variables
+          = !frozen && uses_variables (*root, options.channel);
+      if (variables && !shown->variables && !shown->loading_variables)
+        {
+          shown->loading_variables = workers.submit (
+              [path = store.file (),
+               id = doc.version ().id] (std::stop_token stop)
+                {
+                  check_canceled (stop);
+                  auto db = catalog_store::read_only (path);
+                  return std::make_shared<const output_variables> (
+                      capture_output_variables (db, id));
+                },
+              progress.remote ());
+          if (!shown->loading_variables)
+            throw std::runtime_error (_ ("image queue closed"));
+        }
+      s.waiting = !original || (variables && !shown->variables);
       if (s.waiting)
         {
           s.view->supersede ();
           return;
         }
       s.input = std::move (original);
-      render_options options{};
       if (host.preferences)
         options.filters = preferred_filters (*host.preferences);
       if (&s == &primary)
         {
-          adjust_view (s.canvas.get (), options);
           options.scope = gtk_widget_get_mapped (scope)
                           || (samples && samples->wanted ());
           options.gamut = gamut;
@@ -1510,6 +1543,14 @@ darkroom::request (screen &s)
       options.region = s.grid.scale == 1
                            ? s.native
                            : photo_bounds (*root, *s.input, options);
+      options.variables = frozen;
+      if (variables)
+        {
+          auto v = *shown->variables;
+          v.crop = { s.native.width, s.native.height };
+          options.variables
+              = std::make_shared<const output_variables> (std::move (v));
+        }
       for (auto &reading : s.readings)
         if (reading.kind == measurement_kind::histogram
             || reading.kind == measurement_kind::waveform)
@@ -1561,7 +1602,8 @@ darkroom::decode_missing ()
   for (const auto *s : { &primary, &second })
     if ((s == &primary || !pin) && s->window
         && gtk_widget_get_visible (GTK_WIDGET (s->window.get ())))
-      roots.push_back (s->reference.value_or (doc.editor.current ()));
+      roots.push_back (s->reference ? s->reference->root
+                                    : doc.editor.current ());
   shown->originals.want (roots, doc.resources, workers, progress.remote ());
 }
 
@@ -1573,7 +1615,8 @@ darkroom::busy () const
          || (picker && (picker->pending || picker->waiting)) || panel_request
          || images.requested () || images.saving () || depart
          || (modules && modules->loading_recipe ())
-         || (masks && masks->busy ()) || (shown && shown->originals.busy ())
+         || (masks && masks->busy ())
+         || (shown && (shown->originals.busy () || shown->loading_variables))
          || primary.peaking || second.peaking
          || (primary.view && primary.view->busy ())
          || (second.view && second.view->busy ());
@@ -1716,6 +1759,22 @@ darkroom::poll ()
       report (error.what ());
       arrived = true;
     }
+  if (shown)
+    if (auto ready = take_finished (shown->loading_variables))
+      {
+        try
+          {
+            shown->variables = ready->get ();
+            arrived = true;
+          }
+        catch (const std::exception &error)
+          {
+            for (auto *s : { &primary, &second })
+              if (s->waiting)
+                rendering_failed (*s, error.what ());
+            return;
+          }
+      }
   if (arrived)
     decode_missing ();
   for (auto *s : { &primary, &second })

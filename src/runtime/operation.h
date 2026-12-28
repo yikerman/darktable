@@ -44,6 +44,9 @@ struct operation_context
   interpolation_filters filters{};
   // owned by this evaluation. the operation and its panel agree on the type
   std::optional<typed_settings> *reading = nullptr;
+  // during preparation, charge storage kept for all tiles and temporary
+  // workspace
+  decode_admission retain{}, scratch{};
 };
 
 // an operation computes its picture with a function of its own settings:
@@ -79,7 +82,8 @@ struct erased_kernel<Function>
 //                             const NAME_settings &,
 //                             const operation_context &);
 // NAME of the resolved settings on a window equals this window of the whole
-// a HISTOGRAM operation instead uses context.histogram and needs no pixels
+// PREPARE resolves RGB settings once on the complete frame without image
+// samples. HISTOGRAM uses the same signature with context.histogram
 struct rgb_domain
 {
   device_chain &chain;

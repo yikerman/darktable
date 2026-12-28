@@ -6,6 +6,7 @@
 */
 
 #include "session/printing.hpp"
+#include "catalog/variables.hpp"
 #include "codecs/encoders/pdf.h"
 #include "codecs/input.h"
 
@@ -66,6 +67,15 @@ _render (const sheet &images, const box &item, double density,
   // keep the same sample lattice as a full print. extreme aspect ratios
   // need only the portion visible through this box, plus fractional edges
   const auto scaled = photo_bounds (*photo.root, decoded, options);
+  if (auto i = images.variables.find (item.version.value ().id);
+      i != images.variables.end ())
+    {
+      auto v = *i->second;
+      v.crop = { full.width, full.height };
+      v.exported = { scaled.width, scaled.height };
+      options.variables
+          = std::make_shared<const output_variables> (std::move (v));
+    }
   const auto crop
       = [] (double start, double length, int extent, double clip, double size)
     {
@@ -264,6 +274,10 @@ capture (catalog_store &store, layout plan, std::stop_token stop)
                               style.resources.revisions.end ());
           photo = resolve_authored (styled, r);
         }
+      if (uses_variables (*photo.root))
+        result.variables.emplace (v.id,
+                                  std::make_shared<const output_variables> (
+                                      capture_output_variables (store, v.id)));
       result.photos.emplace (v.id, std::move (photo));
     }
   return result;

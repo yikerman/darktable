@@ -335,8 +335,16 @@ struct snapshot_panel::state : std::enable_shared_from_this<state>
                     if (current
                         && current->document.editor.current ()->source
                                == capture.root->source)
-                      s.room.modules->apply_recipe (capture.root,
-                                                    capture.resources, true);
+                      s.room.modules->apply_recipe (
+                          capture.root, capture.resources,
+                          [weak = s.weak_from_this (),
+                           variables
+                           = s.saved[i]->options.variables] (auto root)
+                            {
+                              if (auto owner = weak.lock ())
+                                owner->room.show_reference (std::move (root),
+                                                            variables);
+                            });
                     else
                       s.room.report (_ (
                           "use split view to compare different photographs"));
@@ -373,6 +381,15 @@ struct snapshot_panel::state : std::enable_shared_from_this<state>
     if (room.host.preferences)
       options.filters = preferred_filters (*room.host.preferences);
     options.region = photo_bounds (*root, *input, options);
+    if (uses_variables (*root))
+      {
+        const auto frame = room.primary.view->accepted ();
+        if (!frame || frame->request->closure.root != root
+            || !frame->request->options.variables)
+          return room.report (
+              _ ("wait for the preview before taking a snapshot"));
+        options.variables = frame->request->options.variables;
+      }
     options.display = display_targets{ room.primary.display->output ().image,
                                        room.simulation, room.simulate_paper };
     saved.push_back (std::make_shared<const snapshot> (

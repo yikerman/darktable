@@ -7,7 +7,7 @@
 
 #pragma once
 
-#include "core/coords.hpp"
+#include "core/decoded_image.h"
 #include "core/source.h"
 
 #include <cstdint>
@@ -20,7 +20,8 @@ namespace dt
 class watermark_art
 {
 public:
-  explicit watermark_art (const pinned_asset &expanded_svg_or_png);
+  explicit watermark_art (const pinned_asset &expanded_svg_or_png,
+                          const decode_admission &scratch = {});
   ~watermark_art ();
   pixel_rect
   bounds () const
@@ -30,9 +31,10 @@ public:
 
   // origin is the transformed top left, in output coordinates. the words are
   // premultiplied native ARGB32 for the cairo_over kernel
-  std::vector<std::uint32_t> rasterize (pixel_rect output, float scale,
-                                        pixel_point origin = {},
-                                        double radians = 0) const;
+  std::vector<std::uint32_t>
+  rasterize (pixel_rect output, float scale, pixel_point origin = {},
+             double radians = 0, const decode_admission &retain = {},
+             const decode_admission &scratch = {}) const;
 
 private:
   struct image;

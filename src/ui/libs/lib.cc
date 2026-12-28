@@ -247,7 +247,7 @@ struct panel_stack::state : std::enable_shared_from_this<state>
   {
     apply_revision change;
     revision_resources resources;
-    bool preview;
+    std::function<void (edit_session::snapshot)> preview;
   };
   std::optional<job<application>> loading;
   gtk::wakeup loaded{ [this]
@@ -494,7 +494,7 @@ struct panel_stack::state : std::enable_shared_from_this<state>
       owned.originals.insert_or_assign (id, std::move (original));
     if (item.preview)
       {
-        compare (item.change.after);
+        item.preview (item.change.after);
         return true;
       }
     return send (std::move (item.change));
@@ -502,7 +502,7 @@ struct panel_stack::state : std::enable_shared_from_this<state>
 
   bool
   apply_recipe (valid_edit next, revision_resources resources,
-                bool preview = false)
+                std::function<void (edit_session::snapshot)> preview = {})
   {
     cancel_recipe ();
     const auto &known = image->document.resources.originals;
@@ -514,7 +514,7 @@ struct panel_stack::state : std::enable_shared_from_this<state>
                      });
     application item{ { context.editor.current (), std::move (next) },
                       std::move (resources),
-                      preview };
+                      std::move (preview) };
     if (std::ranges::all_of (item.resources.originals, [] (const auto &entry)
                                { return entry.second.has_value (); }))
       return install (std::move (item));
@@ -552,7 +552,8 @@ struct panel_stack::state : std::enable_shared_from_this<state>
   {
     const auto next
         = checked (apply_preset (*context.editor.current (), id, choice));
-    return apply_recipe (next, std::move (resources), preview);
+    return apply_recipe (next, std::move (resources),
+                         preview ? compare : nullptr);
   }
 
   bool
@@ -1332,11 +1333,12 @@ panel_stack::reset (instance_id id)
   return binding->reset (id);
 }
 bool
-panel_stack::apply_recipe (valid_edit next, revision_resources resources,
-                           bool preview)
+panel_stack::apply_recipe (
+    valid_edit next, revision_resources resources,
+    std::function<void (edit_session::snapshot)> preview)
 {
   return binding->apply_recipe (std::move (next), std::move (resources),
-                                preview);
+                                std::move (preview));
 }
 bool
 panel_stack::loading_recipe () const

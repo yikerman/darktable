@@ -126,4 +126,17 @@ capture_variables (catalog_store &store, version_id id, tag_options options)
   v.sidecar = _sidecar (v.path);
   return v;
 }
+
+output_variables
+capture_output_variables (catalog_store &store, version_id id,
+                          tag_options options, bool gps,
+                          const std::set<std::string> &hidden)
+{
+  auto variables = capture_variables (store, id, options);
+  for (const auto &key : hidden)
+    variables.metadata.erase (key);
+  if (!gps)
+    variables.metadata.erase ("gps");
+  return variables;
+}
 }

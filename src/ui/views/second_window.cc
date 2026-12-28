@@ -39,11 +39,15 @@ darkroom::toggle_second ()
 }
 
 void
-darkroom::show_reference (std::optional<edit_session::snapshot> reference)
+darkroom::show_reference (std::optional<edit_session::snapshot> reference,
+                          std::shared_ptr<const output_variables> variables)
 {
   if (pin)
     toggle_pin ();
-  second.reference = std::move (reference);
+  if (reference)
+    second.reference.emplace (std::move (*reference), std::move (variables));
+  else
+    second.reference.reset ();
   if (!second.window)
     {
       second.canvas = nullptr;
@@ -130,7 +134,8 @@ darkroom::toggle_pin ()
       const auto frame = second.view->accepted ();
       if (frame && second.view->current (frame->id))
         {
-          second.reference = frame->request->closure.root;
+          second.reference.emplace (frame->request->closure.root,
+                                    frame->request->options.variables);
           pin = frame->request->closure.resources;
         }
     }

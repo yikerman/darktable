@@ -306,6 +306,16 @@ run_batch (const photo_batch &batch, std::stop_token stop,
               check_canceled (stop);
               options
                   = delivery_options (delivery, image, *decoded, target.model);
+              if (item.variables)
+                {
+                  auto v = *item.variables;
+                  const auto crop = photo_bounds (image, *decoded);
+                  v.crop = { crop.width, crop.height };
+                  v.exported = { options.region.width, options.region.height };
+                  options.variables
+                      = std::make_shared<const output_variables> (
+                          std::move (v));
+                }
             }
           auto job = pin_export (item.root, resources, options, item.output,
                                  target);
@@ -519,13 +529,11 @@ capture_exports (catalog_store &store, std::span<const version_id> ids,
       for (const auto id : ids)
         {
           check_canceled (stop);
-          auto v = capture_variables (store, id,
-                                      { s.omit_hierarchy.value_or (false),
-                                        s.include_private, s.synonyms });
-          for (const auto &key : s.hidden)
-            v.metadata.erase (key);
-          if (!s.gps)
-            v.metadata.erase ("gps");
+          auto v
+              = capture_output_variables (store, id,
+                                          { s.omit_hierarchy.value_or (false),
+                                            s.include_private, s.synonyms },
+                                          s.gps, s.hidden);
           v.jobcode = "export";
           v.environment = environment;
           v.sequence = ++sequence;
@@ -604,6 +612,9 @@ capture_exports (catalog_store &store, std::span<const version_id> ids,
             output.mask_name = batch.delivery.mask;
           if (pattern.empty ())
             throw std::invalid_argument (_ ("empty export pattern"));
+          std::shared_ptr<const output_variables> variables;
+          if (!copy && uses_variables (*doc.root))
+            variables = std::make_shared<const output_variables> (v);
           for (const auto &name : expand_paths (pattern, v))
             {
               check_canceled (stop);
@@ -635,7 +646,7 @@ capture_exports (catalog_store &store, std::span<const version_id> ids,
                     break;
                 }
               batch.items.push_back (
-                  { id, doc.root, doc.resources, output, changed });
+                  { id, doc.root, doc.resources, output, changed, variables });
             }
         }
     }

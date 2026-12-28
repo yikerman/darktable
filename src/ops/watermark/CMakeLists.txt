@@ -1,0 +1,13 @@
+dt_operation(watermark PANEL PREPARE KERNELS cairo_over LIBRARIES dt_watermark_art dt_watermark_text PkgConfig::GLIB
+  PANEL_LIBRARIES dt_variable_completion)
+set(root "${PROJECT_SOURCE_DIR}/data/watermarks")
+file(GLOB files CONFIGURE_DEPENDS "${root}/*.svg")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${files})
+set(templates "")
+foreach(file IN LISTS files)
+  get_filename_component(name "${file}" NAME)
+  file(READ "${file}" svg)
+  string(APPEND templates "{ \"${name}\", R\"svg(${svg})svg\" },\n")
+endforeach()
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/watermarks.inc" CONTENT "${templates}" @ONLY)
+set_source_files_properties(process.cc TARGET_DIRECTORY dt_operation_code PROPERTIES INCLUDE_DIRECTORIES "${CMAKE_CURRENT_BINARY_DIR}")

@@ -51,32 +51,13 @@ _filter (const operation_values &values)
 overlay_placement
 s::placement (const operation_frame &frame, pixel_rect marker) const
 {
-  const float iw = frame.bounds.width, ih = frame.bounds.height;
   const float w = marker.width, h = marker.height;
-  float xbase = iw, ybase = ih;
-  const std::array lengths{ iw, ih, std::max (iw, ih), std::min (iw, ih) };
-  float ratio = 1;
-  switch (scale_base)
-    {
-    case overlay_scale::image:
-      if (source != overlay_source::stage)
-        ratio = w > h ? iw / w : ih / h;
-      break;
-    case overlay_scale::longer:
-    case overlay_scale::shorter:
-      xbase = ybase = scale_base == overlay_scale::longer ? std::max (iw, ih)
-                                                          : std::min (iw, ih);
-      ratio = xbase / std::max (w, h);
-      break;
-    case overlay_scale::height:
-      ratio = ih / h;
-      break;
-    case overlay_scale::advanced:
-      ratio = lengths[std::size_t (scale_img)]
-              / (scale_svg == marker_axis::width ? w : h);
-      break;
-    }
-  ratio *= scale / 100.f;
+  const auto [ratio, xbase, ybase]
+      = source == overlay_source::stage && scale_base == overlay_scale::image
+            ? marker_scale{ scale / 100.f, float (frame.bounds.width),
+                            float (frame.bounds.height) }
+            : scale_marker (frame.bounds, marker, scale_base, scale_img,
+                            scale_svg, scale);
   float rate = std::min (1.f, ratio);
   if (source != overlay_source::stage && frame.facts)
     {

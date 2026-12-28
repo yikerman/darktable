@@ -8,6 +8,7 @@
 #include "ui/gtk_ffi.hpp"
 #include "ui/gui/desktop/input.h"
 #include "ui/gui/preferences_dialogs.hpp"
+#include "ui/panels/variables.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -421,6 +422,7 @@ export_controls (GtkBox *parent, const export_settings &initial,
       = text (destination, _ ("filename"),
               inline_panel ? (initial.output.path / initial.pattern).string ()
                            : initial.pattern);
+  complete_variables (pattern);
   if (inline_panel)
     {
       auto *row = GTK_BOX (gtk_widget_get_parent (GTK_WIDGET (pattern)));

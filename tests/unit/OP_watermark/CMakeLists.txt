@@ -1,0 +1,7 @@
+dt_test(OP_watermark values.cc dt_dispatch dt_operations dt_session dt_codec)
+dt_device_tests(OP_watermark)
+dt_gtk_test(OP_watermark_PANEL panel.cc dt_darkroom dt_import TIFF::TIFF)
+dt_gtk_run(OP_watermark_PANEL_2X env GDK_SCALE=2 $<TARGET_FILE:test_OP_watermark_PANEL>)
+dt_test(OP_watermark_EXPORT export.cc dt_batch dt_document dt_operations PNG::PNG PkgConfig::GLIB)
+add_dependencies(test_OP_watermark_EXPORT darktable-cli)
+target_compile_definitions(test_OP_watermark_EXPORT PRIVATE DT_CLI_PATH="$<TARGET_FILE:darktable-cli>")

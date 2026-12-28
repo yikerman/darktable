@@ -36,10 +36,8 @@ _version (std::string_view version)
 }
 
 static revision_closure
-_load (const char *catalog, std::string_view version)
+_load (catalog_store &store, version_id id)
 {
-  const auto id = _version (version);
-  auto store = catalog_store::read_only (catalog);
   const auto info = find_version (store, id);
   if (!info || !info->head)
     throw std::invalid_argument (_ ("version has no saved edit"));
@@ -224,13 +222,22 @@ main (int argc, char **argv)
 
   try
     {
-      const auto document = _load (argv[1], argv[2]);
+      auto store = catalog_store::read_only (argv[1]);
+      const auto id = _version (argv[2]);
+      const auto document = _load (store, id);
       const auto &image = *document.root;
       const auto &original = document.resources.originals.at (image.source);
       if (!original)
         throw std::invalid_argument (_ ("original is offline or has changed"));
       const auto decoded = decode_original (image, document.resources);
       render_options options{ photo_bounds (image, decoded) };
+      if (uses_variables (image))
+        {
+          auto v = capture_output_variables (store, id);
+          v.crop = { options.region.width, options.region.height };
+          options.variables
+              = std::make_shared<const output_variables> (std::move (v));
+        }
       const auto job = pin_export (document.root, document.resources, options,
                                    { argv[3] });
       const auto result

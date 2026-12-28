@@ -16,6 +16,8 @@
 
 namespace dt
 {
+struct output_variables;
+
 enum class render_purpose
 {
   preview,
@@ -170,7 +172,27 @@ struct render_options
   std::optional<gamut_warning> gamut{};
   std::optional<raw_warning> raw{};
   bool scope = false;
+  std::shared_ptr<const output_variables> variables{};
 };
+
+inline bool
+uses_variables (const edit &image,
+                const std::optional<channel_view> &probe = {})
+{
+  for (const auto &item : image.stack)
+    if (operation (item.params.name).uses_variables)
+      {
+        if (item.enabled
+            || (probe && probe->id == item.id
+                && probe->from == guide::candidate))
+          return true;
+        // a disabled producer can still feed a downstream or requested mask
+        for (const auto &[id, part] : image.masks)
+          if (part.producer == item.id && part.reads (guide::candidate))
+            return true;
+      }
+  return false;
+}
 
 // show the frame at the input of an instance: leave out every change of frame
 // from there on. no effect if the edit lacks the instance

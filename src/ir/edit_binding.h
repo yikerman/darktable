@@ -412,6 +412,7 @@ struct operation_spec : parameter_spec
   bool uses_target = false;
   // a final sequence of these operations runs on the delivery RGB grid
   bool output_effect = false;
+  bool uses_variables = false;
   std::vector<operation_preset> presets{};
   std::vector<operation_upgrade>
       upgrades{}; // from version 1 to 2, 2 to 3 and so on

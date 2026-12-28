@@ -81,12 +81,15 @@ _check_size (double width, double height)
 }
 
 surface
-_render (RsvgHandle *svg, pixel_rect bounds, float scale, float margin)
+_render (RsvgHandle *svg, pixel_rect bounds, float scale, float margin,
+         const decode_admission &scratch)
 {
   // text may extend outside the logical box. keep the overhang before rotating
   const float width = std::floor (bounds.width * scale + 3 * margin);
   const float height = std::floor (bounds.height * scale + 3 * margin);
   _check_size (width, height);
+  if (scratch)
+    scratch (std::size_t (width) * std::size_t (height) * 4);
   surface canvas (cairo_image_surface_create (CAIRO_FORMAT_ARGB32, int (width),
                                               int (height)),
                   cairo_surface_destroy);
@@ -108,13 +111,21 @@ struct watermark_art::image
   std::variant<document, surface> content;
 };
 
-watermark_art::watermark_art (const pinned_asset &asset)
+watermark_art::watermark_art (const pinned_asset &asset,
+                              const decode_admission &scratch)
 {
   auto input = asset.bytes ();
   if (input.empty ())
     throw std::invalid_argument ("empty watermark");
   if (input.size () >= 8 && png_sig_cmp (input.data (), 0, 8) == 0)
     {
+      if (input.size () < 24)
+        throw std::invalid_argument ("truncated PNG watermark");
+      const auto w = png_get_uint_32 (input.data () + 16);
+      const auto h = png_get_uint_32 (input.data () + 20);
+      _check_size (w, h);
+      if (scratch)
+        scratch (std::size_t (w) * h * 4);
       surface png (cairo_image_surface_create_from_png_stream (_read, &input),
                    cairo_surface_destroy);
       _check (cairo_surface_status (png.get ()));
@@ -139,13 +150,16 @@ watermark_art::~watermark_art () = default;
 
 std::vector<std::uint32_t>
 watermark_art::rasterize (pixel_rect output, float scale, pixel_point origin,
-                          double radians) const
+                          double radians, const decode_admission &retain,
+                          const decode_admission &scratch) const
 {
   output.validate ();
   _check_size (output.width, output.height);
   if (!(scale > 0 && std::isfinite (scale) && std::isfinite (origin.x)
         && std::isfinite (origin.y) && std::isfinite (radians)))
     throw std::invalid_argument ("invalid watermark transform");
+  if (retain)
+    retain (std::size_t (output.width) * output.height * 4);
   std::vector<std::uint32_t> pixels (std::size_t (output.width)
                                      * output.height);
   surface canvas (cairo_image_surface_create_for_data (
@@ -160,7 +174,7 @@ watermark_art::rasterize (pixel_rect output, float scale, pixel_point origin,
   if (auto *svg = std::get_if<document> (&data->content))
     {
       const float margin = std::ceil (3.f * scale);
-      auto layer = _render (svg->get (), extent, scale, margin);
+      auto layer = _render (svg->get (), extent, scale, margin, scratch);
       cairo_set_source_surface (cr.get (), layer.get (), -margin, -margin);
     }
   else

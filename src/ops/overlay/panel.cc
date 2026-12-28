@@ -10,6 +10,7 @@
 #include "ui/gtk_ffi.hpp"
 #include "ui/gui/desktop/input.h"
 #include "ui/gui/desktop/transfer.h"
+#include "ui/panels/alignment.hpp"
 #include "ui/panels/operation_gui.hpp"
 
 #include <glib/gi18n.h>
@@ -25,8 +26,7 @@ struct controls
   GtkWidget *target = gtk_overlay_new ();
   GtkWidget *hint = gtk_label_new (_ ("drop\nimage\nfrom filmstrip\nhere"));
   GtkWidget *picture = gtk_picture_new ();
-  GtkWidget *label = gtk_label_new (_ ("alignment"));
-  std::array<GtkToggleButton *, 9> buttons{};
+  alignment_grid alignment{};
   gtk::connections links{};
   std::optional<job<document_data>> incoming{};
   std::optional<job<thumbnail_result>> preview{};
@@ -58,7 +58,7 @@ struct controls
     loaded.reset ();
     rendered.reset ();
     unbind_transfer (target);
-    unbind_input (label);
+    alignment.unbind ();
     links.clear ();
   }
 
@@ -67,70 +67,11 @@ struct controls
   {
     if (auto now = context.find<overlay_settings> (id))
       {
-        gtk_toggle_button_set_active (buttons[anchor], true);
+        alignment.select (anchor);
         now->alignment = anchor;
         context.actions.send (context.editor.id (),
                               replace_settings{ id, *now });
       }
-  }
-
-  GtkWidget *
-  alignment ()
-  {
-    auto *grid = GTK_GRID (gtk_grid_new ());
-    gtk_grid_set_row_spacing (grid, 3);
-    gtk_grid_set_column_spacing (grid, 3);
-    gtk_widget_set_hexpand (label, true);
-    gtk_label_set_xalign (GTK_LABEL (label), 0);
-    gtk_grid_attach (grid, label, 0, 0, 1, 3);
-    bind_input (label,
-                { .double_click = [this] (pointer_sample) { align (4); } });
-    constexpr std::array names{ N_ ("top left"),    N_ ("top center"),
-                                N_ ("top right"),   N_ ("middle left"),
-                                N_ ("center"),      N_ ("middle right"),
-                                N_ ("bottom left"), N_ ("bottom center"),
-                                N_ ("bottom right") };
-    for (int i = 0; i < 9; ++i)
-      {
-        auto *button = gtk_toggle_button_new ();
-        buttons[i] = GTK_TOGGLE_BUTTON (button);
-        if (i)
-          gtk_toggle_button_set_group (buttons[i], buttons[0]);
-        gtk_widget_add_css_class (button, "flat");
-        gtk_widget_add_css_class (button, "image-button");
-        gtk_widget_set_tooltip_text (button, _ (names[i]));
-        gtk_accessible_update_property (GTK_ACCESSIBLE (button),
-                                        GTK_ACCESSIBLE_PROPERTY_LABEL,
-                                        _ (names[i]), -1);
-        auto *icon = gtk_drawing_area_new ();
-        gtk_widget_set_size_request (icon, 15, 15);
-        gtk::draw (GTK_DRAWING_AREA (icon),
-                   [i] (GtkDrawingArea *self, cairo_t *cr, int w, int h)
-                     {
-                       GdkRGBA color;
-                       gtk_widget_get_color (GTK_WIDGET (self), &color);
-                       gdk_cairo_set_source_rgba (cr, &color);
-                       cairo_set_line_width (cr, 1);
-                       const double x = .5 + (i % 3) * (w - 1) / 2;
-                       const double y = .5 + (i / 3) * (h - 1) / 2;
-                       if (i % 3 != 1 || i == 4)
-                         {
-                           cairo_move_to (cr, x, 0);
-                           cairo_line_to (cr, x, h);
-                         }
-                       if (i / 3 != 1 || i == 4)
-                         {
-                           cairo_move_to (cr, 0, y);
-                           cairo_line_to (cr, w, y);
-                         }
-                       cairo_stroke (cr);
-                     });
-        gtk_button_set_child (GTK_BUTTON (button), icon);
-        gtk_grid_attach (grid, button, i % 3 + 1, i / 3, 1, 1);
-        links.push_back (
-            gtk::connect (button, "clicked", [this, i] { align (i); }));
-      }
-    return GTK_WIDGET (grid);
   }
 
   void
@@ -265,7 +206,7 @@ struct controls
   {
     if (before && before != context.editor.current ())
       cancel ();
-    gtk_toggle_button_set_active (buttons[p.alignment], true);
+    alignment.select (p.alignment);
     const bool empty
         = p.source == overlay_source::image && p.layer == layer_source{};
     gtk_widget_set_visible (hint, empty);
@@ -319,7 +260,10 @@ overlay_panel (const panel_context &context, instance_id id)
                               field_control (panel, "opacity"));
   const auto image = field_control (panel, "scale_img");
   const auto marker = field_control (panel, "scale_svg");
-  gtk_box_insert_child_after (box, state->alignment (), marker);
+  gtk_box_insert_child_after (
+      box,
+      state->alignment.build ([s = state.get ()] (int i) { s->align (i); }),
+      marker);
   panel.refresh
       = [state, image, marker, refresh = panel.refresh] (const instance &item)
     {

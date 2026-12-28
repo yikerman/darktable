@@ -6,6 +6,7 @@
 */
 
 #include "runtime/cache.h"
+#include "core/variables.h"
 #include "dt_hl_copy_window_cpu.h"
 #include "runtime/spatial.h"
 
@@ -65,6 +66,7 @@ struct cache_key::inputs
   interpolation_filters filters;
   std::optional<mask_id> plane;
   std::optional<operation_view> view;
+  std::optional<output_variables> variables;
   std::set<instance_id> readings;
   std::optional<channel_view> channel;
   bool show_mask = false, false_color = false;
@@ -196,6 +198,8 @@ make_cache_key (const render_request &request, const decoded_image &original,
                   op.mode = item.mode;
                   op.blend_ev = item.blend_ev;
                 }
+              if (root && binding.spec->uses_variables && o.variables)
+                key->variables = *o.variables;
               if (binding.spec->uses_target)
                 key->delivery = _target (request.delivery);
               if (binding.spec->purpose_variant

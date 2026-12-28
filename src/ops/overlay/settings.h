@@ -8,6 +8,7 @@
 #pragma once
 
 #include "ir/edit_binding.h"
+#include "ops/marker.h"
 
 namespace dt::ops
 {
@@ -16,29 +17,6 @@ enum class overlay_source
   image,
   stage,
   current
-};
-
-enum class overlay_scale
-{
-  image,
-  longer,
-  shorter,
-  height,
-  advanced
-};
-
-enum class image_axis
-{
-  width,
-  height,
-  longer,
-  shorter
-};
-
-enum class marker_axis
-{
-  width,
-  height
 };
 
 struct overlay_placement

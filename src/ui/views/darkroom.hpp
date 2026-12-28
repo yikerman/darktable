@@ -186,6 +186,9 @@ private:
     std::shared_ptr<bound_image> edit;
     decoded_originals originals;
     bool presented = false;
+    std::shared_ptr<const output_variables> variables{};
+    std::optional<job<std::shared_ptr<const output_variables>>>
+        loading_variables{};
 
     photograph (std::shared_ptr<bound_image> edit, decoded_image source)
         : edit (std::move (edit)),
@@ -208,7 +211,12 @@ private:
     bound_target monitor;                     // preference
     std::unique_ptr<window_display> display{};
     std::vector<measurement_request> readings{};
-    std::optional<edit_session::snapshot> reference{};
+    struct comparison
+    {
+      edit_session::snapshot root;
+      std::shared_ptr<const output_variables> variables{};
+    };
+    std::optional<comparison> reference{};
     decoded_originals::original input{}; // of the last request
     bool waiting = false;                // for another one
     pixel_rect native{};
@@ -324,7 +332,8 @@ private:
   void poll ();
   void bind (screen &s);
   void bind_panels ();
-  void show_reference (std::optional<edit_session::snapshot> reference);
+  void show_reference (std::optional<edit_session::snapshot> reference,
+                       std::shared_ptr<const output_variables> variables = {});
   void second_canvas ();
   void request (screen &s);
   void decode_missing ();

@@ -6,6 +6,7 @@
 */
 
 #include "session/thumbnail.h"
+#include "catalog/variables.hpp"
 #include "codecs/input.h"
 #include "runtime/photo.h"
 #include "runtime/spatial.h"
@@ -36,6 +37,9 @@ capture_thumbnail (catalog_store &store, const browse_page &page,
     {
       auto revision = load_revision (store, *row.head);
       request.root = revision.root;
+      if (uses_variables (*revision.root))
+        request.variables = std::make_shared<const output_variables> (
+            capture_output_variables (store, row.id));
       request.resources = std::move (revision.resources);
     }
   else
@@ -106,6 +110,13 @@ render_thumbnail (thumbnail_ticket ticket, std::stop_token stop,
                                    / std::max (full.width, full.height));
   render_options options{ full };
   options.filters = ticket->filters;
+  if (ticket->variables)
+    {
+      auto v = *ticket->variables;
+      v.crop = { full.width, full.height };
+      options.variables
+          = std::make_shared<const output_variables> (std::move (v));
+    }
   options.purpose = render_purpose::thumbnail;
   if (ticket->kind != thumbnail_kind::edited)
     options.quality = render_quality::proxy;

@@ -177,6 +177,7 @@ struct photo_export
   revision_resources resources;
   export_output output;
   std::optional<activity_time> changed{};
+  std::shared_ptr<const output_variables> variables{};
 };
 
 struct photo_batch

@@ -226,6 +226,7 @@ template <operation_settings T> struct operation_definition
   bool (*valid) (const T &) = nullptr;
   bool uses_target = false;
   bool output_effect = false;
+  bool uses_variables = false;
   // without them, a mosaic for color_model::none and rgb otherwise
   std::optional<picture> reads{}, gives{};
   bool accepts_rgb = false;
@@ -303,6 +304,7 @@ template <operation_settings T> struct operation_definition
     spec.uses_target = uses_target;
     pre (!output_effect || model == color_model::rgb);
     spec.output_effect = output_effect;
+    spec.uses_variables = uses_variables;
     spec.upgrades = upgrades;
     spec.view = view;
     if (purpose_variant)

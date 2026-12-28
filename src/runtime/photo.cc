@@ -398,6 +398,18 @@ prepare_photo (request_ptr request, const decoded_image &original,
           && stage.image->color.profile != DT_COLORSPACE_NONE)
         stage.camera
             = _camera (stage, decoded.facts, closure.resources.assets);
+      for (auto &step : stage.steps)
+        if (step.candidate && step.input.model == color_model::rgb
+            && !step.op.spec->histogram && !step.op.spec->analysis)
+          if (const auto resolve = resolver_for (step.op.spec->name))
+            {
+              check_canceled (stop);
+              auto context
+                  = context_of (photo.plan, stage, step, step.change.bounds);
+              context.retain = admit;
+              context.scratch = analysis;
+              step.op.settings = resolve ({}, step.op.settings, context);
+            }
       _retain (photo.plan, stage, decoded, admit, analysis);
     }
   return photo;

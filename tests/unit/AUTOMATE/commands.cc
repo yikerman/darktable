@@ -516,6 +516,8 @@ refusals (workspace &w, std::int64_t a)
                                               { "enable", true } } } } })
          == outcome::invalid);
   check (status ("module_schema", { { "operation", "watermark" } })
+         == outcome::completed);
+  check (status ("module_schema", { { "operation", "missing-operation" } })
          == outcome::unavailable);
   for (const auto &spec : automation::commands ())
     if (spec.unavailable)

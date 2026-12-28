@@ -5,7 +5,9 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "core/variables.h"
 #include "ops/lut3d/settings.h"
+#include "ops/watermark/settings.h"
 #include "tests/unit/INPUT/fixtures.h"
 #include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
@@ -421,6 +423,14 @@ main ()
     _check (alternate->actions.send (editor.id (), set_enabled{ id, true })
             == action_result::changed);
     _wait (ready);
+    _check (alternate->actions.send (
+                editor.id (), add_default{ { instance_id{ 43 },
+                                             ops::watermark_settings{} } })
+            == action_result::changed);
+    _wait (ready);
+    const auto variables
+        = room.view ()->accepted ()->request->options.variables;
+    _check (variables && variables->id == turned);
     room.take_snapshot ();
     auto *active
         = gtk_widget_get_last_child (gtk_widget_get_next_sibling (bar));
@@ -461,14 +471,23 @@ main ()
     if (!room.error ().empty ())
       g_error ("snapshot comparison failed %s", room.error ().c_str ());
     const auto &reference = room.view (true)->accepted ()->request->closure;
+    _check (room.view (true)->accepted ()->request->options.variables
+            == variables);
     _check (reference.root == editor.current ()
             && reference.resources.assets.contains (asset));
     _check (untouched.editor.current () == before
             && untouched.editor.revisions ().size () == revisions);
-    room.toggle_second ();
-
+    room.toggle_pin ();
+    _check (room.pinned ());
     _check (room.open (photo));
     _wait (ready);
+    room.set_proof ({});
+    _wait (ready);
+    _check (room.view (true)->accepted ()->request->options.variables
+            == variables);
+    room.toggle_pin ();
+    _wait (ready);
+    room.toggle_second ();
     g_signal_emit_by_name (apply, "clicked");
     _wait (ready);
     const auto &destination = room.current ()->document;

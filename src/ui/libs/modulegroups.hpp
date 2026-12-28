@@ -221,7 +221,8 @@ public:
   bool reset (instance_id id);
   bool preset (instance_id id, const std::string &name);
   bool apply_recipe (valid_edit next, revision_resources resources,
-                     bool preview = false);
+                     std::function<void (edit_session::snapshot)> preview
+                     = {});
   bool loading_recipe () const;
   void cancel_recipe ();
   GtkPopover *menu (instance_id id);

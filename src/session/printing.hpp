@@ -98,6 +98,7 @@ struct sheet
   std::string title; // names a job after its first photo
   std::map<version_id, revision_closure> photos;
   std::optional<edit_style> style;
+  std::map<version_id, std::shared_ptr<const output_variables>> variables{};
 };
 
 struct preview

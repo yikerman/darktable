@@ -62,9 +62,12 @@ target_link_libraries(dt_darkroom PUBLIC dt_settings dt_transfer dt_switch dt_co
   PRIVATE dt_input_image PkgConfig::JSON_GLIB)
 
 # files, metadata and the other views
+add_library(dt_variable_completion STATIC panels/variables.cc)
+target_link_libraries(dt_variable_completion PUBLIC dt_input)
+
 add_library(dt_files STATIC gui/import_metadata.cc gui/profile_fields.cc
   libs/import.cc libs/export.cc libs/export_metadata.cc)
-target_link_libraries(dt_files PUBLIC dt_import dt_batch dt_dialogs dt_transfer dt_theme dt_input)
+target_link_libraries(dt_files PUBLIC dt_import dt_batch dt_dialogs dt_transfer dt_theme dt_input PRIVATE dt_variable_completion)
 
 add_library(dt_map STATIC views/map.cc libs/geotagging.cc)
 target_link_libraries(dt_map PUBLIC dt_catalog_history dt_geography dt_input dt_paint dt_transfer dt_dialogs dt_thumbtable dt_files

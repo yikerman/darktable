@@ -49,11 +49,25 @@ struct scratch
 using source = std::variant<photo, fs::path>;
 
 source
-pin (context &c, const value &v, original_bindings &originals)
+pin (context &c, const value &v, original_bindings &originals,
+     const list *changes = nullptr)
 {
   if (const auto *path = v.as<std::string> ())
     return fs::path (*path);
-  return capture (c, target (c, v), originals);
+  auto image = capture (c, target (c, v), originals);
+  const auto adding = [] (const value &step)
+    {
+      const auto *entry = step.as<record> ();
+      const auto *spec
+          = entry ? find_operation (get<std::string> (*entry, "operation"))
+                  : nullptr;
+      return spec && spec->uses_variables;
+    };
+  if (uses_variables (*image.root)
+      || (changes && std::ranges::any_of (*changes, adding)))
+    image.variables = std::make_shared<const output_variables> (
+        capture_output_variables (c.store, image.version.id));
+  return image;
 }
 
 photo
@@ -63,6 +77,11 @@ open (source from, std::stop_token stop)
     return std::move (*stored);
   const auto prepared = prepare_import (std::get<fs::path> (from), stop);
   photo result{ {}, prepared.defaults, {} };
+  auto variables = output_variables{ .path = prepared.location,
+                                     .metadata = prepared.metadata };
+  variables.metadata.erase ("gps");
+  result.variables
+      = std::make_shared<const output_variables> (std::move (variables));
   auto bytes = pinned_source::read (prepared.location);
   if (!bytes || bytes->id () != prepared.defaults->source)
     throw std::runtime_error ("the original changed while it was read");
@@ -171,7 +190,7 @@ step
 render (context &c, const record &a)
 {
   original_bindings originals;
-  auto from = pin (c, a.at ("photo"), originals);
+  auto from = pin (c, a.at ("photo"), originals, find<list> (a, "changes"));
   const auto delivery = preview (a, 1024);
   return work{
     [=, engine = c.options.execution] (std::stop_token stop) -> finish
@@ -180,12 +199,15 @@ render (context &c, const record &a)
         const scratch folder;
         export_output output{ folder.path / "preview.png",
                               export_format::png };
-        const auto done
-            = run_batch (photo_batch{ { { p.version.id, adjusted (p, a),
-                                          p.resources, output } },
-                                      delivery,
-                                      engine },
-                         stop);
+        const auto done = run_batch (photo_batch{ { { p.version.id,
+                                                      adjusted (p, a),
+                                                      p.resources,
+                                                      output,
+                                                      {},
+                                                      p.variables } },
+                                                  delivery,
+                                                  engine },
+                                     stop);
         const auto &file = done.front ().file;
         if (!file)
           throw job_canceled{};
@@ -205,7 +227,7 @@ step
 image_stats (context &c, const record &a)
 {
   original_bindings originals;
-  auto from = pin (c, a.at ("photo"), originals);
+  auto from = pin (c, a.at ("photo"), originals, find<list> (a, "changes"));
   const auto delivery = preview (a, 512);
   return work{
     [=, engine = c.options.execution] (std::stop_token stop) -> finish
@@ -216,6 +238,7 @@ image_stats (context &c, const record &a)
         check_canceled (stop);
         auto options
             = delivery_options (delivery, *root, decoded, color_model::rgb);
+        options.variables = p.variables;
         for (const auto kind :
              { measurement_kind::picker, measurement_kind::histogram })
           options.measurements.push_back (
@@ -787,8 +810,12 @@ export_images (context &c, const record &a)
             try
               {
                 const auto p = open (item.from, stop);
-                const photo_batch batch{ { { item.outcome.version, p.root,
-                                             p.resources, item.output } },
+                const photo_batch batch{ { { item.outcome.version,
+                                             p.root,
+                                             p.resources,
+                                             item.output,
+                                             {},
+                                             p.variables } },
                                          next->delivery,
                                          next->engine,
                                          create_directories };

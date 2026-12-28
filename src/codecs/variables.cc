@@ -118,7 +118,7 @@ _field (const output_variables &v, const std::string &key)
 }
 
 std::string
-_date (const output_variables &v, view name)
+_date (const output_variables &v, view name, variable_context context)
 {
   const bool exif = name.starts_with ("EXIF.") || name.starts_with ("EXIF_");
   if (exif)
@@ -154,6 +154,10 @@ _date (const output_variables &v, view name)
             = exif ? g_date_time_new_from_iso8601 (
                          _field (v, "capture_time").c_str (), utc)
                    : nullptr;
+        // a standalone graphic may have neither an original nor a session
+        if (!date && context == variable_context::svg
+            && v.environment.time.empty ())
+          return {};
         if (!date)
           date = g_date_time_new_from_iso8601 (v.environment.time.c_str (),
                                                utc);
@@ -281,7 +285,8 @@ _filename (const std::filesystem::path &path, view name, int levels)
 }
 
 std::string
-_camera (const output_variables &v, view name, bool info)
+_camera (const output_variables &v, view name, bool info,
+         variable_context context)
 {
   const auto number = [&] (const char *key, float fallback = 0.f)
     { return float (fact_number (_field (v, key)).value_or (fallback)); };
@@ -325,7 +330,7 @@ _camera (const output_variables &v, view name, bool info)
              : fired == "1" ? _ ("yes")
                             : _ ("no");
     }
-  return _date (v, name);
+  return _date (v, name, context);
 }
 
 struct axis
@@ -482,7 +487,7 @@ _value (const output_variables &v, view name, view first, view second,
       return _field (v, field.key);
   if (name.starts_with ("Xmp."))
     return _field (v, std::string (name));
-  return _camera (v, name, info);
+  return _camera (v, name, info, context);
 }
 
 std::string

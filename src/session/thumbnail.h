@@ -34,6 +34,7 @@ struct thumbnail_request
   revision_resources resources;
   bool detect = false;
   interpolation_filters filters{};
+  std::shared_ptr<const output_variables> variables{};
 };
 
 using thumbnail_ticket = std::shared_ptr<const thumbnail_request>;
