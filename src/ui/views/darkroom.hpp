@@ -267,7 +267,7 @@ private:
   gtk::owned<GtkBox> controls;
   std::array<gtk::owned<GtkBox>, 4> pages; // by panel_page
   GtkWidget *layout = nullptr;   // the workspace of its own
-  GtkWidget *proof_label;
+  GtkWidget *screen_label;
   GtkLabel *status = nullptr;
   GtkLabel *sample;
   GtkWidget *apply_sample;

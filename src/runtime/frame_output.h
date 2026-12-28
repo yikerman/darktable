@@ -48,6 +48,9 @@ struct render_frame
   operation_readings readings{};
   std::optional<image_buffer> warnings{}; // marked monitor codes
   std::optional<scope_image> scope{};
+  bool exceeds_display_gamut = false;
+
+  std::optional<float> limited_peak () const;
 
   const bound_target &
   target () const
@@ -71,11 +74,13 @@ image_buffer delivery_channels (const render_request &request,
                                 const evaluated_image &image,
                                 xyz_encoding xyz = xyz_encoding::icc_d50);
 render_frame make_frame (const render_request &request,
-                         const evaluated_image &image);
+                         const evaluated_image &image,
+                         bool check_display = false);
 render_frame make_frame (const render_request &request,
                          const evaluated_image &image,
                          const decoded_image *original,
-                         std::stop_token stop = {});
+                         std::stop_token stop = {},
+                         bool check_display = false);
 image_buffer encode_frame (const render_frame &frame);
 mask_band pick_band (const image_buffer &channel, mask_channel component,
                      pixel_rect region, float boost = 0);

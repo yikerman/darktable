@@ -72,23 +72,25 @@ darkroom::darkroom (editor_host place, catalog_store &store,
     primary.output = *host.output;
   else
     follow_display (primary);
-  proof_label = gtk_drawing_area_new ();
-  gtk::attach<std::string> (proof_label);
+  screen_label = gtk_drawing_area_new ();
+  gtk_widget_add_css_class (screen_label, "screen-status");
+  gtk::attach<std::string> (screen_label);
   gtk::draw (
-      GTK_DRAWING_AREA (proof_label),
+      GTK_DRAWING_AREA (screen_label),
       [] (GtkDrawingArea *area, cairo_t *cr, int width, int height)
         {
-          g_autoptr (PangoLayout) layout = gtk_widget_create_pango_layout (
-              GTK_WIDGET (area), gtk::attached<std::string> (area)->c_str ());
+          g_autoptr (PangoLayout) layout = pango_cairo_create_layout (cr);
           g_autoptr (PangoFontDescription) font = pango_font_description_copy (
               pango_context_get_font_description (
-                  pango_layout_get_context (layout)));
+                  gtk_widget_get_pango_context (GTK_WIDGET (area))));
           pango_font_description_set_weight (font, PANGO_WEIGHT_BOLD);
           pango_font_description_set_absolute_size (font, 20 * PANGO_SCALE);
           pango_layout_set_font_description (layout, font);
           pango_layout_set_width (layout,
                                   std::max (1, width - 48) * PANGO_SCALE);
           pango_layout_set_ellipsize (layout, PANGO_ELLIPSIZE_MIDDLE);
+          pango_layout_set_text (
+              layout, gtk::attached<std::string> (area)->c_str (), -1);
           PangoRectangle ink;
           pango_layout_get_pixel_extents (layout, &ink, nullptr);
           cairo_move_to (cr, 24, height - ink.height - 32);
@@ -99,9 +101,9 @@ darkroom::darkroom (editor_host place, catalog_store &store,
           cairo_set_source_rgb (cr, .3, .3, .3);
           cairo_stroke (cr);
         });
-  gtk_widget_set_can_target (proof_label, false);
-  gtk_widget_set_visible (proof_label, false);
-  gtk_overlay_add_overlay (center.get (), proof_label);
+  gtk_widget_set_can_target (screen_label, false);
+  gtk_widget_set_visible (screen_label, false);
+  gtk_overlay_add_overlay (center.get (), screen_label);
   information = GTK_LABEL (gtk_label_new (nullptr));
   gtk_label_set_ellipsize (information, PANGO_ELLIPSIZE_END);
   gtk_label_set_ellipsize (footer.get (), PANGO_ELLIPSIZE_END);
@@ -465,7 +467,7 @@ darkroom::open (version_id version, const std::string &name,
   show_loading (loading_screen ? text : name);
   if (!loading_screen && host.report)
     host.report (name);
-  gtk_widget_set_visible (proof_label, false);
+  gtk_widget_set_visible (screen_label, false);
   gtk_widget_set_visible (GTK_WIDGET (information), false);
   gtk_widget_set_visible (information_line (), false);
   if (info)
@@ -1581,6 +1583,34 @@ darkroom::pick (drag_phase phase, pointer_sample p, const canvas_frame &frame)
   return true;
 }
 
+static std::string
+_screen_status (const render_frame &frame, const std::string &proof)
+{
+  std::string caption;
+  const auto line = [&] (const char *text)
+    {
+      if (!caption.empty ())
+        caption += '\n';
+      caption += text;
+    };
+  if (frame.display->proof)
+    {
+      g_autofree char *text
+          = g_strdup_printf (_ ("proof: %s"), proof.c_str ());
+      line (proof.empty () ? _ ("soft proof") : text);
+    }
+  if (const auto peak = frame.limited_peak ())
+    {
+      g_autofree char *text
+          = g_strdup_printf (_ ("display limited to %.0f of %.0f nits"),
+                             frame.display->monitor.settings.peak, *peak);
+      line (text);
+    }
+  if (frame.exceeds_display_gamut)
+    line (_ ("display gamut exceeded"));
+  return caption;
+}
+
 void
 darkroom::refresh_readings ()
 {
@@ -1590,19 +1620,16 @@ darkroom::refresh_readings ()
   if (samples)
     samples->refresh ();
   const auto result = primary.view->accepted ();
-  const bool active = result->frame->display->proof.has_value ();
-  if (active)
+  auto &caption = *gtk::attached<std::string> (screen_label);
+  caption = _screen_status (*result->frame, proof_name);
+  if (!caption.empty ())
     {
-      auto &caption = *gtk::attached<std::string> (proof_label);
-      g_autofree char *text
-          = g_strdup_printf (_ ("proof: %s"), proof_name.c_str ());
-      caption = proof_name.empty () ? _ ("soft proof") : text;
-      gtk_accessible_update_property (GTK_ACCESSIBLE (proof_label),
+      gtk_accessible_update_property (GTK_ACCESSIBLE (screen_label),
                                       GTK_ACCESSIBLE_PROPERTY_LABEL,
                                       caption.c_str (), -1);
-      gtk_widget_queue_draw (proof_label);
+      gtk_widget_queue_draw (screen_label);
     }
-  gtk_widget_set_visible (proof_label, active);
+  gtk_widget_set_visible (screen_label, !caption.empty ());
   const auto photo = current ();
   if (!photo || !primary.view->current (result->id)
       || photo->document.editor.current () != result->request->closure.root)
@@ -2005,14 +2032,16 @@ darkroom::poll ()
           {
             if (s->view->poll (
                     workers,
-                    [input = s->input, engine = execution] (
-                        request_ptr request, std::stop_token stop)
+                    [input = s->input, engine = execution,
+                     check_display = s == &primary] (request_ptr request,
+                                                     std::stop_token stop)
                       {
                         const auto image
                             = engine->render (request, *input, stop);
                         check_canceled (stop);
                         return std::make_shared<const render_frame> (
-                            make_frame (*request, image, input.get (), stop));
+                            make_frame (*request, image, input.get (), stop,
+                                        check_display));
                       },
                     progress.remote ()))
               {

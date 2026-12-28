@@ -16,9 +16,10 @@ namespace dt
 {
 render_frame
 make_frame (const render_request &request, const evaluated_image &image,
-            const decoded_image *original, std::stop_token stop)
+            const decoded_image *original, std::stop_token stop,
+            bool check_display)
 {
-  auto frame = make_frame (request, image);
+  auto frame = make_frame (request, image, check_display);
   const auto &raw = request.options.raw;
   if (!raw || frame.mask_displayed || image.channel
       || !original->integer_mosaic ()

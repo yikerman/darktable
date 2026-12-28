@@ -41,6 +41,7 @@ dt_device_kernels(dt_analysis picker_blur picker_summary picker_lch_summary hist
 
 add_library(dt_frame STATIC frame_output.cc delivery.cc)
 target_link_libraries(dt_frame PUBLIC dt_prepare dt_point PRIVATE dt_input_image dt_output_tags PkgConfig::LCMS2
+  dt_hl_display_gamut_cpu
   dt_hl_mask_display_cpu dt_hl_mask_range_cpu dt_hl_frame_rgb_cpu dt_hl_hdr_to_hdr_cpu dt_hl_gamut_flags_cpu dt_hl_restore_alpha_cpu
   dt_hl_device_summary_cpu dt_hl_gamut_plane_cpu dt_hl_gamut_warning_cpu dt_hl_ink_fraction_cpu dt_hl_pack_u8_cpu dt_hl_pack_u16_cpu)
 

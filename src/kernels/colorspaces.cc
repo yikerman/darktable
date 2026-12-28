@@ -7,6 +7,7 @@
 
 #include "core/color_types.h"
 #include "pointwise.h"
+#include "reduction.h"
 #include "transfer.h"
 
 namespace
@@ -116,6 +117,31 @@ public:
   }
 };
 
+class DisplayGamut : public Generator<DisplayGamut>
+{
+public:
+  Input<Buffer<float, 3>> input{ "input" };
+  Input<float[9]> matrix{ "matrix" };
+  Output<Buffer<int, 0>> count{ "count" };
+
+  void
+  generate ()
+  {
+    Var x, y, c;
+    const auto rgb = dt::transform (
+        matrix, { input (x, y, 0), input (x, y, 1), input (x, y, 2) });
+    // exclude rounding and near-black shades as in develop/frame.c:270-272
+    const Expr top = max (rgb[0], rgb[1], rgb[2]);
+    Func outside;
+    outside (x, y, c)
+        = cast<int> (top > .01f && min (rgb[0], rgb[1], rgb[2]) < -.02f * top);
+    dt::interleaved_rgba (input);
+    count () = dt::sum_channels (get_target (), input, outside, 1) (0);
+    if (get_target ().has_gpu_feature ())
+      count.gpu_single_thread ();
+  }
+};
+
 using SDRToRGB = Convert<SDRInput, dt::LinearRGB>;
 using FrameRGB = Convert<dt::LinearRGB, FrameTransfer>;
 using RGBToLab = Convert<dt::LinearRGB, ToLab>;
@@ -132,6 +158,7 @@ using TRCToTRC = Convert<dt::ProfileCurves<true>, dt::ProfileCurves<false>>;
 
 HALIDE_REGISTER_GENERATOR (SDRToRGB, dt_sdr_to_rgb)
 HALIDE_REGISTER_GENERATOR (FrameRGB, dt_frame_rgb)
+HALIDE_REGISTER_GENERATOR (DisplayGamut, dt_display_gamut)
 HALIDE_REGISTER_GENERATOR (RGBToLab, dt_rgb_to_lab)
 HALIDE_REGISTER_GENERATOR (LabToRGB, dt_lab_to_rgb)
 HALIDE_REGISTER_GENERATOR (HDRToLab, dt_hdr_to_lab)

@@ -276,6 +276,12 @@ window > box:not(.workspace) > box:last-child {
   color: var(--dt-text);
 }
 
+.screen-status {
+  font-family: "Roboto Light", "Roboto", "Segoe UI", "SF Pro Display Light",
+               "SF Pro Display", "Ubuntu Light", "Ubuntu", "IPAPGothic",
+               "Cantarell", "Arial Unicode MS", sans-serif;
+}
+
 .workspace .outer-border {
   background: var(--dt-line);
   color: var(--dt-accent);

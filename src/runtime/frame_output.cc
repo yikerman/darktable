@@ -13,6 +13,7 @@
 #include "runtime/point.h"
 
 #include "dt_hl_device_summary_cpu.h"
+#include "dt_hl_display_gamut_cpu.h"
 #include "dt_hl_frame_rgb_cpu.h"
 #include "dt_hl_gamut_flags_cpu.h"
 #include "dt_hl_gamut_plane_cpu.h"
@@ -573,8 +574,48 @@ _mark (const render_frame &frame, int scheme,
   return painted;
 }
 
+std::optional<float>
+render_frame::limited_peak () const
+{
+  if (!display)
+    return {};
+  const auto &proof = display->proof;
+  const auto peak
+      = proof ? std::min (delivery.settings.peak, proof->settings.peak)
+              : delivery.settings.peak;
+  // allow for uncertainty in the screen brightness (views/darkroom.c:848)
+  const auto headroom
+      = display->monitor.settings.peak / DT_HDR_REFERENCE_WHITE_NITS;
+  if (headroom * 1.01f < peak / DT_HDR_REFERENCE_WHITE_NITS)
+    return peak;
+  return {};
+}
+
+static bool
+_exceeds_display (const image_buffer &pixels, profile_type encoding,
+                  const bound_target &view, const bound_target &monitor)
+{
+  // only a conversion between distinct matrix encodings has this diagnostic
+  // (develop/frame.c:301-324). headroom and rendering intent are immaterial
+  if (view.profile && monitor.profile
+          ? view.profile->id () == monitor.profile->id ()
+          : view.settings.type == monitor.settings.type)
+    return false;
+  const auto primaries = delivery_primaries (monitor);
+  if (!primaries)
+    return false;
+  const auto m = matrix_between (output_primaries (encoding), *primaries);
+  auto count = Halide::Runtime::Buffer<int, 0>::make_scalar ();
+  if (dt_hl_display_gamut_cpu (pixels.raw (), m[0], m[1], m[2], m[3], m[4],
+                               m[5], m[6], m[7], m[8], count.raw_buffer ()))
+    throw std::runtime_error ("display gamut check failed");
+  const auto bounds = pixels.bounds ();
+  return count () > bounds.width * bounds.height / 1000;
+}
+
 render_frame
-make_frame (const render_request &request, const evaluated_image &image)
+make_frame (const render_request &request, const evaluated_image &image,
+            bool check_display)
 {
   _check_output (request, image);
   // non-RGB files are presented through linear Rec.2020 (colorout.c:897-905)
@@ -676,6 +717,7 @@ make_frame (const render_request &request, const evaluated_image &image)
         }
     }
 
+  bool exceeds = false;
   std::optional<image_buffer> monitor_codes;
   if (encoded && !display)
     monitor_codes = image.pixels;
@@ -719,6 +761,16 @@ make_frame (const render_request &request, const evaluated_image &image)
           scope = _scope (readout.relative ? *readout.relative : pixels,
                           encoding, request.delivery);
           scope->device = std::move (readout.device);
+        }
+      if (check_display && !overlay && !image.channel)
+        {
+          // develop/pixelpipe_hb.c:3940-3945 compares proof and print
+          // renditions with the screen as linear Rec.2020
+          const bool simulated
+              = display->proof
+                || delivery.device != device_kind::matrix_display;
+          exceeds = _exceeds_display (
+              pixels, encoding, simulated ? wide : delivery, display->monitor);
         }
       const auto monitor = _linear (display->monitor);
       if (monitor == DT_COLORSPACE_NONE)
@@ -785,7 +837,8 @@ make_frame (const render_request &request, const evaluated_image &image)
                       overlay,
                       image.readings,
                       {},
-                      std::move (scope) };
+                      std::move (scope),
+                      exceeds };
   if (warn)
     {
       const auto flags
