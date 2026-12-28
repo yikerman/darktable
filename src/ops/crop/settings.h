@@ -49,6 +49,7 @@ struct crop_settings
 
   // the visible part of the input, at least one sample
   pixel_rect area (pixel_rect input) const;
+  pixel_rect sampled_area (const operation_frame &frame) const;
   void set_area (pixel_rect input, pixel_rect area);
 };
 }

@@ -65,7 +65,7 @@ struct cache_key::inputs
   sample_grid grid;
   interpolation_filters filters;
   std::optional<mask_id> plane;
-  bool all_masks;
+  bool all_masks, resize_early;
   std::optional<operation_view> view;
   std::optional<output_variables> variables;
   std::set<instance_id> readings;
@@ -126,6 +126,7 @@ make_cache_key (const render_request &request, const decoded_image &original,
     key->format = { color_model::rgb, channel_role::alpha };
   key->plane = o.plane;
   key->all_masks = o.all_masks;
+  key->resize_early = o.resize_early;
   key->view = o.view;
   if (o.purpose == render_purpose::preview
       && o.quality == render_quality::full)

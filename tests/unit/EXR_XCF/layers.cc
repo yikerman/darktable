@@ -166,7 +166,8 @@ static void
 _tiff (pinned_export job, T half, T one, T alpha, unsigned count = 2)
 {
   job.output.compression = 6;
-  _layers (job, count);
+  if (!job.request->options.all_masks)
+    _layers (job, count);
   std::unique_ptr<TIFF, decltype (&TIFFClose)> file (
       TIFFOpen (job.output.path.c_str (), "r"), TIFFClose);
   auto *t = file.get ();
@@ -465,10 +466,110 @@ _xcf (const pinned_export &job, unsigned precision_code, int bytes,
 }
 #endif
 
+// the half-size tent has weights 1,3,3,1 over eight with repeated edges.
+// the green band and blue stripes become the same two masks as in _layers
+static void
+_resized (const cases::profile &paths)
+{
+  const auto path = paths.home / "double.tif";
+  {
+    auto file = cases::create_tiff (path);
+    auto *t = file.get ();
+    TIFFSetField (t, TIFFTAG_IMAGEWIDTH, 8);
+    TIFFSetField (t, TIFFTAG_IMAGELENGTH, 6);
+    TIFFSetField (t, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_RGB);
+    TIFFSetField (t, TIFFTAG_SAMPLEFORMAT, SAMPLEFORMAT_IEEEFP);
+    TIFFSetField (t, TIFFTAG_BITSPERSAMPLE, 32);
+    TIFFSetField (t, TIFFTAG_SAMPLESPERPIXEL, 4);
+    TIFFSetField (t, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
+    std::uint16_t extra = EXTRASAMPLE_UNASSALPHA;
+    TIFFSetField (t, TIFFTAG_EXTRASAMPLES, 1, &extra);
+    constexpr std::array green{ -.5f, 0.f, 0.f, 2.f, 2.f, -2.f };
+    constexpr std::array alpha{
+      .875f, .75f, .25f, .375f, .375f, 1.f, 1.f, 1.f
+    };
+    for (int y = 0; y < 6; ++y)
+      {
+        std::array<cases::rgba, 8> row;
+        for (int x = 0; x < 8; ++x)
+          row[x] = { x < 3 ? .3125f : .5f, green[y], x % 4 ? 0.f : 4.f,
+                     alpha[x] };
+        CHECK (TIFFWriteScanline (t, row.data (), y) >= 0);
+      }
+  }
+  const auto source = pinned_source::read (path).value ();
+  revision_resources assets;
+  assets.originals.emplace (source.id (), source);
+  edit image;
+  image.source = source.id ();
+  image.working = DT_COLORSPACE_LIN_REC709;
+  image.stack = { { { 4 }, exposure_settings{}, true, mask_id{ 5 }, .5f },
+                  { { 1 }, exposure_settings{}, true, mask_id{ 2 }, .5f } };
+  image.masks
+      = { { mask_id{ 5 },
+            mask{ .producer = { 4 },
+                  .value = threshold{ guide::input, channel::blue, 1.f },
+                  .name = "sky_1" } },
+          { mask_id{ 2 },
+            mask{ .producer = { 1 },
+                  .value = threshold{ guide::candidate, channel::green, .5f },
+                  .name = "foreground" } } };
+  const auto job = [&] (export_format format, const char *name)
+    {
+      render_options options{ { 0, 0, 4, 3 } };
+      options.grid.scale = .5;
+      options.filters.scaling = pixel_filter::bilinear;
+      options.resize_early = true;
+      options.all_masks = true;
+      export_output output{ paths.output / name, format };
+      output.metadata["title"] = "snow & sky";
+      cases::select_metadata (output);
+      auto request
+          = pin_export (cases::valid (image), assets, options, output,
+                        bind_target ({ DT_COLORSPACE_LIN_REC709, "",
+                                       DT_INTENT_PERCEPTUAL, 0, 203 }));
+      _save (request);
+      return request;
+    };
+  _tiff (job (export_format::tiff, "resized.tif"), .5f, 1.f, .75f);
+#ifdef DT_TEST_EXR
+  _exr (job (export_format::exr, "resized.exr"));
+#endif
+#ifdef DT_TEST_XCF
+  _xcf (job (export_format::xcf, "resized.xcf"), 600, 4, 0x3ea00000,
+        0x3f400000, 0x3f000000);
+#endif
+
+  for (auto &step : image.stack)
+    step.blend_enabled = false;
+  _tiff (job (export_format::tiff, "inactive.tif"), .5f, 1.f, .75f, 0);
+#ifdef DT_TEST_EXR
+  const auto plain = job (export_format::exr, "inactive.exr");
+  Imf::InputFile file (plain.output.path.c_str (), 1);
+  auto channel = file.header ().channels ().begin ();
+  for (auto name : { "A", "B", "G", "R" })
+    {
+      CHECK (channel != file.header ().channels ().end ()
+             && std::string_view (channel.name ()) == name);
+      ++channel;
+    }
+  CHECK (channel == file.header ().channels ().end ());
+#endif
+#ifdef DT_TEST_XCF
+  const auto xcf = job (export_format::xcf, "inactive.xcf");
+  const auto content = pinned_source::read (xcf.output.path).value ();
+  xcf_reader reader{ content.bytes (), 30 };
+  reader.properties ();
+  CHECK (reader.number (8) != 0 && reader.number (8) == 0
+         && reader.number (8) == 0);
+#endif
+}
+
 int
 main (int argc, char **argv)
 {
   cases::profile paths;
+  _resized (paths);
   const auto original = paths.home / "source.tif";
   cases::write_chart (original);
   const auto bytes = pinned_source::read (original).value ();

@@ -25,6 +25,23 @@ crop_settings::area (pixel_rect input) const
            std::max (edge (bottom, input.height) - y, 1) };
 }
 
+pixel_rect
+crop_settings::sampled_area (const operation_frame &frame) const
+{
+  if (!frame.native)
+    return area (frame.bounds);
+  // rounding both edges of a reduced frame can remove a whole column
+  const auto native = area (*frame.native);
+  const auto scaled = grid_map (native, 1, { frame.scale }).bounds ();
+  const auto left = std::round ((native.x - frame.native->x) * frame.scale);
+  const auto top = std::round ((native.y - frame.native->y) * frame.scale);
+  const auto width = std::min (scaled.width, frame.bounds.width);
+  const auto height = std::min (scaled.height, frame.bounds.height);
+  return { frame.bounds.x + std::min (int (left), frame.bounds.width - width),
+           frame.bounds.y + std::min (int (top), frame.bounds.height - height),
+           width, height };
+}
+
 void
 crop_settings::set_area (pixel_rect input, pixel_rect r)
 {
@@ -43,7 +60,7 @@ _valid (const crop_settings &p)
 static frame_change
 _geometry (const crop_settings &p, const operation_frame &input)
 {
-  const auto area = p.area (input.bounds);
+  const auto area = p.sampled_area (input);
   return { .bounds = { 0, 0, area.width, area.height },
            .forward
            = [area] (point_in<space::input> q) -> point_in<space::output>

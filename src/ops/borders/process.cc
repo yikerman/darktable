@@ -15,8 +15,8 @@ image_buffer
 borders (device_chain &chain, const image_buffer &input,
          const borders_settings &p, const operation_context &context)
 {
-  const auto [canvas, image]
-      = p.layout (context.frame.bounds, context.frame.scale);
+  const auto [canvas, image] = p.layout (
+      context.frame.bounds, context.frame.scale, context.frame.native);
   const int right = image.x + image.width, bottom = image.y + image.height;
   const int margin_x = std::min (image.x, canvas.width - right);
   const int margin_y = std::min (image.y, canvas.height - bottom);

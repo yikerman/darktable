@@ -232,8 +232,6 @@ struct stage_run
                     : pixels;
         if (!camera)
           layer = change_space (chain, *layer, source.working, image.working);
-        if (layer->grid () != current.grid ())
-          throw std::invalid_argument ("incompatible overlay samples");
         context.layer = &*layer;
       }
     if (step.op.spec->model != color_model::lab)
@@ -246,39 +244,18 @@ struct stage_run
   sampled_raster (const pinned_asset &asset, const prepared_step &producer)
   {
     const auto window = current.bounds ();
-    if (!output || !stage.resize)
+    if (!producer.raster_grid)
       return decode_raster (asset, window);
-    // a committed raster belongs to its producer at native resolution
-    auto frame = producer.frame;
-    frame.bounds = tag<space::input> (stage.resize->area);
-    frame.scale = 1;
+    const auto &map = *producer.raster_grid;
     const auto grid = current.grid ();
-    pixel_point origin{ double (frame.bounds.x), double (frame.bounds.y) };
-    for (const auto &step : std::span (stage.steps).subspan (*stage.output))
-      {
-        if (step.moves ())
-          {
-            // framing translates the photo by independently rounded offsets
-            // on the two grids
-            const auto native = step.op.geometry (frame);
-            const auto a = native.forward ({});
-            const auto b = step.change.forward ({});
-            origin.x += a.x - b.x / grid.scale;
-            origin.y += a.y - b.y / grid.scale;
-            frame.bounds = next (native.bounds);
-          }
-        if (step.index == producer.index)
-          break;
-      }
-    const frame_change map
-        = grid_map (frame.bounds, 1,
-                    { grid.scale, grid.offset_x + origin.x - frame.bounds.x,
-                      grid.offset_y + origin.y - frame.bounds.y });
+    const pixel_point origin{ map.area.x + map.grid.offset_x - grid.offset_x,
+                              map.area.y + map.grid.offset_y - grid.offset_y };
     const auto filter = request.options.filters.scaling;
     const auto reach = int (std::min (
         double (INT_MAX), std::ceil (sampling_radius (filter, grid.scale))));
     const auto need
-        = source_area (map, frame.bounds, tag<space::output> (window), reach);
+        = source_area (frame_change (map), tag<space::input> (map.area),
+                       tag<space::output> (window), reach);
     return resample (chain, decode_raster (asset, need), window, grid, filter,
                      origin);
   }
@@ -426,18 +403,21 @@ struct stage_run
       }
     if (image.input.kind == input_kind::rgb)
       current = clip_gamut (chain, current, image.color.gamut, image.working);
-    for (std::size_t i = input.first_step; i < stage.steps.size (); ++i)
+    for (std::size_t i = input.first_step;; ++i)
       {
         check_canceled (plan.stop);
+        if (stage.resize && i == stage.resize->before)
+          resize (stage.resize->map, input.windows.empty ()
+                                         ? stage.resize->map.bounds ()
+                                         : input.windows.back ());
+        // an analysis prefix can end immediately after resizing
+        if (i == stage.steps.size ())
+          break;
         const auto &step = stage.steps[i];
         if (camera && step.index >= working_start)
           enter_working ();
         if (i == stage.output)
           {
-            if (stage.resize)
-              resize (*stage.resize, input.windows.empty ()
-                                         ? stage.resize->bounds ()
-                                         : input.windows.back ());
             chain.read_host (current);
             gamut = output_gamut (request, current);
             current = output_rgb (request, current);

@@ -96,6 +96,7 @@ _fields (export_settings &s, record &fields, bool reading)
   field ("dpi", s.size.dpi);
   field ("scale", s.size.factor);
   field ("upscale", d.upscale);
+  field ("high_quality", d.high_quality);
   choice ("depth", d.depth, depth_names);
   choice ("dithering", d.dithering, std::array{ "none", "automatic" });
   field ("mask", d.mask);

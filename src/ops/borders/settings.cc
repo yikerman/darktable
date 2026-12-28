@@ -34,7 +34,8 @@ _basis (border_basis basis, pixel_rect input, bool constant)
 frame_change
 _geometry (const borders_settings &p, const operation_frame &frame)
 {
-  const auto [canvas, image] = p.layout (frame.bounds, frame.scale);
+  const auto [canvas, image]
+      = p.layout (frame.bounds, frame.scale, frame.native);
   const double dx = double (image.x) - frame.bounds.x;
   const double dy = double (image.y) - frame.bounds.y;
   return { tag<space::output> (canvas),
@@ -48,7 +49,8 @@ input_area
 _needs (const borders_settings &p, const operation_frame &frame,
         output_area window)
 {
-  const auto picture = p.layout (frame.bounds, frame.scale).image;
+  const auto picture
+      = p.layout (frame.bounds, frame.scale, frame.native).image;
   const int left = std::clamp (window.x - picture.x, 0, picture.width - 1);
   const int top = std::clamp (window.y - picture.y, 0, picture.height - 1);
   const int right = std::clamp (window.x + window.width - picture.x, left + 1,
@@ -68,11 +70,15 @@ _valid (const borders_settings &p)
 }
 
 border_layout
-borders_settings::layout (pixel_rect input, double scale) const
+borders_settings::layout (pixel_rect input, double scale,
+                          std::optional<pixel_rect> native) const
 {
+  // a reduced portrait can be square. decide orientation in the original
+  const auto frame = native.value_or (input);
+  const double rate = native ? 1 : scale;
   const bool constant = aspect == constant_border;
-  const double base = _basis (basis, input, constant) / scale;
-  const double w = input.width / scale, h = input.height / scale;
+  const double base = _basis (basis, frame, constant) / rate;
+  const double w = frame.width / rate, h = frame.height / rate;
   const double factor = 1. / (1. - size);
   double outer_width, outer_height;
   if (constant)
@@ -83,7 +89,7 @@ borders_settings::layout (pixel_rect input, double scale) const
     }
   else
     {
-      const double original = double (input.width) / input.height;
+      const double original = double (frame.width) / frame.height;
       const bool portrait
           = orientation == border_orientation::portrait
             || (orientation == border_orientation::automatic && original < 1);

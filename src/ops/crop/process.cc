@@ -15,7 +15,7 @@ image_buffer
 crop (device_chain &chain, const image_buffer &input, const crop_settings &p,
       const operation_context &context)
 {
-  const auto area = p.area (context.frame.bounds);
+  const auto area = p.sampled_area (context.frame);
   auto out = chain.allocate (context.window, input.format (),
                              { context.frame.scale });
   chain.submit (kernels::copy_window, input, area.x, area.y, out);

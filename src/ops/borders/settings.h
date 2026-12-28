@@ -45,6 +45,7 @@ struct borders_settings
   float frame_size = 0, frame_offset = .5f;
   std::array<float, 3> color{ 1, 1, 1 }, frame_color{};
 
-  border_layout layout (pixel_rect input, double scale = 1) const;
+  border_layout layout (pixel_rect input, double scale = 1,
+                        std::optional<pixel_rect> native = {}) const;
 };
 }

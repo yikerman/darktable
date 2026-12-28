@@ -269,6 +269,7 @@ delivery_options (const photo_delivery &delivery, const edit &image,
                           ratio (delivery.max_width, full.width),
                           ratio (delivery.max_height, full.height))));
       options.grid.scale = scale;
+      options.resize_early = !delivery.high_quality && scale < 1;
       options.region = photo_bounds (image, original, options);
       // the sampling grid covers partial edge pixels, file dimensions count
       // whole pixels

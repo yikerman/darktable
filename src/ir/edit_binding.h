@@ -175,6 +175,7 @@ struct operation_frame
   std::optional<pixel_rect> layer_bounds{};
   bool monochrome = false;
   bool raster = false; // a consumer needs this operation's raster plane
+  std::optional<pixel_rect> native{}; // before rounding onto the delivery grid
 };
 
 // what the samples between two operations are. a stack starts with what the

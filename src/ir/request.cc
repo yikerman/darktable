@@ -93,6 +93,10 @@ capture_request (const valid_edit &root, const revision_resources &available,
   if (options.purpose == render_purpose::export_file
       && (options.display || !options.unframed.empty () || options.view))
     throw std::invalid_argument ("view-only options on an export");
+  if (options.resize_early
+      && (options.purpose != render_purpose::export_file
+          || options.grid.scale >= 1))
+    throw std::invalid_argument ("early resizing requires a reduced export");
   if (options.all_masks
       && (options.purpose != render_purpose::export_file || options.plane))
     throw std::invalid_argument ("invalid mask layer selection");

@@ -1,1 +1,5 @@
 dt_test(EXPORT_SCALE_MASKS masks.cc dt_batch dt_import TIFF::TIFF)
+dt_test(EXPORT_SCALE resize.cc dt_batch dt_import TIFF::TIFF)
+if((DT_RAWSPEED OR DT_LIBRAW) AND EXISTS "${DT_RAW_FIXTURES}/mire1.cr2")
+  add_test(NAME EXPORT_SCALE_camera COMMAND test_EXPORT_SCALE "${DT_RAW_FIXTURES}/mire1.cr2")
+endif()

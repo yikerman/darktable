@@ -20,7 +20,7 @@ struct render_input
   image_buffer pixels;
   std::size_t first_step = 0; // in prepared_stage::steps
   // before each step and after the last, then the window after the optional
-  // resize before output effects. empty for complete frames
+  // resize. empty for complete frames
   std::vector<pixel_rect> windows{};
   bool observe = true;
 };

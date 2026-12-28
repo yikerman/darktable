@@ -33,6 +33,8 @@ struct prepared_step
   std::vector<std::size_t> measurements{}; // indices in render_options
 
   bool publish_mask = false;
+  std::optional<grid_map>
+      raster_grid{}; // committed on the producer's native frame
   reading_domain reading = reading_domain::none;
   bool
   measures_input () const
@@ -70,6 +72,12 @@ struct retained_input
   std::map<instance_id, image_buffer> masks{};
 };
 
+struct prepared_resize
+{
+  std::size_t before; // in prepared_stage::steps
+  grid_map map;
+};
+
 struct prepared_stage
 {
   revision_stage key;
@@ -83,9 +91,9 @@ struct prepared_stage
   std::shared_ptr<const raw_histogram> histogram{};
   std::shared_ptr<const camera_profile> camera{}; // of a sensor with one
   sensor_levels sensor_gains{ 1, 1, 1, 1 }; // before changes to RGB exposure
-  std::optional<std::size_t> output{}; // first step on the delivery grid
+  std::optional<std::size_t> output{};      // first step in output colors
   operation_readings readings{};       // of the retained sensor prefix
-  std::optional<grid_map> resize{};    // immediately before that step
+  std::optional<prepared_resize> resize{};
 };
 
 struct prepared_render
@@ -99,6 +107,7 @@ struct prepared_render
 
 // index in the authored stack. disabled ordinary steps do not end the suffix
 std::size_t output_start (const edit &image, const render_options &options);
+std::size_t resize_start (const edit &image, const render_options &options);
 
 bool monochrome_sensor (const valid_edit &image);
 sensor_readout read_sensor (const valid_edit &image, const input_facts &facts);

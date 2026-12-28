@@ -129,8 +129,8 @@ struct footprint
     result.push_back (stage.frame.bounds);
     if (stage.resize)
       {
-        result.push_back (stage.resize->bounds ());
-        result[*stage.output] = stage.resize->area;
+        result.push_back (stage.resize->map.bounds ());
+        result[stage.resize->before] = stage.resize->map.area;
       }
     return result;
   }
@@ -148,8 +148,17 @@ struct footprint
                                                 map.grid.scale))
             .value ();
       };
-    if (!stage.output && options.grid != grid ())
+    const auto before_resize = [&] (std::size_t i)
+      {
+        if (stage.resize && i == stage.resize->before)
+          {
+            result.back () = wanted;
+            wanted = needed (stage.resize->map);
+          }
+      };
+    if (!stage.resize && options.grid != grid ())
       wanted = needed (grid_map (stage.frame.bounds, 1, options.grid));
+    before_resize (stage.steps.size ());
     for (std::size_t i = stage.steps.size (); i > start; --i)
       {
         const auto &step = stage.steps[i - 1];
@@ -161,11 +170,7 @@ struct footprint
         result[i] = wanted;
         if (step.candidate && (step.apply || !step.op.spec->geometry))
           wanted = step.op.needs (step.frame, tag<space::output> (wanted));
-        if (stage.resize && i - 1 == *stage.output)
-          {
-            result.back () = wanted;
-            wanted = needed (*stage.resize);
-          }
+        before_resize (i - 1);
       }
     result[start] = wanted;
     return result;
@@ -198,10 +203,10 @@ struct footprint
     if (peak > limit - bytes)
       throw std::bad_alloc ();
     bytes += peak;
-    if (stage.resize || (!stage.output && options.grid != grid ()))
+    if (stage.resize || options.grid != grid ())
       {
         const auto source
-            = stage.resize ? windows[*stage.output] : windows.back ();
+            = stage.resize ? windows[stage.resize->before] : windows.back ();
         if (stage.resize)
           output = windows.back ();
         // geometry.cc computes both tap tables and the horizontal rows at root
@@ -350,11 +355,14 @@ struct tile_job
     prefix.steps.erase (prefix.steps.begin () + i + !before,
                         prefix.steps.end ());
     prefix.output.reset ();
-    prefix.resize.reset ();
+    if (prefix.resize && i < prefix.resize->before)
+      prefix.resize.reset ();
     for (auto &s : prefix.steps)
       s.reading = reading_domain::none;
     const footprint support (prefix);
-    const render_options local{ .region = region, .grid = support.grid () };
+    const render_options local{ .region = region,
+                                .grid = support.grid (),
+                                .filters = plan.request->options.filters };
     auto pixels = budget.allocate (region, format, local.grid, stop);
     tiles (support, local,
            [&] (pixel_rect tile, const auto &windows,

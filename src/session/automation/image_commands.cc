@@ -133,6 +133,7 @@ photo_delivery
 preview (const record &a, int extent)
 {
   photo_delivery delivery;
+  delivery.high_quality = true;
   delivery.profile
       = bind_target ({ DT_COLORSPACE_SRGB, "", DT_INTENT_PERCEPTUAL, 0,
                        DT_HDR_REFERENCE_WHITE_NITS });
@@ -238,6 +239,7 @@ image_stats (context &c, const record &a)
         check_canceled (stop);
         auto options
             = delivery_options (delivery, *root, decoded, color_model::rgb);
+        options.purpose = render_purpose::preview;
         options.variables = p.variables;
         for (const auto kind :
              { measurement_kind::picker, measurement_kind::histogram })

@@ -35,6 +35,21 @@ output_start (const edit &image, const render_options &options)
   return first;
 }
 
+std::size_t
+resize_start (const edit &image, const render_options &options)
+{
+  if (!options.resize_early)
+    return output_start (image, options);
+  const auto first = std::ranges::find_if (
+      image.stack,
+      [&] (const instance &item)
+        {
+          return operation (item.params.name).formats (image.input.kind).reads
+                 == picture::rgb;
+        });
+  return first - image.stack.begin ();
+}
+
 sensor_readout
 read_sensor (const valid_edit &image, const input_facts &facts)
 {
@@ -201,21 +216,53 @@ _output (prepared_stage &stage, const render_options &options)
                  && (step.candidate || !step.produce.empty ()
                      || (probe && probe->id == image.stack[step.index].id));
         });
-  if (effect == stage.steps.end ())
+  if (effect != stage.steps.end ())
+    stage.output = effect - stage.steps.begin ();
+  const auto from = options.resize_early
+                        ? std::ranges::lower_bound (
+                              stage.steps, resize_start (image, options), {},
+                              &prepared_step::index)
+                        : effect;
+  if (from == stage.steps.end ()
+      || options.grid == sample_grid{ from->frame.scale })
     return;
-  stage.output = effect - stage.steps.begin ();
-  if (options.grid == sample_grid{ effect->frame.scale })
-    return;
-  stage.frame = effect->frame;
-  stage.resize.emplace (stage.frame.bounds, 1, options.grid);
-  stage.frame.bounds = tag<space::input> (stage.resize->bounds ());
+  auto &resize
+      = stage.resize.emplace (std::size_t (from - stage.steps.begin ()),
+                              grid_map (from->frame.bounds, 1, options.grid));
+  stage.frame.bounds = tag<space::input> (resize.map.bounds ());
   stage.frame.scale = options.grid.scale;
-  for (auto &step : std::ranges::subrange (effect, stage.steps.end ()))
+  const auto grid = options.grid;
+  pixel_point origin{ double (resize.map.area.x), double (resize.map.area.y) };
+  for (auto &step : std::ranges::subrange (from, stage.steps.end ()))
     {
-      step.frame = stage.frame;
+      const auto native = std::move (step.change);
+      if (options.purpose == render_purpose::export_file)
+        step.frame.native = step.frame.bounds;
+      step.frame.bounds = stage.frame.bounds;
+      step.frame.scale = stage.frame.scale;
       step.change = step.apply ? step.op.geometry (step.frame)
                                : unchanged (step.frame.bounds);
       stage.frame.bounds = next (step.change.bounds);
+      if (step.moves ())
+        {
+          // follow the origin across independently rounded crops and framing
+          const auto p = step.change.reverse ({ -.5, -.5 });
+          const auto q
+              = native.forward ({ origin.x + (p.x + .5) / grid.scale - .5,
+                                  origin.y + (p.y + .5) / grid.scale - .5 });
+          origin = { q.x + .5, q.y + .5 };
+        }
+      if (std::ranges::any_of (step.produce,
+                               [&] (mask_id id)
+                                 {
+                                   return std::holds_alternative<asset_id> (
+                                       image.masks.at (id).value);
+                                 }))
+        step.raster_grid.emplace (
+            native.bounds, 1,
+            sample_grid{ grid.scale,
+                         grid.offset_x + origin.x - native.bounds.x,
+                         grid.offset_y + origin.y - native.bounds.y });
     }
 }
 

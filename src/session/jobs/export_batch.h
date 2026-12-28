@@ -62,7 +62,7 @@ struct photo_delivery
   std::optional<double> scale{};
   std::string mask{};
   interpolation_filters filters{};
-  bool all_masks = false;
+  bool high_quality = false, all_masks = false;
 };
 
 void validate_masks (const photo_delivery &delivery,

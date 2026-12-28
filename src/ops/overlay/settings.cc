@@ -54,7 +54,8 @@ s::placement (const operation_frame &frame, pixel_rect marker) const
   const float w = marker.width, h = marker.height;
   const auto [ratio, xbase, ybase]
       = source == overlay_source::stage && scale_base == overlay_scale::image
-            ? marker_scale{ scale / 100.f, float (frame.bounds.width),
+            ? marker_scale{ scale * float (frame.scale) / 100.f,
+                            float (frame.bounds.width),
                             float (frame.bounds.height) }
             : scale_marker (frame.bounds, marker, scale_base, scale_img,
                             scale_svg, scale);

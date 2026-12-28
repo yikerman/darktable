@@ -174,6 +174,7 @@ struct render_options
   bool scope = false;
   std::shared_ptr<const output_variables> variables{};
   bool all_masks = false;
+  bool resize_early = false;
 };
 
 inline bool

@@ -112,11 +112,13 @@ _projection (const edit &image, std::optional<instance_id> instance,
     {
       if (options.grid != sample_grid{ frame.scale })
         {
+          if (options.purpose == render_purpose::export_file)
+            frame.native = frame.bounds;
           append (grid_map (frame.bounds, 1, options.grid));
           frame.scale = options.grid.scale;
         }
     };
-  const auto first = output_start (image, options);
+  const auto first = resize_start (image, options);
   std::size_t i = 0;
   for (const auto &item : image.stack)
     {
@@ -128,7 +130,15 @@ _projection (const edit &image, std::optional<instance_id> instance,
           after = unchanged (frame.bounds);
         }
       if (const auto change = _change (item, frame, options))
-        append (*change);
+        {
+          if (frame.native)
+            {
+              const operation_frame native{ tag<space::input> (*frame.native),
+                                            1, frame.facts };
+              frame.native = _change (item, native, options)->bounds;
+            }
+          append (*change);
+        }
       if (item.id == options.through)
         break;
     }
