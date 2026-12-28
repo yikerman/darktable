@@ -89,6 +89,14 @@ changes (where available).
 
 ## Other Changes
 
+- Choose high quality resampling to apply edits at full resolution
+  before reducing an export. The desktop and command line use the
+  same preset and default to processing on the smaller grid.
+
+- Export all active masks as named layers in TIFF, OpenEXR and XCF.
+  The command line accepts `--hq` and `--export_masks` with values
+  of `true` or `false`.
+
 - Keep each preview and its grading controls matched to its display
   when moving windows between monitors.
 
