@@ -71,7 +71,8 @@ public:
   bool reveal (std::string_view name); // show and expand it
   void show (std::string_view name, bool visible);
   void expand (std::string_view name, bool expanded);
-  void menu (const std::string &name, GtkWidget *button);
+  void menu (const std::string &name, GtkWidget *button,
+             panel_presets presets = {});
   void move (std::string_view name,
              int delta); // among the visible ones of its side
   void reset ();         // the arrangement of this view

@@ -226,7 +226,7 @@ struct controls : std::enable_shared_from_this<controls>
         return true;
       }
     const auto p = context.find<vignette_settings> (id);
-    const auto view = frame.project (id);
+    const auto view = project_control (frame, context, id);
     if (!p || !view)
       return false;
     const auto pointer = view->reverse (frame.map.reverse ({ at.x, at.y }));
@@ -254,7 +254,7 @@ struct controls : std::enable_shared_from_this<controls>
   hover (std::optional<pointer_sample> at, const canvas_frame &frame)
   {
     const auto p = context.find<vignette_settings> (id);
-    const auto view = frame.project (id);
+    const auto view = project_control (frame, context, id);
     hovered = p && view && at ? _hit (screen_outline (frame, *view, *p), *at)
                               : std::nullopt;
     if (claim)
@@ -268,7 +268,7 @@ struct controls : std::enable_shared_from_this<controls>
   overlay (GtkSnapshot *snapshot, const canvas_frame &frame) const
   {
     const auto p = context.find<vignette_settings> (id);
-    const auto view = frame.project (id);
+    const auto view = project_control (frame, context, id);
     if (!p || !view)
       return;
     const auto shape = screen_outline (frame, *view, *p);
@@ -313,21 +313,21 @@ struct controls : std::enable_shared_from_this<controls>
   }
 
   void
-  toggle ()
+  take (bool wanted, bool activate)
   {
-    if (!bound)
+    if (!bound || wanted == bool (claim))
       return;
     const auto *p = context.find (id);
     if (!p)
       return;
-    if (!gtk_toggle_button_get_active (GTK_TOGGLE_BUTTON (tool)))
+    if (!wanted)
       {
         finish (true);
         claim.reset ();
         hovered.reset ();
         return;
       }
-    if (!p->enabled)
+    if (activate && !p->enabled)
       context.actions.send (context.editor.id (), set_enabled{ id, true });
     const auto call = [weak = weak_from_this ()] (auto fn)
       {
@@ -412,7 +412,9 @@ vignette_panel (const panel_context &context, instance_id id)
            [weak]
              {
                if (const auto s = weak.lock ())
-                 s->toggle ();
+                 s->take (gtk_toggle_button_get_active (
+                              GTK_TOGGLE_BUTTON (s->tool)),
+                          true);
              });
   return {
     .widget = panel.widget,
@@ -436,7 +438,10 @@ vignette_panel (const panel_context &context, instance_id id)
         [state] (bool on)
       {
         if (state->context.take_canvas)
-          gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (state->tool), on);
+          {
+            state->take (on, false);
+            gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (state->tool), on);
+          }
       }
   };
 }

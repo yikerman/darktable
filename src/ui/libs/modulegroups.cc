@@ -6,6 +6,7 @@
 */
 
 #include "ui/libs/modulegroups.hpp"
+#include "ui/libs/modulegroups_menu.hpp"
 
 #include <algorithm>
 #include <glib/gi18n.h>
@@ -15,12 +16,13 @@ namespace dt
 module_groups::module_groups (GtkBox *parent, module_layouts &layouts,
                               std::function<void (GtkWidget *)> menu,
                               std::function<void ()> filter,
-                              std::function<void ()> activate)
+                              std::function<void ()> activate,
+                              std::function<bool ()> allow_quick)
     : layouts (layouts),
       tabs (GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0))),
       entry (gtk_search_entry_new ()),
       presets (gtk_button_new_from_icon_name ("open-menu-symbolic")),
-      filter (std::move (filter))
+      filter (std::move (filter)), allow_quick (std::move (allow_quick))
 {
   auto *bar = GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0));
   gtk_widget_set_hexpand (GTK_WIDGET (tabs), true);
@@ -82,6 +84,8 @@ module_groups::~module_groups ()
 void
 module_groups::show (module_tab tab)
 {
+  if (tab == module_tab (module_view::quick) && !quick () && !allow_quick ())
+    tab = module_view::all;
   forced.clear ();
   layouts.show (tab);
   if (!query.empty ())
@@ -129,30 +133,31 @@ module_groups::rebuild ()
                         ? module_view::all
                         : tab);
             }));
-      bind_input (button,
-                  { .secondary = [this, tab, button] (pointer_sample)
-                      {
-                        if (tab != module_tab (module_view::active))
-                          return manage ();
-                        const auto active = [this] (bool history)
-                          {
-                            auto next = layouts.active ();
-                            next.history = history;
-                            layouts.modify (std::move (next));
-                            show (module_view::active);
-                          };
-                        const bool all
-                            = layouts.tab () == module_tab (module_view::all);
-                        const bool history = layouts.active ().history;
-                        popup_menu (
-                            button,
+      bind_input (
+          button,
+          { .secondary = [this, tab, button] (pointer_sample)
+              {
+                if (tab != module_tab (module_view::active))
+                  return module_group_menu (button, layouts, tab,
+                                            [this] { show (layouts.tab ()); });
+                const auto active = [this] (bool history)
+                  {
+                    auto next = layouts.active ();
+                    next.history = history;
+                    layouts.modify (std::move (next));
+                    show (module_view::active);
+                  };
+                const bool all
+                    = layouts.tab () == module_tab (module_view::all);
+                const bool history = layouts.active ().history;
+                popup_menu (button,
                             { { _ ("show all modules"),
                                 [this] { show (module_view::all); }, all },
                               { _ ("show active and history modules"),
                                 [active] { active (true); }, !all && history },
                               { _ ("show active modules only"), [active]
                                   { active (false); }, !all && !history } });
-                      } });
+              } });
     };
   const bool single = layout.search && layout.groups.empty ();
   if (!single)
@@ -207,9 +212,10 @@ bool
 module_groups::visible (std::string_view name, bool enabled, bool in_history,
                         const std::string &label) const
 {
-  return forced == name
-         || layouts.active ().visible (layouts.tab (), name, enabled,
-                                       in_history, query, label);
+  if (!forced.empty ())
+    return forced == name;
+  return layouts.active ().visible (layouts.tab (), name, enabled, in_history,
+                                    query, label);
 }
 
 void
@@ -219,6 +225,8 @@ module_groups::reveal (std::string_view operation)
   for (std::size_t i = 0; i < groups.size (); ++i)
     if (groups[i].modules.contains (operation))
       return show (i);
+  if (!query.empty ())
+    gtk_editable_set_text (GTK_EDITABLE (entry), "");
   forced = operation;
   sync ();
   filter ();

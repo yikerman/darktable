@@ -112,6 +112,9 @@ _attach (const owner &p, GVariant *selected = nullptr)
       g_object_unref (action);
     };
   add (g_simple_action_new ("activate", G_VARIANT_TYPE_UINT32));
+  auto *disabled = g_simple_action_new ("disabled", G_VARIANT_TYPE_UINT32);
+  g_simple_action_set_enabled (disabled, false);
+  add (disabled);
   if (selected)
     add (g_simple_action_new_stateful ("select", G_VARIANT_TYPE_UINT32,
                                        selected));
@@ -212,8 +215,11 @@ popup_menu (GtkWidget *receiver, std::vector<menu_action> actions,
           if (*action.selected)
             selected = i;
         }
-      g_menu_item_set_action_and_target (
-          item, action.selected ? "prompt.select" : "prompt.activate", "u", i);
+      g_menu_item_set_action_and_target (item,
+                                         !action.activate  ? "prompt.disabled"
+                                         : action.selected ? "prompt.select"
+                                                           : "prompt.activate",
+                                         "u", i);
       g_menu_append_item (section ? section : model, item);
       g_object_unref (item);
     }

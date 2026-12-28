@@ -91,6 +91,7 @@ public:
   std::string capture () const;
   void apply (const std::string &value);
   void select (const std::string &name);
+  void refresh_workflow ();
   void auto_apply (const metadata_fields &facts);
   void modify (module_layout layout);
   module_tab tab () const;

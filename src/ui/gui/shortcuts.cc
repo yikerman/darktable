@@ -733,10 +733,21 @@ controller::dispatch (event next)
       const auto base = image->document.editor.accepted ();
       if (image->document.editor.dragging ())
         return false;
+      if (auto *panels = room->panels ();
+          panels
+          && (!panels->available (target.operation)
+              || target.effect == shortcut_effect::focus))
+        {
+          if (!panels->toggle (target.operation, id))
+            return false;
+          // consume repeats and the matching release without opening a field
+          // editor
+          if (next.action == phase::press)
+            held.emplace (_identity (input), [] (desk &) {});
+          return true;
+        }
       if (target.name.empty ())
         {
-          if (target.effect == shortcut_effect::focus && room->panels ())
-            return room->panels ()->toggle (target.operation, id);
           if (!id)
             return room->add_operation (target.operation);
           if (target.effect == shortcut_effect::toggle)

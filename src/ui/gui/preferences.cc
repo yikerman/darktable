@@ -13,6 +13,7 @@
 #include "ui/gui/presets.hpp"
 #include "ui/gui/shortcuts.hpp"
 #include "ui/gui/view_router.hpp"
+#include "ui/views/darkroom.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -159,6 +160,11 @@ _apply_processing (desk &d)
   d.set_engine (std::make_shared<render_dispatch> (options));
   set_workflow (d.store (), pixel_workflow (s.get (workflow_choice)),
                 s.get (per_camera));
+  if (auto *room = d.editor ())
+    {
+      room->layouts ().refresh_workflow ();
+      room->set_panels (editor_panels ());
+    }
 }
 
 void

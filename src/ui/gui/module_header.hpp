@@ -42,20 +42,37 @@ inline const setting<bool> module_warnings{
   "plugins/darkroom", "show_warnings", N_ ("show warning messages"), true
 };
 
+inline const setting<int> header_buttons{
+  "darkroom/ui",
+  "hide_header_buttons",
+  N_ ("show right-side buttons in processing module headers"),
+  0,
+  0,
+  7,
+  { { 0, N_ ("always"), "always" },
+    { 1, N_ ("active"), "active" },
+    { 2, N_ ("dim"), "dim" },
+    { 3, N_ ("auto"), "auto" },
+    { 4, N_ ("fade"), "fade" },
+    { 5, N_ ("fit"), "fit" },
+    { 6, N_ ("smooth"), "smooth" },
+    { 7, N_ ("glide"), "glide" } }
+};
+
 struct module_header
 {
   GtkWidget *heading, *menu;
   GtkWidget *instances, *reset, *warning, *entry;
+  bool reverse_single () const;
   void rename (const std::string &name) const;
-  void update (const std::string &name, const char *notice) const;
+  void update (const std::string &name, const char *notice, int buttons) const;
 };
 
-module_header add_module_header (GtkWidget *heading, GtkWidget *menu,
-                                 std::function<void ()> instances,
-                                 std::function<void ()> reset,
-                                 std::function<void ()> automatic,
-                                 std::function<void ()> rename,
-                                 std::function<void (std::string)> accept);
+module_header add_module_header (
+    GtkWidget *heading, GtkWidget *menu, const char *title,
+    std::function<void ()> secondary, std::function<void ()> instances,
+    std::function<void ()> reset, std::function<void ()> automatic,
+    std::function<void ()> rename, std::function<void (std::string)> accept);
 void scroll_to_header (GtkWidget *heading);
 GtkWidget *module_field (GtkWidget *root, std::string_view key);
 struct panel_content;

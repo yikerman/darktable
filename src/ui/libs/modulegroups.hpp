@@ -192,6 +192,7 @@ struct module_hooks
   std::function<void ()> redraw_canvas{};
   const ops::harmony_panel_services *harmony = nullptr;
   decltype (panel_context::may_display_mask) may_display_mask{};
+  std::function<bool (instance_id)> editing_mask{};
   module_layouts *layouts = nullptr;
   std::function<void (GtkWidget *)> layout_menu{};
   std::function<void (GtkWidget *, GtkWidget *,
@@ -210,7 +211,8 @@ public:
   module_groups (GtkBox *parent, module_layouts &layouts,
                  std::function<void (GtkWidget *)> menu,
                  std::function<void ()> filter,
-                 std::function<void ()> activate);
+                 std::function<void ()> activate,
+                 std::function<bool ()> allow_quick);
   ~module_groups ();
   module_groups (const module_groups &) = delete;
   void rebuild ();
@@ -228,6 +230,7 @@ private:
   GtkWidget *entry;
   GtkWidget *presets;
   std::function<void ()> filter;
+  std::function<bool ()> allow_quick;
   std::string query, forced;
   std::map<module_tab, GtkToggleButton *> buttons;
   gtk::connections links, group_links;
@@ -266,6 +269,7 @@ public:
   void place (const std::array<GtkBox *, 4> &boxes,
               std::function<void (panel_page)> reveal);
   module_groups &groups ();
+  void refresh ();
   settings initial (std::string_view operation) const;
   bool available (std::string_view operation) const;
   bool toggle (std::string_view operation, std::optional<instance_id> target);

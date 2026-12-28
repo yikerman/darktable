@@ -252,7 +252,7 @@ struct controls : std::enable_shared_from_this<controls>
   std::optional<placement>
   placed (const canvas_frame &frame) const
   {
-    const auto view = frame.project (id);
+    const auto view = project_control (frame, context, id);
     if (!view || !context.find (id))
       return {};
     const auto area = current ().area (view->bounds);
@@ -410,7 +410,7 @@ struct controls : std::enable_shared_from_this<controls>
   }
 
   void
-  take (bool wanted)
+  take (bool wanted, bool activate)
   {
     if (!attached || wanted == bool (claim))
       return;
@@ -420,7 +420,8 @@ struct controls : std::enable_shared_from_this<controls>
         claim.reset ();
         return;
       }
-    if (const auto *item = context.find (id); item && !item->enabled)
+    if (const auto *item = context.find (id);
+        activate && item && !item->enabled)
       context.actions.send (context.editor.id (), set_enabled{ id, true });
     const auto weak = weak_from_this ();
     const auto call = [weak] (auto run)
@@ -557,7 +558,8 @@ _tools (const std::shared_ptr<controls> &s)
             [] (controls &s)
               {
                 s.take (
-                    gtk_toggle_button_get_active (GTK_TOGGLE_BUTTON (s.tool)));
+                    gtk_toggle_button_get_active (GTK_TOGGLE_BUTTON (s.tool)),
+                    true);
               });
   auto *reset = gtk_button_new_with_label (_ ("reset area"));
   _connect (s, reset, "clicked",
@@ -625,7 +627,10 @@ _panel (const panel_context &context, instance_id id, bool quick)
                        s->aspect };
   if (s->tool && context.take_canvas)
     panel.focus = [s] (bool on)
-      { gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (s->tool), on); };
+      {
+        s->take (on, false);
+        gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (s->tool), on);
+      };
   return panel;
 }
 }

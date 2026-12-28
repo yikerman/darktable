@@ -707,6 +707,11 @@ darkroom::bind_panels ()
       report (notice);
       return false;
     };
+  hooks.editing_mask = [this] (instance_id id)
+    {
+      return masks->displaying (id) || masks->editing (id)
+             || (picker && picker->measurement.through == id);
+    };
   hooks.blend = [this] (GtkBox *header, GtkBox *body, instance_id id)
     { masks->attach (header, body, id); };
   modules = std::make_unique<panel_stack> (

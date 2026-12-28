@@ -27,7 +27,7 @@ namespace dt
 {
 namespace
 {
-constexpr const char *page_names[]{ "modules", "quick", "history",
+constexpr const char *page_names[]{ "modules", "modulegroups", "history",
                                     "masks" }; // by panel_page
 
 constexpr std::array displays{
@@ -425,8 +425,29 @@ struct editing : std::enable_shared_from_this<editing>
     auto hooks = d.modules ();
     hooks.bind_move = labels::bind_row_move;
     hooks.layouts = &layouts;
-    hooks.layout_menu
-        = [&d] (GtkWidget *button) { d.panels ().menu ("modules", button); };
+    hooks.layout_menu = [this] (GtkWidget *button)
+      {
+        auto &room = *this->room;
+        auto &layouts = this->layouts;
+        owner.panels ().menu ("modulegroups", button,
+                              { module_layouts::kind,
+                                [&layouts] { return layouts.capture (); },
+                                [&room, &layouts] (const auto &value)
+                                  {
+                                    layouts.apply (value);
+                                    if (auto *p = room.panels ())
+                                      {
+                                        p->groups ().rebuild ();
+                                        p->groups ().show (layouts.tab ());
+                                      }
+                                  },
+                                layouts.builtins (),
+                                [&room]
+                                  {
+                                    if (auto *p = room.panels ())
+                                      p->groups ().manage ();
+                                  } });
+      };
     hooks.report = [&d] (const auto &message)
       { d.report (message, severity::warning); };
     hooks.create_style = [&d] { d.run ("history/create style from history"); };
@@ -456,8 +477,13 @@ struct editing : std::enable_shared_from_this<editing>
                 if (owner.browse ().edit_target ())
                   update ();
               },
-            .reveal = [&d] (panel_page page)
-              { d.panels ().reveal (page_names[unsigned (page)]); },
+            .reveal =
+                [&d] (panel_page page)
+              {
+                if (page == panel_page::modules)
+                  d.panels ().reveal ("modulegroups");
+                d.panels ().reveal (page_names[unsigned (page)]);
+              },
             .modules = std::move (hooks),
             .display_changed =
                 [this, &d]
@@ -576,30 +602,7 @@ _page (panel_page page, const char *label, panel_side side, int position,
                [page] (desk &d)
              {
                auto &room = *d.editor ();
-               panel_instance panel{ room.page (page) };
-               if (page == panel_page::modules)
-                 {
-                   auto &layouts = room.layouts ();
-                   panel.presets
-                       = { module_layouts::kind,
-                           [&layouts] { return layouts.capture (); },
-                           [&room, &layouts] (const auto &value)
-                             {
-                               layouts.apply (value);
-                               if (auto *p = room.panels ())
-                                 {
-                                   p->groups ().rebuild ();
-                                   p->groups ().show (layouts.tab ());
-                                 }
-                             },
-                           layouts.builtins (),
-                           [&room]
-                             {
-                               if (auto *p = room.panels ())
-                                 p->groups ().manage ();
-                             } };
-                 }
-               return panel;
+               return panel_instance{ room.page (page) };
              },
            .expanded = expanded,
            .shown = page != panel_page::masks,
@@ -839,7 +842,17 @@ extern const part scopes{
 };
 extern const part modules{
   .panels
-  = { _page (panel_page::modules, N_ ("modules"), panel_side::right, 20, true,
+  = { { .name = "modulegroups",
+        .label = N_ ("module groups"),
+        .views = { "darkroom" },
+        .side = panel_side::right,
+        .position = 10,
+        .build = [] (desk &d)
+          { return panel_instance{ d.editor ()->page (panel_page::quick) }; },
+        .heading = false,
+        .slot = panel_slot::start,
+        .help = "darkroom/organization/manage-module-layouts/" },
+      _page (panel_page::modules, N_ ("modules"), panel_side::right, 20, true,
              "darkroom/organization/manage-module-layouts/") },
   .actions
   = { _edit ("search modules", N_ ("search modules"), {}, 0,
@@ -863,7 +876,12 @@ extern const part modules{
   = { { "modules",
         N_ ("modules"),
         { &single_module, &group_only, &activate_expand, &scroll_to_module,
-          &automatic_name, &rename_new, &module_warnings } } }
+          &automatic_name, &rename_new, &module_warnings, &header_buttons },
+        [] (desk &d)
+          {
+            if (auto *room = d.editor (); room && room->panels ())
+              room->panels ()->refresh ();
+          } } }
 };
 extern const part history{
   .panels

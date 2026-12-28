@@ -416,6 +416,20 @@ window > box:not(.workspace) > box:last-child {
   -gtk-icon-size: 14px;
 }
 
+.workspace .module-header > checkbutton.module-power > check {
+  -gtk-icon-source: -gtk-icontheme("system-shutdown-symbolic");
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  color: currentColor;
+  opacity: .3;
+}
+
+.workspace .module-header > checkbutton.module-power:checked > check,
+.workspace .module-header > checkbutton.module-power:hover > check {
+  opacity: 1;
+}
+
 .workspace .module-header .panel-toggle {
   font-size: 1.1em;
   color: var(--dt-text);

@@ -880,7 +880,6 @@ struct controls : std::enable_shared_from_this<controls>
               });
         gtk_box_append (GTK_BOX (row), chooser);
         gtk_box_append (GTK_BOX (box), row);
-        links.push_back (gtk::connect (box, "map", [this] { take (); }));
         links.push_back (gtk::connect (box, "unmap",
                                        [this]
                                          {
@@ -917,18 +916,31 @@ _panel (const panel_context &context, instance_id id, bool quick)
     return field_panel (context, id, quick);
   auto state = std::make_shared<controls> (context, id);
   state->build (quick);
-  return { state->box, [state] { state->unbind (); },
-           [state] (const instance &item)
-             {
-               if (state->bound)
-                 state->refresh (item.params.as<s> ());
-             },
-           state->sliders.front ().first,
-           [state, quick]
-             {
-               if (!quick)
-                 state->select (mode::none);
-             } };
+  panel_content panel{ state->box, [state] { state->unbind (); },
+                       [state] (const instance &item)
+                         {
+                           if (state->bound)
+                             state->refresh (item.params.as<s> ());
+                         },
+                       state->sliders.front ().first,
+                       [state, quick]
+                         {
+                           if (!quick)
+                             state->select (mode::none);
+                         } };
+  if (!quick)
+    panel.focus = [state] (bool on)
+      {
+        if (on)
+          state->take ();
+        else
+          {
+            state->claim.reset ();
+            state->cancel ();
+            state->shown.reset ();
+          }
+      };
+  return panel;
 }
 }
 

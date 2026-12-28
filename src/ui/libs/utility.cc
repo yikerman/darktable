@@ -697,7 +697,8 @@ _presets (GtkWidget *button, desk &d, const panel_presets &presets,
 }
 
 void
-panel_host::menu (const std::string &name, GtkWidget *button)
+panel_host::menu (const std::string &name, GtkWidget *button,
+                  panel_presets presets)
 {
   auto *p = find (name);
   if (!p)
@@ -705,6 +706,8 @@ panel_host::menu (const std::string &name, GtkWidget *button)
   if (!p->content)
     build (*p);
   auto &panel = *p->content;
+  if (presets.capture)
+    panel.presets = std::move (presets);
   std::vector<menu_action> entries;
   if (panel.presets.capture)
     _presets (button, owner, panel.presets, last_preset[panel.presets.kind],

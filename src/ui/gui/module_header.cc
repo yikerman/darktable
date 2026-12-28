@@ -8,10 +8,88 @@
 #include "ui/gui/module_header.hpp"
 #include "ui/gui/desktop/input.h"
 
+#include <algorithm>
+#include <array>
+
 namespace dt
 {
+namespace
+{
+struct button_visibility
+{
+  std::array<GtkWidget *, 3> buttons;
+  GtkWidget *heading;
+  int mode = 0;
+  bool over = false;
+  gtk::source resize{};
+  int button_width = 1;
+
+  void
+  update ()
+  {
+    if (!gtk_widget_get_visible (heading))
+      {
+        for (auto *w : buttons)
+          gtk_widget_set_visible (w, false);
+        return;
+      }
+    const int width = gtk_widget_get_width (gtk_widget_get_parent (heading));
+    double space = 0;
+    if (mode >= 5 && !over)
+      {
+        int name = 0;
+        gtk_widget_measure (heading, GTK_ORIENTATION_HORIZONTAL, -1, nullptr,
+                            &name, nullptr, nullptr);
+        space = gtk_widget_get_width (heading) - name;
+        for (auto *w : buttons)
+          if (gtk_widget_get_visible (w))
+            {
+              int minimum = 0;
+              gtk_widget_measure (w, GTK_ORIENTATION_HORIZONTAL, -1, &minimum,
+                                  nullptr, nullptr, nullptr);
+              button_width = std::max (minimum, button_width);
+              space += minimum;
+            }
+      }
+    for (auto *w : buttons)
+      {
+        double alpha = 1;
+        if (!over)
+          switch (mode)
+            {
+            case 1:
+              alpha = 0;
+              break;
+            case 2:
+              alpha = .3;
+              break;
+            case 3:
+              alpha = width >= 250 ? 1 : 0;
+              break;
+            case 4:
+              alpha = (width - 250) / 100.;
+              break;
+            case 5:
+              alpha = space >= 3 * button_width ? 1 : 0;
+              break;
+            case 6:
+              alpha = space / (3 * button_width);
+              break;
+            case 7:
+              alpha = space / button_width;
+              space -= button_width;
+              break;
+            }
+        gtk_widget_set_visible (w, alpha > 0);
+        gtk_widget_set_opacity (w, std::clamp (alpha, 0., 1.));
+      }
+  }
+};
+}
+
 module_header
-add_module_header (GtkWidget *heading, GtkWidget *menu,
+add_module_header (GtkWidget *heading, GtkWidget *menu, const char *title,
+                   std::function<void ()> secondary,
                    std::function<void ()> instances,
                    std::function<void ()> reset,
                    std::function<void ()> automatic,
@@ -26,21 +104,61 @@ add_module_header (GtkWidget *heading, GtkWidget *menu,
       next = w;
       return w;
     };
-  auto *entry = add (gtk_entry_new ());
+  auto *editor = add (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 4));
+  auto *operation = gtk_label_new (title);
+  gtk_label_set_ellipsize (GTK_LABEL (operation), PANGO_ELLIPSIZE_END);
+  gtk_label_set_max_width_chars (GTK_LABEL (operation), 17);
+  auto *entry = gtk_entry_new ();
+  gtk_box_append (GTK_BOX (editor), operation);
+  gtk_box_append (GTK_BOX (editor), entry);
   gtk_editable_set_width_chars (GTK_EDITABLE (entry), 0);
   gtk_entry_set_max_length (GTK_ENTRY (entry), 127);
   gtk_widget_set_hexpand (entry, true);
-  gtk_widget_set_visible (entry, false);
+  gtk_widget_set_visible (editor, false);
   gtk_widget_set_name (entry, "instance-name");
   auto *warning
       = add (gtk_image_new_from_icon_name ("dialog-warning-symbolic"));
   auto *multi = add (gtk_button_new_from_icon_name ("edit-copy-symbolic"));
-  gtk_widget_set_tooltip_text (multi, _ ("multiple instances actions"));
+  gtk_widget_set_tooltip_text (multi, _ ("multiple instance actions"));
   auto *defaults = add (gtk_button_new_from_icon_name ("edit-undo-symbolic"));
   gtk_widget_set_tooltip_text (
       defaults,
       _ ("reset parameters\nctrl+click to reapply any automatic presets"));
   gtk_widget_set_tooltip_text (menu, _ ("presets"));
+  auto &visibility = gtk::attach<button_visibility> (
+      header, std::array{ menu, defaults, multi }, heading);
+  auto *watch = gtk_event_controller_motion_new ();
+  gtk::on (watch, "enter",
+           [&visibility]
+             {
+               visibility.over = true;
+               visibility.update ();
+             });
+  gtk::on (watch, "leave",
+           [&visibility]
+             {
+               visibility.over = false;
+               visibility.update ();
+             });
+  gtk_widget_add_controller (GTK_WIDGET (header), watch);
+  auto *size = gtk_drawing_area_new ();
+  gtk_widget_set_can_target (size, false);
+  auto *overlay = GTK_OVERLAY (gtk_overlay_new ());
+  auto label = gtk::hold (gtk_button_get_child (GTK_BUTTON (heading)));
+  gtk_button_set_child (GTK_BUTTON (heading), GTK_WIDGET (overlay));
+  gtk_overlay_set_child (overlay, label.get ());
+  gtk_overlay_add_overlay (overlay, size);
+  gtk::on (size, "resize",
+           [parent = gtk::weak (header)]
+             {
+               if (parent)
+                 {
+                   auto *state
+                       = gtk::attached<button_visibility> (parent.get ());
+                   if (state->mode >= 3)
+                     state->resize = gtk::idle ([state] { state->update (); });
+                 }
+             });
   gtk::on (multi, "clicked", std::move (instances));
   gtk::on (defaults, "clicked", std::move (reset));
   bind_input (
@@ -54,36 +172,39 @@ add_module_header (GtkWidget *heading, GtkWidget *menu,
             automatic ();
             return true;
           } });
-  bind_input (heading,
-              { .secondary =
-                    [weak = gtk::weak (menu)] (pointer_sample)
-                  {
-                    if (weak)
-                      gtk_widget_activate (weak.get ());
-                  },
-                .capture = true,
-                .event =
-                    [rename] (GdkEvent *event)
-                  {
-                    if (gdk_event_get_event_type (event) != GDK_BUTTON_PRESS
-                        || gdk_button_event_get_button (event)
-                               != GDK_BUTTON_PRIMARY)
-                      return false;
-                    auto mods = gdk_event_get_modifier_state (event)
-                                & gtk_accelerator_get_default_mod_mask ();
-                    if (mods != GDK_ALT_MASK && mods != GDK_CONTROL_MASK)
-                      return false;
-                    rename ();
-                    return true;
-                  } });
+  bind_input (menu, { .secondary = [menu] (pointer_sample)
+                        { gtk_widget_activate (menu); } });
+  auto &shift = gtk::attach<bool> (heading);
+  bind_input (
+      heading,
+      { .secondary = [secondary = std::move (secondary)] (pointer_sample)
+          { secondary (); },
+        .capture = true,
+        .event =
+            [rename, &shift] (GdkEvent *event)
+          {
+            if (gdk_event_get_event_type (event) != GDK_BUTTON_PRESS
+                || gdk_button_event_get_button (event) != GDK_BUTTON_PRIMARY)
+              return false;
+            auto mods = gdk_event_get_modifier_state (event)
+                        & gtk_accelerator_get_default_mod_mask ();
+            shift = mods == GDK_SHIFT_MASK;
+            if (mods != GDK_ALT_MASK && mods != GDK_CONTROL_MASK)
+              return false;
+            rename ();
+            return true;
+          } });
   const auto finish
       = [heading = gtk::weak (heading), entry, accept] (bool save)
     {
-      if (!heading || !gtk_widget_get_visible (entry))
+      auto *box = gtk_widget_get_parent (entry);
+      if (!heading || !box || !gtk_widget_get_visible (box))
         return;
       const std::string text = gtk_editable_get_text (GTK_EDITABLE (entry));
-      gtk_widget_set_visible (entry, false);
+      gtk_widget_set_visible (box, false);
       gtk_widget_set_visible (heading.get (), true);
+      gtk::attached<button_visibility> (gtk_widget_get_parent (heading.get ()))
+          ->update ();
       if (save)
         accept (text);
     };
@@ -103,20 +224,34 @@ add_module_header (GtkWidget *heading, GtkWidget *menu,
   return { heading, menu, multi, defaults, warning, entry };
 }
 
+bool
+module_header::reverse_single () const
+{
+  return std::exchange (*gtk::attached<bool> (heading), false);
+}
+
 void
 module_header::rename (const std::string &name) const
 {
   gtk_editable_set_text (GTK_EDITABLE (entry), name.c_str ());
   gtk_widget_set_visible (heading, false);
-  gtk_widget_set_visible (entry, true);
+  gtk::attached<button_visibility> (gtk_widget_get_parent (heading))
+      ->update ();
+  gtk_widget_set_visible (gtk_widget_get_parent (entry), true);
   gtk_widget_grab_focus (entry);
   gtk_editable_select_region (GTK_EDITABLE (entry), 0, -1);
 }
 
 void
-module_header::update (const std::string &name, const char *notice) const
+module_header::update (const std::string &name, const char *notice,
+                       int buttons) const
 {
-  auto *label = GTK_LABEL (gtk_button_get_child (GTK_BUTTON (heading)));
+  auto *state
+      = gtk::attached<button_visibility> (gtk_widget_get_parent (heading));
+  if (std::exchange (state->mode, buttons) != buttons)
+    state->update ();
+  auto *label = GTK_LABEL (gtk_overlay_get_child (
+      GTK_OVERLAY (gtk_button_get_child (GTK_BUTTON (heading)))));
   if (name != gtk_label_get_text (label))
     {
       gtk_label_set_text (label, name.c_str ());
@@ -134,6 +269,8 @@ scroll_to_header (GtkWidget *heading)
       heading,
       [heading, settled = false] () mutable
         {
+          if (!gtk_toggle_button_get_active (GTK_TOGGLE_BUTTON (heading)))
+            return false;
           auto *scroll
               = gtk_widget_get_ancestor (heading, GTK_TYPE_SCROLLED_WINDOW);
           graphene_rect_t bounds;

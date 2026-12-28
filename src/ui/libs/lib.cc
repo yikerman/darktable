@@ -6,6 +6,7 @@
 */
 
 #include "ir/prepare.h"
+#include "ops/channelmixerrgb/settings.h"
 #include "runtime/analysis.h"
 #include "ui/gtk_ffi.hpp"
 #include "ui/gui/desktop/curve.h"
@@ -18,6 +19,7 @@
 #include "ui/gui/settings.hpp"
 #include "ui/libs/history.hpp"
 #include "ui/libs/modulegroups.hpp"
+#include "ui/libs/modulegroups_menu.hpp"
 #include "ui/panels/color_boundary.hpp"
 #include "ui/panels/operation_gui.hpp"
 
@@ -73,7 +75,7 @@ struct frame
   GtkWidget *module = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
   GtkWidget *header = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 3);
   GtkWidget *heading = gtk_toggle_button_new ();
-  GtkWidget *menu = gtk_button_new_from_icon_name ("view-more-symbolic");
+  GtkWidget *menu = gtk_button_new_from_icon_name ("open-menu-symbolic");
 
   // the switch and the icon can be null
   frame (const char *title, GtkWidget *enabled, const char *icon,
@@ -297,15 +299,31 @@ struct panel_stack::state : std::enable_shared_from_this<state>
     gtk_box_append (parent, root);
     links.push_back (gtk::connect (tabs, "notify::visible-child",
                                    [this] { refresh_page (); }));
+    // the desktop shows quick controls in the module list. its other page
+    // keeps the group tabs and search outside the scrolling stack
     if (hooks.layouts)
-      groups.emplace (page, *hooks.layouts, hooks.layout_menu,
-                      run ([] (state &s) { s.refresh (); }),
-                      run ([] (state &s) { s.first_match (); }));
+      groups.emplace (quick, *hooks.layouts, hooks.layout_menu,
+                      run (
+                          [] (state &s)
+                            {
+                              s.show (panel_page::modules);
+                              s.refresh ();
+                            }),
+                      run ([] (state &s) { s.first_match (); }),
+                      [this] { return allow_quick (); });
     gtk_box_append (page, GTK_WIDGET (modules));
     context.actions.history_changed = [weak = weak_from_this ()]
       {
-        if (auto s = weak.lock (); s && s->timeline)
-          s->timeline->refresh ();
+        if (auto s = weak.lock ())
+          {
+            // finishing a gesture publishes history without a second live edit
+            if (std::ranges::any_of (s->context.editor.accepted ()->stack,
+                                     [&] (const instance &item)
+                                       { return !s->find (item.id)->live; }))
+              s->arrange ();
+            if (s->timeline)
+              s->timeline->refresh ();
+          }
       };
     subscription = context.events.subscribe (
         [weak = weak_from_this ()] (const edit_event &event)
@@ -351,8 +369,7 @@ struct panel_stack::state : std::enable_shared_from_this<state>
       if (auto *r = find (*id))
         {
           gtk_widget_add_css_class (r->module (), "focused");
-          const auto *item = context.find (*id);
-          const bool on = item && item->enabled && r->content.focus
+          const bool on = r->content.focus
                           && gtk_toggle_button_get_active (
                               GTK_TOGGLE_BUTTON (r->heading));
           if (std::exchange (r->overlay, on) != on)
@@ -437,9 +454,7 @@ struct panel_stack::state : std::enable_shared_from_this<state>
         gtk_stack_remove (tabs, page);
         links.push_back (
             gtk::connect (page, "map", [this] { refresh_page (); }));
-        gtk_box_append (groups && page == GTK_WIDGET (quick) ? this->page
-                                                             : boxes[i],
-                        page);
+        gtk_box_append (boxes[i], page);
         g_object_unref (page);
       }
     gtk_widget_set_visible (root, false);
@@ -499,6 +514,34 @@ struct panel_stack::state : std::enable_shared_from_this<state>
   {
     auto it = std::ranges::find (rows, id, &row::id);
     return it == rows.end () ? nullptr : &*it;
+  }
+
+  bool
+  allow_quick () const
+  {
+    const auto *item = selected ? context.find (*selected) : nullptr;
+    if (!item)
+      return true;
+    const auto &name = item->params.name;
+    const auto *label = _ (operation (name).label);
+    if (item->enabled
+        && (name == "crop" || name == "ashift" || name == "enlargecanvas"))
+      {
+        g_autofree char *message = g_strdup_printf (
+            _ ("close '%s' before switching to quick access panel"), label);
+        hooks.report (message);
+        return false;
+      }
+    if (hooks.editing_mask && hooks.editing_mask (item->id))
+      {
+        g_autofree char *message
+            = g_strdup_printf (_ ("finish mask work in '%s' before switching "
+                                  "to quick access panel"),
+                               label);
+        hooks.report (message);
+        return false;
+      }
+    return true;
   }
 
   void
@@ -625,11 +668,14 @@ struct panel_stack::state : std::enable_shared_from_this<state>
   }
 
   bool
-  preset (instance_id id, const partial_settings &choice,
+  preset (instance_id id, const partial_settings &choice, std::string name,
           revision_resources resources = {}, bool preview = false)
   {
-    const auto next = checked (apply_preset (
-        *checked (context.editor.with_instance (id)), id, choice));
+    const auto draft = checked (context.editor.with_instance (id));
+    const auto applied = checked (apply_preset (*draft, id, choice));
+    const auto next = checked (name_preset (applied, id, std::move (name),
+                                            preference (automatic_name),
+                                            choice.edited_name));
     return apply_recipe (next, std::move (resources),
                          preview ? compare : nullptr);
   }
@@ -644,7 +690,8 @@ struct panel_stack::state : std::enable_shared_from_this<state>
     const auto choice
         = load_preset (store, item->params.name, name, &resources);
     const auto operation = item->params.name;
-    const bool applied = preset (id, choice, std::move (resources), preview);
+    const bool applied
+        = preset (id, choice, name, std::move (resources), preview);
     if (applied && !preview)
       last_preset = { operation, name };
     return applied;
@@ -780,8 +827,10 @@ struct panel_stack::state : std::enable_shared_from_this<state>
                         std::vector<std::string> keys;
                         for (const auto &[key, value] : values.fields)
                           keys.push_back (key);
-                        s.preset (id, { std::move (values), std::move (keys),
-                                        true, preset_blend{} });
+                        s.preset (id,
+                                  { std::move (values), std::move (keys), true,
+                                    preset_blend{} },
+                                  _ ("scene-referred default"));
                       }) });
         for (const auto &choice : spec.presets)
           {
@@ -790,10 +839,14 @@ struct panel_stack::state : std::enable_shared_from_this<state>
                 || !eligible (choice, facts, item->params,
                               image->document.resources))
               continue;
-            choices.push_back (
-                { caption (_ (choice.label)),
-                  run ([id, &spec, &choice] (state &s)
-                         { s.preset (id, builtin_preset (spec, choice)); }) });
+            choices.push_back ({ caption (_ (choice.label)),
+                                 run (
+                                     [id, &spec, &choice] (state &s)
+                                       {
+                                         s.preset (
+                                             id, builtin_preset (spec, choice),
+                                             choice.label);
+                                       }) });
           }
       }
     sort_presets (std::span (choices).subspan (builtin));
@@ -942,12 +995,15 @@ struct panel_stack::state : std::enable_shared_from_this<state>
     if (!r || !item)
       return;
     std::vector<menu_action> choices;
-    if (!operation (item->params.name).single_instance)
+    for (bool duplicate : { false, true })
       {
-        choices.push_back ({ _ ("new instance"),
-                             run ([id] (state &s) { s.copy (id, false); }) });
-        choices.push_back ({ _ ("duplicate instance"),
-                             run ([id] (state &s) { s.copy (id, true); }) });
+        action activate;
+        if (!operation (item->params.name).single_instance)
+          activate
+              = run ([id, duplicate] (state &s) { s.copy (id, duplicate); });
+        choices.push_back (
+            { duplicate ? _ ("duplicate instance") : _ ("new instance"),
+              std::move (activate) });
       }
     for (bool above : { true, false })
       {
@@ -956,30 +1012,31 @@ struct panel_stack::state : std::enable_shared_from_this<state>
         auto *other = sibling (r->module ());
         while (other && !gtk_widget_get_visible (other))
           other = sibling (other);
-        if (other)
-          if (const auto *address = gtk::attached<field_address> (
-                  *gtk::attached<GtkWidget *> (other)))
-            choices.push_back (
-                { above ? _ ("move up") : _ ("move down"),
-                  run ([id, above, target = address->id] (state &s)
-                         { s.move (id, target, above); }) });
+        action move_row;
+        const auto to = std::ranges::find (rows, other, &row::module);
+        if (to != rows.end ())
+          move_row = run ([id, above, target = to->id] (state &s)
+                            { s.move (id, target, above); });
+        choices.push_back (
+            { above ? _ ("move up") : _ ("move down"), std::move (move_row) });
       }
+    action erase;
     const auto &stack = context.editor.current ()->stack;
-    if (std::ranges::count_if (
-            stack, [&] (const instance &other)
-              { return other.params.name == item->params.name; })
-        > 1)
-      choices.push_back ({ _ ("delete this instance"),
-                           run (
-                               [id] (state &s)
-                                 {
-                                   s.commit (remove_instance (
-                                       *s.context.editor.current (), id));
-                                 }) });
-    choices.push_back ({ _ ("rename"),
-                         run ([id] (state &s) { s.rename (id); }),
-                         {},
-                         !choices.empty () });
+    if (std::ranges::any_of (stack,
+                             [&] (const instance &other)
+                               {
+                                 return other.id != id
+                                        && other.params.name
+                                               == item->params.name;
+                               }))
+      erase = run (
+          [id] (state &s)
+            {
+              s.commit (remove_instance (*s.context.editor.current (), id));
+            });
+    choices.push_back ({ _ ("delete this instance"), std::move (erase) });
+    choices.push_back (
+        { _ ("rename"), run ([id] (state &s) { s.rename (id); }), {}, true });
     popup_menu (r->header->instances, std::move (choices));
   }
 
@@ -988,7 +1045,22 @@ struct panel_stack::state : std::enable_shared_from_this<state>
   {
     const auto id = r.id;
     r.header = add_module_header (
-        r.heading, r.menu, run ([id] (state &s) { s.instances (id); }),
+        r.heading, r.menu, _ (r.definition->label),
+        run (
+            [id] (state &s)
+              {
+                if (auto *r = s.find (id))
+                  {
+                    if (s.groups->quick ())
+                      module_group_menu (
+                          r->heading, *s.hooks.layouts, module_view::quick,
+                          s.run ([] (state &bound) { bound.refresh (); }),
+                          r->definition->name);
+                    else
+                      s.menu (id);
+                  }
+              }),
+        run ([id] (state &s) { s.instances (id); }),
         run ([id] (state &s) { s.reset (id); }),
         run (
             [id] (state &s)
@@ -999,7 +1071,7 @@ struct panel_stack::state : std::enable_shared_from_this<state>
                           read_metadata (s.store,
                                          s.context.editor.current ()->source)))
                     {
-                      s.preset (id, selected->settings,
+                      s.preset (id, selected->settings, selected->name,
                                 std::move (selected->resources));
                       return;
                     }
@@ -1014,6 +1086,16 @@ struct panel_stack::state : std::enable_shared_from_this<state>
                 if (auto root = s->context.editor.with_instance (id))
                   s->commit (rename_instance (**root, id, std::move (name)));
           });
+    if (!operation (r.definition->name).single_instance)
+      {
+        gtk_widget_set_tooltip_text (
+            r.header->instances,
+            _ ("multiple instance actions\nright-click creates new instance"));
+        bind_input (r.header->instances,
+                    { .secondary
+                      = [add = run ([id] (state &s) { s.copy (id, false); })] (
+                            pointer_sample) { add (); } });
+      }
     if (hooks.bind_move)
       hooks.bind_move (
           r.heading, GTK_WIDGET (modules),
@@ -1176,18 +1258,16 @@ struct panel_stack::state : std::enable_shared_from_this<state>
   {
     const auto *def = definition (item.params);
     std::string title = def ? _ (def->label) : _ ("operation");
-    if (!item.name.empty ())
-      return title + " - " + item.name;
+    if (!item.name.empty () && item.name != "0")
+      return title + " - "
+             + (item.name_edited ? item.name : _ (item.name.c_str ()));
     if (item.enabled && preference (automatic_name))
-      {
-        const auto &spec = operation (item.params.name);
-        for (const auto &entry : spec.presets)
-          if (entry.fields == item.params.fields && entry.options.enabled)
-            return title + " - " + _ (entry.label);
-        if (adapts_scene (item)
-            && item.params == module_defaults (context, spec.name, item.id))
-          return title + " - " + _ ("scene-referred default");
-      }
+      if (const auto calibration
+          = item.params.find<channelmixerrgb_settings> ();
+          calibration && calibration->illuminant == scene_illuminant::as_shot
+          && item.params
+                 == module_defaults (context, item.params.name, item.id))
+        return title + " - " + _ ("scene-referred default");
     return title;
   }
 
@@ -1208,6 +1288,8 @@ struct panel_stack::state : std::enable_shared_from_this<state>
     const auto id = item.id;
     const auto *def = definition (item.params);
     auto *enabled = gtk_check_button_new ();
+    gtk_widget_add_css_class (enabled, "module-power");
+    gtk_widget_set_tooltip_text (enabled, _ ("enable or disable this module"));
     const auto &spec = operation (item.params.name);
     gtk_widget_set_visible (
         enabled, spec.reads == spec.gives
@@ -1276,9 +1358,12 @@ struct panel_stack::state : std::enable_shared_from_this<state>
                   s.context.preferences->set_text (
                       std::format ("plugins/darkroom/{}", r->definition->name),
                       "expanded", open ? "1" : "0");
+                const bool collapse = s.groups
+                                      && (s.preference (single_module)
+                                          != r->header->reverse_single ());
                 if (open)
                   {
-                    if (s.groups && s.preference (single_module))
+                    if (collapse)
                       for (const auto &other : s.rows)
                         if (other.id != id
                             && (!s.preference (group_only)
@@ -1420,12 +1505,12 @@ struct panel_stack::state : std::enable_shared_from_this<state>
   void
   arrange ()
   {
-    const auto root = context.editor.current ();
+    // an unaccepted preview must keep its dormant identity on cancellation
+    const auto root = context.editor.accepted ();
     const bool compact = groups && groups->quick ();
     std::map<std::string, std::vector<std::string>, std::less<>> controls;
     if (groups)
       {
-        gtk_widget_set_visible (GTK_WIDGET (quick), false);
         if (compact)
           for (const auto &control : hooks.layouts->active ().controls)
             if (control.label ())
@@ -1567,9 +1652,11 @@ struct panel_stack::state : std::enable_shared_from_this<state>
         gtk_check_button_set_active (GTK_CHECK_BUTTON (r.enabled),
                                      item.enabled);
         if (r.header)
-          r.header->update (label (item), preference (module_warnings)
-                                              ? module_warning (context, item)
-                                              : nullptr);
+          r.header->update (label (item),
+                            preference (module_warnings)
+                                ? module_warning (context, item)
+                                : nullptr,
+                            context.preferences->get (header_buttons));
         if (r.content.refresh)
           r.content.refresh (item);
         if (r.quick.refresh)
@@ -1772,6 +1859,12 @@ panel_stack::place (const std::array<GtkBox *, 4> &boxes,
   binding->place (boxes, std::move (reveal));
 }
 
+void
+panel_stack::refresh ()
+{
+  binding->refresh ();
+}
+
 module_groups &
 panel_stack::groups ()
 {
@@ -1795,22 +1888,23 @@ panel_stack::toggle (std::string_view name, std::optional<instance_id> target)
 {
   if (!binding->groups)
     return false;
-  if (const auto id = binding->selected)
-    if (const auto *item = binding->context.find (*id);
-        item && item->params.name == name && (!target || target == id)
-        && expanded (*id))
+  show (panel_page::modules);
+  const auto &layouts = *binding->hooks.layouts;
+  const auto *item = target ? binding->context.find (*target) : nullptr;
+  if (layouts.active ().visible (layouts.tab (), name, item && item->enabled,
+                                 item != nullptr))
+    groups ().show (layouts.tab ());
+  else
+    groups ().reveal (name);
+  for (const auto &r : binding->rows)
+    if (r.definition && name == r.definition->name
+        && (!target || r.id == *target))
       {
-        gtk_toggle_button_set_active (
-            GTK_TOGGLE_BUTTON (binding->find (*id)->heading), false);
+        if (!expanded (r.id))
+          return focus (r.id);
+        gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (r.heading), false);
         return true;
       }
-  show (panel_page::modules);
-  if (target)
-    return focus (*target);
-  groups ().reveal (name);
-  for (const auto &r : binding->rows)
-    if (r.definition && name == r.definition->name)
-      return focus (r.id);
   const auto notice = binding->notices.find (name);
   if (notice == binding->notices.end ())
     return false;

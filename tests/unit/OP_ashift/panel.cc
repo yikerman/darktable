@@ -130,7 +130,9 @@ main ()
     save_preset (store, "turn",
                  { current (), { "rotation", "cl", "cr", "ct", "cb" } });
     check (panels.reset (id) && current () == ashift_settings{});
-    check (panels.preset (id, "turn") && *editor.current () == *accepted);
+    auto named = *accepted;
+    named.stack.front ().name = "turn";
+    check (panels.preset (id, "turn") && *editor.current () == named);
     auto *crop = panels.field (id, "cropmode");
     gtk_drop_down_set_selected (GTK_DROP_DOWN (crop), 0);
     check (current ().cropmode == ashift_crop::off && current ().cl == 0);

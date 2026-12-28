@@ -155,7 +155,7 @@ struct controls : std::enable_shared_from_this<controls>
     hovered = handle::none;
     if (const auto current = context.find<graduatednd_settings> (id);
         at && current)
-      if (const auto view = f.project (id))
+      if (const auto view = project_control (f, context, id))
         if (const auto points = line (*current))
           hovered = _hit (screen (*points, *view, f), *at, 2 * extent (f));
     claim->set_cursor (hovered == handle::line   ? "move"
@@ -168,7 +168,7 @@ struct controls : std::enable_shared_from_this<controls>
   drag (drag_phase phase, pointer_sample at, const canvas_frame &f)
   {
     const auto current = context.find<graduatednd_settings> (id);
-    const auto view = f.project (id);
+    const auto view = project_control (f, context, id);
     if (phase == drag_phase::cancel || !current || !view)
       {
         finish (true);
@@ -258,7 +258,7 @@ struct controls : std::enable_shared_from_this<controls>
   overlay (GtkSnapshot *snapshot, const canvas_frame &f) const
   {
     const auto current = context.find<graduatednd_settings> (id);
-    const auto view = f.project (id);
+    const auto view = project_control (f, context, id);
     if (!current || !view)
       return;
     const auto points

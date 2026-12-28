@@ -10,6 +10,7 @@
 #include "ui/gui/desktop/input.h"
 #include "ui/gui/presets.hpp"
 #include "ui/gui/shortcuts.hpp"
+#include "ui/libs/modulegroups_menu.hpp"
 #include "ui/panels/color_boundary.hpp"
 
 #include <algorithm>
@@ -405,18 +406,26 @@ _read (const std::string &text)
 }
 
 module_layouts::module_layouts (catalog_store &store, settings_store &settings)
-    : store (store), settings (settings),
-      workflow (pixel_workflow (settings.get (workflow_choice))),
-      layouts (_defaults (workflow))
+    : store (store), settings (settings)
 {
-  for (auto &[name, layout] : layouts)
-    shipped.emplace (name, _write (name, layout));
+  refresh_workflow ();
   for (auto &[name, text] : saved_settings (store, kind))
     if (!shipped.contains (name))
       layouts.emplace (name, _read (text).second);
   current = settings.text (darkroom_group, layout_key);
   if (!layouts.contains (current))
     current = _ (fallback);
+}
+
+void
+module_layouts::refresh_workflow ()
+{
+  workflow = pixel_workflow (settings.get (workflow_choice));
+  for (auto &[name, layout] : _defaults (workflow))
+    {
+      shipped.insert_or_assign (name, _write (name, layout));
+      layouts.insert_or_assign (name, std::move (layout));
+    }
 }
 
 std::string
@@ -673,10 +682,32 @@ _item (GMenu *menu, const char *label, const quick_control &control)
   g_menu_append_item (menu, item);
 }
 
+bool
+_recommended (const quick_control &control)
+{
+  // the quick-access menu has a shorter list than the built-in layouts
+  // (568e41788a src/libs/modulegroups.c:60-62)
+  static const auto choices = std::to_array<quick_control> (
+      { { "exposure", "ev" },
+        { "channelmixerrgb", "temperature" },
+        { "channelmixerrgb", "tint" },
+        { "colorbalancergb", "contrast" },
+        { "colorbalancergb", "vibrance" },
+        { "colorbalancergb", "chroma_global" },
+        { "colorbalancergb", "saturation_global" },
+        { "ashift", "rotation" },
+        { "denoiseprofile", "" },
+        { "lens", "" },
+        { "bilat", "" } });
+  return std::ranges::contains (choices, control);
+}
+
 void
 _populate (GtkPopoverMenu *popup, const module_layout &layout,
-           const module_group *group, const module_layout &all)
+           const module_group *group, const module_layout &all,
+           bool direct = false)
 {
+  g_autoptr (GMenu) remove = g_menu_new ();
   g_autoptr (GMenu) menu = g_menu_new ();
   g_autoptr (GMenu) choices = g_menu_new ();
   auto order = _modules ();
@@ -689,7 +720,11 @@ _populate (GtkPopoverMenu *popup, const module_layout &layout,
       if (group)
         {
           if (group->modules.contains (name))
-            continue;
+            {
+              if (direct)
+                _item (remove, label, { name, "" });
+              continue;
+            }
           _item (choices, label, { name, "" });
           if (std::ranges::any_of (all.groups,
                                    [&] (const auto &g)
@@ -703,26 +738,89 @@ _populate (GtkPopoverMenu *popup, const module_layout &layout,
         {
           g_autoptr (GMenu) fields = g_menu_new ();
           for (auto &control : _choices (*spec))
-            if (!std::ranges::contains (layout.controls, control))
-              {
-                _item (fields, control.label (), control);
-                if (std::ranges::contains (all.controls, control))
-                  _item (menu,
-                         (std::string (label) + " - " + control.label ())
-                             .c_str (),
-                         control);
-              }
+            {
+              const bool selected
+                  = std::ranges::contains (layout.controls, control);
+              if (selected && !direct)
+                continue;
+              _item (fields, control.label (), control);
+              if (selected
+                  || (direct ? _recommended (control)
+                             : std::ranges::contains (all.controls, control)))
+                _item (
+                    selected ? remove : menu,
+                    (std::string (label) + " - " + control.label ()).c_str (),
+                    control);
+            }
           if (g_menu_model_get_n_items (G_MENU_MODEL (fields)))
             g_menu_append_submenu (choices, label, G_MENU_MODEL (fields));
         }
     }
-  if (group)
+  g_autoptr (GMenu) full = g_menu_new ();
+  if (direct)
+    {
+      g_menu_append_section (full,
+                             group ? _ ("remove module") : _ ("remove widget"),
+                             G_MENU_MODEL (remove));
+      g_menu_append_section (full, group ? _ ("add module") : _ ("add widget"),
+                             G_MENU_MODEL (menu));
+    }
+  if (group || direct)
     g_menu_append_submenu (menu, _ ("all available modules"),
                            G_MENU_MODEL (choices));
   else
     g_menu_append_section (menu, nullptr, G_MENU_MODEL (choices));
-  gtk_popover_menu_set_menu_model (popup, G_MENU_MODEL (menu));
+  gtk_popover_menu_set_menu_model (popup, G_MENU_MODEL (direct ? full : menu));
 }
+}
+
+void
+module_group_menu (GtkWidget *button, module_layouts &layouts, module_tab tab,
+                   std::function<void ()> changed,
+                   std::string_view operation_name)
+{
+  auto *popup = popup_menu (button, {});
+  g_autoptr (GSimpleActionGroup) actions = g_simple_action_group_new ();
+  g_autoptr (GSimpleAction) toggle
+      = g_simple_action_new ("add", G_VARIANT_TYPE ("(ss)"));
+  gtk::on (toggle, "activate",
+           [&layouts, tab, changed = std::move (changed)] (GSimpleAction *,
+                                                           GVariant *value)
+             {
+               const char *name, *key;
+               g_variant_get (value, "(&s&s)", &name, &key);
+               auto next = layouts.active ();
+               if (auto *index = std::get_if<std::size_t> (&tab))
+                 {
+                   auto &members = next.groups.at (*index).modules;
+                   if (!members.erase (name))
+                     members.emplace (name);
+                 }
+               else
+                 {
+                   const quick_control control{ name, key };
+                   if (!std::erase (next.controls, control))
+                     next.controls.push_back (control);
+                 }
+               layouts.modify (std::move (next));
+               changed ();
+             });
+  g_action_map_add_action (G_ACTION_MAP (actions), G_ACTION (toggle));
+  gtk_widget_insert_action_group (GTK_WIDGET (popup), "layout",
+                                  G_ACTION_GROUP (actions));
+  if (!operation_name.empty ())
+    {
+      g_autoptr (GMenu) menu = g_menu_new ();
+      for (const auto &control : _choices (operation (operation_name)))
+        _item (menu, control.label (), control);
+      gtk_popover_menu_set_menu_model (GTK_POPOVER_MENU (popup),
+                                       G_MENU_MODEL (menu));
+      return;
+    }
+  const auto *index = std::get_if<std::size_t> (&tab);
+  _populate (GTK_POPOVER_MENU (popup), layouts.active (),
+             index ? &layouts.active ().groups.at (*index) : nullptr,
+             layouts.entries ().at (_ ("modules: all")), true);
 }
 
 struct module_layouts::editor

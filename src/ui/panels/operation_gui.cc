@@ -20,6 +20,27 @@
 
 namespace dt
 {
+std::optional<edit_projection>
+project_control (const canvas_frame &frame, const panel_context &context,
+                 instance_id id)
+{
+  if (auto view = frame.project (id))
+    return view;
+
+  // place a dormant control in the stack being shown, even during its
+  // first gesture when a preview may already have enabled the operation
+  const auto *item = context.find (id);
+  if (!item || !frame.original)
+    return {};
+  const auto &request = *frame.image->request;
+  const auto draft
+      = insert_default (*request.closure.root, { id, item->params, false });
+  if (!draft)
+    return {};
+  return edit_projection (**draft, id, photo_frame (*frame.original),
+                          request.options);
+}
+
 namespace
 {
 struct fields;

@@ -39,6 +39,12 @@ public:
     return target == id && (overlay || channel);
   }
 
+  bool
+  editing (instance_id id) const
+  {
+    return target == id && mode != tool::pan;
+  }
+
   void attach (GtkBox *header, GtkBox *body, instance_id id);
   void place (GtkBox *page, GtkBox *stage = nullptr,
               GtkOverlay *surface = nullptr, std::function<void ()> hide = {});
