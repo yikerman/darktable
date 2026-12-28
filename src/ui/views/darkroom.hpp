@@ -178,6 +178,11 @@ public:
   void set_peaking (bool enabled);
   void configure_masks ();
   void mask_sides (bool left, bool right);
+  module_layouts &
+  layouts () const
+  {
+    return *host.modules.layouts;
+  }
   void add_exposure ();
   void orient (ops::orientation step);
   bool add_operation (std::string_view name);
@@ -315,7 +320,6 @@ private:
   std::string message, failure;
   gtk::source save_timer;
   gtk::connections links;
-  std::int64_t last_id = 0;
 
   void report (std::string text);
   void arrange ();

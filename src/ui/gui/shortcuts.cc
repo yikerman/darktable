@@ -163,7 +163,7 @@ pointed (desk &d, GtkWidget *w)
       if (!image)
         return {};
       const auto root = image->document.editor.current ();
-      const auto *item = find_instance (*root, address->id);
+      const auto *item = image->document.editor.control (address->id);
       if (!item)
         return {};
       shortcut_target result{ address->key, item->params.name };
@@ -676,6 +676,8 @@ controller::dispatch (event next)
         return false;
       if (target.name.empty ())
         {
+          if (target.effect == shortcut_effect::focus && room->panels ())
+            return room->panels ()->toggle (target.operation, id);
           if (!id)
             return room->add_operation (target.operation);
           if (target.effect == shortcut_effect::toggle)

@@ -194,6 +194,9 @@ struct module_hooks
   decltype (panel_context::may_display_mask) may_display_mask{};
   module_layouts *layouts = nullptr;
   std::function<void (GtkWidget *)> layout_menu{};
+  std::function<void (GtkWidget *, GtkWidget *,
+                      std::function<bool (GtkWidget *, double)>)>
+      bind_move{};
   std::function<void (const std::string &)> report{};
   std::function<void ()> create_style{};
   std::function<void (GtkBox *)> history_layout{};
@@ -262,6 +265,10 @@ public:
   // and focus
   void place (const std::array<GtkBox *, 4> &boxes,
               std::function<void (panel_page)> reveal);
+  module_groups &groups ();
+  settings initial (std::string_view operation) const;
+  bool available (std::string_view operation) const;
+  bool toggle (std::string_view operation, std::optional<instance_id> target);
   bool focus (instance_id id);
   bool reset (instance_id id);
   bool preset (instance_id id, const std::string &name);

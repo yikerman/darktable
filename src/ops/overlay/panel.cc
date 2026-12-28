@@ -101,8 +101,11 @@ struct controls
         now->layer = {};
         now->source = overlay_source::current;
       }
-    const auto next = checked (apply_preset (*context.editor.current (), id,
-                                             { *now, { "layer", "source" } }));
+    if (context.find<overlay_settings> (id) == now)
+      return;
+    const auto draft = checked (context.editor.with_instance (id));
+    const auto next
+        = checked (apply_preset (*draft, id, { *now, { "layer", "source" } }));
     context.layers.install (next, std::move (resources));
   }
 

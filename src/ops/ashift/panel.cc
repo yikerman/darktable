@@ -101,7 +101,7 @@ struct controls : std::enable_shared_from_this<controls>
   pixel_rect
   bounds () const
   {
-    return edit_projection (*c.editor.current (), id,
+    return edit_projection (*checked (c.editor.with_instance (id)), id,
                             photo_frame (*c.original))
         .bounds;
   }

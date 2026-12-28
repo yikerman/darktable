@@ -238,9 +238,9 @@ main ()
         _check (read () == hue);
         _check (panels.reset (id));
         _check (!gtk_expander_get_expanded (chart_box));
-        _check (
-            read ().illuminant
-            == (raw ? scene_illuminant::as_shot : scene_illuminant::daylight));
+        _check (read ().illuminant
+                == (raw ? scene_illuminant::pipeline
+                        : scene_illuminant::daylight));
         save ();
         undo_one ();
         _check (read () == hue);

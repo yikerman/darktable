@@ -8,6 +8,7 @@
 #include "codecs/icc.h"
 #include "codecs/input.h"
 #include "ui/bauhaus/controls.h"
+#include "ui/gui/metadata_tags.hpp"
 #include "ui/gui/preferences_dialogs.hpp"
 #include "ui/gui/presets.hpp"
 #include "ui/gui/view_router.hpp"
@@ -415,11 +416,18 @@ struct editing : std::enable_shared_from_this<editing>
 {
   desk &owner;
   std::optional<version_id> bound;
+  module_layouts layouts;
   std::unique_ptr<darkroom> room;
 
-  explicit editing (desk &d) : owner (d)
+  explicit editing (desk &d) : owner (d), layouts (d.store (), d.settings ())
   {
     auto hooks = d.modules ();
+    hooks.bind_move = labels::bind_row_move;
+    hooks.layouts = &layouts;
+    hooks.layout_menu
+        = [&d] (GtkWidget *button) { d.panels ().menu ("modules", button); };
+    hooks.report = [&d] (const auto &message)
+      { d.report (message, severity::warning); };
     hooks.create_style = [&d] { d.run ("history/create style from history"); };
     room = std::make_unique<darkroom> (
         editor_host{
@@ -563,8 +571,35 @@ _page (panel_page page, const char *label, panel_side side, int position,
            .views = { "darkroom" },
            .side = side,
            .position = position,
-           .build = [page] (desk &d)
-             { return panel_instance{ d.editor ()->page (page) }; },
+           .build =
+               [page] (desk &d)
+             {
+               auto &room = *d.editor ();
+               panel_instance panel{ room.page (page) };
+               if (page == panel_page::modules)
+                 {
+                   auto &layouts = room.layouts ();
+                   panel.presets
+                       = { module_layouts::kind,
+                           [&layouts] { return layouts.capture (); },
+                           [&room, &layouts] (const auto &value)
+                             {
+                               layouts.apply (value);
+                               if (auto *p = room.panels ())
+                                 {
+                                   p->groups ().rebuild ();
+                                   p->groups ().show (layouts.tab ());
+                                 }
+                             },
+                           layouts.builtins (),
+                           [&room]
+                             {
+                               if (auto *p = room.panels ())
+                                 p->groups ().manage ();
+                             } };
+                 }
+               return panel;
+             },
            .expanded = expanded,
            .shown = page != panel_page::masks,
            .heading = page != panel_page::modules,
@@ -804,11 +839,25 @@ extern const part scopes{
 extern const part modules{
   .panels
   = { _page (panel_page::modules, N_ ("modules"), panel_side::right, 20, true,
-             "darkroom/organization/manage-module-layouts/") }
-};
-extern const part quick{
-  .panels = { _page (panel_page::quick, N_ ("quick access"), panel_side::right,
-                     10, false, "darkroom/organization/quick-access-panel/") }
+             "darkroom/organization/manage-module-layouts/") },
+  .actions
+  = { _edit ("search modules", N_ ("search modules"), {}, 0,
+             [] (dt::darkroom &room)
+               {
+                 room.panels ()->show (panel_page::modules);
+                 room.panels ()->groups ().search ();
+               },
+             {}),
+      _edit ("modulegroups/quick access panel", N_ ("quick access panel"), {},
+             0, [] (dt::darkroom &room)
+               { room.panels ()->show (panel_page::quick); }, {}),
+      _edit ("modulegroups/active modules", N_ ("active modules"), {}, 0,
+             [] (dt::darkroom &room)
+               {
+                 room.panels ()->show (panel_page::modules);
+                 room.panels ()->groups ().show (module_view::active);
+               },
+             {}) }
 };
 extern const part history{
   .panels

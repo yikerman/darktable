@@ -166,55 +166,6 @@ darkroom::darkroom (editor_host place, catalog_store &store,
                               && gtk_widget_get_mapped (primary.canvas.get ()))
                             request (primary);
                         }));
-  auto *adder = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 3);
-  auto *names = g_list_store_new (GTK_TYPE_STRING_OBJECT);
-  for (const auto *spec : operations ())
-    {
-      const auto *label = _ (spec->label);
-      std::string terms = label;
-      if (spec->aliases)
-        terms += std::string ("|") + _ (spec->aliases);
-      g_autoptr (GtkStringObject) item
-          = gtk_string_object_new (terms.c_str ());
-      gtk::attach<const char *> (item, label);
-      g_list_store_append (names, item);
-    }
-  auto *choices = GTK_DROP_DOWN (gtk_drop_down_new (
-      G_LIST_MODEL (names), gtk_property_expression_new (
-                                GTK_TYPE_STRING_OBJECT, nullptr, "string")));
-  gtk_accessible_update_property (GTK_ACCESSIBLE (choices),
-                                  GTK_ACCESSIBLE_PROPERTY_LABEL,
-                                  _ ("operation"), -1);
-  gtk_drop_down_set_enable_search (choices, true);
-  gtk_drop_down_set_search_match_mode (choices,
-                                       GTK_STRING_FILTER_MATCH_MODE_SUBSTRING);
-  g_autoptr (GtkListItemFactory) labels = gtk_signal_list_item_factory_new ();
-  gtk::on (
-      labels, "bind",
-      [] (GtkListItemFactory *, GtkListItem *item)
-        {
-          const auto *text
-              = *gtk::attached<const char *> (gtk_list_item_get_item (item));
-          auto *label = gtk_label_new (text);
-          gtk_label_set_xalign (GTK_LABEL (label), 0);
-          gtk_label_set_ellipsize (GTK_LABEL (label), PANGO_ELLIPSIZE_END);
-          gtk_list_item_set_child (item, label);
-        });
-  gtk_drop_down_set_factory (choices, labels);
-  gtk_widget_set_hexpand (GTK_WIDGET (choices), true);
-  gtk_box_append (GTK_BOX (adder), GTK_WIDGET (choices));
-  auto *add = gtk_button_new_with_label (_ ("add"));
-  links.push_back (
-      gtk::connect (add, "clicked",
-                    [this, choices]
-                      {
-                        const auto i = gtk_drop_down_get_selected (choices);
-                        if (i < operations ().size ()
-                            && !add_operation (operations ()[i]->name))
-                          report (_ ("operation unavailable at this stage"));
-                      }));
-  gtk_box_append (GTK_BOX (adder), add);
-  gtk_box_append (pages[unsigned (panel_page::modules)].get (), adder);
   links.push_back (
       gtk::connect (host.window, "notify::focus-widget",
                     [this]
@@ -247,8 +198,6 @@ darkroom::darkroom (editor_host place, catalog_store &store,
           const auto *change = std::get_if<live_edit> (&event);
           if (!change || change->session != document.editor.id ())
             return;
-          for (const auto &item : change->root->stack)
-            last_id = std::max (last_id, item.id.value);
           if (picker)
             clear_sample ();
           request (primary);
@@ -389,9 +338,13 @@ void
 darkroom::history (bool forward)
 {
   if (auto image = current ())
-    image->actions.send (image->document.editor.id (),
-                         forward ? edit_command{ redo{} }
-                                 : edit_command{ undo{} });
+    {
+      if (host.modules.layouts)
+        modules->groups ().show (layouts ().tab ());
+      image->actions.send (image->document.editor.id (),
+                           forward ? edit_command{ redo{} }
+                                   : edit_command{ undo{} });
+    }
 }
 
 void
@@ -650,9 +603,7 @@ darkroom::orient (ops::orientation step)
       stack,
       [] (const instance &i) { return i.params.is<ops::flip_settings> (); });
   const bool insert = item == stack.end ();
-  if (insert && last_id == std::numeric_limits<std::int64_t>::max ())
-    return;
-  const auto id = insert ? instance_id{ ++last_id } : item->id;
+  const auto id = insert ? checked (editor.next_instance ()) : item->id;
   image->actions.send (editor.id (),
                        orient_photo{ id, step,
                                      shown->source ().facts.exif_orientation,
@@ -669,24 +620,7 @@ darkroom::add_exposure ()
 settings
 darkroom::new_settings (std::string_view name) const
 {
-  const auto root = shown->edit->document.editor.current ();
-  const bool first
-      = std::ranges::none_of (root->stack, [name] (const instance &i)
-                                { return i.params.name == name; });
-  if (name != exposure_settings::name)
-    {
-      const auto &spec = operation (name);
-      return spec.preferred
-                 ? preferred_settings (store, spec,
-                                       read_metadata (store, root->source),
-                                       !first)
-                 : defaults (name);
-    }
-  return default_exposure (first,
-                           root->input.kind != input_kind::rgb
-                               && workflow (store) < pixel_workflow::display,
-                           root->input.kind == input_kind::monochrome,
-                           shown->source ().facts.baseline_exposure);
+  return modules->initial (name);
 }
 
 bool
@@ -699,12 +633,21 @@ bool
 darkroom::add_operation (settings params)
 {
   const auto image = current ();
-  if (!image || last_id == std::numeric_limits<std::int64_t>::max ())
+  if (!image || !modules->available (params.name))
     return false;
-  const auto result = image->actions.send (
-      image->document.editor.id (),
-      add_default{ { instance_id{ ++last_id }, std::move (params) } });
-  return result == action_result::changed;
+  auto &editor = image->document.editor;
+  const auto selected = modules->focused ();
+  const auto *current = selected ? editor.control (*selected) : nullptr;
+  const bool focus = !current || current->params.name == params.name;
+  auto added = activate_operation (editor, std::move (params));
+  if (!added)
+    return false;
+  const auto result = image->actions.send (editor.id (), added->change);
+  if (result == action_result::rejected)
+    return false;
+  if (host.modules.layouts && focus)
+    modules->focus (added->id);
+  return true;
 }
 
 void
@@ -728,8 +671,6 @@ darkroom::bind_panels ()
   modules.reset ();
   const auto &image = shown->edit;
   const auto &facts = shown->source ().facts;
-  for (const auto &item : image->document.editor.current ()->stack)
-    last_id = std::max (last_id, item.id.value);
   auto hooks = host.modules;
   hooks.preferences = host.preferences;
   hooks.monitor = [this] { return primary.output.device; };
@@ -1758,6 +1699,8 @@ darkroom::poll ()
       primary.view.reset ();
       if (!pin)
         second.view.reset ();
+      if (host.modules.layouts)
+        host.modules.layouts->auto_apply (source->metadata);
       shown = std::make_shared<photograph> (images.current (),
                                             std::move (*source));
       restore ();

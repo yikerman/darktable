@@ -360,15 +360,8 @@ append_operation_panels (std::vector<panel_definition> &panels)
           { spec->name, spec->label, build,
             [] (const panel_context &c, instance_id id) -> settings
               {
-                const auto &spec
-                    = operation (present (c.find<operation_values> (id)).name);
-                if (spec.preferred && c.preferred)
-                  return c.preferred (id);
-                const auto initial = spec.initial && c.original
-                                         ? spec.initial (c.original->facts)
-                                         : std::nullopt;
-                return initial ? settings (spec.name, spec.write (*initial))
-                               : defaults (spec.name);
+                return module_defaults (c, present (c.find (id)).params.name,
+                                        id);
               },
             quick });
     }

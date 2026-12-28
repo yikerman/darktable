@@ -107,7 +107,15 @@ main ()
   auto old_button = gtk::hold (button);
   check (room.open (photos[1]));
   wait ();
-  check (room.add_operation ("cacorrect"));
+  const auto image = room.current ();
+  auto &editor = image->document.editor;
+  const auto before = editor.current ();
+  check (!room.add_operation ("cacorrect") && editor.current () == before);
+  // an existing revision can still carry the unsupported correction
+  check (image->actions.send (editor.id (),
+                              add_default{ { editor.next_instance ().value (),
+                                             cacorrect_settings{} } })
+         == action_result::changed);
   wait ();
   check (room.current ()->document.editor.current ()->input.kind
          == input_kind::xtrans);

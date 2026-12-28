@@ -390,7 +390,7 @@ edit_actions::apply (const edit_command &command)
 
   if (const auto *turn = std::get_if<orient_photo> (&command))
     {
-      auto *item = find (turn->target);
+      auto *item = turn->insert ? find (turn->target) : control (turn->target);
       if (turn->camera < 1 || turn->camera > 8
           || turn->transform < ops::orientation::upright
           || turn->transform > ops::orientation::automatic
