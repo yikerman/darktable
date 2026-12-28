@@ -1,0 +1,6 @@
+dt_test(MODULES_HISTORY_SESSION session.cc dt_action dt_operation_specs)
+if(BUILD_DESKTOP)
+  dt_gtk_test(MODULES_HISTORY panel.cc TIFF::TIFF)
+  dt_desktop(test_MODULES_HISTORY)
+  dt_gtk_run(MODULES_HISTORY_2X env GDK_SCALE=2 $<TARGET_FILE:test_MODULES_HISTORY>)
+endif()

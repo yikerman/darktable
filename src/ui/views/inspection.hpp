@@ -88,6 +88,7 @@ namespace dt
 {
 class work_queue;
 class darkroom;
+class valid_edit;
 struct canvas_frame;
 
 class screen_picker
@@ -120,6 +121,8 @@ public:
   void stop ();
   void refresh ();
   void capture ();
+  void history_layout (GtkBox *bar);
+  GtkToggleButton *history_compare (GtkBox *row, const valid_edit &step);
   bool busy () const;
 
 private:

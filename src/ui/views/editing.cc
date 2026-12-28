@@ -9,6 +9,7 @@
 #include "codecs/input.h"
 #include "ui/bauhaus/controls.h"
 #include "ui/gui/preferences_dialogs.hpp"
+#include "ui/gui/presets.hpp"
 #include "ui/gui/view_router.hpp"
 #include "ui/masks/options.hpp"
 #include "ui/panels/color_boundary.hpp"
@@ -418,6 +419,8 @@ struct editing : std::enable_shared_from_this<editing>
 
   explicit editing (desk &d) : owner (d)
   {
+    auto hooks = d.modules ();
+    hooks.create_style = [&d] { d.run ("history/create style from history"); };
     room = std::make_unique<darkroom> (
         editor_host{
             .window = d.window (),
@@ -446,7 +449,7 @@ struct editing : std::enable_shared_from_this<editing>
               },
             .reveal = [&d] (panel_page page)
               { d.panels ().reveal (page_names[unsigned (page)]); },
-            .modules = d.modules (),
+            .modules = std::move (hooks),
             .display_changed =
                 [this, &d]
               {
@@ -810,7 +813,33 @@ extern const part quick{
 extern const part history{
   .panels
   = { _page (panel_page::history, N_ ("history"), panel_side::left, 10, false,
-             "module-reference/utility-modules/darkroom/history-stack/") }
+             "module-reference/utility-modules/darkroom/history-stack/") },
+  .actions
+  = { { "history/create style from history",
+        N_ ("create style from history"),
+        [] (const action_call &call)
+          {
+            auto &d = call.host;
+            const auto &doc = d.editor ()->current ()->document;
+            edit_style_dialog (
+                d, d.editor ()->widget (),
+                { checked (detach (doc.editor.accepted ())), doc.resources });
+          },
+        { "darkroom" },
+        {},
+        {},
+        0,
+        [] (const action_call &call)
+          { return call.host.editor () && call.host.editor ()->current (); } },
+      _edit ("history/compress history stack", N_ ("compress history stack"),
+             {}, 0,
+             [] (dt::darkroom &room)
+               {
+                 auto photo = room.current ();
+                 photo->actions.send (photo->document.editor.id (),
+                                      history_edit::compress);
+               },
+             {}) }
 };
 extern const part masks{
   .panels

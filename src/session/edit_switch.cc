@@ -66,8 +66,7 @@ bool
 edit_switch::untouched () const
 {
   // even an undo back to the opening state must preserve the redo branch
-  return bound && !edited_on_open && !bound->document.editor.dragging ()
-         && bound->document.editor.revisions ().size () == 1;
+  return bound && !edited_on_open && bound->document.editor.untouched ();
 }
 
 bool

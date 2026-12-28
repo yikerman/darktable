@@ -28,6 +28,12 @@ enum class edit_result
   changed
 };
 
+enum class history_edit
+{
+  compress,
+  truncate
+};
+
 // only the editor thread advances history. jobs keep a snapshot by value.
 class edit_session
 {
@@ -68,15 +74,43 @@ public:
   {
     return history;
   }
-  edit_result select (const snapshot &revision);
+  std::size_t
+  selected () const
+  {
+    return cursor;
+  }
+  // a compressed row describes its own gesture, even if the preceding row
+  // now belongs to a different operation
+  snapshot
+  before (std::size_t row) const
+  {
+    return row <= previous.size () ? previous[row - 1] : history[row - 1];
+  }
+  edit_result select (const snapshot &revision,
+                      std::optional<std::size_t> row = {});
+  edit_result reshape (history_edit change);
+  bool
+  untouched () const
+  {
+    return !active && history.size () == 1 && changes.empty ();
+  }
   bool undo ();
   bool redo ();
 
 private:
+  void branch ();
   void append (snapshot next);
+  struct checkpoint
+  {
+    std::vector<snapshot> history, previous;
+    std::size_t cursor, at;
+  };
+  void exchange (checkpoint &other);
+  std::vector<checkpoint> changes;
+  std::size_t applied = 0;
 
   session_id identity;
-  std::vector<snapshot> history;
+  std::vector<snapshot> history, previous;
   std::size_t cursor = 0;
   std::uint64_t sequence = 0;
   std::optional<gesture> active;

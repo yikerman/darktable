@@ -82,6 +82,7 @@ settings calibration_defaults (const valid_edit &root, bool monochrome,
 struct select_revision
 {
   edit_session::snapshot root;
+  std::optional<std::size_t> row{};
 };
 struct set_masks
 {
@@ -161,7 +162,7 @@ using edit_command
                    add_default, delete_instance, reorder, duplicate_group,
                    undo, redo, replace_settings, apply_revision,
                    select_revision, set_masks, set_blend, set_mask_lock,
-                   set_colors, orient_photo>;
+                   set_colors, orient_photo, history_edit>;
 
 enum class action_result
 {
@@ -187,6 +188,8 @@ public:
 
   // the end of a gesture that changed nothing has no event. must not throw
   std::function<void ()> gesture_ended{};
+  // committing a preview or reshaping history leaves the live image alone
+  std::function<void ()> history_changed{};
 
 private:
   edit_result apply (const edit_command &command);

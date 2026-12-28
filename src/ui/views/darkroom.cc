@@ -728,6 +728,13 @@ darkroom::bind_panels ()
   hooks.preferences = host.preferences;
   hooks.monitor = [this] { return primary.output.device; };
   hooks.harmony = graphs->services ();
+  hooks.history_layout = [this] (GtkBox *bar)
+    {
+      snapshots ();
+      comparison->history_layout (bar);
+    };
+  hooks.history_compare = [this] (GtkBox *row, const valid_edit &step)
+    { return comparison->history_compare (row, step); };
   hooks.redraw_canvas
       = [this] { gtk_widget_queue_draw (primary.canvas.get ()); };
   hooks.request_readings = [this]

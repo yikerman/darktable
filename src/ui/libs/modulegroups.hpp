@@ -187,6 +187,10 @@ struct module_hooks
   std::function<void ()> request_readings{};
   std::function<void ()> redraw_canvas{};
   const ops::harmony_panel_services *harmony = nullptr;
+  std::function<void ()> create_style{};
+  std::function<void (GtkBox *)> history_layout{};
+  std::function<GtkToggleButton *(GtkBox *, const valid_edit &)>
+      history_compare{};
 };
 
 class panel_stack

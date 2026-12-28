@@ -224,6 +224,8 @@ edit_actions::apply (const edit_command &command)
         }
       return result;
     }
+  if (const auto *change = std::get_if<history_edit> (&command))
+    return session.reshape (*change);
   if (std::holds_alternative<undo> (command))
     return session.undo () ? edit_result::changed : edit_result::rejected;
   if (std::holds_alternative<redo> (command))
@@ -255,7 +257,7 @@ edit_actions::apply (const edit_command &command)
                : edit_result::rejected;
 
   if (const auto *select = std::get_if<select_revision> (&command))
-    return session.select (select->root);
+    return session.select (select->root, select->row);
 
   // a change of an existing instance, in a gesture or on its own
   const auto store = [&] (edit next, const std::optional<gesture> &drag)
@@ -494,6 +496,9 @@ edit_actions::send (session_id id, edit_command command)
           if (result == edit_result::changed && before != after)
             events.publish (
                 live_edit{ id, after, _affected (*before, *after) });
+          if (result == edit_result::changed && !session.dragging ()
+              && history_changed)
+            history_changed ();
           pending.pop_front ();
         }
     }

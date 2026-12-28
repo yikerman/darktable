@@ -13,6 +13,7 @@
 #include "ui/gui/import_metadata.hpp"
 #include "ui/gui/presets.hpp"
 #include "ui/gui/settings.hpp"
+#include "ui/libs/history.hpp"
 #include "ui/libs/modulegroups.hpp"
 #include "ui/panels/color_boundary.hpp"
 #include "ui/panels/operation_gui.hpp"
@@ -29,18 +30,6 @@ namespace dt
 namespace
 {
 using action = std::function<void ()>;
-
-GtkWidget *
-_button (const std::string &text, action run)
-{
-  auto *button = gtk_button_new_with_label (text.c_str ());
-  gtk_label_set_ellipsize (
-      GTK_LABEL (gtk_button_get_child (GTK_BUTTON (button))),
-      PANGO_ELLIPSIZE_END);
-  gtk_widget_set_tooltip_text (button, text.c_str ());
-  gtk::on (button, "clicked", std::move (run));
-  return button;
-}
 
 void
 _clear (GtkBox *box)
@@ -236,6 +225,7 @@ struct panel_stack::state : std::enable_shared_from_this<state>
   std::function<void (panel_page)>
       reveal; // set while the pages are placed elsewhere
   module_hooks hooks;
+  std::optional<history_panel> timeline;
   std::vector<row> rows;
   slider_profile sliders;
   recipe_name last_preset;
@@ -296,6 +286,11 @@ struct panel_stack::state : std::enable_shared_from_this<state>
     gtk_box_append (parent, root);
     links.push_back (gtk::connect (tabs, "notify::visible-child",
                                    [this] { refresh_page (); }));
+    context.actions.history_changed = [weak = weak_from_this ()]
+      {
+        if (auto s = weak.lock (); s && s->timeline)
+          s->timeline->refresh ();
+      };
     subscription = context.events.subscribe (
         [weak = weak_from_this ()] (const edit_event &event)
           {
@@ -360,6 +355,8 @@ struct panel_stack::state : std::enable_shared_from_this<state>
     attached = false;
     cancel_recipe ();
     subscription.reset ();
+    context.actions.history_changed = {};
+    timeline.reset ();
     links.clear ();
     unbind ();
     if (reveal)
@@ -1099,43 +1096,16 @@ struct panel_stack::state : std::enable_shared_from_this<state>
   void
   refresh_page ()
   {
-    if (visible (history))
-      show_history ();
-  }
-
-  void
-  show_history ()
-  {
-    _clear (history);
-    const auto accepted = context.editor.accepted ();
-    const auto revisions = context.editor.revisions ();
-    for (std::size_t i = 0; i < revisions.size (); ++i)
+    if (timeline || !visible (history))
+      return;
+    const auto reveal = [weak = weak_from_this ()] (const auto &target)
       {
-        const auto &root = revisions[i];
-        std::string title = _ ("original");
-        if (i)
-          {
-            const auto &previous = revisions[i - 1]->stack;
-            const auto change = std::ranges::mismatch (previous, root->stack);
-            if (const auto *panel = changed_colors (*revisions[i - 1], *root))
-              title = _ (panel->label);
-            else if (root->stack.size () < previous.size ())
-              title = _ ("remove operation");
-            else if (change.in2 == root->stack.end ())
-              title = _ ("edit settings");
-            else
-              title = label (*change.in2);
-          }
-        title = std::to_string (i) + "   " + title;
-        auto *entry
-            = _button (title, run ([root] (state &s)
-                                     { s.send (select_revision{ root }); }));
-        if (root == accepted)
-          gtk_widget_add_css_class (entry, "suggested-action");
-        gtk_box_append (history, entry);
-      }
+        if (auto s = weak.lock (); s && s->attached)
+          s->focus (target);
+      };
+    timeline.emplace (history, image, hooks, reveal, reveal);
+    timeline->refresh ();
   }
-
 };
 
 void

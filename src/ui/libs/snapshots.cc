@@ -5,6 +5,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "catalog/variables.hpp"
 #include "ui/bauhaus/controls.h"
 #include "ui/gui/settings.hpp"
 #include "ui/views/darkroom.hpp"
@@ -32,6 +33,7 @@ struct snapshot
   render_options options;
   std::weak_ptr<const decoded_image> input;
   std::string name;
+  version_id version;
 };
 }
 
@@ -44,7 +46,9 @@ struct snapshot_panel::state : std::enable_shared_from_this<state>
   GtkWidget *take = nullptr, *turn = nullptr;
   std::vector<std::shared_ptr<const snapshot>> saved;
   unsigned serial = 0;
-  std::optional<std::size_t> selected;
+  std::shared_ptr<const snapshot> selected;
+  gtk::weak<GtkToggleButton> history_button;
+  GtkWidget *mode = nullptr;
   std::shared_ptr<canvas_claim> claim{};
   std::optional<job<render_frame>> pending{};
   gtk::wakeup done{ [this] { finish (); } };
@@ -93,6 +97,11 @@ struct snapshot_panel::state : std::enable_shared_from_this<state>
       pending->cancel ();
     pending.reset ();
     selected.reset ();
+    if (auto *button = history_button.get ())
+      {
+        history_button = {};
+        gtk_toggle_button_set_active (button, false);
+      }
     claim.reset ();
     live.reset ();
     texture.reset ();
@@ -128,7 +137,7 @@ struct snapshot_panel::state : std::enable_shared_from_this<state>
     if (!frame)
       return;
     live.reset (frame_texture (*frame->frame));
-    const auto &entry = saved.at (*selected);
+    const auto &entry = selected;
     const auto next = frame->request->options.grid;
     auto output = present (frame->request->options.display);
     output.proof = present (entry->options.display).proof;
@@ -141,7 +150,8 @@ struct snapshot_panel::state : std::enable_shared_from_this<state>
       pending->cancel ();
     texture.reset ();
     pending = room.workers.submit (
-        [entry, output, next, engine = room.execution] (std::stop_token stop)
+        [entry, output, next, engine = room.execution,
+         path = room.store.file ()] (std::stop_token stop)
           {
             const auto &closure = entry->closure;
             auto input = entry->input.lock ();
@@ -150,6 +160,16 @@ struct snapshot_panel::state : std::enable_shared_from_this<state>
                   decode_original (*closure.root, closure.resources));
             check_canceled (stop);
             auto options = entry->options;
+            if (!options.variables && uses_variables (*closure.root))
+              {
+                auto db = catalog_store::read_only (path);
+                auto v = capture_output_variables (db, entry->version);
+                const auto full
+                    = photo_bounds (*closure.root, *input, options);
+                v.crop = { full.width, full.height };
+                options.variables
+                    = std::make_shared<const output_variables> (std::move (v));
+              }
             options.grid = next;
             options.display = output;
             options.region = photo_bounds (*closure.root, *input, options);
@@ -259,13 +279,13 @@ struct snapshot_panel::state : std::enable_shared_from_this<state>
   }
 
   void
-  select (std::size_t i)
+  select (const std::shared_ptr<const snapshot> &entry)
   {
-    const bool active = selected == i;
+    const bool active = selected == entry;
     stop ();
     if (active || !room.current ())
       return;
-    selected = i;
+    selected = entry;
     gtk_widget_set_sensitive (turn, true);
     claim = claim_canvas (
         room.canvas (),
@@ -324,7 +344,8 @@ struct snapshot_panel::state : std::enable_shared_from_this<state>
         auto *title = gtk_button_new_with_label (saved[index]->name.c_str ());
         gtk_widget_set_hexpand (title, true);
         gtk_widget_set_tooltip_text (title, _ ("compare snapshot"));
-        append (title, [] (state &s, std::size_t i) { s.select (i); });
+        append (title,
+                [] (state &s, std::size_t i) { s.select (s.saved[i]); });
         auto *second = gtk_button_new_from_icon_name ("window-new-symbolic");
         gtk_widget_set_tooltip_text (second, _ ("compare in second preview"));
         append (second,
@@ -366,21 +387,33 @@ struct snapshot_panel::state : std::enable_shared_from_this<state>
       }
   }
 
+  std::shared_ptr<const snapshot>
+  make (const valid_edit &root, std::string name,
+        std::shared_ptr<const output_variables> variables = {})
+  {
+    const auto &doc = room.current ()->document;
+    const auto input = room.shown->originals.find (*root);
+    render_options options{};
+    if (room.host.preferences)
+      options.filters = preferred_filters (*room.host.preferences);
+    options.variables = std::move (variables);
+    options.display = display_targets{ room.primary.output.image,
+                                       room.simulation, room.simulate_paper };
+    return std::make_shared<const snapshot> (
+        resolve_authored (root, doc.resources), std::move (options), input,
+        std::move (name), doc.version ().id);
+  }
+
   void
   capture ()
   {
     const auto image = room.current ();
     if (!image || saved.size () == capacity)
       return;
-    const auto &doc = image->document;
-    const auto root = doc.editor.accepted ();
-    const auto input = room.shown->originals.find (*root);
-    if (!input)
+    const auto root = image->document.editor.accepted ();
+    if (!room.shown->originals.find (*root))
       return;
-    render_options options{};
-    if (room.host.preferences)
-      options.filters = preferred_filters (*room.host.preferences);
-    options.region = photo_bounds (*root, *input, options);
+    std::shared_ptr<const output_variables> variables;
     if (uses_variables (*root))
       {
         const auto frame = room.primary.view->accepted ();
@@ -388,14 +421,12 @@ struct snapshot_panel::state : std::enable_shared_from_this<state>
             || !frame->request->options.variables)
           return room.report (
               _ ("wait for the preview before taking a snapshot"));
-        options.variables = frame->request->options.variables;
+        variables = frame->request->options.variables;
       }
-    options.display = display_targets{ room.primary.output.image,
-                                       room.simulation, room.simulate_paper };
-    saved.push_back (std::make_shared<const snapshot> (
-        resolve_authored (root, doc.resources), std::move (options), input,
-        std::string (_ ("compare snapshot")) + " "
-            + std::to_string (++serial)));
+    saved.push_back (make (root,
+                           std::string (_ ("compare snapshot")) + " "
+                               + std::to_string (++serial),
+                           std::move (variables)));
     rows ();
   }
 
@@ -408,7 +439,7 @@ struct snapshot_panel::state : std::enable_shared_from_this<state>
     gtk_widget_set_hexpand (take, true);
     gtk_box_append (bar, take);
     links.push_back (gtk::connect (take, "clicked", [this] { capture (); }));
-    auto *toggle = gtk_toggle_button_new ();
+    auto *toggle = mode = gtk_toggle_button_new ();
     gtk_button_set_icon_name (GTK_BUTTON (toggle), "view-dual-symbolic");
     gtk_widget_set_tooltip_text (toggle, _ ("side by side"));
     gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (toggle), pair);
@@ -460,6 +491,67 @@ GtkWidget *
 snapshot_panel::widget () const
 {
   return GTK_WIDGET (data->root.get ());
+}
+
+void
+snapshot_panel::history_layout (GtkBox *bar)
+{
+  auto *mode = gtk_toggle_button_new ();
+  gtk_button_set_icon_name (GTK_BUTTON (mode), "view-dual-symbolic");
+  gtk_widget_set_tooltip_text (
+      mode, _ ("switch the shown snapshot between side by side\n"
+               "and an overlay with a split line"));
+  g_object_bind_property (
+      data->mode, "active", mode, "active",
+      GBindingFlags (G_BINDING_BIDIRECTIONAL | G_BINDING_SYNC_CREATE));
+  auto *turn = gtk_button_new_from_icon_name ("object-rotate-right-symbolic");
+  gtk_widget_set_tooltip_text (
+      turn, _ ("turn the split between left/right and top/bottom"));
+  gtk::on (turn, "clicked",
+           [weak = std::weak_ptr (data)]
+             {
+               if (auto s = weak.lock ())
+                 s->rotate ();
+             });
+  for (auto *button : { mode, turn })
+    {
+      g_object_bind_property (data->turn, "sensitive", button, "sensitive",
+                              G_BINDING_SYNC_CREATE);
+      gtk_box_append (bar, button);
+    }
+}
+
+GtkToggleButton *
+snapshot_panel::history_compare (GtkBox *row, const valid_edit &step)
+{
+  auto *button = gtk_toggle_button_new ();
+  gtk_button_set_icon_name (GTK_BUTTON (button), "view-dual-symbolic");
+  gtk_widget_add_css_class (button, "flat");
+  gtk_widget_set_tooltip_text (
+      button,
+      _ ("compare the live edit with the image as it was at this step"));
+  gtk::on (button, "toggled",
+           [weak = std::weak_ptr (data), step] (GtkToggleButton *toggle)
+             {
+               auto s = weak.lock ();
+               if (!s)
+                 return;
+               if (!gtk_toggle_button_get_active (toggle))
+                 {
+                   if (s->history_button.get () == toggle)
+                     s->stop ();
+                   return;
+                 }
+               const auto photo = s->room.current ();
+               if (!photo
+                   || !std::ranges::contains (
+                       photo->document.editor.revisions (), step))
+                 return;
+               s->select (s->make (step, {}));
+               s->history_button = toggle;
+             });
+  gtk_box_append (row, button);
+  return GTK_TOGGLE_BUTTON (button);
 }
 
 GtkWidget *

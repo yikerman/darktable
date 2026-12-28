@@ -298,24 +298,33 @@ _build (desk &d)
   gtk_grid_set_row_spacing (grid, 2);
   auto links = std::make_shared<gtk::connections> ();
   std::vector<std::pair<GtkWidget *, action_list::handle>> buttons;
-  for (const auto &spec : _actions ())
+  constexpr std::array<std::pair<const char *, const char *>, 8> controls{
+    { { "selective copy...",
+        N_ ("choose which modules to copy from the source image") },
+      { "copy", N_ ("copy history stack of\nfirst selected image") },
+      { "selective paste...",
+        N_ ("choose which modules to paste to the target image(s)") },
+      { "paste", N_ ("paste history stack to\nall selected images") },
+      { "compress", N_ ("compress history stack of\nall selected images") },
+      { "discard", N_ ("discard history stack of\nall selected images") },
+      { "load", N_ ("import a portable snapshot as a new version") },
+      { "write",
+        N_ ("write edits and metadata without embedding the originals") } }
+  };
+  for (const auto &[key, tip] : controls)
     {
-      auto *button = gtk_button_new_with_label (_ (spec.label.c_str ()));
+      const auto action
+          = d.actions ().find (std::string ("copy_history/") + key);
+      auto *button = gtk_button_new_with_label (_ (action->label.c_str ()));
       gtk_label_set_ellipsize (
           GTK_LABEL (gtk_button_get_child (GTK_BUTTON (button))),
           PANGO_ELLIPSIZE_END);
-      gtk_widget_set_tooltip_text (
-          button,
-          spec.name == "copy_history/load"
-              ? _ ("import a portable snapshot as a new version")
-          : spec.name == "copy_history/write"
-              ? _ ("write edits and metadata without embedding the originals")
-              : _ (spec.label.c_str ()));
-      links->push_back (gtk::connect (button, "clicked", [&d, name = spec.name]
-                                        { d.run (name); }));
+      gtk_widget_set_tooltip_text (button, _ (tip));
+      links->push_back (gtk::connect (
+          button, "clicked", [&d, name = action->name] { d.run (name); }));
       gtk_grid_attach (grid, button, buttons.size () % 2, buttons.size () / 2,
                        1, 1);
-      buttons.emplace_back (button, d.actions ().find (spec.name));
+      buttons.emplace_back (button, action);
     }
   return { GTK_WIDGET (grid), links,
            [&d, buttons]
