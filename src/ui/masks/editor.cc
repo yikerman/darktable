@@ -1260,6 +1260,34 @@ mask_editor::take_canvas ()
           {
             cancel ();
             update ();
+          },
+        .extend =
+            [this] (canvas_limits &limits, const canvas_frame &frame)
+          {
+            if (!item () || item ()->mask_locked || mode == tool::pan
+                || mode == tool::object || mode == tool::pick)
+              return;
+            if (mode != tool::edit)
+              limits = { .65, .65, .65, .65 };
+            if (mode == tool::path)
+              {
+                if (!path.knots.empty ())
+                  if (const auto stage = frame.project (*target))
+                    masks::include_handles (limits, path, *stage,
+                                            frame.map.bounds);
+                return;
+              }
+            const auto doc = editor.current ();
+            for (const auto &node : masks::rows (*doc, item ()->coverage))
+              {
+                if (solo && node.at != (active ? active->at : focus))
+                  continue;
+                const auto &part = doc->masks.at (node.at.id);
+                if (const auto shape = dt::drawing (part))
+                  if (const auto stage = frame.project (part.producer))
+                    masks::include_handles (limits, *shape, *stage,
+                                            frame.map.bounds);
+              }
           } });
 }
 
@@ -1320,12 +1348,6 @@ mask_editor::drag (drag_phase phase, pointer_sample p,
   if (phase == drag_phase::begin)
     {
       resizing.cancel ();
-      const auto sample = frame.map.reverse (pos);
-      const auto bounds = frame.map.bounds;
-      if (sample.x < bounds.x - .5 || sample.y < bounds.y - .5
-          || sample.x >= bounds.x + bounds.width - .5
-          || sample.y >= bounds.y + bounds.height - .5)
-        return false;
       const auto stage = frame.project (*target);
       if (!stage)
         return false;

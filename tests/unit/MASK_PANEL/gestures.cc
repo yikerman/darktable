@@ -118,6 +118,14 @@ main ()
     };
   auto root = session.current ();
   click ();
+  const auto home = canvas_mapping (canvas).value ();
+  pan_canvas (canvas, 1e5, -1e5);
+  const auto creating = canvas_mapping (canvas).value ();
+  _check (
+      std::abs (creating.origin.x - home.origin.x - .65 * 3 * home.scale) < .01
+      && std::abs (creating.origin.y - home.origin.y + .65 * 3 * home.scale)
+             < .01);
+  fit_canvas (canvas);
   run (at (.3, .4) + "click 1" + at (1.7, .4) + "click 1 key Escape");
   _check (session.current () == root && session.revisions ().size () == 1);
   click ();
@@ -166,6 +174,11 @@ main ()
       settle ();
       _check (!gtk_widget_is_sensitive (path ()));
       auto locked = session.current ();
+      if (zoom == 1)
+        {
+          run (at (.3, .4) + "mousedown 1" + at (.6, .7) + "mouseup 1");
+          _check (canvas_mapping (canvas)->origin == home.origin);
+        }
       run (at (.3, .4) + "click 3 key Delete");
       _check (session.current () == locked);
       _check (
@@ -179,6 +192,35 @@ main ()
       g_signal_emit_by_name (shape, "clicked");
       settle ();
     }
+  // the first node moves beyond the crop, but is still on the original
+  set_magnification (canvas, { zoom_mode::small });
+  run (at (.3, .4) + "mousedown 1" + at (-.8, .4) + "mouseup 1");
+  _wait (
+      [&]
+        {
+          return !room.busy ()
+                 && std::abs (knots ().front ().point.x - .14) < .01;
+        });
+  fit_canvas (canvas);
+  pan_canvas (canvas, -1e5, 1e5);
+  _check (canvas_mapping (canvas)->origin == home.origin);
+  pan_canvas (canvas, 1e5, 0);
+  const auto node = canvas_mapping (canvas)->forward ({ -.8, .4 });
+  _check (std::abs (node.x - .5 * gtk_widget_get_width (canvas)
+                    - .03 * 3 * home.scale)
+          < 2);
+  run (at (-.8, .4) + "mousedown 1" + at (-.65, .4) + "mouseup 1");
+  _wait (
+      [&]
+        {
+          return !room.busy ()
+                 && std::abs (knots ().front ().point.x - .17) < .01;
+        });
+  room.history (false);
+  room.history (false);
+  fit_canvas (canvas);
+  _wait ([&] { return !room.busy (); });
+  settle ();
   auto *add = _find (window, "mask-channel-R");
   _check (add);
   graphene_rect_t channel_box;

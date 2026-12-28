@@ -5,20 +5,12 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
-// GTK 4.18 deprecates all X11 API together with the backend, without
-// replacement
-#define GDK_DISABLE_DEPRECATION_WARNINGS
-
 #include "ui/gui/display.hpp"
 #include "ui/gtk_ffi.hpp"
-#include "ui/gui/presenter_wayland.hpp"
-
-#include <X11/extensions/Xrandr.h>
-#include <gdk/x11/gdkx.h>
+#include "ui/platform/display.hpp"
 
 #include <algorithm>
 #include <cmath>
-#include <string>
 #include <utility>
 
 namespace dt
@@ -31,112 +23,28 @@ settled_headroom (double peak)
                     / 8);
 }
 
-// ICC Profiles in X, 0.4: _ICC_PROFILE of the root window is for the first
-// Xinerama screen, _ICC_PROFILE_n for the n-th
-static Atom
-_profile_atom (GdkMonitor *monitor)
-{
-  auto *display = gdk_monitor_get_display (monitor);
-  auto *x = gdk_x11_display_get_xdisplay (display);
-  int count = 0, index = 0;
-  // RandR numbers the primary monitor first. GDK keeps the order of its own
-  // list
-  auto *monitors = XRRGetMonitors (
-      x, gdk_x11_display_get_xrootwindow (display), True, &count);
-  const auto output = gdk_x11_monitor_get_output (monitor);
-  for (int i = 0; i < count; ++i)
-    if (monitors[i].noutput && monitors[i].outputs[0] == output)
-      index = i;
-  if (monitors)
-    XRRFreeMonitors (monitors);
-  const auto name = index ? "_ICC_PROFILE_" + std::to_string (index)
-                          : std::string ("_ICC_PROFILE");
-  return gdk_x11_get_xatom_by_name_for_display (display, name.c_str ());
-}
-
-static std::optional<bound_target>
-_published (GdkDisplay *display, Atom name)
-{
-  Atom type;
-  int format;
-  unsigned long items = 0, rest;
-  unsigned char *bytes = nullptr;
-  XGetWindowProperty (gdk_x11_display_get_xdisplay (display),
-                      gdk_x11_display_get_xrootwindow (display), name, 0,
-                      64 * 1024 * 1024 / 4, False, AnyPropertyType, &type,
-                      &format, &items, &rest, &bytes);
-  const std::unique_ptr<unsigned char, decltype (&XFree)> owner (bytes, XFree);
-  if (!items || format != 8 || rest)
-    return {};
-  try
-    {
-      auto target = bind_target ({ DT_COLORSPACE_FILE, "",
-                                   DT_INTENT_RELATIVE_COLORIMETRIC, 0,
-                                   DT_HDR_REFERENCE_WHITE_NITS },
-                                 pinned_asset ({ bytes, items }));
-      if (target.model == color_model::rgb)
-        return target;
-    }
-  catch (const std::invalid_argument &)
-    {
-    } // a broken profile describes no monitor
-  return {};
-}
-
 struct window_display::state
 {
   GtkWindow *window;
-  GdkDisplay *display;
-  GListModel *monitors;
   bound_target preference;
-  listener changed{}; // unset until the owner holds the display
+  display_profile_source source;
+  listener changed{};
   display_output current;
-  const bool managed, x11;
-
   GdkSurface *surface = nullptr;
-  std::unique_ptr<wayland_headroom> feedback{};
-  std::optional<double> headroom{}; // reported
+  platform::observer observe{};
+  platform::observation output{};
   double settled = 1;
   gtk::source timer{};
   gtk::connections links{}, surface_links{};
 
-  state (GtkWindow *w, bound_target p, listener l)
-      : window (w), display (gtk_widget_get_display (GTK_WIDGET (w))),
-        monitors (gdk_display_get_monitors (display)),
-        preference (std::move (p)), current{ preference, preference },
-        managed (color_managed (display)), x11 (GDK_IS_X11_DISPLAY (display))
+  state (GtkWindow *w, bound_target p, listener l, display_profile_source from)
+      : window (w), preference (std::move (p)), source (from),
+        current{ preference, preference }
   {
     links.push_back (gtk::connect (window, "map", [this] { attach (); }));
     links.push_back (gtk::connect (window, "unmap", [this] { detach (); }));
-    links.push_back (
-        gtk::connect (monitors, "items-changed", [this] { update (); }));
-    if (x11)
-      {
-        auto *x = gdk_x11_display_get_xdisplay (display);
-        const auto root = gdk_x11_display_get_xrootwindow (display);
-        XWindowAttributes attributes;
-        XGetWindowAttributes (x, root, &attributes);
-        XSelectInput (x, root,
-                      attributes.your_event_mask | PropertyChangeMask);
-        links.push_back (gtk::connect (
-            display, "xevent",
-            [this] (GdkDisplay *, XEvent *event)
-              {
-                // any of them, since a new primary monitor changes the numbers
-                if (event->type == PropertyNotify
-                    && event->xproperty.window
-                           == gdk_x11_display_get_xrootwindow (display)
-                    && g_str_has_prefix (gdk_x11_get_xatom_name_for_display (
-                                             display, event->xproperty.atom),
-                                         "_ICC_PROFILE"))
-                  update ();
-                return false;
-              }));
-      }
     if (gtk_widget_get_mapped (GTK_WIDGET (window)))
       attach ();
-    else
-      update ();
     changed = std::move (l);
   }
 
@@ -144,13 +52,22 @@ struct window_display::state
   attach ()
   {
     surface = gtk_native_get_surface (GTK_NATIVE (window));
-    for (const char *signal :
-         { "enter-monitor", "leave-monitor", "notify::scale" })
-      surface_links.push_back (
-          gtk::connect (surface, signal, [this] { update (); }));
-    if (managed)
-      feedback = std::make_unique<wayland_headroom> (
-          surface, [this] (double peak) { report (peak); });
+    const auto refresh = [this]
+      {
+        if (observe)
+          observe (source);
+      };
+    auto *monitors
+        = gdk_display_get_monitors (gdk_surface_get_display (surface));
+    surface_links.push_back (
+        gtk::connect (monitors, "items-changed", refresh));
+    for (const char *signal : { "enter-monitor", "leave-monitor" })
+      surface_links.push_back (gtk::connect (surface, signal, refresh));
+    surface_links.push_back (
+        gtk::connect (surface, "notify::scale", [this] { update (); }));
+    observe = platform::observe (surface, [this] (platform::observation next)
+                                   { report (std::move (next)); });
+    refresh ();
     update ();
   }
 
@@ -158,51 +75,63 @@ struct window_display::state
   detach ()
   {
     timer = {};
-    feedback.reset ();
-    headroom.reset ();
+    observe = {};
+    output = {};
+    settled = 1;
     surface_links.clear ();
     surface = nullptr;
   }
 
-  // compositors describe every step of a brightness animation, and each
-  // change renders the photograph again. at most one a second gets through
   void
-  report (double peak)
+  report (platform::observation next)
   {
-    const bool first = !std::exchange (headroom, peak);
-    if (first)
-      settle ();
-    else if (!timer && settled_headroom (peak) != settled)
-      timer = gtk::after (1000, [this] { settle (); });
-  }
-
-  void
-  settle ()
-  {
-    settled = settled_headroom (headroom.value_or (1));
+    if (const auto *screen = std::get_if<platform::managed> (&next))
+      {
+        const auto *last = std::get_if<platform::managed> (&output);
+        const auto peak = settled_headroom (screen->headroom);
+        if (!last || screen->gamut != last->gamut)
+          {
+            timer = {};
+            settled = peak;
+          }
+        // compositors describe every step of a brightness animation, and
+        // each change renders the photograph again
+        else if (!timer && peak != settled)
+          timer = gtk::after (
+              1000,
+              [this]
+                {
+                  settled = settled_headroom (
+                      std::get<platform::managed> (output).headroom);
+                  update ();
+                });
+      }
+    else
+      timer = {};
+    output = std::move (next);
     update ();
   }
 
   display_output
-  resolve ()
+  resolve () const
   {
-    display_output next{ preference, preference,
-                         surface ? gdk_surface_get_scale (surface)
-                                 : current.scale };
-    if (managed)
-      next.image = bind_target (
-          { DT_COLORSPACE_LIN_REC2020, "", DT_INTENT_RELATIVE_COLORIMETRIC, 0,
-            float (settled * DT_HDR_REFERENCE_WHITE_NITS) });
-    else if (x11 && surface)
+    const double scale
+        = surface ? gdk_surface_get_scale (surface) : current.scale;
+    if (const auto *screen = std::get_if<platform::managed> (&output))
       {
-        auto *monitor = gdk_display_get_monitor_at_surface (display, surface);
-        const auto published
-            = monitor ? _published (display, _profile_atom (monitor))
-                      : std::nullopt;
-        if (published && !preference.profile)
-          next.image = next.device = *published;
+        auto image = bind_target (
+            { DT_COLORSPACE_LIN_REC2020, "", DT_INTENT_RELATIVE_COLORIMETRIC,
+              0, float (settled * DT_HDR_REFERENCE_WHITE_NITS) });
+        auto device = bind_target ({ DT_COLORSPACE_LIN_REC709, "",
+                                     DT_INTENT_RELATIVE_COLORIMETRIC, 0,
+                                     DT_HDR_REFERENCE_WHITE_NITS });
+        return { std::move (image), std::move (device), scale, true,
+                 screen->gamut };
       }
-    return next;
+    const auto &published = std::get<platform::monitor_icc> (output);
+    const auto &target
+        = published && !preference.profile ? *published : preference;
+    return { target, target, scale };
   }
 
   void
@@ -218,9 +147,10 @@ struct window_display::state
 };
 
 window_display::window_display (GtkWindow *window, bound_target preference,
-                                listener changed)
+                                listener changed,
+                                display_profile_source source)
     : data (std::make_unique<state> (window, std::move (preference),
-                                     std::move (changed)))
+                                     std::move (changed), source))
 {
 }
 
@@ -233,9 +163,11 @@ window_display::output () const
 }
 
 void
-window_display::prefer (bound_target preference)
+window_display::prefer (bound_target preference, display_profile_source source)
 {
   data->preference = std::move (preference);
+  if (std::exchange (data->source, source) != source && data->observe)
+    data->observe (source);
   data->update ();
 }
 }

@@ -61,8 +61,10 @@ struct canvas_state
     canvas_frame frame;
   };
   std::optional<grab> held; // the drag the owner took
+#ifdef DT_WAYLAND
   std::unique_ptr<wayland_layer>
       layer; // while mapped, where the compositor converts
+#endif
   bool assessment = false, bypass = false;
   canvas_options options{};
   std::function<void ()> moved{};
@@ -77,7 +79,11 @@ struct canvas_state
 
   bool panning = false;
   canvas_zoom zoom{};
-  pixel_point pan{}, initial{}, start{};
+  pixel_point center{},
+      initial{}; // relative to the image center, in image units
+  pixel_point start{};
+  gtk::weak<GtkWidget> obstruction{};
+  double held_left = 0, held_right = 0;
 
   ~canvas_state () { hide (); }
 
@@ -93,8 +99,10 @@ struct canvas_state
   {
     if (view)
       view->hide ();
+#ifdef DT_WAYLAND
     if (layer)
       layer->hide ();
+#endif
     presented.reset ();
     displayed.reset ();
     texture.reset ();
@@ -262,9 +270,11 @@ _snapshot (GtkWidget *widget, GtkSnapshot *snapshot)
                           h - 2 * margin);
       gtk_snapshot_push_clip (snapshot, &area);
     }
+#ifdef DT_WAYLAND
   if (!state.layer
       || !state.layer->draw (snapshot, state.texture.get (), *state.presented,
                              rect))
+#endif
     {
       // scale quantized values directly to device pixels, without an
       // intermediate logical-pixel raster on the Cairo renderer
@@ -306,8 +316,45 @@ _dispose (GObject *object)
 }
 
 static void
+_clamp_center (GtkWidget *widget)
+{
+  auto &state = _state (widget);
+  const auto map = canvas_mapping (widget);
+  if (!map)
+    return;
+  const double w = gtk_widget_get_width (widget),
+               h = gtk_widget_get_height (widget);
+  const auto border = state.border (w, h);
+  const double pw = map->bounds.width * map->scale,
+               ph = map->bounds.height * map->scale;
+  const double x = std::max (0., .5 * (1 - (w - 2 * border) / pw)),
+               y = std::max (0., .5 * (1 - (h - 2 * border) / ph));
+  canvas_limits limits{ x, x, y, y };
+  if (const auto tool = state.tool (); tool->extend)
+    tool->extend (limits, { *map, state.displayed, state.original });
+
+  double left = state.held_left, right = state.held_right;
+  if (auto *panel = state.obstruction.get ();
+      panel && gtk_widget_get_mapped (panel))
+    {
+      const double width = gtk_widget_get_width (panel);
+      if (gtk_widget_get_halign (panel) == GTK_ALIGN_START)
+        left = std::max (left, width);
+      if (gtk_widget_get_halign (panel) == GTK_ALIGN_END)
+        right = std::max (right, width);
+    }
+  state.center.x = std::clamp (state.center.x, -limits.left - left / pw,
+                               limits.right + right / pw);
+  state.center.y = std::clamp (state.center.y, -limits.top, limits.bottom);
+  // after a floating panel closes, keep only the allowance still in use
+  state.held_left = std::max (0., (-state.center.x - limits.left) * pw);
+  state.held_right = std::max (0., (state.center.x - limits.right) * pw);
+}
+
+static void
 _scale_changed (GtkWidget *widget)
 {
+  _clamp_center (widget);
   if (const auto &moved = _state (widget).moved)
     moved ();
   if (const auto &notify = _state (widget).scale_changed)
@@ -352,15 +399,19 @@ dt_canvas_init (DtCanvas *canvas)
              {
                auto &state = _state (self);
                state.view->show ();
-               if (color_managed (gtk_widget_get_display (self)))
+#ifdef DT_WAYLAND
+               if (wayland_layer::supported (gtk_widget_get_display (self)))
                  state.layer = std::make_unique<wayland_layer> (self);
+#endif
              });
   gtk::on (widget, "unmap",
            [] (GtkWidget *self)
              {
                auto &state = _state (self);
                state.hide ();
+#ifdef DT_WAYLAND
                state.layer.reset ();
+#endif
              });
 }
 }
@@ -418,8 +469,9 @@ canvas_mapping (GtkWidget *canvas)
   const bool exact = std::abs (factor * device - 1) < 1e-8;
   if (exact)
     factor = 1. / device;
-  pixel_point origin{ (w - factor * bounds.width) * .5 + state.pan.x,
-                      (h - factor * bounds.height) * .5 + state.pan.y };
+  pixel_point origin{ w * .5 - (.5 + state.center.x) * factor * bounds.width,
+                      h * .5
+                          - (.5 + state.center.y) * factor * bounds.height };
   if (exact)
     origin = { std::round (origin.x * device) / device,
                std::round (origin.y * device) / device };
@@ -434,14 +486,32 @@ on_canvas_scale (GtkWidget *canvas, std::function<void (double)> observe)
 }
 
 void
-pan_canvas (GtkWidget *canvas, double dx, double dy)
+canvas_obstruction (GtkWidget *canvas, GtkWidget *panel)
+{
+  _state (canvas).obstruction = panel;
+}
+
+static void
+_set_center (GtkWidget *canvas, pixel_point center)
 {
   auto &state = _state (canvas);
-  state.pan.x += dx;
-  state.pan.y += dy;
+  state.center = center;
+  _clamp_center (canvas);
   if (state.moved)
     state.moved ();
   gtk_widget_queue_draw (canvas);
+}
+
+void
+pan_canvas (GtkWidget *canvas, double dx, double dy)
+{
+  if (const auto map = canvas_mapping (canvas))
+    {
+      const auto center = _state (canvas).center;
+      _set_center (canvas,
+                   { center.x - dx / (map->bounds.width * map->scale),
+                     center.y - dy / (map->bounds.height * map->scale) });
+    }
 }
 
 void
@@ -510,7 +580,10 @@ set_magnification (GtkWidget *canvas, canvas_zoom zoom,
   const auto before = canvas_mapping (canvas);
   state.zoom = zoom;
   if (zoom.mode == zoom_mode::fit || zoom.mode == zoom_mode::small)
-    state.pan = {};
+    {
+      state.center = {};
+      state.held_left = state.held_right = 0;
+    }
   else if (before)
     {
       const auto fixed = anchor.value_or (
@@ -518,8 +591,10 @@ set_magnification (GtkWidget *canvas, canvas_zoom zoom,
                        gtk_widget_get_height (canvas) * .5 });
       const auto after = canvas_mapping (canvas);
       const auto moved = after->forward (before->reverse (fixed));
-      state.pan.x += fixed.x - moved.x;
-      state.pan.y += fixed.y - moved.y;
+      state.center.x
+          += (moved.x - fixed.x) / (after->bounds.width * after->scale);
+      state.center.y
+          += (moved.y - fixed.y) / (after->bounds.height * after->scale);
     }
   _scale_changed (canvas);
   gtk_widget_queue_draw (canvas);
@@ -622,13 +697,8 @@ move_canvas (GtkWidget *canvas, double horizontal, double vertical)
 void
 position_canvas (GtkWidget *canvas, pixel_point fraction)
 {
-  const auto map = canvas_mapping (canvas);
-  if (!map)
-    return;
-  const auto &pan = _state (canvas).pan;
-  pan_canvas (canvas,
-              (.5 - fraction.x) * map->bounds.width * map->scale - pan.x,
-              (.5 - fraction.y) * map->bounds.height * map->scale - pan.y);
+  if (canvas_mapping (canvas))
+    _set_center (canvas, { fraction.x - .5, fraction.y - .5 });
 }
 
 void
@@ -643,6 +713,8 @@ canvas_claim::detach (bool notify) noexcept
   if (state.owner == this)
     {
       state.owner = nullptr;
+      if (last->extend)
+        _clamp_center (widget);
       gtk_widget_set_cursor (widget, nullptr);
       gtk_widget_queue_draw (widget);
     }
@@ -766,7 +838,7 @@ _drag (GtkWidget *canvas, drag_phase phase, pointer_sample point)
         return;
       s.panning = true;
       s.start = { point.x, point.y };
-      s.initial = s.pan;
+      s.initial = s.center;
       return;
     }
   const bool last = phase != drag_phase::update;
@@ -786,11 +858,14 @@ _drag (GtkWidget *canvas, drag_phase phase, pointer_sample point)
     return;
   if (last)
     s.panning = false;
-  s.pan = s.initial;
-  if (phase != drag_phase::cancel)
-    pan_canvas (canvas, point.x - s.start.x, point.y - s.start.y);
+  if (phase == drag_phase::cancel)
+    _set_center (canvas, s.initial);
   else
-    gtk_widget_queue_draw (canvas);
+    {
+      const auto from
+          = std::exchange (s.start, pixel_point{ point.x, point.y });
+      pan_canvas (canvas, point.x - from.x, point.y - from.y);
+    }
 }
 
 static void

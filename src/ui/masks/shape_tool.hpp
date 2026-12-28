@@ -39,6 +39,8 @@ struct handle
 
 std::optional<handle> locate (const drawn_shape &shape,
                               const coordinates &view, pixel_point cursor);
+void include_handles (canvas_limits &limits, const drawn_shape &shape,
+                      const edit_projection &stage, pixel_rect shown);
 void paint_handles (cairo_t *cr, const drawn_shape &shape,
                     const coordinates &view,
                     std::optional<pixel_point> cursor);

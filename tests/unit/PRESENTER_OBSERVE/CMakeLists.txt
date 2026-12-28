@@ -1,0 +1,7 @@
+if(BUILD_DESKTOP AND TARGET PkgConfig::GTK_X11)
+  dt_gtk_test(PRESENTER_OBSERVE display.cc dt_native PkgConfig::GTK_X11)
+  if(TARGET PkgConfig::COLORD)
+    target_compile_definitions(test_PRESENTER_OBSERVE PRIVATE DT_COLORD)
+  endif()
+  dt_gtk_run(PRESENTER_OBSERVE_2X env GDK_SCALE=2 $<TARGET_FILE:test_PRESENTER_OBSERVE>)
+endif()

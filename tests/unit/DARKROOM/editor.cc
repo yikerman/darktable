@@ -154,6 +154,11 @@ main ()
     const auto before = canvas_mapping (canvas).value ();
     _send (_move (canvas, .5) + " keydown ctrl click 4 keyup ctrl");
     _wait ([&] { return canvas_mapping (canvas)->scale > before.scale; });
+    fit_canvas (canvas);
+    zoom_canvas (canvas,
+                 { gtk_widget_get_width (canvas) * .5,
+                   gtk_widget_get_height (canvas) * .5 },
+                 2.);
     const auto zoom = canvas_mapping (canvas).value ();
     _send (_move (canvas, .5) + " mousedown 1");
     _send (_move (canvas, .65) + " mouseup 1");

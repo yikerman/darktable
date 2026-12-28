@@ -269,7 +269,8 @@ main ()
     const auto pan = canvas_mapping (canvas)->origin;
     _send (at ({ 0, 0 }) + "mousedown 1");
     _send (at ({ 1, 0 }) + "mouseup 1");
-    _wait ([&] { return canvas_mapping (canvas)->origin.x > pan.x + 20; });
+    _settle ();
+    _check (canvas_mapping (canvas)->origin == pan);
     fit_canvas (canvas);
 
     // unbinding ends a tool whose view named the removed instance

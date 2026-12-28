@@ -15,7 +15,7 @@
 #include <X11/Xatom.h>
 #include <X11/extensions/Xrandr.h>
 #include <cstring>
-#include <gdk/wayland/gdkwayland.h>
+#include <gdk/x11/gdkx.h>
 #include <lcms2.h>
 
 #include <cmath>
@@ -116,7 +116,7 @@ main ()
   auto *app = gtk_application_new ("org.darktable.test.native",
                                    G_APPLICATION_NON_UNIQUE);
   check (g_application_register (G_APPLICATION (app), nullptr, nullptr));
-  const bool x11 = !GDK_IS_WAYLAND_DISPLAY (gdk_display_get_default ());
+  const bool x11 = GDK_IS_X11_DISPLAY (gdk_display_get_default ());
 
   // the panels disagree about which channel is which
   const cmsCIExyY r{ .64, .33, 1 }, g{ .30, .60, 1 }, b{ .15, .06, 1 };

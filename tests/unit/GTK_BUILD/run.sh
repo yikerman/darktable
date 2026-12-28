@@ -10,6 +10,7 @@ mkdir -m 700 "$XDG_RUNTIME_DIR" "$TMPDIR"
 export GDK_DEBUG=no-portals GDK_DISABLE=gl,vulkan GDK_BACKEND=x11 GSK_RENDERER=cairo
 export G_DEBUG=fatal-warnings GTK_A11Y=test
 export GSETTINGS_BACKEND=memory
+export DBUS_SYSTEM_BUS_ADDRESS="unix:path=$home/none"
 
 # let Xvfb allocate the display atomically when CTest runs in parallel
 dbus-run-session -- xvfb-run -d -w 0 -s '-screen 0 1280x960x24' "$@"

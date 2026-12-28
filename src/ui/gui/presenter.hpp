@@ -44,6 +44,12 @@ enum class tool_key
   cancel
 };
 
+// how far the viewport center can move from the image center, in image units
+struct canvas_limits
+{
+  double left, right, top, bottom;
+};
+
 struct canvas_tool
 {
   // begin returns whether the tool takes the drag, otherwise the canvas pans.
@@ -68,6 +74,7 @@ struct canvas_tool
   std::function<void ()> ended{};
   // a secondary drag takes precedence over a secondary click
   decltype (drag) secondary_drag{};
+  std::function<void (canvas_limits &, const canvas_frame &)> extend{};
 };
 
 // the one owner of a canvas. another claim, escape, a new photograph or the
@@ -138,6 +145,7 @@ bool present_canvas (GtkWidget *canvas);
 std::optional<canvas_transform> canvas_mapping (GtkWidget *canvas);
 // device pixels per original sample. ends with the canvas binding
 void on_canvas_scale (GtkWidget *canvas, std::function<void (double)> observe);
+void canvas_obstruction (GtkWidget *canvas, GtkWidget *panel);
 void pan_canvas (GtkWidget *canvas, double dx, double dy);
 void zoom_canvas (GtkWidget *canvas, pixel_point anchor, double factor);
 enum class zoom_mode

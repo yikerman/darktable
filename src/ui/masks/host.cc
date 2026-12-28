@@ -390,6 +390,7 @@ mask_editor::configure_dock ()
                                        : gtk_widget_get_last_child (widget));
   gtk_widget_set_opacity (handle, show_handle || always ? 1 : 0);
   gtk_widget_set_visible (widget, open);
+  canvas_obstruction (canvas, open && !always ? widget : nullptr);
 }
 
 void

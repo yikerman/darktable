@@ -121,6 +121,34 @@ _distance (pixel_point a, pixel_point b)
 }
 }
 
+void
+include_handles (canvas_limits &limits, const drawn_shape &shape,
+                 const edit_projection &stage, pixel_rect shown)
+{
+  _handles (shape, stage.bounds,
+            [&] (handle hit, mask_point point, mask_point)
+              {
+                if (hit.part == grip::border
+                    && !std::holds_alternative<gradient> (shape))
+                  return;
+                const auto p = stage.forward (point);
+                const double x = (p.x - shown.x + .5) / shown.width,
+                             y = (p.y - shown.y + .5) / shown.height;
+                // a singular projection cannot grant unbounded travel
+                if (!(std::abs (x) < 32 && std::abs (y) < 32))
+                  return;
+                constexpr double margin = .03;
+                if (x < 0)
+                  limits.left = std::max (limits.left, .5 - x + margin);
+                if (x > 1)
+                  limits.right = std::max (limits.right, x - .5 + margin);
+                if (y < 0)
+                  limits.top = std::max (limits.top, .5 - y + margin);
+                if (y > 1)
+                  limits.bottom = std::max (limits.bottom, y - .5 + margin);
+              });
+}
+
 std::optional<handle>
 locate (const drawn_shape &shape, const coordinates &view, pixel_point cursor)
 {

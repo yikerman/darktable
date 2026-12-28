@@ -94,7 +94,13 @@ main ()
   auto second = std::make_shared<render_view> (session_id{ 1 }, view_id{ 2 });
   auto *a = image_canvas ("editor", editor);
   auto *b = image_canvas ("proof", second);
-  auto *first_window = _window (a);
+  auto *overlay = GTK_OVERLAY (gtk_overlay_new ());
+  gtk_overlay_set_child (overlay, a);
+  auto *panel = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
+  gtk_widget_set_size_request (panel, 30, -1);
+  gtk_widget_set_halign (panel, GTK_ALIGN_END);
+  gtk_overlay_add_overlay (overlay, panel);
+  auto *first_window = _window (GTK_WIDGET (overlay));
   auto *proof_window = _window (b);
   if (canvas_mapping (a) || present_canvas (a))
     return 1;
@@ -125,6 +131,35 @@ main ()
   if (base.bounds != bounds || base.grid != grid
       || !_same (base.forward ({ 9, 14 }), { 125, 90 }))
     return 3;
+  for (auto *canvas : { a, b })
+    {
+      pan_canvas (canvas, 100, -100);
+      g_assert_true (_same (canvas_mapping (canvas)->origin, base.origin));
+      zoom_canvas (canvas, { 125, 90 }, 1.1);
+      move_canvas (canvas, -1, 1);
+      g_assert_true (_same (canvas_mapping (canvas)->origin, { 0, 7.5 }));
+      position_canvas (canvas, { 1, 0 });
+      g_assert_true (_same (canvas_mapping (canvas)->origin, { -25, 7.5 }));
+      zoom_canvas (canvas, { 0, 0 }, 2);
+      pan_canvas (canvas, -1000, -1000);
+      g_assert_true (_same (canvas_mapping (canvas)->origin, { -300, -150 }));
+      pan_canvas (canvas, 1, 1);
+      g_assert_true (_same (canvas_mapping (canvas)->origin, { -299, -149 }));
+      zoom_canvas (canvas, { 250, 180 }, .25);
+      g_assert_true (
+          _same (canvas_mapping (canvas)->forward ({ 9, 14 }), { 125, 90 }));
+      fit_canvas (canvas);
+    }
+
+  canvas_obstruction (a, panel);
+  pan_canvas (a, -100, -100);
+  g_assert_true (_same (canvas_mapping (a)->origin, { -30, 15 }));
+  gtk_widget_set_visible (panel, false);
+  pan_canvas (a, 10, 0);
+  pan_canvas (a, -10, 0);
+  g_assert_true (_same (canvas_mapping (a)->origin, { -20, 15 }));
+  fit_canvas (a);
+
   constexpr point_in<space::shown> sample{ 8, 13 };
   const auto anchor = base.forward (sample);
   zoom_canvas (a, anchor, 2);

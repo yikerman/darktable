@@ -5,18 +5,19 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "codecs/input.h"
 #include "runtime/frame_output.h"
 #include "screen.h"
 #include "tests/unit/support/edits.h"
 #include "ui/gtk_ffi.hpp"
 #include "ui/gui/display.hpp"
 #include "ui/gui/presenter.hpp"
-#include "ui/gui/presenter_wayland.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <memory>
+#include <source_location>
 #include <vector>
 
 using namespace dt;
@@ -86,15 +87,18 @@ struct view
   managed () const
   {
     // only a hole in GTK's surface exposes the synchronized layer
-    // beneath it (presenter_wayland.cc:608)
+    // beneath it
     g_autoptr (GdkPaintable) scene = gtk_widget_paintable_new (canvas);
     auto *snapshot = gtk_snapshot_new ();
     gdk_paintable_snapshot (scene, GDK_SNAPSHOT (snapshot),
                             gtk_widget_get_width (canvas),
                             gtk_widget_get_height (canvas));
     g_autoptr (GskRenderNode) node = gtk_snapshot_free_to_node (snapshot);
-    return node && gsk_render_node_get_node_type (node) == GSK_COMPOSITE_NODE
-           && gsk_composite_node_get_operator (node)
+    auto *image = node;
+    if (image && gsk_render_node_get_node_type (image) == GSK_CLIP_NODE)
+      image = gsk_clip_node_get_child (image);
+    return image && gsk_render_node_get_node_type (image) == GSK_COMPOSITE_NODE
+           && gsk_composite_node_get_operator (image)
                   == GSK_PORTER_DUFF_DEST_OUT_SOURCE;
   }
 
@@ -107,35 +111,40 @@ struct view
 };
 
 static void
-_wait_managed (const view &plain, const view &dense)
+_wait_presented (std::initializer_list<const view *> windows,
+                 bool layer = true,
+                 std::source_location site = std::source_location::current ())
 {
   // the clock can advance to a skipped frame before feedback arrives
   using timing
       = std::unique_ptr<GdkFrameTimings, decltype (&gdk_frame_timings_unref)>;
-  using frames = std::vector<timing>;
-  const auto observe = [] (const view &v, frames &managed)
-    {
-      return gtk::connect (
-          gtk_widget_get_frame_clock (v.canvas), "after-paint",
-          [&] (GdkFrameClock *clock)
-            {
-              if (v.managed ())
+  std::vector<std::vector<timing>> frames (windows.size ());
+  gtk::connections links;
+  for (const auto *v : windows)
+    links.push_back (gtk::connect (
+        gtk_widget_get_frame_clock (v->canvas), "after-paint",
+        [v, layer, &pending = frames[links.size ()]] (GdkFrameClock *clock)
+          {
+            if (!layer || v->managed ())
+              {
+                auto *frame = gdk_frame_clock_get_current_timings (clock);
+                pending.push_back ({ gdk_frame_timings_ref (frame),
+                                     gdk_frame_timings_unref });
+              }
+          }));
+  wait (
+      [&]
+        {
+          return std::ranges::all_of (
+              frames,
+              [] (const auto &pending)
                 {
-                  auto *frame = gdk_frame_clock_get_current_timings (clock);
-                  managed.push_back ({ gdk_frame_timings_ref (frame),
-                                       gdk_frame_timings_unref });
-                }
-            });
-    };
-  const auto presented = [] (const frames &managed)
-    {
-      return std::ranges::any_of (
-          managed, gdk_frame_timings_get_presentation_time, &timing::get);
-    };
-  frames plain_frames, dense_frames;
-  auto first = observe (plain, plain_frames);
-  auto second = observe (dense, dense_frames);
-  wait ([&] { return presented (plain_frames) && presented (dense_frames); });
+                  return std::ranges::any_of (
+                      pending, gdk_frame_timings_get_presentation_time,
+                      &timing::get);
+                });
+        },
+      site);
 }
 
 static bool
@@ -172,7 +181,6 @@ int
 main ()
 {
   gtk_init ();
-  check (color_managed (gdk_display_get_default ()));
   for (auto [peak, settled] : { std::pair{ .5, 1. },
                                 { 1., 1. },
                                 { 1.08, 1. },
@@ -195,9 +203,21 @@ main ()
   for (auto *v : { &plain, &dense })
     {
       const auto &out = v->display->output ();
-      check (out.image.settings.type == DT_COLORSPACE_LIN_REC2020
+      wait ([&] { return out.gamut.has_value (); });
+      constexpr display_gamut rec709{
+        .64, .33, .30, .60, .15, .06, .3127, .329
+      };
+      for (std::size_t i = 0; i < rec709.size (); ++i)
+        check (std::abs (out.gamut->at (i) - rec709[i]) < .001);
+      check (out.compositor_managed
+             && out.image.settings.type == DT_COLORSPACE_LIN_REC2020
              && out.image.settings.peak == 203
              && out.device.settings.type == DT_COLORSPACE_LIN_REC709);
+      const auto before = out;
+      v->display->prefer (bind_target (
+          { DT_COLORSPACE_FILE, "", DT_INTENT_RELATIVE_COLORIMETRIC, 0, 203 },
+          builtin_icc (DT_COLORSPACE_SRGB)));
+      check (out == before);
     }
 
   // dark gray, a saturated Rec.709 color, white, and light above the peak
@@ -228,7 +248,7 @@ main ()
     };
   for (auto *v : { &plain, &dense })
     v->show (request, 64, 64, quadrants);
-  _wait_managed (plain, dense);
+  _wait_presented ({ &plain, &dense });
   check (verify (plain, codes));
   check (verify (dense, codes));
 
@@ -243,7 +263,7 @@ main ()
             graphene_rect_init (&area, p.x - 10, p.y - 10, 20, 20);
             gtk_snapshot_append_color (snapshot, &blue, &area);
           } });
-  cases::pause (300);
+  _wait_presented ({ &dense }, false);
   auto marked = codes;
   marked[0] = { 0, 0, 255 };
   check (verify (dense, marked) && verify (plain, codes));
@@ -255,20 +275,20 @@ main ()
   // the same geometry with other pixels, then the same pixels moved
   dense.show (request, 64, 64, [&] (int x, int y)
                 { return light[3 - (x >= 32) - 2 * (y >= 32)]; });
-  cases::pause (300);
+  _wait_presented ({ &dense });
   check (verify (dense, { codes[3], codes[2], codes[1], codes[0] }));
   pan_canvas (dense.canvas, 37, -21);
   zoom_canvas (dense.canvas, { 300, 250 }, .7);
-  cases::pause (300);
+  _wait_presented ({ &dense });
   check (verify (dense, { codes[3], codes[2], codes[1], codes[0] }));
 
   // reference white stays where it was when the frame has two stops above it
   dense.show (request, 64, 64, quadrants, 812);
-  cases::pause (300);
+  _wait_presented ({ &dense });
   check (verify (dense, codes));
 
   // one image pixel on one device pixel, at any whole device position
-  dense.show (request, 200, 200, [] (int x, int y)
+  dense.show (request, 1440, 1200, [] (int x, int y)
                 { return (x + y) % 2 ? rgb{ 1, 1, 1 } : rgb{ 0, 0, 0 }; });
   fit_canvas (dense.canvas);
   zoom_canvas (dense.canvas, { 0, 0 },
@@ -276,23 +296,22 @@ main ()
   for (int device : { 31, 32, 40 })
     {
       const auto map = canvas_mapping (dense.canvas).value ();
-      pan_canvas (dense.canvas, device / 1.5 - map.origin.x,
-                  device / 1.5 - map.origin.y);
-      cases::pause (300);
+      pan_canvas (dense.canvas, -device / 1.5 - map.origin.x,
+                  -30 / 1.5 - map.origin.y);
+      _wait_presented ({ &dense });
       const cases::screenshot shot ("Virtual-1");
       for (int y = 0; y < 40; ++y)
         for (int x = 0; x < 40; ++x)
           {
-            const int code = (x + y) % 2 ? 255 : 0;
-            check (_near (shot.at (device + x, device + y),
-                          { code, code, code }));
+            const int code = (x + y + device) % 2 ? 255 : 0;
+            check (_near (shot.at (x, y), { code, code, code }));
           }
     }
 
   // a new session shows nothing of the old one
   bind_canvas (plain.canvas,
                std::make_shared<render_view> (session_id{ 2 }, view_id{ 1 }));
-  cases::pause (300);
+  _wait_presented ({ &plain }, false);
   check (cases::screenshot ("Virtual-0").at (512, 384) == beside);
   for (auto *v : { &plain, &dense })
     {
