@@ -5,6 +5,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "catalog/edit_presets.h"
 #include "catalog/edit_style.h"
 #include "codecs/input.h"
 #include "ir/edit_codec.h"
@@ -217,7 +218,8 @@ _fourth_channel (const std::filesystem::path &path, backend device)
 static void
 _presets (const valid_edit &image, const std::filesystem::path &fixtures)
 {
-  _check (operation ("rawprepare").single_instance);
+  const auto &spec = operation ("rawprepare");
+  _check (spec.single_instance);
   constexpr std::array old_gains{ 2.f, 1.f, 1.5f, 1.f };
   constexpr std::array new_gains{ .5f, 2.f, 3.f, 1.f };
   constexpr raw_levels old_levels{ { 8, 16, 24, 32 }, 2048 };
@@ -240,14 +242,23 @@ _presets (const valid_edit &image, const std::filesystem::path &fixtures)
   _check (rewritten.values == old.values && rewritten.keys == old.keys);
 
   auto changed = *image;
-  changed.stack[0].params = rawprepare_settings{ new_gains, old_levels };
+  constexpr std::array borders{ 7, 3, 2, 2 };
+  changed.stack[0].params
+      = rawprepare_settings{ new_gains, old_levels, borders, true };
   const auto id = changed.stack[0].id;
   const auto with_old = checked (apply_preset (changed, id, old));
   _check (with_old->stack[0].params
-          == operation_values (rawprepare_settings{ old_gains, old_levels }));
+          == operation_values (
+              rawprepare_settings{ old_gains, old_levels, borders, true }));
   const auto with_new = checked (apply_preset (*with_old, id, current));
   _check (with_new->stack[0].params
-          == operation_values (rawprepare_settings{ old_gains, new_levels }));
+          == operation_values (
+              rawprepare_settings{ old_gains, new_levels, borders, true }));
+  const auto passthrough = builtin_preset (spec, spec.presets.front ());
+  const auto full = checked (apply_preset (*with_new, id, passthrough));
+  _check (full->stack[0].params
+          == operation_values (rawprepare_settings{
+              old_gains, raw_levels{}, std::array{ 0, 0, 0, 0 } }));
 }
 
 int

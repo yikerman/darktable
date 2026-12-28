@@ -6,6 +6,8 @@
 */
 
 #include "ops/rawprepare/settings.h"
+#include "tests/unit/OP_crop/labels.h"
+#include "tests/unit/RAW_INPUT_CONTROLS/fixture.h"
 #include "tests/unit/RAW_LAYOUT/fixtures.h"
 #include "tests/unit/support/profile.h"
 #include "ui/gui/desktop/theme.h"
@@ -62,9 +64,11 @@ main ()
               .empty ());
   const auto raw = paths.home / "matrixless.dng";
   const auto mono = paths.home / "monochrome.dng";
-  cases::write_sensor (raw, { input_kind::bayer }, cases::sensor_signal,
+  cases::write_sensor (raw, { input_kind::bayer, 16, false, 6 },
+                       cases::sensor_signal,
                        [] (TIFF *t)
                          {
+                           cases::flat_field (t, { 0 });
                            TIFFUnsetField (t, TIFFTAG_COLORMATRIX1);
                            const float neutral[]{ .5f, 1, .25f };
                            TIFFSetField (t, TIFFTAG_ASSHOTNEUTRAL, 3, neutral);
@@ -89,6 +93,9 @@ main ()
   const auto authored = raw_levels{ { 101, 202, 303, 404 }, 4000 };
   const auto override = std::array{ 3.5f, 1.f, 4.f, 1.f };
   const auto initial = std::array{ 2.f, 1.f, 4.f, 1.f };
+  const rawprepare_settings edited{ override, authored, {}, true };
+  const rawprepare_settings passthrough{ override, raw_levels{},
+                                         std::array{ 0, 0, 0, 0 } };
   {
     darkroom room (app, store, events, workers, host);
     const auto id = load (room, raw_version);
@@ -99,9 +106,19 @@ main ()
             ->stack[0]
             .params.as<rawprepare_settings> ();
       };
+    const auto preview = [&]
+      {
+        _wait ([&] { return !room.busy (); });
+        const auto shown = room.view ()->accepted ();
+        _check (room.error ().empty () && shown
+                && shown->request->closure.root
+                       == room.current ()->document.editor.current ());
+        return shown->frame->pixels;
+      };
     auto *first = room.panels ()->control (id);
+    auto *flat = GTK_DROP_DOWN (room.panels ()->field (id, "flat_field"));
     _check (first && current ().reference_gains == initial
-            && !current ().levels);
+            && !current ().levels && gtk_drop_down_get_selected (flat) == 1);
     gtk_test_accessible_assert_property (bauhaus::track (first),
                                          GTK_ACCESSIBLE_PROPERTY_LABEL,
                                          "black level 0");
@@ -121,11 +138,13 @@ main ()
     _set (white, authored.white);
     _check (!gtk_widget_get_visible (warning));
     _set (red, override[0]);
-    _check (current () == rawprepare_settings{ override, authored });
+    _check (current () == edited);
     room.history (false);
     _check (_get (red) == 2 && current ().reference_gains == initial);
     room.history (true);
     _check (current ().reference_gains == override);
+    const auto cropped = preview ();
+    _check (room.processed_bounds (raw_version) == pixel_rect{ 0, 0, 81, 87 });
     auto *menu = room.panels ()->menu (id);
     _check (menu);
     auto *model = gtk_popover_menu_get_menu_model (GTK_POPOVER_MENU (menu));
@@ -135,14 +154,18 @@ main ()
             && std::string_view (label) == "passthrough");
     _check (gtk_widget_activate_action (GTK_WIDGET (menu), "prompt.activate",
                                         "u", 1u));
-    _check (current () == rawprepare_settings{ override, raw_levels{} });
+    _check (current () == passthrough
+            && gtk_drop_down_get_selected (flat) == 0);
     _check (_get (first) == 0 && _get (white) == 65535 && _get (red) == 3.5);
+    const auto full = preview ();
+    _check (room.processed_bounds (raw_version) == pixel_rect{ 0, 0, 83, 91 });
     room.history (false);
-    _check (current () == rawprepare_settings{ override, authored });
+    _check (current () == edited && gtk_drop_down_get_selected (flat) == 1
+            && cases::same (cropped, preview (), 1e-6f));
     _check (room.panels ()->reset (id));
-    _check (!current ().levels && current ().reference_gains == initial);
+    _check (current () == rawprepare_settings{ initial, {}, {}, true });
     room.history (false);
-    _check (current () == rawprepare_settings{ override, authored });
+    _check (current () == edited);
     _check (room.save ());
 
     g_object_ref (first);
@@ -163,8 +186,8 @@ main ()
     _check (current ().levels == coupled && room.save ());
 
     const auto reopened_id = load (room, raw_version);
-    _check (reopened_id == id
-            && current () == rawprepare_settings{ override, authored });
+    _check (reopened_id == id && current () == edited
+            && cases::same (cropped, preview (), 1e-6f));
     auto *widget = room.panels ()->control (id);
     for (float value : authored.black)
       {
@@ -172,9 +195,15 @@ main ()
         widget = gtk_widget_get_next_sibling (widget);
       }
     _check (_get (widget) == authored.white);
+    _check (gtk_widget_activate_action (GTK_WIDGET (room.panels ()->menu (id)),
+                                        "prompt.activate", "u", 1u));
+    _check (current () == passthrough && room.save ());
     load (room, mono_version);
     _check (current ().levels == coupled
             && _get (room.panels ()->control (mono_id)) == 177);
+    load (room, raw_version);
+    _check (current () == passthrough
+            && cases::same (full, preview (), 1e-6f));
   }
   gtk_window_destroy (host);
   workers.drain ();
