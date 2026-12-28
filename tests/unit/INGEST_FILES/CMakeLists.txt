@@ -1,0 +1,4 @@
+dt_test(INGEST_FILES import.cc dt_import TIFF::TIFF PkgConfig::EXIV2)
+if((DT_RAWSPEED OR DT_LIBRAW) AND EXISTS "${DT_RAW_FIXTURES}/mire1.cr2" AND EXISTS "${DT_RAW_FIXTURES}/mire1-xtrans.raf")
+  add_test(NAME INGEST_FILES_CAMERA COMMAND test_INGEST_FILES "${DT_RAW_FIXTURES}")
+endif()

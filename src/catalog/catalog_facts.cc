@@ -133,11 +133,17 @@ as_patch (const version_facts &facts)
   return patch;
 }
 
+bool
+valid_tag_name (std::string_view name)
+{
+  return !name.empty () && !name.contains ('\0') && name.front () != '|'
+         && name.back () != '|' && !name.contains ("||");
+}
+
 static void
 _check_name (std::string_view name)
 {
-  if (name.empty () || name.find ('\0') != name.npos || name.front () == '|'
-      || name.back () == '|' || name.find ("||") != name.npos)
+  if (!valid_tag_name (name))
     throw std::invalid_argument ("invalid tag name");
 }
 

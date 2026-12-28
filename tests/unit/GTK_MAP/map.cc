@@ -149,6 +149,7 @@ main ()
   cases::write_chart (b, 3);
   auto first = prepare_import (a), second = prepare_import (b);
   first.metadata["gps"] = "0,15";
+  first.initial.metadata.erase ("capture_time");
   first.metadata["capture_time"] = "2020-08-09T08:00:05Z";
   const auto ids = import_photos (store, events, std::array{ first, second });
   browse_session browse;

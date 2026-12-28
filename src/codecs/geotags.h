@@ -9,7 +9,16 @@
 
 #include "codecs/camera_facts.h"
 
+#include <set>
+
 namespace dt::geo
 {
-metadata_fields read_fields (std::span<const std::uint8_t> bytes);
+struct embedded_fields
+{
+  metadata_fields metadata;
+  std::optional<int> rating;
+  std::set<std::string> tags;
+};
+
+embedded_fields read_fields (std::span<const std::uint8_t> bytes);
 }

@@ -8,7 +8,9 @@
 #include "codecs/geotags.h"
 #include "core/geo.h"
 
+#include <charconv>
 #include <exiv2/exiv2.hpp>
+#include <glib.h>
 
 namespace dt::geo
 {
@@ -41,12 +43,66 @@ _degrees (const Exiv2::ExifData &tags, const char *field,
     return {};
   return direction[0] == negative ? -degrees : degrees;
 }
+
+std::optional<int>
+_rating (const std::string &text, bool percent = false)
+{
+  int rating;
+  const auto end = text.data () + text.size ();
+  const auto result = std::from_chars (text.data (), end, rating);
+  if (result.ec != std::errc{} || result.ptr != end
+      || rating < (percent ? 0 : -1) || rating > (percent ? 100 : 5))
+    return {};
+  return percent ? rating / 20 : rating;
 }
 
-metadata_fields
+void
+_date (metadata_fields &fields, std::string time)
+{
+  if (time.empty ())
+    return;
+  if (time.size () >= 19 && time[4] == ':' && time[7] == ':'
+      && time[10] == ' ')
+    {
+      time[4] = time[7] = '-';
+      time[10] = 'T';
+    }
+  try
+    {
+      parse_time (time, "UTC");
+      fields["capture_time"] = std::move (time);
+    }
+  catch (const std::invalid_argument &)
+    {
+    } // zero-filled dates carry no usable capture time
+}
+
+void
+_keywords (const Exiv2::Image &file, std::set<std::string> &tags)
+{
+  for (const auto &field : file.iptcData ())
+    if (field.key () == "Iptc.Application2.Keywords")
+      {
+        const auto text = field.toString ();
+        g_autofree char *valid
+            = g_utf8_make_valid (text.data (), text.size ());
+        tags.emplace (valid);
+      }
+  const auto &xmp = file.xmpData ();
+  for (const auto *name : { "Xmp.lr.hierarchicalSubject", "Xmp.dc.subject" })
+    if (const auto tag = xmp.findKey (Exiv2::XmpKey (name)); tag != xmp.end ())
+      {
+        for (std::size_t i = 0; i < tag->count (); ++i)
+          tags.insert (tag->toString (i));
+        break;
+      }
+}
+}
+
+embedded_fields
 read_fields (std::span<const std::uint8_t> bytes)
 {
-  metadata_fields fields;
+  embedded_fields fields;
   try
     {
       auto file = Exiv2::ImageFactory::open (bytes.data (), bytes.size ());
@@ -57,29 +113,35 @@ read_fields (std::span<const std::uint8_t> bytes)
           auto tag = exif.findKey (Exiv2::ExifKey (name));
           return tag == exif.end () ? std::string{} : tag->toString ();
         };
-      auto time = text ("Exif.Photo.DateTimeOriginal");
+      auto time = text ("Exif.Image.DateTimeOriginal");
       if (time.empty ())
-        time = text ("Exif.Image.DateTime");
-      if (time.size () == 19 && time[4] == ':' && time[7] == ':'
-          && time[10] == ' ')
+        time = text ("Exif.Photo.DateTimeOriginal");
+      if (time.size () >= 19)
         {
-          time[4] = time[7] = '-';
-          time[10] = 'T';
+          time.resize (19);
           const auto subsecond = text ("Exif.Photo.SubSecTimeOriginal");
           if (!subsecond.empty ()
               && subsecond.find_first_not_of ("0123456789")
                      == std::string::npos)
             time += "." + subsecond.substr (0, 6);
           time += text ("Exif.Photo.OffsetTimeOriginal");
-          try
-            {
-              parse_time (time, "UTC");
-              fields.emplace ("capture_time", time);
-            }
-          catch (const std::invalid_argument &)
-            {
-            } // zero-filled EXIF dates carry no usable capture time
+          _date (fields.metadata, std::move (time));
         }
+      const auto &xmp = file->xmpData ();
+      const auto xmp_text = [&] (const char *name)
+        {
+          const auto tag = xmp.findKey (Exiv2::XmpKey (name));
+          return tag == xmp.end () ? std::string{} : tag->toString ();
+        };
+      auto created = xmp_text ("Xmp.exif.DateTimeOriginal");
+      if (created.empty ())
+        created = xmp_text ("Xmp.photoshop.DateCreated");
+      _date (fields.metadata, std::move (created));
+      fields.rating = _rating (xmp_text ("Xmp.xmp.Rating"));
+      if (!fields.rating)
+        fields.rating = _rating (text ("Exif.Image.Rating"));
+      if (!fields.rating)
+        fields.rating = _rating (text ("Exif.Image.RatingPercent"), true);
       const auto latitude
           = _degrees (exif, "Exif.GPSInfo.GPSLatitude",
                       "Exif.GPSInfo.GPSLatitudeRef", 'N', 'S', 90);
@@ -99,8 +161,9 @@ read_fields (std::span<const std::uint8_t> bytes)
                     = (text ("Exif.GPSInfo.GPSAltitudeRef") == "1" ? -1 : 1)
                       * double (num) / den;
             }
-          fields.emplace ("gps", encode (p));
+          fields.metadata.emplace ("gps", encode (p));
         }
+      _keywords (*file, fields.tags);
     }
   catch (const Exiv2::Error &)
     {

@@ -73,7 +73,9 @@ main ()
   write_chart (a);
   write_chart (b, 3);
   auto first = prepare_import (a), second = prepare_import (b);
+  first.initial.metadata.erase ("capture_time");
   first.metadata["capture_time"] = "2020-08-09T10:00:03";
+  second.initial.metadata.erase ("capture_time");
   second.metadata["capture_time"] = "2020-08-09T10:00:23";
   std::ofstream (gpx) << R"(<gpx><trk><name>walk</name>
   <trkseg><trkpt lat="0" lon="3"><time>2020-08-09T08:00:00Z</time></trkpt>

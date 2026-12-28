@@ -49,6 +49,8 @@ struct version_place
   bool operator== (const version_place &) const = default;
 };
 
+bool valid_tag_name (std::string_view name);
+
 // levels of the name are separated by |
 struct tag_definition
 {

@@ -77,7 +77,7 @@ prepare_imports (
       check_canceled (stop);
       try
         {
-          auto photo = prepare_import (path, stop);
+          auto photo = prepare_import (path, stop, settings.rating);
           set_output (photo, settings.output);
           photo.initial.metadata.insert (settings.metadata.begin (),
                                          settings.metadata.end ());

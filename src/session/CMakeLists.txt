@@ -27,7 +27,7 @@ add_library(dt_batch STATIC jobs/export_batch.cc jobs/export_preset.cc)
 target_link_libraries(dt_batch PUBLIC dt_file dt_library dt_handoff PRIVATE dt_values PkgConfig::GLIB)
 
 add_library(dt_import STATIC prepare_import.cc jobs/film_jobs.cc)
-target_link_libraries(dt_import PUBLIC dt_library dt_queue PRIVATE dt_cpu dt_input_image dt_operations)
+target_link_libraries(dt_import PUBLIC dt_library dt_queue PRIVATE dt_cpu dt_input_image dt_operations PkgConfig::GLIB)
 
 add_library(dt_thumbnails STATIC thumbnail.cc)
 target_link_libraries(dt_thumbnails PUBLIC dt_focus dt_cpu dt_browse dt_dispatch dt_revision dt_queue dt_operations

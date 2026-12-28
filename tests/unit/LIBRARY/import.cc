@@ -62,12 +62,12 @@ main ()
     cached.facts.rating = 4;
     cached.source_metadata.clear ();
   }
-  if (read_item (other, ids[1]).facts.rating || changes.size () != 1)
+  if (read_item (other, ids[1]).facts.rating != 1 || changes.size () != 1)
     return 6;
   const auto copy = duplicate_version (store, events, ids[1]);
   change_facts (store, events, ids,
                 { .rating = 2, .tags = { { "mono", true } } });
-  if (read_item (other, copy).facts.rating
+  if (read_item (other, copy).facts.rating != 1
       || read_item (other, ids[1]).facts.rating != 2)
     return 7;
   edit fragment{};

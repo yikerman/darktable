@@ -7,10 +7,16 @@
 
 #include "session/prepare_import.h"
 #include "catalog/catalog_schema/locations.h"
+#include "catalog/keywords.h"
 #include "codecs/geotags.h"
 #include "codecs/input.h"
 #include "core/work_queue.h"
 #include "runtime/photo.h"
+
+#include <algorithm>
+#include <chrono>
+#include <format>
+#include <glib/gi18n.h>
 
 namespace dt
 {
@@ -24,12 +30,17 @@ set_output (photo_import &photo, dt_colorspaces_color_profile_type_t type)
 }
 
 photo_import
-prepare_import (const std::filesystem::path &file, std::stop_token stop)
+prepare_import (const std::filesystem::path &file, std::stop_token stop,
+                import_rating rating)
 {
   check_canceled (stop);
+  if (rating.initial < 0 || rating.initial > 5)
+    throw std::invalid_argument (_ ("invalid initial rating"));
   const auto path = catalog_detail::location (file);
   if (!std::filesystem::is_regular_file (path))
     throw std::invalid_argument ("expected an original file");
+  const auto modified = std::chrono::file_clock::to_sys (
+      std::filesystem::last_write_time (path));
   const auto bytes = pinned_source::read (path);
   if (!bytes)
     throw std::invalid_argument ("unavailable original");
@@ -40,7 +51,20 @@ prepare_import (const std::filesystem::path &file, std::stop_token stop)
                       std::move (decoded.metadata) };
   const auto &facts = decoded.facts;
   auto &fields = photo.metadata;
-  fields.merge (geo::read_fields (bytes->bytes ()));
+  auto embedded = geo::read_fields (bytes->bytes ());
+  fields.merge (embedded.metadata);
+  // identical bytes at different locations may have different file times
+  if (!fields.contains ("capture_time"))
+    photo.initial.metadata["capture_time"] = std::format (
+        "{:%FT%TZ}", std::chrono::floor<std::chrono::seconds> (modified));
+  const int stars = rating.ignore_exif
+                        ? rating.initial
+                        : embedded.rating.value_or (rating.initial);
+  photo.initial.rating = std::max (0, stars);
+  photo.initial.rejected = stars == -1;
+  for (const auto &tag : embedded.tags)
+    if (valid_tag_name (tag) && !internal_tag (tag))
+      photo.initial.tags.emplace (tag, true);
   // camera rules can match either complete pair, even when the decoder uses a
   // canonical name
   if ((!facts.make.empty () && fields.contains ("make")

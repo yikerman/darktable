@@ -7,7 +7,7 @@
 
 #pragma once
 
-#include "catalog/library.h"
+#include "session/prepare_import.h"
 
 #include <functional>
 
@@ -20,6 +20,7 @@ struct import_options
   bool recursive = false;
   bool ignore_jpeg = false;
   std::filesystem::path copy_to{};
+  import_rating rating{};
 };
 
 struct import_result
