@@ -10,11 +10,11 @@
 #include "runtime/point.h"
 #include "ui/dtgtk/paint.hpp"
 #include "ui/gtk_ffi.hpp"
+#include "ui/gui/module_defaults.hpp"
 #include "ui/gui/settings.hpp"
 #include "ui/libs/modulegroups.hpp"
 
 #include <HalideBuffer.h>
-#include <algorithm>
 #include <format>
 #include <glib/gi18n.h>
 
@@ -23,15 +23,7 @@ namespace dt::ops
 settings
 exposure_defaults (const panel_context &c, instance_id id)
 {
-  const auto image = c.editor.current ();
-  const auto first
-      = std::ranges::find_if (image->stack, [] (const instance &i)
-                                { return i.params.is<exposure_settings> (); });
-  return default_exposure (first != image->stack.end () && first->id == id,
-                           image->input.kind != input_kind::rgb
-                               && c.workflow < pixel_workflow::display,
-                           image->input.kind == input_kind::monochrome,
-                           c.baseline);
+  return module_defaults (c, exposure_settings::name, id);
 }
 
 namespace

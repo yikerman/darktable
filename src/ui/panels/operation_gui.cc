@@ -9,6 +9,7 @@
 #include "dt_hl_colorize_pick_cpu.h"
 #include "operation_panels.inc"
 #include "ui/gtk_ffi.hpp"
+#include "ui/gui/module_defaults.hpp"
 
 #include <HalideBuffer.h>
 #include <algorithm>
@@ -268,6 +269,7 @@ field_panel (const panel_context &context, instance_id id, bool quick)
 {
   const auto &params = present (context.find<operation_values> (id));
   const auto &spec = operation (params.name);
+  const auto initial = module_defaults (context, params.name, id);
   auto owner = std::make_shared<fields> (fields{ context, id, {}, true, {} });
   auto *box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 4);
   gtk::attach<std::shared_ptr<fields>> (box, owner);
@@ -295,8 +297,8 @@ field_panel (const panel_context &context, instance_id id, bool quick)
                                   flag ? field_value (bool (value))
                                        : field_value (std::int32_t (value)));
                 },
-              flag ? int (std::get<bool> (field.initial))
-                   : std::get<std::int32_t> (field.initial));
+              flag ? int (initial.get<bool> (field.key))
+                   : initial.get<std::int32_t> (field.key));
         }
       else
         {
@@ -306,7 +308,10 @@ field_panel (const panel_context &context, instance_id id, bool quick)
             continue;
           const double value = f ? double (params.get (field.key))
                                  : params.get<std::int32_t> (field.key);
-          const auto range = field_limits (field);
+          auto range = field_limits (field);
+          range.reset = display_value (
+              field, f ? double (initial.get (field.key))
+                       : initial.get<std::int32_t> (field.key));
           widget = bauhaus::slider (
               _ (field.label), range, display_value (field, value),
               [owner, &field] (drag_phase phase, double v)

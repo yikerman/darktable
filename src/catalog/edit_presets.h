@@ -42,6 +42,10 @@ std::optional<owned_preset> automatic_preset (catalog_store &store,
 pixel_workflow workflow (catalog_store &store);
 void set_workflow (catalog_store &store, pixel_workflow choice,
                    bool per_camera = false);
+settings preferred_settings (const operation_spec &spec,
+                             const metadata_fields &facts, bool secondary,
+                             input_kind kind, pixel_workflow choice,
+                             bool per_camera);
 settings preferred_settings (catalog_store &store, const operation_spec &spec,
                              const metadata_fields &facts, bool secondary,
                              input_kind kind = input_kind::rgb);

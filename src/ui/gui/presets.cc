@@ -26,6 +26,14 @@ const setting<bool> ask_delete_preset{ "plugins/lighttable/preset",
                                        N_ ("ask before deleting a preset"),
                                        true };
 
+const setting<int> ashift_autocrop_choice{ "ashift", "autocrop_value",
+                                           "",       1,
+                                           0,        2 };
+const setting<bool> per_camera{ "plugins/darkroom/basecurve",
+                                "auto_apply_percamera_presets",
+                                N_ ("auto-apply per camera basecurve presets"),
+                                false };
+
 const setting<int> workflow_choice{
   "plugins/darkroom",
   "workflow",

@@ -39,6 +39,7 @@ std::string fact_text (double value);
 // what the camera wrote. lens and mode names are in English in every locale
 metadata_fields read_camera (std::span<const std::uint8_t> original,
                              input_facts *facts = nullptr);
+void apply_camera_identity (metadata_fields &fields, const input_facts &facts);
 
 // either a text, where * stands for anything and ASCII case is ignored, or a
 // range including its bounds

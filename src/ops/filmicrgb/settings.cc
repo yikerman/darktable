@@ -319,6 +319,10 @@ extern const operation_spec filmicrgb_spec = operation_definition<s>{
       { { "mask", &filmicrgb_view::mask,
           N_ ("display highlight reconstruction mask") } }),
   .workflow = pixel_workflow::filmic,
-  .preferred = [] (const preset_context &c) { return scene_filmic (c.exposure_bias); }
+  .preferred = [] (const preset_context &c)
+    {
+      return c.scene && input_traits{ c.kind }.color_sensor ()
+                 ? scene_filmic (c.exposure_bias) : s{};
+    }
 };
 }

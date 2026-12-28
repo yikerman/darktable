@@ -324,6 +324,16 @@ preferred_settings (catalog_store &store, const operation_spec &spec,
 {
   if (!spec.preferred)
     return defaults (spec.name);
+  return preferred_settings (
+      spec, facts, secondary, kind, workflow (store),
+      saved_settings (store, "workflow").contains ("per_camera"));
+}
+
+settings
+preferred_settings (const operation_spec &spec, const metadata_fields &facts,
+                    bool secondary, input_kind kind, pixel_workflow choice,
+                    bool per_camera)
+{
   const auto get = [&] (const char *key) -> std::string_view
     {
       const auto i = facts.find (key);
@@ -335,10 +345,10 @@ preferred_settings (catalog_store &store, const operation_spec &spec,
     get ("exif_make"),
     get ("exif_model"),
     secondary,
-    saved_settings (store, "workflow").contains ("per_camera"),
+    per_camera,
     float (fact_number (get ("exposure_bias")).value_or (0)),
     kind,
-    kind != input_kind::rgb && workflow (store) < pixel_workflow::display,
+    kind != input_kind::rgb && choice < pixel_workflow::display,
     float (fact_number (get ("baseline_exposure")).value_or (0))
   };
   return { spec.name, spec.preferred (context) };
@@ -397,7 +407,7 @@ apply_defaults (catalog_store &store, const valid_edit &basic,
           if (target.value == INT64_MAX)
             throw std::invalid_argument ("no unused instance identities");
           ++target.value;
-          auto params = preferred_settings (store, *spec, facts, false);
+          auto params = preferred_settings (store, *spec, facts, false, kind);
           if (selected && layer_of (selected->settings.values))
             params = selected->settings.values;
           result.root = checked (

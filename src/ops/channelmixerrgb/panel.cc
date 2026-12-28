@@ -7,6 +7,7 @@
 
 #include "ops/channelmixerrgb/panel.hpp"
 #include "core/work_queue.h"
+#include "ir/prepare.h"
 #include "ops/channelmixerrgb/presets.h"
 #include "ops/rawprepare/settings.h"
 #include "runtime/analysis.h"
@@ -14,6 +15,7 @@
 #include "runtime/camera_profile.h"
 #include "ui/dtgtk/paint.hpp"
 #include "ui/gtk_ffi.hpp"
+#include "ui/gui/module_defaults.hpp"
 #include "ui/gui/settings.hpp"
 #include "ui/panels/operation_gui.hpp"
 
@@ -125,6 +127,7 @@ struct controls : std::enable_shared_from_this<controls>
                            }
                        } };
   instance_id id;
+  const settings reset_values = module_defaults (c, s::name, id);
   GtkWidget *root = _column (), *tabs = gtk_notebook_new (), *source = nullptr,
             *reading = nullptr, *status = nullptr, *hue = nullptr,
             *chroma = nullptr, *row = nullptr, *spot = nullptr,
@@ -387,11 +390,15 @@ struct controls : std::enable_shared_from_this<controls>
   int
   choice (std::string_view key, int value) const
   {
-    if (key == "illuminant" && !c.editor.current ()->input.color_sensor ())
+    if (key == "illuminant")
       {
-        if (value == int (lamp::custom))
+        const auto root = c.editor.current ();
+        if (value == int (lamp::custom) && !root->input.color_sensor ())
           return int (lamp::manual);
-        if (value == int (lamp::as_shot))
+        if (value == int (lamp::as_shot)
+            && (!root->input.color_sensor ()
+                || root->input.color != sensor_color::as_shot
+                || monochrome_sensor (root)))
           return int (lamp::pipeline);
       }
     return value;
@@ -407,17 +414,8 @@ struct controls : std::enable_shared_from_this<controls>
       {
         std::vector<bauhaus::option> options;
         for (int i = 0; i < int (spec.choices.size ()); ++i)
-          {
-            if (key == "illuminant"
-                && ((i == int (lamp::as_shot)
-                     && (!c.editor.current ()->input.color_sensor ()
-                         || c.editor.current ()->input.color
-                                != sensor_color::as_shot))
-                    || (i == int (lamp::custom)
-                        && !c.editor.current ()->input.color_sensor ())))
-              continue;
+          if (choice (key, i) == i)
             options.push_back ({ i, _ (spec.choices[i]) });
-          }
         w = bauhaus::chooser (
             _ (spec.label), options, choice (key, values.get<int> (key)),
             [weak = weak_from_this (), key] (int v)
@@ -425,7 +423,7 @@ struct controls : std::enable_shared_from_this<controls>
                 if (auto self = weak.lock ())
                   self->set (key, v);
               },
-            std::get<int> (spec.initial));
+            choice (key, reset_values.get<int> (key)));
       }
     else if (std::holds_alternative<bool> (spec.initial))
       {
@@ -437,19 +435,21 @@ struct controls : std::enable_shared_from_this<controls>
         links.push_back (gtk::connect (
             w, "toggled", [this, key] (GtkCheckButton *b)
               { set (key, bool (gtk_check_button_get_active (b))); }));
-        bind_input (
-            w, { .double_click =
-                     [weak = weak_from_this (), key, &spec] (pointer_sample)
-                   {
-                     if (auto self = weak.lock ())
-                       self->set (key, spec.initial);
-                   },
-                 .capture = true });
+        bind_input (w, { .double_click =
+                             [weak = weak_from_this (), key] (pointer_sample)
+                           {
+                             if (auto self = weak.lock ())
+                               self->set (key,
+                                          self->reset_values.fields.at (key));
+                           },
+                         .capture = true });
       }
     else
       {
+        auto limits = field_limits (spec);
+        limits.reset = display_value (spec, reset_values.get (key));
         w = bauhaus::slider (
-            _ (spec.label), field_limits (spec), values.get (key),
+            _ (spec.label), limits, values.get (key),
             [weak = weak_from_this (), key] (drag_phase phase, double v)
               {
                 if (auto self = weak.lock ();
@@ -1044,19 +1044,10 @@ struct controls : std::enable_shared_from_this<controls>
     bauhaus::set_gradient (
         chroma,
         { { 0, { 1, 1, 1, 1 } }, { 1, _color (chromaticity ({ h, 100 })) } });
-    const auto &stack = c.editor.current ()->stack;
-    const bool duplicate
-        = std::ranges::count_if (stack,
-                                 [] (const instance &i)
-                                   {
-                                     return i.enabled && !i.coverage
-                                            && i.params.is<s> ()
-                                            && adapts (i.params.as<s> ());
-                                   })
-          > 1;
+    const auto *item = c.find (id);
     const char *warning
         = !white ? _ ("the recorded illuminant is unavailable")
-          : duplicate && adapts (p)
+          : item && module_warning (c, *item)
               ? _ ("more than one instance is adapting the scene illuminant")
           : p.normalize_gray && p.gray != triple{}
                   && p.gray[0] + p.gray[1] + p.gray[2] == 0
@@ -1134,7 +1125,8 @@ struct controls : std::enable_shared_from_this<controls>
         gtk::connect (button, "clicked", [this, button] { pick (button); }));
     source = field (cat, "illuminant");
     if (c.workers && c.original && c.original->facts.xyz_to_camera
-        && !c.original->facts.fourth)
+        && !c.original->facts.fourth
+        && !monochrome_sensor (c.editor.current ()))
       {
         presets = _append (cat, gtk_expander_new (_ ("camera presets")));
         gtk::attach<field_address> (presets, id, "camera_presets");

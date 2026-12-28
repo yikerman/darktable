@@ -8,7 +8,8 @@
 #include "fit.h"
 #include "ui/gtk_ffi.hpp"
 #include "ui/gui/guides.hpp"
-#include "ui/gui/settings.hpp"
+#include "ui/gui/module_defaults.hpp"
+#include "ui/gui/presets.hpp"
 #include "ui/panels/operation_gui.hpp"
 
 #include <cmath>
@@ -29,7 +30,6 @@ enum class mode
   automatic
 };
 constexpr setting<bool> expanded{ "ashift", "expand_values", "", false };
-constexpr setting<int> autocrop{ "ashift", "autocrop_value", "", 1, 0, 2 };
 
 constexpr setting<double> near_auto{ "ashift", "near_delta", "", 20, 4, 100 };
 constexpr setting<double> near_draw{
@@ -189,6 +189,9 @@ struct controls : std::enable_shared_from_this<controls>
   {
     const auto &spec = slider_spec (s::name, key);
     auto range = field_limits (spec);
+    if (field == &s::f_length || field == &s::crop_factor)
+      range.reset
+          = display_value (spec, module_defaults (c, s::name, id).get (key));
     range.logarithmic = field == &s::f_length || field == &s::aspect;
     const char *label = spec.label;
     const auto b = bounds ();
@@ -220,7 +223,7 @@ struct controls : std::enable_shared_from_this<controls>
     for (auto name : spec.choices)
       options.push_back ({ int (options.size ()), _ (name) });
     const int reset = cropping && c.preferences
-                          ? c.preferences->get (autocrop)
+                          ? c.preferences->get (ashift_autocrop_choice)
                           : std::get<std::int32_t> (spec.initial);
     auto *w = bauhaus::chooser (
         _ (spec.label), options, reset,
@@ -235,7 +238,8 @@ struct controls : std::enable_shared_from_this<controls>
                   {
                     p->cropmode = ashift_crop (choice);
                     if (self->c.preferences)
-                      self->c.preferences->set (autocrop, choice);
+                      self->c.preferences->set (ashift_autocrop_choice,
+                                                choice);
                   }
                 else
                   p->mode = ashift_lens (choice);

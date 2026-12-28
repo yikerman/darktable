@@ -44,10 +44,6 @@ const setting<std::string> metadata[]{
   { "import", "description", N_ ("description") }
 };
 
-const setting<bool> per_camera{ "plugins/darkroom/basecurve",
-                                "auto_apply_percamera_presets",
-                                N_ ("auto-apply per camera basecurve presets"),
-                                false };
 const setting<int> device{ "processing",
                            "device",
                            N_ ("device"),

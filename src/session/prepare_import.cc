@@ -8,6 +8,7 @@
 #include "session/prepare_import.h"
 #include "catalog/catalog_schema/locations.h"
 #include "catalog/keywords.h"
+#include "codecs/camera_facts.h"
 #include "codecs/geotags.h"
 #include "codecs/input.h"
 #include "core/work_queue.h"
@@ -86,19 +87,7 @@ prepare_import (const import_file &file, std::stop_token stop,
   for (const auto &tag : embedded.tags)
     if (valid_tag_name (tag) && !internal_tag (tag))
       photo.initial.tags.emplace (tag, true);
-  // camera rules can match either complete pair, even when the decoder uses a
-  // canonical name
-  if ((!facts.make.empty () && fields.contains ("make")
-       && fields.at ("make") != facts.make)
-      || (!facts.model.empty () && fields.contains ("model")
-          && fields.at ("model") != facts.model))
-    for (const auto *key : { "make", "model" })
-      if (const auto i = fields.find (key); i != fields.end ())
-        fields[std::string ("exif_") + key] = i->second;
-  if (!facts.make.empty ())
-    fields["make"] = facts.make;
-  if (!facts.model.empty ())
-    fields["model"] = facts.model;
+  apply_camera_identity (fields, facts);
   const auto shown = photo_bounds (*photo.defaults, decoded);
   fields["width"] = std::to_string (shown.width);
   fields["height"] = std::to_string (shown.height);
