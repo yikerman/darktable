@@ -89,6 +89,9 @@ changes (where available).
 
 ## Other Changes
 
+- Show the manual lens vignette correction in yellow over the corrected
+  photograph, following rotation and cropping.
+
 - Scroll over operation tabs to switch pages and double-click to reset
   the page's controls. Tab shortcuts now address the named channels,
   including those in profiled denoise.
