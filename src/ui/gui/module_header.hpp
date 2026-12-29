@@ -68,6 +68,12 @@ struct module_header
   void update (const std::string &name, const char *notice, int buttons) const;
 };
 
+GtkWidget *add_module_header_buttons (GtkWidget *heading, GtkWidget *menu,
+                                      std::function<void ()> reset,
+                                      GtkWidget *multi = nullptr,
+                                      std::function<void ()> automatic = {});
+void update_module_header_buttons (GtkWidget *heading, int buttons);
+
 module_header add_module_header (
     GtkWidget *heading, GtkWidget *menu, const char *title,
     std::function<void ()> secondary, std::function<void ()> instances,

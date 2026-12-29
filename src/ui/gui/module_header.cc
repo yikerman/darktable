@@ -10,7 +10,7 @@
 #include "ui/gui/desktop/input.h"
 
 #include <algorithm>
-#include <array>
+#include <vector>
 
 namespace dt
 {
@@ -18,7 +18,7 @@ namespace
 {
 struct button_visibility
 {
-  std::array<GtkWidget *, 3> buttons;
+  std::vector<GtkWidget *> buttons;
   GtkWidget *heading;
   int mode = 0;
   bool over = false;
@@ -71,10 +71,10 @@ struct button_visibility
               alpha = (width - 250) / 100.;
               break;
             case 5:
-              alpha = space >= 3 * button_width ? 1 : 0;
+              alpha = space >= buttons.size () * button_width ? 1 : 0;
               break;
             case 6:
-              alpha = space / (3 * button_width);
+              alpha = space / (buttons.size () * button_width);
               break;
             case 7:
               alpha = space / button_width;
@@ -86,6 +86,83 @@ struct button_visibility
       }
   }
 };
+}
+
+GtkWidget *
+add_module_header_buttons (GtkWidget *heading, GtkWidget *menu,
+                           std::function<void ()> reset, GtkWidget *multi,
+                           std::function<void ()> automatic)
+{
+  auto *header = GTK_BOX (gtk_widget_get_parent (heading));
+  auto *defaults = icon_button (
+      automatic
+          ? _ ("reset parameters\nctrl+click to reapply any automatic presets")
+          : _ ("reset parameters"),
+      paint_reset);
+  gtk_box_insert_child_after (header, defaults, multi ? multi : heading);
+  gtk_widget_set_tooltip_text (menu, _ ("presets"));
+  std::vector buttons{ menu, defaults };
+  if (multi)
+    buttons.push_back (multi);
+  auto &visibility
+      = gtk::attach<button_visibility> (header, std::move (buttons), heading);
+  auto *watch = gtk_event_controller_motion_new ();
+  gtk::on (watch, "enter",
+           [&visibility]
+             {
+               visibility.over = true;
+               visibility.update ();
+             });
+  gtk::on (watch, "leave",
+           [&visibility]
+             {
+               visibility.over = false;
+               visibility.update ();
+             });
+  gtk_widget_add_controller (GTK_WIDGET (header), watch);
+  auto *size = gtk_drawing_area_new ();
+  gtk_widget_set_can_target (size, false);
+  auto *overlay = GTK_OVERLAY (gtk_overlay_new ());
+  auto label = gtk::hold (gtk_button_get_child (GTK_BUTTON (heading)));
+  gtk_button_set_child (GTK_BUTTON (heading), GTK_WIDGET (overlay));
+  gtk_overlay_set_child (overlay, label.get ());
+  gtk_overlay_add_overlay (overlay, size);
+  gtk::on (size, "resize",
+           [parent = gtk::weak (header)]
+             {
+               if (parent)
+                 {
+                   auto *state
+                       = gtk::attached<button_visibility> (parent.get ());
+                   if (state->mode >= 3)
+                     state->resize = gtk::idle ([state] { state->update (); });
+                 }
+             });
+  gtk::on (defaults, "clicked", std::move (reset));
+  if (automatic)
+    bind_input (defaults,
+                { .capture = true,
+                  .event = [automatic] (GdkEvent *event)
+                    {
+                      if (gdk_event_get_event_type (event) != GDK_BUTTON_PRESS
+                          || !(gdk_event_get_modifier_state (event)
+                               & GDK_CONTROL_MASK))
+                        return false;
+                      automatic ();
+                      return true;
+                    } });
+  bind_input (menu, { .secondary = [menu] (pointer_sample)
+                        { gtk_widget_activate (menu); } });
+  return defaults;
+}
+
+void
+update_module_header_buttons (GtkWidget *heading, int buttons)
+{
+  auto *state
+      = gtk::attached<button_visibility> (gtk_widget_get_parent (heading));
+  if (std::exchange (state->mode, buttons) != buttons)
+    state->update ();
 }
 
 module_header
@@ -121,59 +198,9 @@ add_module_header (GtkWidget *heading, GtkWidget *menu, const char *title,
       = add (gtk_image_new_from_icon_name ("dialog-warning-symbolic"));
   auto *multi
       = add (icon_button (_ ("multiple instance actions"), paint_instances));
-  auto *defaults = add (icon_button (
-      _ ("reset parameters\nctrl+click to reapply any automatic presets"),
-      paint_reset));
-  gtk_widget_set_tooltip_text (menu, _ ("presets"));
-  auto &visibility = gtk::attach<button_visibility> (
-      header, std::array{ menu, defaults, multi }, heading);
-  auto *watch = gtk_event_controller_motion_new ();
-  gtk::on (watch, "enter",
-           [&visibility]
-             {
-               visibility.over = true;
-               visibility.update ();
-             });
-  gtk::on (watch, "leave",
-           [&visibility]
-             {
-               visibility.over = false;
-               visibility.update ();
-             });
-  gtk_widget_add_controller (GTK_WIDGET (header), watch);
-  auto *size = gtk_drawing_area_new ();
-  gtk_widget_set_can_target (size, false);
-  auto *overlay = GTK_OVERLAY (gtk_overlay_new ());
-  auto label = gtk::hold (gtk_button_get_child (GTK_BUTTON (heading)));
-  gtk_button_set_child (GTK_BUTTON (heading), GTK_WIDGET (overlay));
-  gtk_overlay_set_child (overlay, label.get ());
-  gtk_overlay_add_overlay (overlay, size);
-  gtk::on (size, "resize",
-           [parent = gtk::weak (header)]
-             {
-               if (parent)
-                 {
-                   auto *state
-                       = gtk::attached<button_visibility> (parent.get ());
-                   if (state->mode >= 3)
-                     state->resize = gtk::idle ([state] { state->update (); });
-                 }
-             });
+  auto *defaults = add_module_header_buttons (heading, menu, std::move (reset),
+                                              multi, std::move (automatic));
   gtk::on (multi, "clicked", std::move (instances));
-  gtk::on (defaults, "clicked", std::move (reset));
-  bind_input (
-      defaults,
-      { .capture = true,
-        .event = [automatic] (GdkEvent *event)
-          {
-            if (gdk_event_get_event_type (event) != GDK_BUTTON_PRESS
-                || !(gdk_event_get_modifier_state (event) & GDK_CONTROL_MASK))
-              return false;
-            automatic ();
-            return true;
-          } });
-  bind_input (menu, { .secondary = [menu] (pointer_sample)
-                        { gtk_widget_activate (menu); } });
   auto &shift = gtk::attach<bool> (heading);
   bind_input (
       heading,
@@ -246,10 +273,7 @@ void
 module_header::update (const std::string &name, const char *notice,
                        int buttons) const
 {
-  auto *state
-      = gtk::attached<button_visibility> (gtk_widget_get_parent (heading));
-  if (std::exchange (state->mode, buttons) != buttons)
-    state->update ();
+  update_module_header_buttons (heading, buttons);
   auto *label = GTK_LABEL (gtk_overlay_get_child (
       GTK_OVERLAY (gtk_button_get_child (GTK_BUTTON (heading)))));
   if (name != gtk_label_get_text (label))

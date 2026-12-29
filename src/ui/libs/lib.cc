@@ -1271,17 +1271,15 @@ struct panel_stack::state : std::enable_shared_from_this<state>
     const auto *r = find (panel);
     if (!r || !gtk_widget_get_mapped (r->menu))
       return nullptr;
-    std::vector<menu_action> choices{
-      { _ ("reset"), run ([&panel] (state &s) { s.reset (panel); }) }
-    };
+    std::vector<menu_action> choices;
     for (const auto &name : preset_names (store, panel.name))
       choices.push_back ({ name, run ([&panel, name] (state &s)
                                         { s.preset (panel, name); }) });
-    prepare_presets (std::span (choices).subspan (1));
-    const auto commands = choices.size ();
+    prepare_presets (choices);
+    const bool has_personal = !choices.empty ();
     choices.push_back (
-        { _ ("store new preset..."),
-          run (
+        { .label = _ ("store new preset..."),
+          .activate = run (
               [&panel] (state &s)
                 {
                   auto *box
@@ -1310,17 +1308,17 @@ struct panel_stack::state : std::enable_shared_from_this<state>
                                 { change,
                                   current->image->document.resources.assets });
                         });
-                }) });
-    choices.push_back ({ _ ("manage presets..."),
-                         run (
-                             [&panel] (state &s)
-                               {
-                                 manage_presets (
-                                     s.find (panel)->menu, s.store, panel.name,
-                                     {}, {}, s.preference (ask_delete_preset));
-                               }) });
-    if (commands > 1)
-      choices[commands].section = true;
+                }),
+          .section = has_personal });
+    if (has_personal)
+      choices.push_back (
+          { _ ("manage presets..."),
+            run (
+                [&panel] (state &s)
+                  {
+                    manage_presets (s.find (panel)->menu, s.store, panel.name,
+                                    {}, {}, s.preference (ask_delete_preset));
+                  }) });
     return open_menu (r->menu, std::move (choices),
                       [&panel] (state &s) { return s.reset (panel); });
   }
@@ -1328,8 +1326,12 @@ struct panel_stack::state : std::enable_shared_from_this<state>
   void
   add (const color_panel &panel)
   {
-    const frame f (_ (panel.label), nullptr, panel.name,
-                   run ([&panel] (state &s) { s.menu (panel); }));
+    const auto menu = run ([&panel] (state &s) { s.menu (panel); });
+    const frame f (_ (panel.label), nullptr, panel.name, menu);
+    add_module_header_buttons (f.heading, f.menu,
+                               run ([&panel] (state &s) { s.reset (panel); }));
+    bind_input (f.heading,
+                { .secondary = [menu] (pointer_sample) { menu (); } });
     auto content = panel.build (*document);
     // most photographs need no other colors, so it is the user who opens it
     f.fill (content.widget, false);
@@ -1755,7 +1757,12 @@ struct panel_stack::state : std::enable_shared_from_this<state>
         add (item);
     arrange ();
     for (auto &r : colors)
-      r.content.refresh (false);
+      {
+        if (context.preferences)
+          update_module_header_buttons (
+              r.heading, context.preferences->get (header_buttons));
+        r.content.refresh (false);
+      }
     for (auto &r : rows)
       {
         const auto &item = present (context.find (r.id));

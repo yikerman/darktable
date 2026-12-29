@@ -13,7 +13,9 @@
 #include "tests/unit/COLOR_BOUNDARY/camera.h"
 #include "tests/unit/COLOR_BOUNDARY/check.h"
 #include "tests/unit/INPUT/fixtures.h"
+#include "tests/unit/RECIPES/menu.h"
 #include "tests/unit/support/edits.h"
+#include "tests/unit/support/gtk_x11.h"
 #include "tests/unit/support/press.h"
 #include "tests/unit/support/profile.h"
 #include "ui/bauhaus/controls.h"
@@ -129,6 +131,41 @@ struct panel_desk
   {
     return GTK_WIDGET (box);
   }
+  GtkWidget *
+  reset_button (const color_panel &panel) const
+  {
+    auto *title = _label (root (), panel.label);
+    check (title);
+    auto *heading
+        = gtk_widget_get_ancestor (GTK_WIDGET (title), GTK_TYPE_TOGGLE_BUTTON);
+    check (heading);
+    auto *header = gtk_widget_get_parent (heading);
+    check (!_find (header, [] (GtkWidget *w)
+                     { return GTK_IS_CHECK_BUTTON (w) || GTK_IS_ENTRY (w); }));
+    auto *reset
+        = _find (header,
+                 [] (GtkWidget *w)
+                   {
+                     return !g_strcmp0 (gtk_widget_get_tooltip_text (w),
+                                        "reset parameters");
+                   });
+    check (reset && gtk_widget_get_mapped (reset)
+           && gtk_widget_get_focusable (reset));
+    return reset;
+  }
+
+  void
+  click_reset (const color_panel &panel, bool changes = true,
+               std::source_location at = std::source_location::current ())
+  {
+    const auto before = steps ();
+    g_signal_emit_by_name (reset_button (panel), "clicked");
+    check (steps () == before + changes, at);
+    check (gtk_widget_get_mapped (GTK_WIDGET (list (
+               &panel == &input_colors ? "input profile" : "output profile"))),
+           at);
+  }
+
   const edit &
   now () const
   {
@@ -335,6 +372,14 @@ _picture (const cases::profile &paths)
   check (gtk_widget_compute_point (GTK_WIDGET (last), GTK_WIDGET (first),
                                    graphene_point_init (&p, 0, 0), &p)
          && p.y > 0);
+  for (const auto *panel : { &input_colors, &output_colors })
+    {
+      auto *menu = d.panels->menu (*panel);
+      check (menu && _label (GTK_WIDGET (menu), "store new preset...")
+             && !_label (GTK_WIDGET (menu), "reset")
+             && !_label (GTK_WIDGET (menu), "manage presets..."));
+      gtk_popover_popdown (menu);
+    }
   _special (d);
   const auto inputs = d.options ("input profile");
   check (std::ranges::find (inputs, "camera matrix") == inputs.end ()
@@ -368,8 +413,20 @@ _picture (const cases::profile &paths)
     d.send (redo{});
   check (d.chosen ("input profile") == "Display P3 RGB"
          && d.chosen ("gamut clipping") == "Adobe RGB (compatible)");
-  check (d.panels->reset (input_colors) && d.now () == start
-         && !d.panels->reset (input_colors));
+  d.choose ("output profile", "Adobe RGB (compatible)");
+  const auto adjusted = d.now ();
+  auto input_reset = adjusted;
+  input_reset.color = start.color;
+  input_reset.working = start.working;
+  d.click_reset (input_colors);
+  check (d.now () == input_reset);
+  d.click_reset (input_colors, false);
+  d.send (undo{});
+  check (d.now () == adjusted);
+  d.send (redo{});
+  check (d.now () == input_reset);
+  d.click_reset (output_colors);
+  check (d.now () == start);
 
   // a file. what does not fit is refused with a reason
   const auto p3 = builtin_icc (DT_COLORSPACE_DISPLAY_P3),
@@ -398,7 +455,7 @@ _picture (const cases::profile &paths)
   d.choose ("input profile", "ICC file", false);
   gtk_editable_set_text (GTK_EDITABLE (pending), icc.c_str ());
   g_signal_emit_by_name (pending, "activate");
-  check (!d.panels->reset (input_colors));
+  d.click_reset (input_colors, false);
   d.finish_reads ();
   check (d.now () == start && d.chosen ("input profile") == inputs.front ());
   d.choose ("input profile", "ICC file", false);
@@ -528,8 +585,22 @@ _picture (const cases::profile &paths)
   d.send (undo{});
   check (d.now ().output_profile == linear.id () && d.now ().output.peak == 406
          && visible_peak ());
-  check (d.panels->reset (output_colors) && d.now ().output == edit{}.output
-         && !d.now ().output_profile);
+  const auto adjusted_output = d.now ();
+  auto output_reset = adjusted_output;
+  output_reset.output = start.output;
+  output_reset.output_profile = start.output_profile;
+  d.click_reset (output_colors);
+  check (d.now () == output_reset);
+  d.click_reset (output_colors, false);
+  d.send (undo{});
+  check (d.now () == adjusted_output);
+  d.send (redo{});
+  check (d.now () == output_reset);
+  check (d.image->document.save (d.store, d.events));
+  d.image = std::make_shared<bound_image> (d.store, d.version, d.events);
+  d.bind ();
+  d.open_panels ();
+  check (d.now () == output_reset);
 
   check (d.chosen ("output profile") == "sRGB (web-safe)");
 
@@ -568,14 +639,15 @@ _picture (const cases::profile &paths)
   const auto kept = d.now ();
   check (cases::refuses ([&] { d.panels->preset (input_colors, "press"); })
          && d.now () == kept);
-  d.panels->preset (output_colors, "screen");
-  check (d.chosen ("output profile") == "Display P3 RGB");
   auto *menu = d.panels->menu (output_colors);
-  check (menu && _label (GTK_WIDGET (menu), "reset")
+  check (menu && !_label (GTK_WIDGET (menu), "reset")
+         && _label (GTK_WIDGET (menu), "manage presets...")
+         && _label (GTK_WIDGET (menu), "store new preset...")
          && _label (GTK_WIDGET (menu), "screen")
          && !_label (GTK_WIDGET (menu), "scanner")
          && !_label (GTK_WIDGET (menu), "remove"));
-  gtk_popover_popdown (menu);
+  check (cases::activate_preset (menu, "screen"));
+  check (d.chosen ("output profile") == "Display P3 RGB");
 
   check (d.panels->focus (input_colors)
          && !_label (d.root (), "edit settings"));
@@ -748,6 +820,8 @@ _teardown (const cases::profile &paths)
   const auto retained_input = gtk::hold (input),
              retained_output = gtk::hold (output);
   const auto retained_intent = gtk::hold (d.list ("output intent"));
+  const auto retained_reset = gtk::hold (d.reset_button (output_colors));
+  d.choose ("output profile", "Adobe RGB (compatible)");
   d.choose ("input profile", "ICC file", false);
   auto *entry = _control (d.root (), GTK_TYPE_ENTRY, "file");
   const auto file_profile = _write (paths.output / "pending.icc",
@@ -759,6 +833,7 @@ _teardown (const cases::profile &paths)
   d.finish_reads ();
   gtk_drop_down_set_selected (input, 2);
   gtk_drop_down_set_selected (output, 3);
+  g_signal_emit_by_name (retained_reset.get (), "clicked");
   check (d.now () == before);
   gtk_drop_down_set_selected (retained_intent.get (), 1);
   for (int i = 0; i < 20; ++i)
@@ -771,6 +846,7 @@ main ()
 {
   const cases::profile paths;
   gtk_init ();
+  g_log_set_writer_func (cases::popup_log, nullptr, nullptr);
   _picture (paths);
   _optional (paths);
   _sensors (paths);
