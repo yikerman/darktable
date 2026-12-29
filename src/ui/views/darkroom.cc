@@ -402,6 +402,47 @@ darkroom::save ()
   return images.saving () || images.durable ();
 }
 
+bool
+darkroom::switching (version_id id) const
+{
+  const auto next = requested ();
+  const auto bound = images.current ();
+  return next == id
+         || ((next || deciding || depart) && bound
+             && bound->document.version ().id == id);
+}
+
+std::future<std::optional<version_info>>
+darkroom::observe_save (std::function<void ()> wake)
+{
+  if (!save ())
+    throw std::runtime_error (_ ("cannot save this edit"));
+  receipt observer{ {}, std::move (wake) };
+  auto result = observer.result.get_future ();
+  if (images.saving ())
+    receipts.push_back (std::move (observer));
+  else
+    {
+      observer.result.set_value (images.current ()->document.version ());
+      observer.wake ();
+    }
+  return result;
+}
+
+void
+darkroom::settled (std::optional<version_info> version,
+                   std::exception_ptr error)
+{
+  for (auto &observer : std::exchange (receipts, {}))
+    {
+      if (error)
+        observer.result.set_exception (error);
+      else
+        observer.result.set_value (version);
+      observer.wake ();
+    }
+}
+
 void
 darkroom::resume_saving ()
 {
@@ -1980,6 +2021,10 @@ darkroom::poll ()
         {
           if (*outcome == save_outcome::repeated)
             throw std::runtime_error (_ ("new edits remain unsaved"));
+          settled (
+              *outcome == save_outcome::removed
+                  ? std::nullopt
+                  : std::optional (images.current ()->document.version ()));
           save_failed ({});
           if (*outcome == save_outcome::removed)
             report (_ (
@@ -1997,6 +2042,7 @@ darkroom::poll ()
     }
   catch (const std::exception &error)
     {
+      settled ({}, std::current_exception ());
       save_failed (error.what ());
       if (const auto failed = images.requested ())
         {

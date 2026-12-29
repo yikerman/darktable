@@ -637,16 +637,33 @@ _require_current (const version_info &expected,
 }
 
 reply
+_saved_edit (const version_info &before,
+             const std::optional<version_info> &after)
+{
+  reply result;
+  if (!after)
+    result.status = _conflict (before.id, result.message);
+  else if (after->id != before.id)
+    {
+      result.status = outcome::conflict;
+      result.message = "image " + std::to_string (before.id.value)
+                       + " changed, the edit was saved as image "
+                       + std::to_string (after->id.value);
+    }
+  const auto &image = after ? *after : before;
+  result.body = record{ { "image", _saved (image.id, image.head) },
+                        { "changed", image.head != before.head } };
+  return result;
+}
+
+reply
 _save_edit (context &c, document_session &document)
 {
-  const auto before = document.version ().head;
-  const auto id = document.version ().id;
-  reply result;
-  if (!document.save (c.store, c.events))
-    result.status = _conflict (id, result.message);
-  const auto head = document.version ().head;
-  result.body = record{ { "image", _saved (id, head) },
-                        { "changed", head != before } };
+  const auto before = document.version ();
+  const bool done = document.save (c.store, c.events);
+  auto result = _saved_edit (before, document.version ());
+  if (!done)
+    result.status = _conflict (before.id, result.message);
   return result;
 }
 
@@ -700,6 +717,22 @@ change_edit (context &c, const record &a)
   if (live && live->document.editor.dragging ())
     throw rejection (outcome::conflict, "a control is being dragged");
 
+  if (live && live->saving)
+    return await (live->save (),
+                  [a, version, session = live->document.editor.id ()] (
+                      context &now, const auto &answer) -> step
+                    {
+                      check_canceled (now.stop);
+                      const auto &saved = answer.get ();
+                      auto bound = saved && saved->id == version.id
+                                       ? _live (now, version.id)
+                                       : std::nullopt;
+                      if (!bound || bound->document.editor.id () != session)
+                        throw rejection (outcome::conflict,
+                                         "the active image changed");
+                      return change_edit (now, a);
+                    });
+
   // validate the whole list first, so a late error leaves the visible edit
   // alone. a closed document only publishes the final state, allowing repairs
   // to a revision that predates frame admission
@@ -736,6 +769,9 @@ change_edit (context &c, const record &a)
       if (live->actions.send (editor->id (), apply_revision{ before, next })
           == action_result::rejected)
         reject ("the edit does not accept this change");
+      if (live->save)
+        return await (live->save (), [version] (context &, const auto &answer)
+                        { return _saved_edit (version, answer.get ()); });
       return _save_edit (c, live->document);
     }
   std::optional<std::string> film;
@@ -1539,6 +1575,12 @@ command_service::observe (core::listener receiver)
       = receiver
             ? std::make_shared<const core::listener> (std::move (receiver))
             : nullptr;
+}
+
+void
+command_service::set_engine (std::shared_ptr<render_dispatch> engine)
+{
+  data->options.execution = std::move (engine);
 }
 
 bool

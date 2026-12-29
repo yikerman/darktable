@@ -98,7 +98,9 @@ desktop::prepare (const fs::path &path)
                   dt::desk::options{ path, *settings, dt::desktop_parts (),
                                      [this] (fs::path next)
                                        { reopen (std::move (next)); },
-                                     std::move (notice), startup });
+                                     std::move (notice), startup,
+                                     g_application_get_dbus_connection (
+                                         G_APPLICATION (app)) });
               remember_catalog (*settings, path);
               settings->save ();
               if (!photos.empty ())

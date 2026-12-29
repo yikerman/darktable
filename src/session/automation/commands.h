@@ -32,6 +32,15 @@ enum class outcome
 const char *outcome_name (outcome status);
 const char *format_name (export_format format);
 
+struct rejection : std::runtime_error
+{
+  rejection (outcome status, const std::string &message)
+      : std::runtime_error (message), status (status)
+  {
+  }
+  outcome status;
+};
+
 struct reply
 {
   outcome status = outcome::completed;
@@ -79,6 +88,10 @@ struct live_document
 {
   document_session &document;
   edit_actions &actions;
+  // the desktop has its own writer. join a pending save before applying
+  // another script edit, and wait for its acknowledgement before replying
+  bool saving = false;
+  std::function<std::future<std::optional<version_info>> ()> save{};
 };
 
 struct delivered_file
@@ -181,6 +194,7 @@ public:
       std::function<void (const std::string &name, const reply &)> receiver);
 
   bool read_only () const;
+  void set_engine (std::shared_ptr<render_dispatch> engine);
   void add_destination (destination receiver);
   void remove_destination (std::string_view id);
 

@@ -591,20 +591,6 @@ struct export_job
 
 using batch = std::shared_ptr<export_job>;
 
-template <typename T>
-pending
-await (std::future<T> result, auto resume)
-{
-  auto ready = std::move (result).share ();
-  return { [ready]
-             {
-               return ready.wait_for (std::chrono::seconds (0))
-                      == std::future_status::ready;
-             },
-           [ready, resume = std::move (resume)] (context &c)
-             { return resume (c, ready); } };
-}
-
 const char *
 status_name (const batch_outcome &o)
 {

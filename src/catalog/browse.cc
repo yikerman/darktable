@@ -147,10 +147,10 @@ browse_session::project (std::vector<browse_row> rows, bool grouped,
   ordered = std::move (rows);
   visible = std::move (display);
   positions = std::move (index);
-  hovered.reset ();
   std::erase_if (selected, [&] (version_id id) { return !position (id); });
   if (pivot && !position (*pivot))
     pivot.reset ();
+  hover ({});
   if (notify)
     notify ();
 }
@@ -272,7 +272,9 @@ browse_session::hover (std::optional<browse_cell> cell)
 {
   if (cell && !current (*cell))
     return false;
-  hovered = cell ? std::optional (cell->id) : std::nullopt;
+  const auto next = cell ? std::optional (cell->id) : std::nullopt;
+  if (std::exchange (hovered, next) != next && pointer)
+    pointer ();
   return true;
 }
 

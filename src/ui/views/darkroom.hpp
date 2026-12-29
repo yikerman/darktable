@@ -18,6 +18,8 @@
 #include "ui/gui/presenter.hpp"
 #include "ui/libs/modulegroups.hpp"
 
+#include <future>
+
 namespace dt
 {
 class desk;
@@ -83,6 +85,14 @@ public:
   }
   // request a save now. leave waits asynchronously for all completed edits
   [[nodiscard]] bool save ();
+  bool
+  saving () const
+  {
+    return images.saving ();
+  }
+  bool switching (version_id id) const;
+  std::future<std::optional<version_info>>
+  observe_save (std::function<void ()> wake);
   void leave (std::function<void (std::string)> done);
   void resume_saving ();
   bool
@@ -344,6 +354,15 @@ private:
   std::string filename;
   int attempts = 0;
   gtk::source retry;
+  struct receipt
+  {
+    std::promise<std::optional<version_info>> result;
+    std::function<void ()> wake;
+  };
+  std::vector<receipt> receipts;
+  void settled (std::optional<version_info> version,
+                std::exception_ptr error = {});
+
   std::function<void (std::string)> depart;
   bool deciding = false;
   bool second_assessment = false;

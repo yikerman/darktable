@@ -21,6 +21,7 @@
 namespace dt
 {
 class darkroom;
+class desktop_automation;
 
 inline constexpr char manual_url[]
     = "https://docs.darktable.org/usermanual/development/en/";
@@ -92,6 +93,7 @@ public:
         reopen{};         // close this catalog and open that one
     std::string notice{}; // from prepare_catalog
     bool startup = true;
+    GDBusConnection *bus = nullptr;
   };
 
   desk (GtkApplication *app, options setup);
@@ -331,6 +333,7 @@ private:
   edit_events::subscription listener;
   gtk::source pending;
   gtk::connection closer;
+  std::unique_ptr<desktop_automation> clients;
   bool alone = false, closing = false;
 };
 }

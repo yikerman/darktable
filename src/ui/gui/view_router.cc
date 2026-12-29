@@ -8,6 +8,7 @@
 #include "ui/gui/view_router.hpp"
 #include "catalog/activity.h"
 #include "catalog/library.h"
+#include "ui/gui/automation.hpp"
 #include "ui/gui/desktop/input.h"
 #include "ui/gui/preferences_dialogs.hpp"
 #include "ui/views/darkroom.hpp"
@@ -298,6 +299,15 @@ desk::desk (GtkApplication *app, options options)
         {
           report (error.what (), severity::error);
         }
+  if (setup.bus)
+    try
+      {
+        clients = std::make_unique<desktop_automation> (*this, *setup.bus);
+      }
+    catch (const std::exception &error)
+      {
+        report (error.what (), severity::error);
+      }
 }
 
 desk::~desk ()
@@ -354,6 +364,8 @@ desk::let_go ()
 void
 desk::finish ()
 {
+  if (clients)
+    clients->stop ();
   board.stop ();
   listener.reset ();
   collection.observe ({});
@@ -517,11 +529,18 @@ desk::leave (std::function<void ()> then)
           auto keep
               = std::shared_ptr<GApplication> (app, g_application_release);
           finish ();
+          auto release = [keep, then]
+            {
+              if (then)
+                then ();
+            };
           board.drain (
-              [keep, then]
+              [this, release]
                 {
-                  if (then)
-                    then ();
+                  if (clients)
+                    clients->drain (release);
+                  else
+                    release ();
                 });
         });
 }
@@ -611,6 +630,8 @@ desk::mount (view_instance next, const view_spec &view)
   spec = &view;
   current = view.name;
   shown = std::move (next);
+  if (clients)
+    clients->show_view ();
   if (left_editor)
     {
       collection.leave_editor ();
@@ -993,6 +1014,8 @@ desk::changed ()
             update ();
           utilities->update ();
           toolbar_state ();
+          if (clients)
+            clients->update ();
         },
       G_PRIORITY_DEFAULT);
 }
@@ -1061,6 +1084,8 @@ void
 desk::set_engine (std::shared_ptr<render_dispatch> next)
 {
   execution = std::move (next);
+  if (clients)
+    clients->set_engine ();
   if (auto *room = editor ())
     room->set_engine (execution);
   if (screen)
@@ -1227,7 +1252,8 @@ desk::close ()
 bool
 desk::busy () const
 {
-  return pending || profile || board.busy () || (shown.busy && shown.busy ())
+  return pending || profile || board.busy ()
+         || (clients && clients->draining ()) || (shown.busy && shown.busy ())
          || (table () && table ()->busy ());
 }
 }

@@ -89,9 +89,12 @@ add_library(dt_chart_view STATIC chart/editor.cc)
 target_link_libraries(dt_chart_view PUBLIC dt_chart dt_shell dt_theme dt_dialogs dt_canvas dt_bauhaus dt_paint)
 
 # the host and the parts that register with it
-add_library(dt_desk STATIC gui/view_router.cc gui/actions.cc gui/messages.cc
+add_library(dt_desk STATIC gui/view_router.cc gui/automation.cc gui/actions.cc gui/messages.cc
   libs/utility.cc libs/backgroundjobs.cc)
-target_link_libraries(dt_desk PUBLIC dt_catalog_history dt_library dt_thumbtable dt_darkroom dt_files)
+target_link_libraries(dt_desk PUBLIC dt_catalog_history dt_library dt_thumbtable dt_darkroom dt_files PRIVATE dt_dbus dt_scripts)
+if(USE_LUA)
+  target_link_libraries(dt_desk PRIVATE dt_lua_desktop)
+endif()
 add_library(dt_parts STATIC)
 target_link_libraries(dt_parts PUBLIC dt_desk)
 

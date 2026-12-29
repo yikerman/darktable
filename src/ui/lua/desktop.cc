@@ -419,6 +419,12 @@ lua_desktop::selection_changed ()
 }
 
 void
+lua_desktop::image_loaded (version_id image)
+{
+  data->schedule (image.value, "loaded");
+}
+
+void
 lua_desktop::hovered ()
 {
   const auto id

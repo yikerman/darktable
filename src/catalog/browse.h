@@ -161,6 +161,12 @@ public:
     notify = std::move (changed);
   }
 
+  void
+  observe_hover (std::function<void ()> changed)
+  {
+    pointer = std::move (changed);
+  }
+
   browse_targets target (browse_cell cell, bool include_group = true) const;
 
   // hovering an unselected image targets only that row. without a selection
@@ -193,6 +199,6 @@ private:
   std::set<std::int64_t> expanded;
   std::set<version_id> selected;
   std::optional<version_id> active, pivot, hovered;
-  std::function<void ()> notify;
+  std::function<void ()> notify, pointer;
 };
 }

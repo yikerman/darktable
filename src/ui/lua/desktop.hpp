@@ -50,6 +50,7 @@ public:
 
   void show_view (const std::string &name);
   void selection_changed ();
+  void image_loaded (version_id image);
   void hovered ();
 
   struct session;

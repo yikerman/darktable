@@ -166,6 +166,7 @@ return function(target, signal)
     end
     return dt.trigger("view-changed", old, new)
   end
+  if signal == "loaded" then return dt.trigger("darkroom-image-loaded", true, internal.image(target)) end
   if signal == "selection" then return dt.trigger("selection-changed") end
   if signal == "hover" then return dt.trigger("mouse-over-image-changed", internal.image(target)) end
   local widget = widgets[target]

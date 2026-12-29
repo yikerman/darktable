@@ -31,16 +31,21 @@ struct step : std::variant<reply, work, pending>
 {
   using variant::variant;
 };
-using handler = step (*) (context &, const record &);
-
-struct rejection : std::runtime_error
+template <typename T>
+pending
+await (std::future<T> result, auto resume)
 {
-  rejection (outcome status, const std::string &message)
-      : std::runtime_error (message), status (status)
-  {
-  }
-  outcome status;
-};
+  auto ready = std::move (result).share ();
+  return { [ready]
+             {
+               return ready.wait_for (std::chrono::seconds (0))
+                      == std::future_status::ready;
+             },
+           [ready, resume = std::move (resume)] (context &c)
+             { return resume (c, ready); } };
+}
+
+using handler = step (*) (context &, const record &);
 
 [[noreturn]] void reject (const std::string &message);
 
