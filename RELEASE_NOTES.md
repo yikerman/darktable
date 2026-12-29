@@ -89,6 +89,9 @@ changes (where available).
 
 ## Other Changes
 
+- Keep the ends of long module instance names visible so you can tell
+  similar names apart in the sidebar.
+
 - Apply matching automatic input and output profile presets on import
   and history reset. Report a profile that cannot be used for the photo.
 
