@@ -89,6 +89,25 @@ changes (where available).
 
 ## Other Changes
 
+- Automation applies each edit command in one undo step. Exports use the
+  last accepted edit, check the requested revision and record successful
+  disk deliveries in the library.
+
+- Keep raster mask previews at their intended brightness when adjusting
+  exposure or using soft proofing.
+
+- Keep haze removal consistent across tile boundaries and align resized
+  overlays on the CPU and GPU.
+
+- Assign shortcuts to individual RAW levels, margins, gains, diagnostic
+  buttons and raw denoise tabs.
+
+- Share composition guides across framing tools and enter custom aspect
+  ratios in the crop selector.
+
+- Adapt demosaic settings when copying edits, presets and styles between
+  cameras with different sensors.
+
 - Restore search terms for surface blur, color look up table, crop,
   retouch, sigmoid and velvia. Searching for "view transform" now
   finds sigmoid alongside filmic RGB and AgX.
