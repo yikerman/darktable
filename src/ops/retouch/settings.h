@@ -46,6 +46,8 @@ struct retouch_stroke
 struct retouch_settings
 {
   static constexpr auto name = "retouch";
+  static constexpr auto aliases = "split-frequency|healing|cloning|stamp|blur|"
+                                  "fill|wavelets|spot removal";
   std::vector<retouch_stroke> strokes{};
   std::int32_t scales = 0, merge = 0;
   bool operator== (const retouch_settings &) const = default;

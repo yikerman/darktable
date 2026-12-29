@@ -22,6 +22,7 @@ std::vector<float> checker_values (std::span<const chart::patch> patches);
 struct colorchecker_settings
 {
   static constexpr auto name = "colorchecker";
+  static constexpr auto aliases = "profile|lut|color grading";
   std::vector<chart::patch> patches;
 
   colorchecker_settings (); // the unchanged colors of a common chart

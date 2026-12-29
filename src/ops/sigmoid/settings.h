@@ -27,6 +27,8 @@ enum class sigmoid_primaries
 struct sigmoid_settings
 {
   static constexpr auto name = "sigmoid";
+  static constexpr auto aliases
+      = "tone mapping|view transform|display transform";
   float contrast = 1.5f, skew = 0, white = 1, black = .000152f;
   sigmoid_method method = sigmoid_method::per_channel;
   float hue = 1;

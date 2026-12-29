@@ -14,6 +14,7 @@ namespace dt::ops
 struct bilateral_settings
 {
   static constexpr auto name = "bilateral";
+  static constexpr auto aliases = "denoise (bilateral filter)";
   float radius = 15, red = .005f, green = .005f, blue = .005f;
 };
 

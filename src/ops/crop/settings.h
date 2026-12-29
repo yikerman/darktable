@@ -27,6 +27,7 @@ namespace ops
 struct crop_settings
 {
   static constexpr auto name = "crop";
+  static constexpr auto aliases = "reframe|distortion";
   // half-open edges in fractions of the input frame
   float left = 0, top = 0, right = 1, bottom = 1;
   // only constrains later changes of the edges

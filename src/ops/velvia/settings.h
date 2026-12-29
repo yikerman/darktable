@@ -12,6 +12,7 @@ namespace dt::ops
 struct velvia_settings
 {
   static constexpr auto name = "velvia";
+  static constexpr auto aliases = "saturation";
   float strength = 25, bias = 1;
 };
 }

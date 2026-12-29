@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <fstream>
+#include <set>
 
 using namespace dt;
 using cases::check;
@@ -92,6 +93,29 @@ _filters (module_layouts &models)
                          "saturation"));
   check (layout.visible (module_view::active, "exposure", false, false, "CAFÉ",
                          "café"));
+  check (layout.visible (module_view::active, "bilateral", false, false,
+                         "DENOISE (BILATERAL FILTER)"));
+  check (layout.visible (module_view::active, "bilateral", false, false,
+                         "bilateral filter"));
+  check (layout.visible (module_view::active, "colorchecker", false, false,
+                         "lut"));
+  check (
+      layout.visible (module_view::active, "crop", false, false, "reframe"));
+  check (layout.visible (module_view::active, "retouch", false, false,
+                         "spot removal"));
+  check (layout.visible (module_view::active, "velvia", false, false,
+                         "saturation"));
+  std::set<std::string_view> transforms;
+  for (const auto *op : operations ())
+    {
+      if (layout.visible (module_view::active, op->name, false, false,
+                          "view transform"))
+        transforms.emplace (op->name);
+      check (!layout.visible (module_view::active, op->name, true, true,
+                              "crop and rotate"));
+    }
+  check (transforms
+         == std::set<std::string_view>{ "agx", "filmicrgb", "sigmoid" });
   check (!layout.visible (module_view::quick, "exposure", true, true));
   check (!quick_control{ "missing", "ev" }.label ()
          && !quick_control{ "exposure", "missing" }.label ());
