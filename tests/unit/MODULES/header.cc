@@ -13,6 +13,7 @@
 #include "tests/unit/support/gtk_x11.h"
 #include "tests/unit/support/profile.h"
 #include "ui/gui/desktop/transfer.h"
+#include "ui/gui/module_header.hpp"
 
 #include <format>
 
@@ -171,6 +172,56 @@ _menus (desktop &d)
   check (d.run ("undo") && editor.current ()->stack.empty ());
 }
 
+static GtkLabel *
+_caption (darkroom &room, instance_id id, std::string_view name)
+{
+  auto *heading = _heading (room, id);
+  auto *title = find (heading, [] (GtkWidget *w) { return GTK_IS_LABEL (w); });
+  auto *alias
+      = find (heading, [] (GtkWidget *w)
+                { return gtk_widget_has_css_class (w, "operation-alias"); });
+  check (title && alias && title != alias);
+  check (!g_strcmp0 (gtk_label_get_text (GTK_LABEL (title)), "exposure"));
+  check (gtk_label_get_ellipsize (GTK_LABEL (title)) == PANGO_ELLIPSIZE_END);
+  check (gtk_label_get_ellipsize (GTK_LABEL (alias))
+         == PANGO_ELLIPSIZE_MIDDLE);
+  check (gtk_widget_get_visible (alias) == !name.empty ());
+  const auto visible = name.empty () ? "" : std::format ("\u2022 {}", name);
+  check (
+      !g_strcmp0 (gtk_label_get_text (GTK_LABEL (alias)), visible.c_str ()));
+  check (!gtk_label_get_use_markup (GTK_LABEL (alias)));
+  const auto full
+      = name.empty () ? "exposure" : std::format ("exposure - {}", name);
+  check (!g_strcmp0 (gtk_widget_get_tooltip_text (heading), full.c_str ()));
+  gtk_test_accessible_assert_property (heading, GTK_ACCESSIBLE_PROPERTY_LABEL,
+                                       full.c_str ());
+  auto *power = find (gtk_widget_get_parent (heading),
+                      [] (GtkWidget *w) { return GTK_IS_CHECK_BUTTON (w); });
+  check (power);
+  gtk_test_accessible_assert_property (power, GTK_ACCESSIBLE_PROPERTY_LABEL,
+                                       (full + " - enabled").c_str ());
+  return GTK_LABEL (alias);
+}
+
+static std::string
+_visible_text (GtkLabel *label)
+{
+  auto *layout = gtk_label_get_layout (label);
+  const std::string_view text (pango_layout_get_text (layout));
+  std::string visible;
+  auto *iter = pango_layout_get_iter (layout);
+  do
+    {
+      const auto *run = pango_layout_iter_get_run_readonly (iter);
+      if (run
+          && !(run->item->analysis.flags & PANGO_ANALYSIS_FLAG_IS_ELLIPSIS))
+        visible += text.substr (run->item->offset, run->item->length);
+    }
+  while (pango_layout_iter_next_run (iter));
+  pango_layout_iter_free (iter);
+  return visible;
+}
+
 static void
 _names (desktop &d)
 {
@@ -181,25 +232,32 @@ _names (desktop &d)
   check (room.add_operation ("exposure"));
   const auto id = editor.current ()->stack.front ().id;
   check (panels.focus (id));
+  _caption (room, id, "");
   save_preset (d.store (), "warm", { exposure_settings{ 1 }, { "ev" } });
   check (panels.preset (id, "warm"));
   auto read = [&] { return *editor.control (id); };
   check (read ().name == "warm" && !read ().name_edited);
   check (d.run ("undo") && read ().name.empty ());
   check (d.run ("redo") && read ().name == "warm");
-  _instance (room, id, "rename");
-  auto *entry = find (room.page (panel_page::modules),
-                      [] (GtkWidget *w)
-                        {
-                          return gtk_widget_get_mapped (w)
-                                 && !g_strcmp0 (gtk_widget_get_name (w),
-                                                "instance-name");
-                        });
-  check (entry);
-  gtk_editable_set_text (GTK_EDITABLE (entry), "  dusk  ");
-  g_signal_emit_by_name (entry, "activate");
+  const auto rename = [&] (instance_id target, const char *text)
+    {
+      _instance (room, target, "rename");
+      auto *entry = find (room.page (panel_page::modules),
+                          [] (GtkWidget *w)
+                            {
+                              return gtk_widget_get_mapped (w)
+                                     && !g_strcmp0 (gtk_widget_get_name (w),
+                                                    "instance-name");
+                            });
+      check (entry);
+      gtk_editable_set_text (GTK_EDITABLE (entry), text);
+      g_signal_emit_by_name (entry, "activate");
+    };
+  rename (id, "  dusk  ");
   check (read ().name == "dusk" && read ().name_edited);
+  _caption (room, id, "dusk");
   check (d.run ("undo") && read ().name == "warm" && !read ().name_edited);
+  _caption (room, id, "warm");
   check (d.run ("redo") && read ().name == "dusk");
   check (panels.reset (id) && read ().name == "dusk");
   check (panels.preset (id, "warm") && read ().name == "dusk");
@@ -220,6 +278,31 @@ _names (desktop &d)
   auto *destination = _heading (room, id);
   gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (source), false);
   gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (destination), false);
+  _caption (room, copy, "1");
+  rename (id, "Window highlight correction left A");
+  rename (copy, "Window highlight correction left B");
+  gtk_test_widget_wait_for_draw (source);
+  const std::string prefix = "Window highlight correction left ";
+  for (const auto &[target, suffix] : { std::pair{ id, 'A' }, { copy, 'B' } })
+    {
+      auto *alias = _caption (room, target, prefix + suffix);
+      check (pango_layout_is_ellipsized (gtk_label_get_layout (alias)));
+      const auto visible = _visible_text (alias);
+      check (visible.starts_with ("\u2022 W") && visible.ends_with (suffix));
+    }
+  rename (copy, "<b>value & proof</b>");
+  _caption (room, copy, "<b>value & proof</b>");
+  rename (copy, "0");
+  check (editor.control (copy)->name == "0");
+  _caption (room, copy, "");
+  check (d.run ("undo"));
+  _caption (room, copy, "<b>value & proof</b>");
+  check (d.run ("undo"));
+  _caption (room, copy, prefix + 'B');
+  check (d.run ("undo"));
+  _caption (room, copy, "1");
+  check (d.run ("undo"));
+  _caption (room, id, "dusk");
   gtk_widget_grab_focus (source);
   gtk_test_widget_wait_for_draw (source);
   const auto root = editor.current ();
@@ -241,7 +324,52 @@ _names (desktop &d)
   _instance (room, id, "new instance");
   check (editor.current ()->stack.size () == 2
          && !editor.current ()->stack.back ().coverage);
+  _caption (room, editor.current ()->stack.back ().id, "1");
   check (d.run ("undo") && read ().name == "dusk");
+}
+
+static void
+_narrow_caption ()
+{
+  auto *window = GTK_WINDOW (gtk_window_new ());
+  gtk_window_set_default_size (window, 260, 60);
+  auto *box = GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 3));
+  gtk_window_set_child (window, GTK_WIDGET (box));
+  auto *enable = gtk_check_button_new ();
+  auto *heading = gtk_toggle_button_new ();
+  auto *menu = gtk_button_new_with_label ("...");
+  constexpr auto operation = "a deliberately long operation title";
+  auto *title = GTK_LABEL (gtk_label_new (operation));
+  gtk_label_set_ellipsize (title, PANGO_ELLIPSIZE_END);
+  gtk_widget_set_hexpand (heading, true);
+  gtk_button_set_child (GTK_BUTTON (heading), GTK_WIDGET (title));
+  for (auto *w : { enable, heading, menu })
+    gtk_box_append (box, w);
+  const auto header = add_module_header (
+      heading, menu, operation, [] {}, [] {}, [] {}, {}, [] {},
+      [] (std::string) {});
+  const auto name = std::string (operation) + " - long instance alias Z";
+  header.update ("long instance alias Z", enable, "test warning", 0);
+  gtk_window_present (window);
+  gtk_test_widget_wait_for_draw (heading);
+  check (pango_layout_is_ellipsized (gtk_label_get_layout (title)));
+  check (_visible_text (title).starts_with ("a ")
+         && !_visible_text (title).ends_with ("title"));
+  check (gtk_widget_get_visible (header.warning)
+         && gtk_widget_get_visible (GTK_WIDGET (header.alias)));
+  check (!g_strcmp0 (gtk_widget_get_tooltip_text (header.warning),
+                     "test warning"));
+  check (gtk_widget_get_visible (header.instances)
+         && gtk_widget_get_visible (header.reset)
+         && gtk_widget_get_visible (header.menu));
+  header.update ("long instance alias Z", enable, nullptr, 1);
+  check (!gtk_widget_get_visible (header.warning));
+  check (!gtk_widget_get_visible (header.instances)
+         && !gtk_widget_get_visible (header.reset)
+         && !gtk_widget_get_visible (header.menu));
+  check (gtk_widget_get_visible (GTK_WIDGET (header.alias)));
+  check (!g_strcmp0 (gtk_widget_get_tooltip_text (heading), name.c_str ()));
+  gtk_window_destroy (window);
 }
 
 static void
@@ -302,6 +430,7 @@ main ()
   _layer (d);
   _menus (d);
   _names (d);
+  _narrow_caption ();
   d.close ();
   wait ([&] { return !d.window (); });
   const auto reopened = document_session::open (d.store (), photo);

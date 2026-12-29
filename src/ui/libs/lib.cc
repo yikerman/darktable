@@ -1626,14 +1626,21 @@ struct panel_stack::state : std::enable_shared_from_this<state>
     return it == definitions.end () ? nullptr : &*it;
   }
 
+  static const char *
+  alias (const instance &item)
+  {
+    if (item.name.empty () || item.name == "0")
+      return "";
+    return item.name_edited ? item.name.c_str () : _ (item.name.c_str ());
+  }
+
   std::string
   label (const instance &item, const char *separator = " - ") const
   {
     const auto *def = definition (item.params);
     std::string title = def ? _ (def->label) : _ ("operation");
-    if (!item.name.empty () && item.name != "0")
-      return title + separator
-             + (item.name_edited ? item.name : _ (item.name.c_str ()));
+    if (const auto *name = alias (item); *name)
+      return title + separator + name;
     return title;
   }
 
@@ -2041,7 +2048,7 @@ struct panel_stack::state : std::enable_shared_from_this<state>
         gtk_check_button_set_active (GTK_CHECK_BUTTON (r.enabled),
                                      item.enabled);
         if (r.header)
-          r.header->update (label (item),
+          r.header->update (alias (item), r.enabled,
                             preference (module_warnings)
                                 ? module_warning (context, item)
                                 : nullptr,

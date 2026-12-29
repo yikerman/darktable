@@ -516,6 +516,11 @@ window > box:not(.workspace) > box:last-child {
   color: var(--dt-text);
 }
 
+.workspace .module-header button.operation-title label.operation-alias {
+  font-size: .727em;
+  font-weight: lighter;
+}
+
 .workspace .module.focused .module-header button.operation-title {
   color: var(--dt-accent);
 }

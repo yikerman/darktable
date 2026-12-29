@@ -84,7 +84,8 @@ main ()
   const auto prior = editor.accepted ();
   const auto history_size = editor.revisions ().size ();
   const auto selected = editor.selected ();
-  const auto inspect_heading = [&] (instance_id target, std::string_view text)
+  const auto inspect_heading
+      = [&] (instance_id target, const char *title, const char *alias)
     {
       check (room.panels ()->focus (target));
       auto *heading
@@ -96,25 +97,34 @@ main ()
                              && address->id == target && address->key.empty ();
                     });
       check (heading);
-      auto *title
+      auto *name
           = find (heading, [] (GtkWidget *w) { return GTK_IS_LABEL (w); });
-      check (title
-             && std::string_view (gtk_label_get_text (GTK_LABEL (title)))
-                    == text);
+      auto *suffix = find (
+          heading, [] (GtkWidget *w)
+            { return gtk_widget_has_css_class (w, "operation-alias"); });
+      check (name
+             && !g_strcmp0 (gtk_label_get_text (GTK_LABEL (name)), title));
+      check (suffix && gtk_widget_get_visible (suffix) == bool (alias));
+      if (alias)
+        {
+          const auto text = std::string ("\u2022 ") + alias;
+          check (!g_strcmp0 (gtk_label_get_text (GTK_LABEL (suffix)),
+                             text.c_str ()));
+        }
     };
   const auto inspect = [&] (bool automatic)
     {
       wait ([&] { return !d.busy (); });
       const auto root = editor.accepted ();
       _verify (root, automatic);
-      inspect_heading (step<demosaic_settings> (*root).id,
-                       automatic ? "demosaic - cross sensor" : "demosaic");
+      inspect_heading (step<demosaic_settings> (*root).id, "demosaic",
+                       automatic ? "cross sensor" : nullptr);
       inspect_heading (step<ops::channelmixerrgb_settings> (*root).id,
-                       automatic ? "color calibration - scene-referred default"
-                                 : "color calibration");
+                       "color calibration",
+                       automatic ? "scene-referred default" : nullptr);
       const auto &tone = step<ops::sigmoid_settings> (*root);
-      inspect_heading (tone.id, automatic ? "sigmoid - scene-referred default"
-                                          : "sigmoid");
+      inspect_heading (tone.id, "sigmoid",
+                       automatic ? "scene-referred default" : nullptr);
       const auto rows = module_choices (
           d.store (), { root, tone.id, tone.params, true, false, true }, {},
           false);

@@ -73,9 +73,11 @@ struct module_header
 {
   GtkWidget *heading, *menu;
   GtkWidget *instances, *reset, *warning, *entry;
+  GtkLabel *title, *alias;
   bool reverse_single () const;
   void rename (const std::string &name) const;
-  void update (const std::string &name, const char *notice, int buttons) const;
+  void update (const char *instance, GtkWidget *enabled, const char *notice,
+               int buttons) const;
 };
 
 GtkWidget *add_module_header_buttons (GtkWidget *heading, GtkWidget *menu,

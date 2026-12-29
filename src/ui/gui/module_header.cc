@@ -156,9 +156,9 @@ add_module_header_buttons (GtkWidget *heading, GtkWidget *menu,
   auto *size = gtk_drawing_area_new ();
   gtk_widget_set_can_target (size, false);
   auto *overlay = GTK_OVERLAY (gtk_overlay_new ());
-  auto label = gtk::hold (gtk_button_get_child (GTK_BUTTON (heading)));
+  auto child = gtk::hold (gtk_button_get_child (GTK_BUTTON (heading)));
   gtk_button_set_child (GTK_BUTTON (heading), GTK_WIDGET (overlay));
-  gtk_overlay_set_child (overlay, label.get ());
+  gtk_overlay_set_child (overlay, child.get ());
   gtk_overlay_add_overlay (overlay, size);
   gtk::on (size, "resize",
            [parent = gtk::weak (header)]
@@ -213,6 +213,20 @@ add_module_header (GtkWidget *heading, GtkWidget *menu, const char *title,
       next = w;
       return w;
     };
+  auto caption = gtk::hold (gtk_button_get_child (GTK_BUTTON (heading)));
+  auto *labels = GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 3));
+  gtk_button_set_child (GTK_BUTTON (heading), GTK_WIDGET (labels));
+  auto *operation_title = GTK_LABEL (caption.get ());
+  gtk_label_set_text (operation_title, title);
+  gtk_widget_set_valign (caption.get (), GTK_ALIGN_BASELINE_CENTER);
+  gtk_box_append (labels, caption.get ());
+  auto *alias = GTK_LABEL (gtk_label_new (nullptr));
+  gtk_widget_add_css_class (GTK_WIDGET (alias), "operation-alias");
+  gtk_label_set_ellipsize (alias, PANGO_ELLIPSIZE_MIDDLE);
+  gtk_label_set_xalign (alias, 0);
+  gtk_widget_set_valign (GTK_WIDGET (alias), GTK_ALIGN_BASELINE_CENTER);
+  gtk_box_append (labels, GTK_WIDGET (alias));
+  gtk_widget_set_visible (GTK_WIDGET (alias), false);
   auto *editor = add (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 4));
   auto *operation = gtk_label_new (title);
   gtk_label_set_ellipsize (GTK_LABEL (operation), PANGO_ELLIPSIZE_END);
@@ -231,6 +245,9 @@ add_module_header (GtkWidget *heading, GtkWidget *menu, const char *title,
       = add (icon_button (_ ("multiple instance actions"), paint_instances));
   auto *defaults = add_module_header_buttons (heading, menu, std::move (reset),
                                               multi, std::move (automatic));
+  gtk_widget_set_tooltip_text (heading, title);
+  gtk_accessible_update_property (GTK_ACCESSIBLE (heading),
+                                  GTK_ACCESSIBLE_PROPERTY_LABEL, title, -1);
   gtk::on (multi, "clicked", std::move (instances));
   auto &shift = gtk::attach<bool> (heading);
   bind_input (
@@ -279,7 +296,8 @@ add_module_header (GtkWidget *heading, GtkWidget *menu, const char *title,
                            return true;
                          },
                        .capture = true });
-  return { heading, menu, multi, defaults, warning, entry };
+  return { heading, menu,  multi,           defaults,
+           warning, entry, operation_title, alias };
 }
 
 bool
@@ -301,17 +319,27 @@ module_header::rename (const std::string &name) const
 }
 
 void
-module_header::update (const std::string &name, const char *notice,
-                       int buttons) const
+module_header::update (const char *instance, GtkWidget *enabled,
+                       const char *notice, int buttons) const
 {
-  update_module_header_buttons (heading, buttons);
-  auto *label = GTK_LABEL (gtk_overlay_get_child (
-      GTK_OVERLAY (gtk_button_get_child (GTK_BUTTON (heading)))));
-  if (name != gtk_label_get_text (label))
+  const auto text = *instance ? std::string ("\u2022 ") + instance : "";
+  if (text != gtk_label_get_text (alias))
     {
-      gtk_label_set_text (label, name.c_str ());
+      std::string name = gtk_label_get_text (title);
+      if (*instance)
+        name.append (" - ").append (instance);
+      gtk_label_set_text (alias, text.c_str ());
+      gtk_widget_set_visible (GTK_WIDGET (alias), *instance != 0);
       gtk_widget_set_tooltip_text (heading, name.c_str ());
+      gtk_accessible_update_property (GTK_ACCESSIBLE (heading),
+                                      GTK_ACCESSIBLE_PROPERTY_LABEL,
+                                      name.c_str (), -1);
+      const auto description = name + " - " + _ ("enabled");
+      gtk_accessible_update_property (GTK_ACCESSIBLE (enabled),
+                                      GTK_ACCESSIBLE_PROPERTY_LABEL,
+                                      description.c_str (), -1);
     }
+  update_module_header_buttons (heading, buttons);
   gtk_widget_set_visible (warning, notice != nullptr);
   if (notice)
     gtk_widget_set_tooltip_text (warning, notice);
