@@ -255,15 +255,15 @@ _channels (desk &d)
   noise.press ("channel/all", effect::up);
   check (gtk_notebook_get_current_page (tabs) == 3);
   noise.press ("channel/blue", effect::down);
+  check (shortcut_feedback (d, "raw denoise / channel : G"));
   noise.press ("channel/blue", effect::reset);
+  check (shortcut_feedback (d, "raw denoise / channel : B reset"));
   noise.press ("graph", effect::activate);
   check (gtk_notebook_get_current_page (tabs) == 2
          && d.settings ().text ("plugins/darkroom/rawdenoise", "gui_channel")
                 == "2"
          && noise.editor.current () == before
-         && posted (d, "raw denoise / channel : G")
-         && posted (d, "raw denoise / channel : B reset")
-         && posted (d, "raw denoise / graph : not active"));
+         && shortcut_feedback (d, "raw denoise / graph : not active"));
   auto *threshold = noise.field ("threshold");
   noise.press ("threshold", effect::up);
   check (noise.current ().as<rawdenoise_settings> ().threshold == .011f
@@ -302,11 +302,11 @@ _mask (const panel &p, const char *name, const operation_view &expected,
   check (button == gtk_widget_get_last_child (slider), at);
   const auto before = p.editor.current ();
   p.press (key.c_str (), effect::on);
+  check (shortcut_feedback (p.d, "button on"), at);
   wait ([&] { return !p.room.busy (); }, 20, at);
   auto *active = GTK_TOGGLE_BUTTON (button);
   check (p.editor.current () == before && gtk_toggle_button_get_active (active)
-             && p.room.view ()->accepted ()->request->options.view == expected
-             && posted (p.d, "button on"),
+             && p.room.view ()->accepted ()->request->options.view == expected,
          at);
   return active;
 }

@@ -61,7 +61,7 @@ _check_graph (desk &d)
   const auto root = editor.current ();
   const auto size = editor.revisions ().size ();
   send ("windowfocus --sync key F5");
-  wait ([&] { return posted (d, "radius +0.25"); });
+  wait ([&] { return shortcut_feedback (d, "radius +0.25"); });
   check (editor.current () == root && !editor.dragging ());
   send ("key F6 key F7 key F8");
   wait ([&] { return read ().luma.x[2] > .43f && !editor.dragging (); });
@@ -134,10 +134,10 @@ _check_graph (desk &d)
   adjust ("graph/finest", effect::left);
   adjust ("graph/coarsest", effect::right);
   adjust ("graph/radius", effect::top);
-  check (editor.current () == fixed && posted (d, "radius +1.00"));
+  check (editor.current () == fixed && shortcut_feedback (d, "radius +1.00"));
   adjust ("graph/radius", effect::reset);
   adjust ("graph/radius", effect::down);
-  check (editor.current () == fixed && posted (d, "radius +0.15"));
+  check (editor.current () == fixed && shortcut_feedback (d, "radius +0.15"));
 
   gtk_notebook_set_current_page (tabs, 2);
   adjust ("graph/finer", effect::raise, 3);

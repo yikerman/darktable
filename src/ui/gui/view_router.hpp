@@ -211,6 +211,7 @@ public:
   {
     log.post (text, level);
   }
+  void toast (const std::string &text);
 
   std::shared_ptr<render_dispatch>
   engine () const
@@ -305,6 +306,7 @@ private:
   void prefer (bound_target next);
 
   gtk::weak<GtkWindow> host;
+  gtk::weak<GtkWidget> feedback;
   workspace shell{};
   GtkBox *middle = nullptr;
   GtkBox *switcher = nullptr;

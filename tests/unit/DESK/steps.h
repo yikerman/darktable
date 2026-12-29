@@ -11,6 +11,7 @@
 
 #include <cstring>
 #include <source_location>
+#include <string_view>
 
 namespace dt::cases
 {
@@ -103,6 +104,20 @@ send (const std::string &events)
                                   nullptr)
       || status)
     g_error ("could not replay %s", events.c_str ());
+}
+
+inline GtkWidget *
+shortcut_feedback (desk &d, std::string_view text)
+{
+  return find (
+      GTK_WIDGET (d.window ()),
+      [&] (GtkWidget *w)
+        {
+          return GTK_IS_LABEL (w) && gtk_widget_get_mapped (w)
+                 && !g_strcmp0 (gtk_widget_get_name (w), "shortcut-feedback")
+                 && std::string_view (gtk_label_get_text (GTK_LABEL (w)))
+                        .contains (text);
+        });
 }
 
 inline bool

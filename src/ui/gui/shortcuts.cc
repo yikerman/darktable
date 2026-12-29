@@ -85,6 +85,19 @@ _exposure (const shortcut_target &target)
   return exposure_key (target.name);
 }
 
+std::string
+_title (const instance &item, const char *field)
+{
+  const std::string_view op = _ (operation (item.params.name).label);
+  if (!item.name.empty ())
+    return std::format (
+        "{} \u2022 {} / {}", op,
+        item.name_edited ? item.name.c_str () : _ (item.name.c_str ()), field);
+  if (op.contains (field))
+    return field;
+  return std::format ("{} / {}", op, field);
+}
+
 double
 _number (const field_value &value)
 {
@@ -330,11 +343,10 @@ struct controller::edit
         const auto message
             = control.adjust (params, action, amount * action.speed);
         const auto &item = present (image->document.editor.control (id));
+        const auto title = _title (item, _ ("graph"));
         if (item.params != params && !apply ())
           return;
-        d.report (std::format ("{} / {} : {}",
-                               _ (operation (action.operation).label),
-                               _ ("graph"), message));
+        d.toast (std::format ("{} : {}", title, message));
         return;
       }
     const auto &limits = std::get<scalar> (target).limits;
@@ -405,12 +417,19 @@ struct controller::edit
     if (bauhaus::is_slider (widget))
       feedback = bauhaus::value_text (widget);
     else if (GTK_IS_DROP_DOWN (widget))
-      feedback = gtk_string_object_get_string (GTK_STRING_OBJECT (
-          gtk_drop_down_get_selected_item (GTK_DROP_DOWN (widget))));
-    else if (!gtk_widget_is_visible (widget))
+      feedback
+          = std::string ("\n")
+            + gtk_string_object_get_string (GTK_STRING_OBJECT (
+                gtk_drop_down_get_selected_item (GTK_DROP_DOWN (widget))));
+    else if (x != previous && !gtk_widget_is_visible (widget))
       feedback = value (widget) ? _ ("on") : _ ("off");
     if (!feedback.empty ())
-      d.report (std::format ("{} : {}", name (binding.target), feedback));
+      {
+        const auto &item = present (image->document.editor.control (id));
+        const auto &field = std::get<scalar> (target);
+        d.toast (
+            std::format ("{} : {}", _title (item, _ (field.label)), feedback));
+      }
   }
 
   void
@@ -720,7 +739,7 @@ _activate (desk &d, GtkWidget *widget, const shortcut_target &target,
     }
   else
     feedback = _ ("not active");
-  d.report (std::format ("{} : {}", title, feedback));
+  d.toast (std::format ("{} : {}", title, feedback));
 }
 
 bool
@@ -870,7 +889,7 @@ controller::dispatch (event next)
               = panels->field (*id, target.name, field_lookup::active);
           if (!widget)
             {
-              d.report (
+              d.toast (
                   std::format ("{} : {}", name (target), _ ("not active")));
               return false;
             }

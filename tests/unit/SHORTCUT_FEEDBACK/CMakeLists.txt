@@ -1,0 +1,5 @@
+if(BUILD_DESKTOP)
+  dt_gtk_test(SHORTCUT_FEEDBACK feedback.cc TIFF::TIFF)
+  dt_desktop(test_SHORTCUT_FEEDBACK)
+  dt_gtk_run(SHORTCUT_FEEDBACK_2X env GDK_SCALE=2 $<TARGET_FILE:test_SHORTCUT_FEEDBACK>)
+endif()

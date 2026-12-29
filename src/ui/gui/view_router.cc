@@ -39,6 +39,41 @@ _open (const std::filesystem::path &catalog)
     }
 }
 
+// leave scrolling over the notice to the canvas, but consume a press
+static bool
+_acknowledge (GtkWidget *label, GdkEvent *event)
+{
+  const auto type = gdk_event_get_event_type (event);
+  if ((type != GDK_BUTTON_PRESS && type != GDK_TOUCH_BEGIN)
+      || !gtk_widget_get_mapped (label))
+    return false;
+  auto *native = gtk_widget_get_native (label);
+  double x, y, dx, dy;
+  if (gdk_event_get_surface (event) != gtk_native_get_surface (native)
+      || !gdk_event_get_position (event, &x, &y))
+    return false;
+  gtk_native_get_surface_transform (native, &dx, &dy);
+  if (gtk_widget_pick (GTK_WIDGET (native), x + dx, y + dy,
+                       GTK_PICK_NON_TARGETABLE)
+      != label)
+    return false;
+  gtk_widget_set_visible (label, false);
+  return true;
+}
+
+void
+desk::toast (const std::string &text)
+{
+  if (auto *label = feedback.get ())
+    {
+      gtk_label_set_text (GTK_LABEL (label), text.c_str ());
+      gtk_widget_set_visible (label, true);
+      gtk::attach<gtk::source> (
+          label, gtk::after (1500, [label]
+                               { gtk_widget_set_visible (label, false); }));
+    }
+}
+
 desk::desk (GtkApplication *app, options options)
     : setup (std::move (options)), database (_open (setup.catalog)),
       preference (bind_target ({ DT_COLORSPACE_LIN_REC709, "",
@@ -95,6 +130,15 @@ desk::desk (GtkApplication *app, options options)
   gtk_widget_set_valign (messages, GTK_ALIGN_END);
   gtk_widget_set_halign (messages, GTK_ALIGN_CENTER);
   gtk_overlay_add_overlay (canvas, messages);
+  auto *notice = gtk_label_new (nullptr);
+  feedback = notice;
+  gtk_widget_set_name (notice, "shortcut-feedback");
+  gtk_label_set_ellipsize (GTK_LABEL (notice), PANGO_ELLIPSIZE_MIDDLE);
+  gtk_widget_set_valign (notice, GTK_ALIGN_START);
+  gtk_widget_set_halign (notice, GTK_ALIGN_CENTER);
+  gtk_widget_set_can_target (notice, false);
+  gtk_widget_set_visible (notice, false);
+  gtk_overlay_add_overlay (canvas, notice);
   for (auto side : { panel_side::left, panel_side::right, panel_side::header,
                      panel_side::bottom })
     {
@@ -224,6 +268,8 @@ desk::desk (GtkApplication *app, options options)
                 .event =
                     [this] (GdkEvent *event)
                   {
+                    if (_acknowledge (feedback.get (), event))
+                      return true;
                     const auto capture = commands.capture;
                     return capture && capture (event);
                   } });

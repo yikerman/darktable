@@ -653,6 +653,15 @@ window > box:not(.workspace) > box:last-child {
   font-size: 1rem;
 }
 
+.workspace #shortcut-feedback {
+  font-weight: bold;
+  font-feature-settings: "tnum";
+  color: var(--dt-accent);
+  padding: .35em .7em;
+  background: color-mix(in srgb, var(--dt-panel) 50%, transparent);
+  border-radius: 0 0 .56em .56em;
+}
+
 .workspace .messages > button {
   font-weight: 600;
   color: var(--dt-accent);
