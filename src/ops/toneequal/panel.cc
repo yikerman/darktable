@@ -496,11 +496,18 @@ toneequal_panel (const panel_context &context, instance_id id)
   const auto state = std::make_shared<panel> (panel{ context, id });
   gtk::attach<std::shared_ptr<panel>> (widget, state);
   auto *tabs = GTK_NOTEBOOK (gtk_notebook_new ());
+  gtk_widget_add_css_class (GTK_WIDGET (tabs), "operation-tabs");
+  gtk_notebook_set_show_border (tabs, false);
   const auto tab = [&] (const char *name)
     {
-      auto *box = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 4));
-      gtk_notebook_append_page (tabs, GTK_WIDGET (box), gtk_label_new (name));
-      return box;
+      auto *box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 2);
+      auto *title = gtk_label_new (name);
+      gtk_label_set_ellipsize (GTK_LABEL (title), PANGO_ELLIPSIZE_END);
+      gtk_widget_set_tooltip_text (title, name);
+      gtk_notebook_append_page (tabs, box, title);
+      g_object_set (gtk_notebook_get_page (tabs, box), "tab-expand", true,
+                    nullptr);
+      return GTK_BOX (box);
     };
   auto *simple = tab (_ ("simple"));
   auto *advanced = tab (_ ("advanced"));
@@ -525,13 +532,19 @@ toneequal_panel (const panel_context &context, instance_id id)
   move (advanced, field_control (fields, "smoothing"));
   for (bool contrast : { false, true })
     {
-      auto *row = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 4);
+      auto *row = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0);
       auto *slider = field_control (fields, contrast ? "contrast_boost"
                                                      : "exposure_boost");
       auto *button
           = icon_button (contrast ? _ ("auto-adjust the contrast")
                                   : _ ("auto-adjust the average exposure"),
                          _wand);
+      auto *body = gtk_widget_get_first_child (slider);
+      gtk_widget_set_size_request (button, gtk_widget_get_margin_end (body),
+                                   -1);
+      gtk_widget_set_margin_end (body, 0);
+      gtk_widget_add_css_class (button, "flat");
+      gtk_widget_set_valign (button, GTK_ALIGN_CENTER);
       gtk_widget_set_hexpand (slider, true);
       move (GTK_BOX (row), slider);
       gtk_box_append (GTK_BOX (row), button);
@@ -563,18 +576,23 @@ toneequal_panel (const panel_context &context, instance_id id)
     }
   auto *row = GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 4));
   auto *label = gtk_label_new (_ ("display exposure mask"));
+  gtk_label_set_ellipsize (GTK_LABEL (label), PANGO_ELLIPSIZE_END);
   gtk_widget_set_hexpand (label, true);
   gtk_label_set_xalign (GTK_LABEL (label), 0);
   gtk_box_append (row, label);
-  state->mask = toggle_button (_ ("display exposure mask"),
-                               [] (const paint_context &ctx)
-                                 {
-                                   cairo_rectangle (ctx.cr, 0, 0, 16, 16);
-                                   cairo_arc (ctx.cr, 8, 8, 6, 0, circle);
-                                   cairo_set_fill_rule (
-                                       ctx.cr, CAIRO_FILL_RULE_EVEN_ODD);
-                                   cairo_fill (ctx.cr);
-                                 });
+  state->mask = toggle_button (
+      _ ("display exposure mask"),
+      [] (const paint_context &ctx)
+        {
+          const double size = std::min (ctx.width, ctx.height);
+          cairo_translate (ctx.cr, (ctx.width - size) / 2,
+                           (ctx.height - size) / 2);
+          cairo_rectangle (ctx.cr, 0, 0, size, size);
+          cairo_arc (ctx.cr, size / 2, size / 2, .35 * size, 0, circle);
+          cairo_set_fill_rule (ctx.cr, CAIRO_FILL_RULE_EVEN_ODD);
+          cairo_fill (ctx.cr);
+        });
+  gtk_widget_add_css_class (state->mask, "flat");
   gtk_widget_set_sensitive (state->mask, bool (context.take_canvas));
   gtk_box_append (row, state->mask);
   gtk_box_append (GTK_BOX (widget), GTK_WIDGET (row));

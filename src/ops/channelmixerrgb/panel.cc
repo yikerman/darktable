@@ -64,6 +64,15 @@ _column ()
   return gtk_box_new (GTK_ORIENTATION_VERTICAL, 2);
 }
 
+GtkWidget *
+_expander (const char *title)
+{
+  auto *section = gtk_expander_new (title);
+  auto *label = gtk_expander_get_label_widget (GTK_EXPANDER (section));
+  gtk_label_set_wrap (GTK_LABEL (label), true);
+  return section;
+}
+
 cmsVEC3
 _xyz (const cmsCIELCh &lch)
 {
@@ -687,7 +696,7 @@ struct controls : std::enable_shared_from_this<controls>
   void
   mapping (GtkWidget *box)
   {
-    spot = _append (box, gtk_expander_new (_ ("area color mapping")));
+    spot = _append (box, _expander (_ ("area color mapping")));
     auto *contents = _column ();
     gtk_expander_set_child (GTK_EXPANDER (spot), contents);
     gtk_expander_set_expanded (GTK_EXPANDER (spot), get (_expanded));
@@ -708,8 +717,10 @@ struct controls : std::enable_shared_from_this<controls>
                             self->measure = i;
                         }));
     mixing = get (_mix);
-    auto *toggle
-        = _append (contents, gtk_check_button_new_with_label (_ (_mix.label)));
+    auto *toggle = _append (contents, gtk_check_button_new ());
+    auto *label = gtk_label_new (_ (_mix.label));
+    gtk_label_set_wrap (GTK_LABEL (label), true);
+    gtk_check_button_set_child (GTK_CHECK_BUTTON (toggle), label);
     gtk_check_button_set_active (GTK_CHECK_BUTTON (toggle), mixing);
     links.push_back (gtk::connect (toggle, "toggled",
                                    [this] (GtkCheckButton *b)
@@ -1128,8 +1139,8 @@ struct controls : std::enable_shared_from_this<controls>
               self->show_light (*p);
           }
       };
-    chart_box = _append (
-        root, gtk_expander_new (_ ("calibrate with a color checker")));
+    chart_box
+        = _append (root, _expander (_ ("calibrate with a color checker")));
     auto *box = _column ();
     gtk_expander_set_child (GTK_EXPANDER (chart_box), box);
     gtk_widget_set_tooltip_text (
@@ -1414,24 +1425,29 @@ struct controls : std::enable_shared_from_this<controls>
     status = _append (root, gtk_label_new (""));
     gtk_label_set_wrap (GTK_LABEL (status), true);
     _append (root, tabs);
-    gtk_widget_add_css_class (tabs, "selection-actions");
+    gtk_widget_add_css_class (tabs, "operation-tabs");
+    gtk_notebook_set_show_border (GTK_NOTEBOOK (tabs), false);
     auto page = [&] (const char *label, const char *tip)
       {
         auto *box = _column ();
         auto *title = gtk_label_new (label);
-        if (g_utf8_strlen (label, -1) > 3)
-          {
-            gtk_label_set_ellipsize (GTK_LABEL (title), PANGO_ELLIPSIZE_END);
-            gtk_label_set_max_width_chars (GTK_LABEL (title), 7);
-          }
+        gtk_widget_set_margin_start (title, 1);
+        gtk_widget_set_margin_end (title, 1);
         gtk_widget_set_tooltip_text (title, tip);
         gtk_notebook_append_page (GTK_NOTEBOOK (tabs), box, title);
+        if (g_utf8_strlen (label, -1) > 4)
+          {
+            gtk_label_set_ellipsize (GTK_LABEL (title), PANGO_ELLIPSIZE_END);
+            auto *tab = gtk_notebook_get_page (GTK_NOTEBOOK (tabs), box);
+            g_object_set (tab, "tab-expand", true, nullptr);
+          }
         return box;
       };
     auto *cat = page (_ ("CAT"), _ ("chromatic adaptation transform"));
     field (cat, "adaptation");
     row = _append (cat, gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 4));
     reading = _append (row, gtk_label_new (""));
+    gtk_label_set_wrap (GTK_LABEL (reading), true);
     gtk_widget_set_hexpand (_append (row, paint (0, _ ("scene illuminant"))),
                             true);
     auto *button
@@ -1446,7 +1462,7 @@ struct controls : std::enable_shared_from_this<controls>
         && !c.original->facts.fourth
         && !monochrome_sensor (c.editor.current ()))
       {
-        presets = _append (cat, gtk_expander_new (_ ("camera presets")));
+        presets = _append (cat, _expander (_ ("camera presets")));
         gtk::attach<field_address> (presets, id, "camera_presets");
         links.push_back (gtk::connect (
             presets, "notify::expanded",
