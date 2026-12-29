@@ -89,6 +89,9 @@ changes (where available).
 
 ## Other Changes
 
+- Respect the sidebar scroll preference over panel headers, menus and
+  the docked masks panel. Use Ctrl+Alt to switch the wheel's target.
+
 - Keep the navigator and scopes on the current photo while checking
   clipping or an image processing module's mask.
 
