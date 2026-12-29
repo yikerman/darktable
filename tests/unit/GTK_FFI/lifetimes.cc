@@ -222,13 +222,22 @@ _closing (GtkApplication *app, const profile &paths)
               run_for (darkroom::save_bound / 1000. - .02);
             }
           if (state == 2) // exporting
-            d.jobs ().start (
-                "export", [] (std::stop_token, job_progress &) { return 1; },
-                [finished] (std::optional<int>, bool) -> job_report
-                  {
-                    *finished = true;
-                    return {};
-                  });
+            {
+              const auto work
+                  = [] (std::stop_token, job_progress &) { return 1; };
+              d.jobs ().start (
+                  "preview", work, [] (std::optional<int>, bool) -> job_report
+                    { g_error ("preview delivered to a closed window"); });
+              d.jobs ().start (
+                  "export", work,
+                  [finished] (std::optional<int>, bool canceled) -> job_report
+                    {
+                      check (canceled && !*finished);
+                      *finished = true;
+                      return {};
+                    },
+                  job_scope::catalog);
+            }
           if (state == 3) // asking
             {
               choose_files (GTK_WIDGET (d.window ()), file_choice::open,
@@ -250,8 +259,8 @@ _closing (GtkApplication *app, const profile &paths)
             }
         }
         run_for (.05);
-        // the jobs of a closed window still end with the catalog
-        check (*finished == (window && state == 2));
+        // export accounting belongs to the catalog on both close paths
+        check (*finished == (state == 2));
         if (edited)
           {
             auto store = catalog_store::read_only (paths.database);
