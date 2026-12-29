@@ -549,31 +549,61 @@ struct export_item
   export_output output{};
   std::string key{};
   std::optional<handoff_record> prior{};
+
   batch_outcome outcome{};
+  std::optional<std::string> error{};
 };
 
 struct export_job
 {
+  std::optional<fs::path> out_path, out_dir;
+  bool custom_pattern = false;
+  list requested;
+  export_settings settings;
   std::vector<export_item> items;
   photo_delivery delivery;
   std::shared_ptr<render_dispatch> engine;
   std::string key;
-  std::weak_ptr<const destination> selected;
+  std::weak_ptr<const registration> selected;
+  std::optional<storage_batch> remote;
   std::shared_ptr<scratch> folder;
+  bool canceled = false;
 
-  std::shared_ptr<const destination>
-  receiver (const context &c) const
+  std::shared_ptr<const registration>
+  receiver () const
   {
+    auto held = selected.lock ();
     // a nested command can still hold a removed callback alive
-    if (auto held = selected.lock ())
-      {
-        const auto current = c.destinations.find (held->id);
-        if (current != c.destinations.end () && current->second == held)
-          return held;
-      }
-    return {};
+    return held && !held->revoked.stop_requested () ? held : nullptr;
+  }
+
+  std::shared_ptr<const registration>
+  require_receiver (const context &c) const
+  {
+    if (key.empty ())
+      return {};
+    if (auto held = receiver ())
+      return held;
+    check_canceled (c.stop);
+    throw rejection (outcome::unavailable, "the destination was removed");
   }
 };
+
+using batch = std::shared_ptr<export_job>;
+
+template <typename T>
+pending
+await (std::future<T> result, auto resume)
+{
+  auto ready = std::move (result).share ();
+  return { [ready]
+             {
+               return ready.wait_for (std::chrono::seconds (0))
+                      == std::future_status::ready;
+             },
+           [ready, resume = std::move (resume)] (context &c)
+             { return resume (c, ready); } };
+}
 
 const char *
 status_name (const batch_outcome &o)
@@ -599,70 +629,37 @@ settled (const export_item &item, const destination &receiver)
              && !(item.prior->deduplicated && receiver.deduplicates));
 }
 
-handoff_status
-hand_off (context &c, const export_job &job, const export_item &item,
-          std::size_t index, const destination &receiver, std::stop_token stop)
+handoff_request
+submission (const export_item &item, const destination &receiver)
 {
   const auto &content = item.outcome.file->content.value ().bytes;
-  const handoff_request request{ item.key,
-                                 receiver.id,
-                                 { content.begin (), content.end () },
-                                 std::get<photo> (item.from).version.head };
+  handoff_request request{ item.key,
+                           receiver.id,
+                           { content.begin (), content.end () },
+                           std::get<photo> (item.from).version.head };
   if (item.prior && item.prior->request != request)
     reject ("this key names an earlier edit of the image, use another key");
-  const handoff_destination send{
-    receiver.id, receiver.deduplicates,
-    [&] (const handoff_request &, std::stop_token)
-      {
-        return receiver.store ({ job.key, item.outcome.version, item.output,
-                                 index, job.items.size () });
-      }
-  };
-  return item.prior ? retry_handoff (c.store, item.key, send, stop)
-                    : deliver_handoff (c.store, request, send, stop);
+  return request;
 }
 
 reply
-report (context &c, export_job &job)
+report (context &c, const export_job &job,
+        const std::exception *error = nullptr)
 {
   reply result;
+  if (error)
+    result.message = error->what ();
   list items;
-  std::vector<batch_outcome> outcomes;
   std::vector<version_id> exported;
-  bool unknown = false, failed = false, canceled = false;
-  for (std::size_t i = 0; i < job.items.size (); ++i)
+  bool unknown = false, failed = error != nullptr, canceled = job.canceled;
+  for (const auto &item : job.items)
     {
-      auto &item = job.items[i];
-      auto &o = item.outcome;
+      const auto &o = item.outcome;
       record entry{ { "image", item.image } };
-      std::string message = o.file ? o.file->message : "";
-      if (!item.key.empty () && o.file
-          && o.file->status == file_status::delivered && !o.handoff)
-        {
-          // without a receiver nothing was sent, so there is nothing to record
-          if (c.stop.stop_requested ())
-            canceled = true;
-          else if (auto receiver = job.receiver (c))
-            try
-              {
-                o.handoff = hand_off (c, job, item, i + 1, *receiver, c.stop);
-              }
-            catch (const job_canceled &)
-              {
-                canceled = true;
-              }
-            catch (const std::exception &error)
-              {
-                message = error.what ();
-              }
-          else
-            message = "the destination was removed";
-          if (!o.handoff && !canceled)
-            failed = true;
-        }
-      // an interrupted retry cannot settle an earlier lost acknowledgement
-      if (!o.handoff && item.prior)
-        o.handoff = item.prior->status;
+      const auto message = item.error ? *item.error
+                           : o.file   ? o.file->message
+                                      : "";
+      failed |= item.error.has_value ();
       if (!job.folder && o.file)
         entry.emplace ("path", o.path.string ());
       if (!job.folder && std::holds_alternative<photo> (item.from) && o.file
@@ -686,19 +683,7 @@ report (context &c, export_job &job)
       if (!message.empty ())
         entry.emplace ("message", message);
       items.push_back (std::move (entry));
-      outcomes.push_back (o);
     }
-  if (auto receiver = job.receiver (c); receiver && receiver->end)
-    try
-      {
-        receiver->end (job.key, outcomes);
-      }
-    catch (const std::exception &error)
-      {
-        failed = true;
-        result.message = error.what ();
-      }
-
   // a catalog failure cannot withdraw files already published
   if (!exported.empty ())
     try
@@ -732,12 +717,289 @@ report (context &c, export_job &job)
   result.body = record{ { "items", std::move (items) } };
   return result;
 }
+
+step
+finalize (context &c, const batch &job)
+{
+  if (auto target = job->receiver ())
+    try
+      {
+        std::vector<batch_outcome> outcomes;
+        for (const auto &item : job->items)
+          outcomes.push_back (item.outcome);
+        if (job->remote)
+          return await (job->remote->end (outcomes),
+                        [job] (context &now, const auto &done)
+                          {
+                            try
+                              {
+                                done.get ();
+                              }
+                            catch (const std::exception &error)
+                              {
+                                return report (now, *job, &error);
+                              }
+                            return report (now, *job);
+                          });
+        if (target->receiver.end)
+          target->receiver.end (job->key, outcomes);
+      }
+    catch (const std::exception &error)
+      {
+        return report (c, *job, &error);
+      }
+  return report (c, *job);
+}
+
+step
+deliver (context &c, const batch &job, std::size_t index = 0)
+{
+  for (; index < job->items.size (); ++index)
+    {
+      auto &item = job->items[index];
+      auto &o = item.outcome;
+      if (!item.key.empty () && o.file
+          && o.file->status == file_status::delivered && !o.handoff)
+        {
+          if (c.stop.stop_requested ())
+            job->canceled = true;
+          else if (const auto selected = job->receiver ())
+            try
+              {
+                const auto &receiver = selected->receiver;
+                const auto request = submission (item, receiver);
+                const delivered_file file{ job->key, o.version, item.output,
+                                           index + 1, job->items.size () };
+                if (job->remote)
+                  {
+                    const auto claim = catalog_detail::claim_handoff (
+                        c.store, request, receiver.deduplicates,
+                        item.prior.has_value ());
+                    o.handoff = claim.record.status;
+                    if (claim.submit)
+                      return await (
+                          job->remote->store (file),
+                          [job, index, record = claim.record] (
+                              context &now, const auto &answer)
+                            {
+                              // a lost answer after submission leaves the
+                              // pending claim
+                              auto &out = job->items[index].outcome;
+                              try
+                                {
+                                  out.handoff = confirm_handoff (
+                                      now.store, record, answer.get ());
+                                }
+                              catch (const std::exception &)
+                                {
+                                  out.handoff = handoff_status::unknown;
+                                }
+                              return deliver (now, job, index + 1);
+                            });
+                  }
+                else
+                  {
+                    const handoff_destination send{
+                      receiver.id, receiver.deduplicates,
+                      [&] (const handoff_request &, std::stop_token)
+                        { return receiver.store (file); }
+                    };
+                    o.handoff = item.prior ? retry_handoff (c.store, item.key,
+                                                            send, c.stop)
+                                           : deliver_handoff (c.store, request,
+                                                              send, c.stop);
+                  }
+              }
+            catch (const job_canceled &)
+              {
+                job->canceled = true;
+              }
+            catch (const std::exception &error)
+              {
+                item.error = error.what ();
+              }
+          else
+            item.error = "the destination was removed";
+        }
+      // an interrupted retry cannot settle an earlier lost acknowledgement
+      if (!o.handoff && item.prior)
+        o.handoff = item.prior->status;
+    }
+  return finalize (c, job);
+}
+
+step
+render_export (context &c, const batch &job)
+{
+  const auto selected = job->require_receiver (c);
+  const auto &out_path = job->out_path, &out_dir = job->out_dir;
+  const auto &settings = job->settings;
+  original_bindings originals;
+  std::set<fs::path> paths;
+  for (const auto &v : job->requested)
+    {
+      export_item item{ v,
+                        pin (c, v, originals, render_purpose::export_file) };
+      job->require_receiver (c);
+      library_item facts{};
+      fs::path file;
+      auto naming = settings;
+      if (const auto *p = std::get_if<photo> (&item.from))
+        {
+          facts = read_item (c.store, p->version.id);
+          item.image = p->version.id.value;
+          item.outcome.version = p->version.id;
+          file = version_location (c.store, p->version.id)
+                     .value_or (fs::path{});
+          if (file.empty ())
+            reject ("the original of image "
+                    + std::to_string (p->version.id.value)
+                    + " has no location");
+        }
+      else
+        {
+          file = fs::absolute (std::get<fs::path> (item.from));
+          if (!job->custom_pattern)
+            naming.pattern = "{name}";
+        }
+      if (selected)
+        {
+          item.key
+              = job->key + "/" + std::to_string (item.outcome.version.value);
+          item.prior = find_handoff (c.store, item.key);
+          if (item.prior
+              && item.prior->request.destination != selected->receiver.id)
+            reject ("this key belongs to another destination");
+        }
+      naming.output.path = job->folder ? job->folder->path
+                           : out_dir
+                               ? fs::absolute (*out_dir)
+                               : file.parent_path () / "darktable_exported";
+      item.output = file_destination (naming, facts, file.filename ());
+      if (out_path)
+        item.output.path = fs::absolute (*out_path);
+      if (!paths.insert (item.output.path.lexically_normal ()).second)
+        reject ("duplicate file names, include {version} in the pattern");
+      item.outcome.path = item.output.path;
+      job->items.push_back (std::move (item));
+    }
+  const bool create_directories = !job->folder && !out_path && !out_dir;
+
+  for (auto &item : job->items)
+    if (selected && settled (item, selected->receiver))
+      item.outcome.handoff = item.prior->status;
+  const auto finish_export
+      = [job] (context &now) { return deliver (now, job); };
+  return work{
+    [job, create_directories, finish_export] (std::stop_token stop) -> finish
+      {
+        for (auto &item : job->items)
+          {
+            if (stop.stop_requested ())
+              break;
+            if (item.outcome.handoff)
+              continue;
+            try
+              {
+                const auto p = open (item.from, stop);
+                const photo_batch batch{ { { item.outcome.version,
+                                             p.root,
+                                             p.resources,
+                                             item.output,
+                                             {},
+                                             p.variables } },
+                                         job->delivery,
+                                         job->engine,
+                                         create_directories };
+                item.outcome = run_batch (batch, stop).front ();
+              }
+            catch (const job_canceled &)
+              {
+                break;
+              }
+            catch (const std::exception &error)
+              {
+                item.outcome.file
+                    = file_result{ file_status::failed, {}, error.what () };
+              }
+          }
+        return finish_export;
+      },
+    finish_export
+  };
+}
+
+step
+prepare_export (context &c, const batch &job)
+{
+  try
+    {
+      check_canceled (c.stop);
+      return render_export (c, job);
+    }
+  catch (const job_canceled &)
+    {
+      job->canceled = true;
+      return finalize (c, job);
+    }
+}
+
+void
+select_images (export_job &job, const std::vector<version_id> &ids,
+               const std::vector<version_id> &chosen)
+{
+  list kept;
+  for (const auto id : chosen)
+    {
+      const auto same = std::ranges::find (ids, id);
+      kept.push_back (same == ids.end () ? value (id.value)
+                                         : job.requested[same - ids.begin ()]);
+    }
+  job.requested = std::move (kept);
+}
+
+step
+begin_export (context &c, const batch &job, bool supported)
+{
+  const auto selected = job->require_receiver (c);
+  const auto format = job->settings.output.format;
+  if (!supported)
+    reject (selected->receiver.id + " does not accept "
+            + std::ranges::find (export_formats (), format,
+                                 &export_format_info::format)
+                  ->name);
+  check_canceled (c.stop);
+  std::vector<version_id> ids;
+  for (const auto &v : job->requested)
+    {
+      if (v.as<std::string> ())
+        reject ("import a file before sending it to a destination");
+      ids.push_back (target (c, v).id);
+    }
+  if (!job->out_path && !job->out_dir)
+    job->folder = std::make_shared<scratch> ();
+  if (job->remote && job->remote->begin)
+    {
+      auto result = job->remote->begin (format, ids);
+      return await (
+          std::move (result),
+          [job, ids = std::move (ids)] (context &now, const auto &answer)
+            {
+              select_images (*job, ids, answer.get ());
+              return prepare_export (now, job);
+            });
+    }
+  if (selected->receiver.begin)
+    select_images (*job, ids,
+                   selected->receiver.begin (job->key, format, ids));
+  return prepare_export (c, job);
+}
 }
 
 step
 export_images (context &c, const record &a)
 {
-  auto requested = *find<list> (a, "images");
+  const auto &requested = *find<list> (a, "images");
   if (requested.empty ())
     reject ("no images given");
   const auto *out_path = find<std::string> (a, "out_path"),
@@ -746,9 +1008,14 @@ export_images (context &c, const record &a)
   if (out_path && (out_dir || requested.size () != 1))
     reject ("out_path names the file of a single image");
 
-  export_job job;
-  job.engine = c.options.execution;
-  export_settings settings;
+  auto job = std::make_shared<export_job> ();
+  if (out_path)
+    job->out_path = *out_path;
+  if (out_dir)
+    job->out_dir = *out_dir;
+  job->requested = requested;
+  job->engine = c.options.execution;
+  auto &settings = job->settings;
   settings.output.format
       = format     ? export_format (choice (format_names, *format, "format"))
         : out_path ? infer_format (*out_path)
@@ -770,188 +1037,56 @@ export_images (context &c, const record &a)
   for (const auto &name : get<list> (a, "metadata"))
     settings.metadata.insert (*name.as<std::string> ());
   if (const auto *pattern = find<std::string> (a, "pattern"))
-    settings.pattern = *pattern;
+    {
+      settings.pattern = *pattern;
+      job->custom_pattern = true;
+    }
 
-  job.delivery = preview (a, 0);
-  job.delivery.profile.reset ();
+  job->delivery = preview (a, 0);
+  job->delivery.profile.reset ();
   if (info.profile)
-    job.delivery.profile = bind_target (*info.profile);
+    job->delivery.profile = bind_target (*info.profile);
   if (!info.depths.empty ())
-    job.delivery.depth = info.depths.front ();
+    job->delivery.depth = info.depths.front ();
   if (const auto *depth = find<std::string> (a, "depth"))
     {
-      job.delivery.depth = precision (choice (depth_names, *depth, "depth"));
-      if (std::ranges::find (info.depths, job.delivery.depth)
+      job->delivery.depth = precision (choice (depth_names, *depth, "depth"));
+      if (std::ranges::find (info.depths, job->delivery.depth)
           == info.depths.end ())
         reject (std::string (info.name) + " does not store " + *depth
                 + " samples");
     }
 
-  std::shared_ptr<const destination> receiver;
-  const auto require_receiver = [&]
-    {
-      if (receiver && !job.receiver (c))
-        {
-          check_canceled (c.stop);
-          throw rejection (outcome::unavailable,
-                           "the destination was removed");
-        }
-    };
   if (const auto name = get<std::string> (a, "destination"); !name.empty ())
     {
       const auto found = c.destinations.find (name);
       if (found == c.destinations.end ())
         throw rejection (outcome::unavailable,
                          "no destination " + name + " is registered");
-      receiver = found->second;
-      job.selected = receiver;
-      if (receiver->supports && !receiver->supports (info.format))
-        reject (name + " does not accept " + info.name);
-      check_canceled (c.stop);
-      require_receiver ();
-      job.key = get<std::string> (a, "key");
-      if (job.key.empty ())
+      const auto selected = found->second;
+      job->selected = selected;
+      job->key = get<std::string> (a, "key");
+      if (job->key.empty ())
         {
           g_autofree char *fresh = g_uuid_string_random ();
-          job.key = fresh;
+          job->key = fresh;
         }
-      std::vector<version_id> ids;
-      for (const auto &v : requested)
+      if (selected->open)
         {
-          if (v.as<std::string> ())
-            reject ("import a file before sending it to a destination");
-          ids.push_back (target (c, v).id);
+          job->remote
+              = selected->open (selected->revoked.get_token (), c.stop);
+          if (job->remote->supports)
+            return await (
+                job->remote->supports (info.format),
+                [job] (context &now, const auto &answer)
+                  { return begin_export (now, job, answer.get ()); });
         }
-      if (!out_path && !out_dir)
-        job.folder = std::make_shared<scratch> ();
-      if (receiver->begin)
-        {
-          const auto chosen = receiver->begin (job.key, info.format, ids);
-          require_receiver ();
-          list kept;
-          for (const auto id : chosen)
-            {
-              const auto same = std::ranges::find (ids, id);
-              kept.push_back (same == ids.end ()
-                                  ? value (id.value)
-                                  : requested[same - ids.begin ()]);
-            }
-          requested = std::move (kept);
-        }
+      const auto &target = selected->receiver;
+      return begin_export (c, job,
+                           !target.supports || target.supports (info.format));
     }
-  else if (a.contains ("key"))
+  if (a.contains ("key"))
     reject ("a key needs a destination");
-
-  original_bindings originals;
-  const auto prepare = [&] (const value &v)
-    {
-      try
-        {
-          auto input = pin (c, v, originals, render_purpose::export_file);
-          require_receiver ();
-          return input;
-        }
-      catch (const job_canceled &)
-        {
-          if (auto active = job.receiver (c); active && active->end)
-            active->end (job.key, {});
-          throw;
-        }
-    };
-  std::set<fs::path> paths;
-  for (const auto &v : requested)
-    {
-      export_item item{ v, prepare (v) };
-      library_item facts{};
-      fs::path file;
-      auto naming = settings;
-      if (const auto *p = std::get_if<photo> (&item.from))
-        {
-          facts = read_item (c.store, p->version.id);
-          item.image = p->version.id.value;
-          item.outcome.version = p->version.id;
-          file = version_location (c.store, p->version.id)
-                     .value_or (fs::path{});
-          if (file.empty ())
-            reject ("the original of image "
-                    + std::to_string (p->version.id.value)
-                    + " has no location");
-        }
-      else
-        {
-          file = fs::absolute (std::get<fs::path> (item.from));
-          if (!a.contains ("pattern"))
-            naming.pattern = "{name}";
-        }
-      if (receiver)
-        {
-          item.key
-              = job.key + "/" + std::to_string (item.outcome.version.value);
-          item.prior = find_handoff (c.store, item.key);
-          if (item.prior && item.prior->request.destination != receiver->id)
-            reject ("this key belongs to another destination");
-        }
-      naming.output.path = job.folder ? job.folder->path
-                           : out_dir
-                               ? fs::absolute (*out_dir)
-                               : file.parent_path () / "darktable_exported";
-      item.output = file_destination (naming, facts, file.filename ());
-      if (out_path)
-        item.output.path = fs::absolute (*out_path);
-      if (!paths.insert (item.output.path.lexically_normal ()).second)
-        reject ("duplicate file names, include {version} in the pattern");
-      item.outcome.path = item.output.path;
-      job.items.push_back (std::move (item));
-    }
-  const bool create_directories = !job.folder && !out_path && !out_dir;
-
-  std::vector<bool> done;
-  for (const auto &item : job.items)
-    done.push_back (receiver && settled (item, *receiver));
-  for (std::size_t i = 0; i < done.size (); ++i)
-    if (done[i])
-      job.items[i].outcome.handoff = job.items[i].prior->status;
-  return work{
-    [=] (std::stop_token stop) -> finish
-      {
-        auto next = std::make_shared<export_job> (job);
-        for (std::size_t i = 0; i < done.size () && !stop.stop_requested ();
-             ++i)
-          {
-            if (done[i])
-              continue;
-            auto &item = next->items[i];
-            try
-              {
-                const auto p = open (item.from, stop);
-                const photo_batch batch{ { { item.outcome.version,
-                                             p.root,
-                                             p.resources,
-                                             item.output,
-                                             {},
-                                             p.variables } },
-                                         next->delivery,
-                                         next->engine,
-                                         create_directories };
-                item.outcome = run_batch (batch, stop).front ();
-              }
-            catch (const job_canceled &)
-              {
-                break;
-              }
-            catch (const std::exception &error)
-              {
-                item.outcome.file
-                    = file_result{ file_status::failed, {}, error.what () };
-              }
-          }
-        return [=] (context &now) { return report (now, *next); };
-      },
-    [=] (context &now)
-      {
-        auto next = job;
-        return report (now, next);
-      }
-  };
+  return render_export (c, job);
 }
 }

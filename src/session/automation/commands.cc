@@ -16,6 +16,7 @@
 #include <atomic>
 #include <cmath>
 #include <limits>
+#include <mutex>
 
 namespace dt::automation
 {
@@ -1130,7 +1131,7 @@ matches (const value &v, argument type)
   return false;
 }
 
-reply
+step
 guarded (auto run)
 {
   try
@@ -1139,19 +1140,19 @@ guarded (auto run)
     }
   catch (const rejection &e)
     {
-      return { e.status, {}, e.what () };
+      return reply{ e.status, {}, e.what () };
     }
   catch (const job_canceled &)
     {
-      return { outcome::canceled, {}, "canceled" };
+      return reply{ outcome::canceled, {}, "canceled" };
     }
   catch (const std::invalid_argument &e)
     {
-      return { outcome::invalid, {}, e.what () };
+      return reply{ outcome::invalid, {}, e.what () };
     }
   catch (const std::exception &e)
     {
-      return { outcome::failed, {}, e.what () };
+      return reply{ outcome::failed, {}, e.what () };
     }
 }
 }
@@ -1176,9 +1177,61 @@ struct command_service::core
   };
   struct running
   {
-    job<finish> task;
+    std::variant<job<finish>, pending> task;
     request call;
     finish canceled;
+
+    bool
+    ready () const
+    {
+      if (const auto *pause = std::get_if<pending> (&task))
+        return pause->ready ();
+      const auto status = std::get<job<finish>> (task).status ();
+      return status != job_status::accepted && status != job_status::running;
+    }
+  };
+
+  struct mailbox
+  {
+    std::mutex mutex;
+    std::deque<turn> messages;
+    std::atomic<std::uint64_t> sequence{};
+    std::function<void ()> wake;
+
+    std::size_t
+    size ()
+    {
+      std::lock_guard lock (mutex);
+      return messages.size ();
+    }
+
+    // only process the current turn. never hold the queue while running a
+    // receiver, which may itself run a blocking command
+    void
+    dispatch ()
+    {
+      for (auto count = size (); count; --count)
+        {
+          turn next;
+          {
+            std::lock_guard lock (mutex);
+            if (messages.empty ())
+              break;
+            next = std::move (messages.front ());
+            messages.pop_front ();
+          }
+          next ();
+        }
+    }
+
+    void
+    signal ()
+    {
+      ++sequence;
+      sequence.notify_all ();
+      if (wake)
+        wake ();
+    }
   };
 
   using listener = std::function<void (const std::string &, const reply &)>;
@@ -1193,14 +1246,14 @@ struct command_service::core
   std::size_t outstanding = 0;
   // a worker can be finished while its owner still has a commit to make
   std::stop_source generation;
-  std::shared_ptr<std::atomic<std::uint64_t>> ready
-      = std::make_shared<std::atomic<std::uint64_t>> ();
+  std::shared_ptr<mailbox> inbox = std::make_shared<mailbox> ();
 
   core (catalog_store &store, edit_events &events, work_queue &workers,
         service_options settings)
       : store (store), events (events), workers (workers),
         options (std::move (settings))
   {
+    inbox->wake = options.wake;
     if (!options.execution)
       options.execution = std::make_shared<render_dispatch> ();
   }
@@ -1214,10 +1267,12 @@ struct command_service::core
     --outstanding;
   }
 
+  void advance (request call, step next);
   void settle (running item);
   void start (request call);
   void drain ();
   bool poll ();
+  void run_until (const std::function<bool ()> &done);
 
   void
   cancel (bool closing)
@@ -1227,7 +1282,8 @@ struct command_service::core
     if (!closing)
       generation = std::stop_source{};
     for (const auto &item : active)
-      item.task.cancel ();
+      if (const auto *task = std::get_if<job<finish>> (&item.task))
+        task->cancel ();
   }
 };
 
@@ -1235,13 +1291,15 @@ void
 command_service::core::settle (running item)
 {
   context now{ store, events, options, destinations, item.call.stop };
-  const auto result = guarded (
-      [&]
+  auto result = guarded (
+      [&] () -> step
         {
+          if (auto *pause = std::get_if<pending> (&item.task))
+            return pause->resume (now);
           finish complete;
           try
             {
-              complete = item.task.get ();
+              complete = std::get<job<finish>> (item.task).get ();
             }
           catch (const job_canceled &)
             {
@@ -1253,16 +1311,40 @@ command_service::core::settle (running item)
             check_canceled (now.stop);
           return complete (now);
         });
-  answer (item.call, result);
+  advance (std::move (item.call), std::move (result));
+}
+
+void
+command_service::core::advance (request call, step next)
+{
+  if (auto *result = std::get_if<reply> (&next))
+    return answer (call, *result);
+  if (auto *pause = std::get_if<pending> (&next))
+    {
+      active.push_back ({ std::move (*pause), std::move (call), {} });
+      return;
+    }
+  auto &task = *std::get_if<work> (&next);
+  if (!call.stop.stop_requested ())
+    if (auto running = workers.submit (std::move (task.run),
+                                       [queue = inbox] { queue->signal (); }))
+      {
+        active.push_back ({ std::move (*running), std::move (call),
+                            std::move (task.canceled) });
+        return;
+      }
+  if (!task.canceled)
+    return answer (call, { outcome::canceled, {}, "canceled" });
+  context now{ store, events, options, destinations, call.stop };
+  auto result = guarded ([&] { return task.canceled (now); });
+  advance (std::move (call), std::move (result));
 }
 
 void
 command_service::core::start (request call)
 {
-  std::optional<job<finish>> task;
-  finish canceled;
   auto result = guarded (
-      [&] () -> reply
+      [&] () -> step
         {
           check_canceled (call.stop);
           const auto &entries = table ();
@@ -1297,32 +1379,9 @@ command_service::core::start (request call)
               reject (call.name + " requires " + p.name);
 
           context now{ store, events, options, destinations, call.stop };
-          auto next = found->run (now, call.arguments);
-          if (auto *done = std::get_if<reply> (&next))
-            return std::move (*done);
-          auto &pending = std::get<work> (next);
-          if (!call.stop.stop_requested ())
-            task = workers.submit (std::move (pending.run),
-                                   [ready = ready, wake = options.wake]
-                                     {
-                                       ++*ready;
-                                       ready->notify_all ();
-                                       if (wake)
-                                         wake ();
-                                     });
-          if (task)
-            canceled = std::move (pending.canceled);
-          else if (pending.canceled)
-            return pending.canceled (now);
-          else
-            throw job_canceled{};
-          return {};
+          return found->run (now, call.arguments);
         });
-  if (task)
-    active.push_back (
-        { std::move (*task), std::move (call), std::move (canceled) });
-  else
-    answer (call, result);
+  advance (std::move (call), std::move (result));
 }
 
 void
@@ -1341,21 +1400,18 @@ command_service::core::drain ()
 bool
 command_service::core::poll ()
 {
-  const auto finished = [] (const running &r)
-    {
-      const auto status = r.task.status ();
-      return status != job_status::accepted && status != job_status::running;
-    };
   if (events.publishing ())
     {
       if (options.wake
-          && (!waiting.empty () || std::ranges::any_of (active, finished)))
+          && (!waiting.empty () || inbox->size ()
+              || std::ranges::any_of (active, &running::ready)))
         events.wake_after_publication (options.wake);
       return outstanding != 0;
     }
+  inbox->dispatch ();
   for (;;)
     {
-      auto item = std::ranges::find_if (active, finished);
+      auto item = std::ranges::find_if (active, &running::ready);
       if (item == active.end ())
         break;
       // an answer can submit, cancel or poll other requests
@@ -1417,14 +1473,51 @@ command_service::run (std::string name, record arguments)
   auto result = std::make_shared<std::optional<reply>> ();
   submit (std::move (name), std::move (arguments),
           [=] (const reply &r) { *result = r; });
-  while (!*result)
-    {
-      const auto seen = owner->ready->load ();
-      owner->poll ();
-      if (!*result)
-        owner->ready->wait (seen);
-    }
+  owner->run_until ([&] { return result->has_value (); });
   return std::move (**result);
+}
+
+command_service::sender
+command_service::remote () const
+{
+  return [queue = data->inbox] (turn next)
+    {
+      {
+        std::lock_guard lock (queue->mutex);
+        queue->messages.push_back (std::move (next));
+      }
+      queue->signal ();
+    };
+}
+
+std::function<void ()>
+command_service::signal () const
+{
+  return [queue = data->inbox] { queue->signal (); };
+}
+
+void
+command_service::core::run_until (const std::function<bool ()> &done)
+{
+  while (!done ())
+    {
+      const auto seen = inbox->sequence.load ();
+      // a publisher can destroy a script host. its final reply can arrive
+      // now, even though a command may run only after publication
+      if (events.publishing ())
+        inbox->dispatch ();
+      else
+        poll ();
+      if (!done ())
+        inbox->sequence.wait (seen);
+    }
+}
+
+void
+command_service::run_until (const std::function<bool ()> &done)
+{
+  const auto owner = data;
+  owner->run_until (done);
 }
 
 void
@@ -1459,9 +1552,30 @@ command_service::add_destination (destination receiver)
 {
   if (receiver.id.empty () || !receiver.store)
     throw std::invalid_argument ("incomplete destination");
-  auto entry = std::make_shared<const destination> (std::move (receiver));
-  if (!data->destinations.emplace (entry->id, entry).second)
+  auto entry = std::make_shared<const registration> (std::move (receiver));
+  if (!data->destinations.emplace (entry->receiver.id, entry).second)
     throw std::invalid_argument ("destination already registered");
+}
+
+std::weak_ptr<const registration>
+command_service::add_storage (std::string id, open_storage open)
+{
+  if (id.empty () || !open)
+    throw std::invalid_argument ("incomplete destination");
+  auto entry = std::make_shared<const registration> (destination{ id },
+                                                     std::move (open));
+  if (!data->destinations.emplace (std::move (id), entry).second)
+    throw std::invalid_argument ("destination already registered");
+  return entry;
+}
+
+void
+command_service::remove_storage (
+    const std::weak_ptr<const registration> &selected)
+{
+  if (auto entry = selected.lock ();
+      entry && !entry->revoked.stop_requested ())
+    remove_destination (entry->receiver.id);
 }
 
 void
@@ -1469,6 +1583,10 @@ command_service::remove_destination (std::string_view id)
 {
   if (const auto it = data->destinations.find (id);
       it != data->destinations.end ())
-    data->destinations.erase (it);
+    {
+      auto entry = std::move (it->second);
+      data->destinations.erase (it);
+      entry->revoked.request_stop ();
+    }
 }
 }

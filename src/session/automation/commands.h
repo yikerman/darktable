@@ -12,6 +12,8 @@
 #include "session/jobs/export_batch.h"
 #include "session/session_store.h"
 
+#include <future>
+
 namespace dt::automation
 {
 // every transport reports the same outcome for the same request. unknown means
@@ -87,6 +89,21 @@ struct delivered_file
   std::size_t index, total;
 };
 
+// one invocation, separate from a durable key that may be reused. a remote
+// destination wakes the command owner when each result becomes available
+struct storage_batch
+{
+  std::function<std::future<bool> (export_format)> supports{};
+  std::function<std::future<std::vector<version_id>> (
+      export_format, const std::vector<version_id> &)>
+      begin{};
+  std::function<std::future<handoff_status> (const delivered_file &)> store;
+  std::function<std::future<void> (const std::vector<batch_outcome> &)> end{};
+};
+
+using open_storage = std::function<storage_batch (std::stop_token revoked,
+                                                  std::stop_token canceled)>;
+
 // an external receiver of exported files, called on the owner thread. the
 // durable handoff record is written before store and outlives a lost answer.
 struct destination
@@ -117,8 +134,14 @@ struct service_options
   std::function<void ()> wake{};
 };
 
+struct registration
+{
+  destination receiver;
+  open_storage open{};
+  std::stop_source revoked{};
+};
 using destination_registry
-    = std::map<std::string, std::shared_ptr<const destination>, std::less<>>;
+    = std::map<std::string, std::shared_ptr<const registration>, std::less<>>;
 
 struct context
 {
@@ -160,6 +183,19 @@ public:
   bool read_only () const;
   void add_destination (destination receiver);
   void remove_destination (std::string_view id);
+
+  // an interpreter owns its own registrations. closing one must not remove a
+  // later registration with the same name
+  std::weak_ptr<const registration> add_storage (std::string id,
+                                                 open_storage open);
+  void remove_storage (const std::weak_ptr<const registration> &selected);
+
+  using turn = std::move_only_function<void ()>;
+  using sender = std::function<void (turn)>;
+  // post and signal are safe from another thread. neither runs user code
+  sender remote () const;
+  std::function<void ()> signal () const;
+  void run_until (const std::function<bool ()> &done);
 
 private:
   // the requester can close its owner while receiving the last answer

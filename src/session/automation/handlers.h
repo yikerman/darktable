@@ -13,7 +13,8 @@ namespace dt::automation
 {
 // handlers validate and capture on the owner thread. work only touches what it
 // captured, and hands the owner a step to commit or report its result.
-using finish = std::function<reply (context &)>;
+struct step;
+using finish = std::function<step (context &)>;
 struct work
 {
   std::function<finish (std::stop_token)> run;
@@ -21,7 +22,15 @@ struct work
   // alternative settlement when the worker never returned one
   finish canceled{};
 };
-using step = std::variant<reply, work>;
+struct pending
+{
+  std::function<bool ()> ready;
+  finish resume;
+};
+struct step : std::variant<reply, work, pending>
+{
+  using variant::variant;
+};
 using handler = step (*) (context &, const record &);
 
 struct rejection : std::runtime_error
