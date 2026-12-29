@@ -89,6 +89,9 @@ changes (where available).
 
 ## Other Changes
 
+- Keep canceled automation commands from starting a file transfer on
+  shutdown. Record the export date for files already written.
+
 - Show highlight clipping at the selected threshold without applying
   later color adjustments to the indicator. Reduce preview memory use
   on high-resolution RAW files.
