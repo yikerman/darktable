@@ -8,12 +8,16 @@
 #include "catalog/edit_presets.h"
 #include "codecs/input.h"
 #include "codecs/render_assets.h"
+#include "ops/demosaic/settings.h"
+#include "ops/exposure/settings.h"
 #include "ops/rasterfile/settings.h"
 #include "runtime/coverage.h"
+#include "runtime/frame_output.h"
 #include "session/edit_switch.h"
 #include "tests/unit/INPUT/fixtures.h"
 #include "tests/unit/support/operations.h"
 #include "tests/unit/support/profile.h"
+#include "tests/unit/support/render.h"
 
 #include <bit>
 #include <fstream>
@@ -253,6 +257,128 @@ _scale (const path &dir, backend target)
 }
 
 void
+_display (const path &dir)
+{
+  constexpr pixel_rect area{ 0, 0, 96, 64 };
+  constexpr pixel_point center{ 48, 32 };
+  constexpr instance_id mask{ 2 };
+  const auto file = _png (dir / "preview.png", PNG_FORMAT_RGB, 1, 1,
+                          std::array<unsigned char, 3>{ 0, 128, 255 });
+  const pinned_source source (std::array<std::uint8_t, 1>{ 1 });
+  revision_resources resources;
+  resources.originals.emplace (source.id (), source);
+  const auto target = [] (auto space)
+    {
+      return dt_color_target_t{ space, "", DT_INTENT_RELATIVE_COLORIMETRIC, 1,
+                                DT_HDR_REFERENCE_WHITE_NITS };
+    };
+  const auto srgb = bind_target (target (DT_COLORSPACE_SRGB));
+  const auto rec2020 = bind_target (target (DT_COLORSPACE_LIN_REC2020));
+  const auto proof = bind_proof (target (DT_COLORSPACE_SRGB));
+  for (auto decoder :
+       { image_decoder::tiff, image_decoder::bayer, image_decoder::xtrans,
+         image_decoder::monochrome, image_decoder::linear_raw })
+    {
+      input_facts facts{ .decoder = decoder,
+                         .full = area,
+                         .active = area,
+                         .cfa = { { 0, 1, 1, 2 } },
+                         .white = 1 };
+      if (decoder == image_decoder::xtrans)
+        facts.xtrans = std::array<std::uint8_t, 36>{
+          1, 0, 1, 1, 2, 1, 2, 1, 2, 0, 1, 0, 1, 0, 1, 1, 2, 1,
+          1, 2, 1, 1, 0, 1, 0, 1, 0, 2, 1, 2, 1, 2, 1, 1, 0, 1
+        };
+      const auto format
+          = facts.mosaic ()
+                ? sample_format{ color_model::none, channel_role::sensor }
+                : sample_format{ color_model::rgb, channel_role::alpha };
+      auto pixels = image_buffer::allocate (area, format);
+      for (int y = 0; y < area.height; ++y)
+        for (int x = 0; x < area.width; ++x)
+          for (int c = 0; c < pixels.channels (); ++c)
+            pixels (x, y, c) = c == 3 ? 1.f : .16f;
+      const auto original = facts.raw ()
+                                ? decoded_image{ source.id (), facts, pixels }
+                                : cases::rgb_original (source.id (), pixels);
+      edit image{};
+      image.source = source.id ();
+      image.input = original.facts.traits ();
+      if (facts.raw ())
+        image.stack.push_back ({ { 1 },
+                                 image.input.color_sensor ()
+                                     ? rawprepare_settings{ cases::unbalanced }
+                                     : rawprepare_settings{} });
+      image.stack.push_back ({ mask, s{} });
+      const auto mask_index = image.stack.size () - 1;
+      if (facts.mosaic ())
+        image.stack.push_back ({ { 3 }, default_demosaic (facts.kind ()) });
+      for (bool later : { false, true })
+        {
+          if (later)
+            image.stack.push_back ({ { 4 }, exposure_settings{ 1 } });
+          const auto request = [&] (const edit &root, render_options options)
+            {
+              return capture_request (checked (validate_order (root)),
+                                      resources, options);
+            };
+          const auto frame = [&] (const auto &req)
+            { return make_frame (*req, evaluate_photo (req, original)); };
+          const render_options normal{ .region = area,
+                                       .display
+                                       = display_targets{ srgb, {} } };
+          const render_options exporting{ .region = area,
+                                          .purpose
+                                          = render_purpose::export_file };
+          const auto photo = encode_frame (frame (request (image, normal)));
+          const auto export_codes = [&] (const edit &root)
+            {
+              const auto req = request (root, exporting);
+              return delivery_channels (*req, evaluate_photo (req, original));
+            };
+          const auto delivery = export_codes (image);
+          for (auto channel : { red, green })
+            for (auto name : { "", "preview.png" })
+              {
+                auto imported = import_rasterfile (file, channel, name);
+                resources.assets.emplace (imported.data.id (), imported.data);
+                auto edited = image;
+                edited.stack[mask_index].params = imported.settings;
+                // rasterfile.c:697-707 authors codes directly for
+                // gamma.c:333-338
+                const float expected
+                    = .2f * std::sqrt (facts.mosaic () ? .16f : .99f * .16f)
+                      + (channel == red ? 0.f : 128.f / 255);
+                for (auto targets :
+                     { *normal.display, display_targets{ rec2020, proof } })
+                  {
+                    auto focused = normal;
+                    focused.display = targets;
+                    focused.view = view_of<s> (mask, rasterfile_view{});
+                    const auto diagnostic = frame (request (edited, focused));
+                    const auto codes = encode_frame (diagnostic);
+                    for (int c = 0; c < 3; ++c)
+                      _check (
+                          std::abs (codes (center.x, center.y, c) - expected)
+                          < 3e-6f);
+                    _check (diagnostic.mask_displayed
+                            && diagnostic.monitor_codes);
+                  }
+                const auto away = frame (request (edited, normal));
+                const auto output = export_codes (edited);
+                const auto preview = encode_frame (away);
+                _check (!away.mask_displayed);
+                for (int y = 0; y < area.height; ++y)
+                  for (int x = 0; x < area.width; ++x)
+                    for (int c = 0; c < 3; ++c)
+                      _check (preview (x, y, c) == photo (x, y, c)
+                              && output (x, y, c) == delivery (x, y, c));
+              }
+        }
+    }
+}
+
+void
 _trace (const path &dir)
 {
   std::array<unsigned char, 40 * 24> samples{};
@@ -344,6 +470,7 @@ main (int argc, char **argv)
   _check (operation (s::name).order == 3.1);
   _channels (paths.output);
   _scale (paths.output, target);
+  _display (paths.output);
   _trace (paths.output);
   _history (paths);
 }

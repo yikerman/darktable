@@ -20,6 +20,11 @@ namespace ops
 {
 struct rasterfile_view
 {
+  static constexpr bool
+  monitor_codes ()
+  {
+    return true;
+  }
 };
 
 struct rasterfile_settings

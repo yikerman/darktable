@@ -63,8 +63,8 @@ _key (const char *command)
     g_error ("could not replay %s", command);
 }
 
-void
-_choose (GtkWidget *button, const std::filesystem::path &file = {})
+GtkWindow *
+_open_chooser (GtkWidget *button)
 {
   g_signal_emit_by_name (button, "clicked");
   _wait ([] { return _chooser (); });
@@ -84,20 +84,38 @@ _choose (GtkWidget *button, const std::filesystem::path &file = {})
       return false;
     };
   _wait ([&] { return loaded (GTK_WIDGET (window)); });
-  if (file.empty ())
-    gtk_window_close (window);
-  else
-    {
-      gtk_test_widget_wait_for_draw (GTK_WIDGET (window));
-      _key ("xdotool search --onlyvisible --name '^select raster mask file$' "
-            "windowfocus --sync");
-      _wait ([&] { return gtk_window_is_active (window); });
-      _key ("xdotool key ctrl+l");
-      _wait ([&] { return GTK_IS_EDITABLE (gtk_window_get_focus (window)); });
-      gtk_editable_set_text (GTK_EDITABLE (gtk_window_get_focus (window)),
-                             file.c_str ());
-      _key ("xdotool key Return");
-    }
+  gtk_test_widget_wait_for_draw (GTK_WIDGET (window));
+  return window;
+}
+
+GtkWindow *
+_cancellable_chooser (GtkWidget *button)
+{
+  auto *window = _open_chooser (button);
+  // GTK can still be updating the path bar after the first draw
+  const auto settled = g_get_monotonic_time () + 250 * G_TIME_SPAN_MILLISECOND;
+  _wait ([&] { return g_get_monotonic_time () >= settled; });
+  return window;
+}
+
+void
+_activate_chooser (GtkWindow *window)
+{
+  _key ("xdotool search --onlyvisible --name '^select raster mask file$' "
+        "windowfocus --sync");
+  _wait ([&] { return gtk_window_is_active (window); });
+}
+
+void
+_choose (GtkWidget *button, const std::filesystem::path &file)
+{
+  auto *window = _open_chooser (button);
+  _activate_chooser (window);
+  _key ("xdotool key ctrl+l");
+  _wait ([&] { return GTK_IS_EDITABLE (gtk_window_get_focus (window)); });
+  gtk_editable_set_text (GTK_EDITABLE (gtk_window_get_focus (window)),
+                         file.c_str ());
+  _key ("xdotool key Return");
   _wait ([] { return !_chooser (); });
 }
 
@@ -188,13 +206,20 @@ main ()
     gtk_drop_down_set_selected (GTK_DROP_DOWN (mode), 1);
     if (!find_instance (*doc.editor.current (), id)->enabled)
       return 15;
-    _wait (
-        [&]
-          {
-            render_options options{};
-            adjust_view (canvas.get (), options);
-            return options.view && options.view->id == id;
-          });
+    const auto canvas_view = [&]
+      {
+        render_options options{};
+        adjust_view (canvas.get (), options);
+        return options.view;
+      };
+    _wait ([&] { return canvas_view ().has_value (); });
+    if (const auto view = canvas_view ();
+        view->id != id || !view->monitor_codes)
+      return 16;
+    gtk_window_set_focus (host, nullptr);
+    _wait ([&] { return !canvas_view (); });
+    gtk_widget_grab_focus (button);
+    _wait ([&] { return canvas_view ().has_value (); });
     if (label () != "no mask imported" || gtk_widget_get_sensitive (vectorize)
         || g_list_model_get_n_items (
                gtk_drop_down_get_model (GTK_DROP_DOWN (mode)))
@@ -212,9 +237,15 @@ main ()
     const auto old = label ();
     if (!gtk_widget_get_sensitive (vectorize))
       return 4;
-    _choose (button);
+    gtk_window_close (_cancellable_chooser (button));
+    _wait ([] { return !_chooser (); });
     if (doc.editor.current () != first || label () != old)
       return 5;
+    _activate_chooser (_cancellable_chooser (button));
+    _key ("xdotool key Escape");
+    _wait ([] { return !_chooser (); });
+    if (doc.editor.current () != first || label () != old)
+      return 17;
     _choose (button, bad);
     _wait ([&] { return gtk_widget_get_visible (notice); });
     if (doc.editor.current () != first || label () != old)
@@ -252,8 +283,7 @@ main ()
     send (undo{});
     if (label () != "folder: a.pfm")
       return 13;
-    g_signal_emit_by_name (button, "clicked");
-    _wait ([] { return _chooser (); });
+    _cancellable_chooser (button);
   }
   _wait ([] { return !_chooser (); });
   auto before = doc.editor.current ();
