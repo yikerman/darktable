@@ -598,7 +598,8 @@ struct scopes::state : std::enable_shared_from_this<state>
   std::optional<instance_id> focused;
   std::optional<graph> reading{};
   std::optional<job<graph>> pending;
-  std::weak_ptr<const view_frame> source, sampled;
+  std::weak_ptr<const render_frame> source;
+  // colorpicker.cc:689 withdraws unlocked points at the start of each edit
   std::vector<scope_point> points;
   std::vector<GtkWidget *> icons;
   gtk::wakeup done{ [this] { finish (); } };
@@ -789,14 +790,15 @@ struct scopes::state : std::enable_shared_from_this<state>
   {
     if (auto completed = take_finished (pending))
       {
-        const auto view = room.view ();
         const auto frame = source.lock ();
-        if (view && frame && view->accepted () == frame
+        if (frame && room.panel_frame () == frame
             && gtk_widget_get_mapped (area))
           {
             reading = completed->get ();
             gtk_widget_queue_draw (area);
           }
+        else
+          source.reset ();
       }
   }
 
@@ -813,8 +815,7 @@ struct scopes::state : std::enable_shared_from_this<state>
   void
   refresh (bool force = false)
   {
-    const auto view = room.view ();
-    const auto frame = view ? view->accepted () : nullptr;
+    const auto frame = room.panel_frame ();
     const auto next = mode (gtk_drop_down_get_selected (selector));
     if (const auto image = room.current ();
         image && image->document.version ().id != version)
@@ -847,11 +848,9 @@ struct scopes::state : std::enable_shared_from_this<state>
     selected = next;
     update ();
     if (!gtk_widget_get_mapped (area) || selected < mode::histogram || !frame
-        || !frame->frame->scope)
+        || !frame->scope)
       return;
     source = frame;
-    if (sampled.lock () != frame)
-      points.clear ();
     pending = workers.submit (
         [ticket = source, selection = selected, transpose = vertical,
          color_space = type, linear = vector_linear,
@@ -860,8 +859,8 @@ struct scopes::state : std::enable_shared_from_this<state>
             const auto owner = ticket.lock ();
             if (!owner)
               throw job_canceled{};
-            return _measure (*owner->frame->scope, selection, transpose,
-                             color_space, linear, markers, stop);
+            return _measure (*owner->scope, selection, transpose, color_space,
+                             linear, markers, stop);
           },
         done.remote ());
   }
@@ -1444,11 +1443,8 @@ scopes::refresh ()
 void
 scopes::samples (std::vector<scope_point> values)
 {
-  const auto view = panel->room.view ();
-  const auto frame = view ? view->accepted () : nullptr;
-  if (frame == panel->sampled.lock () && values == panel->points)
+  if (values == panel->points)
     return;
-  panel->sampled = frame;
   panel->points = std::move (values);
   if (panel->vectors ())
     panel->refresh (true);

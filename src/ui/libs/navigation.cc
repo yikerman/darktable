@@ -44,7 +44,7 @@ struct navigator
   GtkPicture *picture;
   GtkWidget *box;
   GtkMenuButton *choice;
-  std::weak_ptr<const view_frame> displayed{};
+  std::weak_ptr<const render_frame> displayed{};
   gtk::weak<GtkWidget> bound{};
   std::array<const char *, 9> levels{
     _ ("small"), _ ("fit"), C_ ("navigationbox", "fill"),
@@ -62,17 +62,19 @@ struct navigator
   refresh ()
   {
     auto *canvas = room.canvas ();
-    if (!canvas || !canvas_mapping (canvas))
+    const auto current = room.panel_frame ();
+    const bool mapped = canvas && canvas_mapping (canvas);
+    if (!current || !mapped)
       {
         gtk_picture_set_paintable (picture, nullptr);
         displayed.reset ();
-        return;
+        if (!mapped)
+          return;
       }
-    const auto current = room.view ()->accepted ();
-    if (current && current != displayed.lock ())
+    else if (current != displayed.lock ())
       {
         displayed = current;
-        g_autoptr (GdkTexture) image = frame_texture (*current->frame);
+        g_autoptr (GdkTexture) image = frame_texture (*current);
         gtk_picture_set_paintable (picture, GDK_PAINTABLE (image));
       }
     const auto z = canvas_magnification (canvas);
@@ -143,6 +145,26 @@ _navigation (desk &d)
   auto view = std::make_shared<navigator> (*d.editor ());
   const auto weak = std::weak_ptr (view);
   auto *panel = GTK_OVERLAY (gtk_overlay_new ());
+  const auto refresh = [weak]
+    {
+      if (auto v = weak.lock ())
+        v->refresh ();
+    };
+  gtk::on (view->picture, "map",
+           [weak, refresh]
+             {
+               if (auto v = weak.lock ())
+                 {
+                   v->room.navigation_mapped (refresh);
+                   v->refresh ();
+                 }
+             });
+  gtk::on (view->picture, "unmap",
+           [weak]
+             {
+               if (auto v = weak.lock ())
+                 v->room.navigation_mapped ({});
+             });
   gtk_overlay_add_overlay (panel, GTK_WIDGET (view->picture));
   gtk_picture_set_can_shrink (view->picture, true);
   view->box = drawing_area (_ ("navigation"), 1, 1,
@@ -236,18 +258,13 @@ _navigation (desk &d)
                  select ({ zoom_mode::fixed, percent / 100 });
              });
   gtk_box_append (menu, entry);
-  return { GTK_WIDGET (panel), view, [weak]
+  return { GTK_WIDGET (panel), view, [weak, refresh]
              {
                if (auto v = weak.lock ())
                  {
                    v->bound = v->room.canvas ();
                    if (v->bound)
-                     on_canvas_move (v->bound.get (),
-                                     [weak]
-                                       {
-                                         if (auto v = weak.lock ())
-                                           v->refresh ();
-                                       });
+                     on_canvas_move (v->bound.get (), refresh);
                    v->refresh ();
                  }
              } };

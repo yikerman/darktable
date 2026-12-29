@@ -1,0 +1,5 @@
+if(BUILD_DESKTOP)
+  dt_gtk_test(DIAGNOSTIC_PANELS photograph.cc TIFF::TIFF)
+  dt_desktop(test_DIAGNOSTIC_PANELS)
+  dt_gtk_run(DIAGNOSTIC_PANELS_2X env GDK_SCALE=2 $<TARGET_FILE:test_DIAGNOSTIC_PANELS>)
+endif()

@@ -11,6 +11,7 @@
 #include "dt_hl_scope_wave_cpu.h"
 #include "dt_hl_vectorscope_cpu.h"
 #include "ops/colorharmonizer/panel.hpp"
+#include "ops/highlights/settings.h"
 #include "runtime/photo.h"
 #include "tests/unit/INPUT/fixtures.h"
 #include "tests/unit/support/edits.h"
@@ -308,6 +309,76 @@ _markers (darkroom &room, work_queue &queue, instance_id exposure)
   _wait ([&] { return _marker (graph, false); });
 }
 
+static void
+_locked_marker (darkroom &room)
+{
+  _check (room.add_operation (highlights_settings{}));
+  auto *mode = gtk_widget_get_first_child (room.scopes ());
+  gtk_drop_down_set_selected (GTK_DROP_DOWN (mode), 5);
+  _wait ([&] { return !room.busy (); });
+  const auto view = room.view ();
+  const auto image = view->accepted ();
+  const auto &stack = image->request->closure.root->stack;
+  const auto item = std::ranges::find_if (
+      stack,
+      [] (const instance &i) { return i.params.is<highlights_settings> (); });
+  _check (item != stack.end ());
+  auto data = std::make_shared<render_frame> (*image->frame);
+  auto gray = image_buffer::allocate (
+      { 0, 0, 2, 2 }, { color_model::rgb, channel_role::alpha });
+  for (int y = 0; y < 2; ++y)
+    for (int x = 0; x < 2; ++x)
+      for (int c = 0; c < 4; ++c)
+        gray (x, y, c) = c == 3 ? 1.f : .5f;
+  data->scope = scope_image{ gray, data->delivery };
+  _check (view->accept (view->request (image->request), data));
+
+  auto *picker = room.color_picker ();
+  auto *header = gtk_widget_get_first_child (picker);
+  auto *button = gtk_widget_get_first_child (header);
+  auto *add = gtk_widget_get_last_child (header);
+  g_signal_emit_by_name (button, "clicked");
+  _wait ([&] { return gtk_widget_get_sensitive (add); });
+  g_signal_emit_by_name (add, "clicked");
+  _wait ([&] { return !room.busy (); });
+  auto *row = gtk_widget_get_last_child (picker);
+  auto *remove = gtk_widget_get_last_child (row);
+  auto *lock = gtk_widget_get_prev_sibling (remove);
+  gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (lock), true);
+  g_signal_emit_by_name (button, "clicked");
+  auto *overlay = mode;
+  while (overlay && !GTK_IS_OVERLAY (overlay))
+    overlay = gtk_widget_get_next_sibling (overlay);
+  _check (overlay);
+  auto *graph = gtk_overlay_get_child (GTK_OVERLAY (overlay));
+  _wait ([&] { return !room.busy () && _marker (graph, true); });
+  auto tool = claim_canvas (
+      room.canvas (), { .view = [id = item->id] (render_options &o)
+                          {
+                            o.view = view_of<highlights_settings> (
+                                id,
+                                highlights_view{ highlight_mask::clipped });
+                          } });
+  _wait ([&] { return !room.busy (); });
+  _check (room.panel_frame () && view->accepted ()->frame->mask_displayed);
+  const auto prior = room.panel_frame ();
+  const auto photo = room.current ();
+  _check (photo->actions.send (
+              photo->document.editor.id (),
+              replace_settings{ item->id, highlights_settings{ .clip = .5f } })
+          == action_result::changed);
+  _wait ([&] { return !room.busy (); });
+  _check (room.panel_frame () != prior
+          && view->accepted ()->frame->mask_displayed);
+  _wait ([&] { return _marker (graph, true); });
+  g_signal_emit_by_name (remove, "clicked");
+  _wait ([&] { return !_marker (graph, true); });
+  tool.reset ();
+  room.history (false);
+  room.history (false);
+  _wait ([&] { return !room.busy (); });
+}
+
 int
 main ()
 {
@@ -471,6 +542,7 @@ main ()
     _check (std::abs (imported.anchor_hue - harmony_to_ucs (.25f)) < .0001f);
     panel.unbind ();
     gtk_window_destroy (host);
+    _locked_marker (room);
     _markers (room, queue, exposure);
     bool left = false;
     room.leave (

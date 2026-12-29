@@ -126,6 +126,8 @@ public:
   GtkWindow *window (bool secondary = false) const;
   GtkWidget *canvas (bool secondary = false) const;
   std::shared_ptr<render_view> view (bool secondary = false) const;
+  std::shared_ptr<const render_frame> panel_frame () const;
+  void navigation_mapped (std::function<void ()> refresh);
   GtkWidget *exposure_slider (instance_id target) const;
   GtkWidget *
   widget () const
@@ -202,6 +204,10 @@ private:
   {
     std::shared_ptr<bound_image> edit;
     decoded_originals originals;
+    render_view preview{ edit->document.editor.id (), view_id{ 3 } };
+    request_id preview_for{};
+    std::shared_ptr<const view_frame> reusable{};
+    std::weak_ptr<render_dispatch> presented_by{};
     bool presented = false;
     std::shared_ptr<const output_variables> variables{};
     std::optional<job<std::shared_ptr<const output_variables>>>
@@ -212,6 +218,12 @@ private:
           originals (
               std::make_shared<const decoded_image> (std::move (source)))
     {
+    }
+    void
+    retire_preview ()
+    {
+      preview.hide ();
+      reusable.reset ();
     }
     // its frame and its facts are the same in any colors
     const decoded_image &
@@ -277,6 +289,7 @@ private:
   std::optional<gamut_warning> gamut{};
   std::optional<raw_warning> raw{};
   bool peaking = false;
+  std::function<void ()> navigation;
   GtkWidget *scope;
   GtkDropDown *mode;
   std::optional<exposure_suggestion> suggestion;

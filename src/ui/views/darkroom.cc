@@ -487,6 +487,10 @@ darkroom::open (version_id version, const std::string &name,
         s->retire ();
         unbind_canvas (s->canvas.get (), s == &primary && !loading_screen);
       }
+  if (shown)
+    shown->retire_preview ();
+  if (navigation)
+    navigation ();
   graphs->refresh ();
   if (comparison)
     comparison->stop ();
@@ -547,6 +551,8 @@ darkroom::bind (screen &s)
           links.push_back (gtk::connect (s.canvas.get (), "unmap",
                                          [this]
                                            {
+                                             if (shown)
+                                               shown->retire_preview ();
                                              if (samples)
                                                samples->retire ();
                                              clear_sample ();
@@ -1681,6 +1687,41 @@ darkroom::refresh_readings ()
   gtk_widget_set_visible (apply_sample, suggestion.has_value ());
 }
 
+static bool
+_diagnostic (const render_options &options)
+{
+  return options.view && (options.show_mask || options.view->monitor_codes);
+}
+
+void
+darkroom::navigation_mapped (std::function<void ()> refresh)
+{
+  const bool changed = bool (navigation) != bool (refresh);
+  navigation = std::move (refresh);
+  if (!changed || !current () || !primary.canvas
+      || gtk_widget_get_mapped (scope)
+      || !gtk_widget_get_mapped (primary.canvas.get ()))
+    return;
+  render_options options{};
+  adjust_view (primary.canvas.get (), options);
+  if (_diagnostic (options))
+    request (primary);
+}
+
+std::shared_ptr<const render_frame>
+darkroom::panel_frame () const
+{
+  const auto frame = primary.view ? primary.view->accepted () : nullptr;
+  if (!frame || !primary.view->current (frame->id))
+    return {};
+  if (!_diagnostic (frame->request->options))
+    return frame->frame;
+  if (!shown || shown->preview_for != frame->id)
+    return {};
+  const auto photo = shown->preview.accepted ();
+  return photo && shown->preview.current (photo->id) ? photo->frame : nullptr;
+}
+
 void
 darkroom::request (screen &s)
 {
@@ -1696,6 +1737,11 @@ darkroom::request (screen &s)
           = s.reference ? s.reference->root : doc.editor.current ();
       if (&s == &primary)
         {
+          shown->preview.hide ();
+          if (shown->reusable
+              && (shown->reusable->request->closure.root != root
+                  || shown->presented_by.lock () != execution))
+            shown->reusable.reset ();
           if (picker && picker->preview)
             clear_sample ();
           if (samples)
@@ -1708,18 +1754,17 @@ darkroom::request (screen &s)
       decode_missing ();
       // until then the last picture stays
       auto original = pinned ? s.input : shown->originals.find (*root);
-      render_options options{};
-      options.display
+      render_options tool{};
+      tool.display
           = display_targets{ s.output.image, simulation, simulate_paper };
       if (&s == &primary)
         {
-          adjust_view (s.canvas.get (), options);
+          adjust_view (s.canvas.get (), tool);
           if (proofing () || s.reference)
-            options.suppress_mask.reset ();
+            tool.suppress_mask.reset ();
         }
       const auto frozen = s.reference ? s.reference->variables : nullptr;
-      const bool variables
-          = !frozen && uses_variables (*root, options.channel);
+      const bool variables = !frozen && uses_variables (*root, tool.channel);
       if (variables && !shown->variables && !shown->loading_variables)
         {
           shown->loading_variables = workers.submit (
@@ -1742,49 +1787,6 @@ darkroom::request (screen &s)
           return;
         }
       s.input = std::move (original);
-      if (host.preferences)
-        options.filters = preferred_filters (*host.preferences);
-      if (&s == &primary)
-        {
-          options.scope = gtk_widget_get_mapped (scope)
-                          || (samples && samples->wanted ());
-          options.gamut = gamut;
-          options.raw = raw;
-          const auto focused = modules ? modules->focused () : std::nullopt;
-          for (const auto &item : root->stack)
-            {
-              const auto domain = operation (item.params.name).reading;
-              if (item.enabled && domain != reading_domain::none
-                  && (domain != reading_domain::focused_input
-                      || item.id == focused)
-                  && (domain == reading_domain::summary || !modules
-                      || !modules->control (item.id)
-                      || modules->expanded (item.id)))
-                options.readings.insert (item.id);
-              if (item.id == options.through)
-                break;
-            }
-        }
-      // derive the grid from the original extent, independent of rounding in
-      // the last preview
-      s.native = photo_bounds (*root, *s.input, options);
-      s.grid = canvas_grid (s.canvas.get (), s.native);
-      options.grid = s.grid;
-      options.region = s.grid.scale == 1
-                           ? s.native
-                           : photo_bounds (*root, *s.input, options);
-      options.variables = frozen;
-      if (variables)
-        {
-          auto v = *shown->variables;
-          v.crop = { s.native.width, s.native.height };
-          options.variables
-              = std::make_shared<const output_variables> (std::move (v));
-        }
-      for (auto &reading : s.readings)
-        if (reading.kind == measurement_kind::histogram
-            || reading.kind == measurement_kind::waveform)
-          reading.region = options.region;
       std::erase_if (s.readings,
                      [&] (const auto &reading)
                        {
@@ -1794,9 +1796,85 @@ darkroom::request (screen &s)
                                                       &instance::id)
                                        == root->stack.end ();
                        });
-      options.measurements = s.readings;
-      s.view->request (
-          capture_request (root, pinned ? *pin : doc.resources, options));
+      const auto capture = [&] (render_options options, bool canvas)
+        {
+          if (host.preferences)
+            options.filters = preferred_filters (*host.preferences);
+          if (&s == &primary)
+            {
+              options.scope = gtk_widget_get_mapped (scope)
+                              || (samples && samples->wanted ());
+              options.gamut = gamut;
+              options.raw = raw;
+              const auto focused
+                  = modules ? modules->focused () : std::nullopt;
+              for (const auto &item : root->stack)
+                {
+                  const auto domain = operation (item.params.name).reading;
+                  if (item.enabled && domain != reading_domain::none
+                      && (domain != reading_domain::focused_input
+                          || item.id == focused)
+                      && (domain == reading_domain::summary || !modules
+                          || !modules->control (item.id)
+                          || modules->expanded (item.id)))
+                    options.readings.insert (item.id);
+                  if (item.id == options.through)
+                    break;
+                }
+            }
+          // derive the grid from the original extent, independent of rounding
+          // in the last preview
+          const auto native = photo_bounds (*root, *s.input, options);
+          options.grid = canvas_grid (s.canvas.get (), native);
+          if (canvas)
+            {
+              s.native = native;
+              s.grid = options.grid;
+            }
+          options.region = options.grid.scale == 1
+                               ? native
+                               : photo_bounds (*root, *s.input, options);
+          options.variables = frozen;
+          if (variables)
+            {
+              auto v = *shown->variables;
+              v.crop = { native.width, native.height };
+              options.variables
+                  = std::make_shared<const output_variables> (std::move (v));
+            }
+          options.measurements = s.readings;
+          for (auto &reading : options.measurements)
+            if (reading.kind == measurement_kind::histogram
+                || reading.kind == measurement_kind::waveform)
+              reading.region = options.region;
+          return capture_request (root, pinned ? *pin : doc.resources,
+                                  std::move (options));
+        };
+      auto main = capture (std::move (tool), true);
+      const auto id = s.view->request (main);
+      if (&s == &primary && s.view->busy () && _diagnostic (main->options)
+          && (navigation || gtk_widget_get_mapped (scope)))
+        {
+          // a tool can omit later stages and their resources
+          const auto last = s.view->accepted ();
+          if (last && !last->request->options.view
+              && last->request->closure.root == root
+              && shown->presented_by.lock () == execution)
+            shown->reusable = last;
+          try
+            {
+              render_options photo{};
+              photo.display = main->options.display;
+              shown->preview_for = id;
+              shown->preview.show ();
+              shown->preview.request (capture (std::move (photo), false));
+            }
+          catch (const std::exception &error)
+            {
+              shown->retire_preview ();
+              report (error.what ());
+            }
+        }
       progress ();
     }
   catch (const std::exception &error)
@@ -1810,6 +1888,8 @@ darkroom::request (screen &s)
 void
 darkroom::rendering_failed (screen &s, const std::string &reason)
 {
+  if (&s == &primary && shown)
+    shown->retire_preview ();
   if (&s == &primary && picker && picker->waiting)
     clear_sample ();
   if (&s == &primary && shown && !shown->presented)
@@ -1844,7 +1924,9 @@ darkroom::busy () const
          || images.requested () || images.saving () || depart
          || (modules && modules->loading_recipe ())
          || (masks && masks->busy ())
-         || (shown && (shown->originals.busy () || shown->loading_variables))
+         || (shown
+             && (shown->originals.busy () || shown->loading_variables
+                 || shown->preview.busy ()))
          || primary.peaking || second.peaking
          || (primary.view && primary.view->busy ())
          || (second.view && second.view->busy ());
@@ -1868,6 +1950,20 @@ darkroom::load_failed (const std::string &reason)
         }
       restore ();
     }
+}
+
+static render_view::frame_ptr
+_reuse_photo (const view_frame &last, const render_request &request,
+              const decoded_image &input)
+{
+  const auto &before = last.request;
+  // display keys identify pixels, but observations belong to their request
+  if (before->closure.root != request.closure.root || before->options.view
+      || before->options.measurements != request.options.measurements
+      || make_cache_key (*before, input, cache_stage::display)
+             != make_cache_key (request, input, cache_stage::display))
+    return {};
+  return last.frame;
 }
 
 void
@@ -2032,26 +2128,38 @@ darkroom::poll ()
             report (error.what ());
           }
       }
+  const auto render = [this] (screen &s)
+    {
+      const bool primary_output = &s == &primary;
+      std::weak_ptr<const view_frame> previous;
+      if (primary_output)
+        previous = shown->reusable;
+      return [input = s.input, engine = execution, previous,
+              primary_output] (request_ptr request, std::stop_token stop)
+        {
+          if (!request->options.view)
+            if (auto last = previous.lock ())
+              if (auto photo = _reuse_photo (*last, *request, *input))
+                return photo;
+          const auto image = engine->render (request, *input, stop);
+          check_canceled (stop);
+          return std::make_shared<const render_frame> (make_frame (
+              *request, image, input.get (), stop, primary_output));
+        };
+    };
   for (auto *s : { &primary, &second })
     if (s->view && s->view->busy ())
       {
         try
           {
-            if (s->view->poll (
-                    workers,
-                    [input = s->input, engine = execution,
-                     check_display = s == &primary] (request_ptr request,
-                                                     std::stop_token stop)
-                      {
-                        const auto image
-                            = engine->render (request, *input, stop);
-                        check_canceled (stop);
-                        return std::make_shared<const render_frame> (
-                            make_frame (*request, image, input.get (), stop,
-                                        check_display));
-                      },
-                    progress.remote ()))
+            if (s->view->poll (workers, render (*s), progress.remote ()))
               {
+                if (s == &primary)
+                  {
+                    shown->presented_by = execution;
+                    if (!shown->preview.busy ())
+                      shown->reusable.reset ();
+                  }
                 present_canvas (s->canvas.get ());
                 update_texture (*s);
                 if (s == &primary)
@@ -2073,6 +2181,28 @@ darkroom::poll ()
             rendering_failed (*s, error.what ());
           }
       }
+  // let the indicator reach the screen before dispatching the full photo
+  if (shown && shown->preview.busy () && !primary.view->busy ())
+    {
+      if (!primary.view->current (shown->preview_for))
+        return shown->retire_preview ();
+      try
+        {
+          if (shown->preview.poll (workers, render (primary),
+                                   progress.remote ()))
+            {
+              shown->reusable = shown->preview.accepted ();
+              if (navigation)
+                navigation ();
+              graphs->refresh ();
+            }
+        }
+      catch (const std::exception &error)
+        {
+          shown->retire_preview ();
+          report (error.what ());
+        }
+    }
 }
 
 GtkWindow *
