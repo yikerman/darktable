@@ -89,6 +89,10 @@ changes (where available).
 
 ## Other Changes
 
+- Restore search terms for surface blur, color look up table, crop,
+  retouch, sigmoid and velvia. Searching for "view transform" now
+  finds sigmoid alongside filmic RGB and AgX.
+
 - Honor the framing ratio recorded by the camera. Keep the crop
   editable. New perspective corrections follow the camera axes on
   photos rotated by EXIF.
