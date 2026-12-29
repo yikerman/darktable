@@ -89,6 +89,9 @@ changes (where available).
 
 ## Other Changes
 
+- Keep the desktop responsive during Lua storage callbacks and prevent
+  scripts from starting new edits or transfers during shutdown.
+
 - Reduce memory use when refining an object mask with multiple passes.
 
 - Keep the desktop responsive during shutdown and catalog changes.
