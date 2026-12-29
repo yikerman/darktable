@@ -291,6 +291,37 @@ main ()
   _wait ([&] { return !menu_open (); });
   if (choice != 11)
     return 11;
+  bauhaus::set_custom_choice (mode, { 90, "eigene" });
+  bauhaus::append_choice (mode, { 17, "weitere" });
+  const auto custom = bauhaus::offered (mode).value ();
+  if (choice != 11 || custom.ids.size () != 5 || custom.selected != 4
+      || custom.ids[custom.selected] != 90 || custom.ids[3] != 17)
+    return 12;
+  _send ("key Up");
+  _wait ([&] { return choice == 17; });
+  bauhaus::set_choice (mode, 17);
+  if (bauhaus::offered (mode)->ids.size () != 4)
+    return 13;
+  bauhaus::reset (mode);
+  _wait ([&] { return choice == 14; });
+  bauhaus::open_chooser (mode);
+  _wait (menu_open);
+  _send ("key End Return");
+  _wait ([&] { return choice == 17 && !menu_open (); });
+  auto *model = gtk_drop_down_get_model (GTK_DROP_DOWN (mode));
+  bauhaus::set_custom_choice (mode, { 90, "eigene" });
+  bauhaus::set_choices (mode, { { 4, "vier" }, { 9, "neun" } }, 9, 4);
+  const auto updated = bauhaus::offered (mode).value ();
+  if (choice != 17 || updated.ids.size () != 2 || updated.selected != 1
+      || updated.reset != 0
+      || gtk_drop_down_get_model (GTK_DROP_DOWN (mode)) != model)
+    return 14;
+  bauhaus::reset (mode);
+  _wait ([&] { return choice == 4; });
+  bauhaus::open_chooser (mode);
+  _wait (menu_open);
+  _send ("key End Return");
+  _wait ([&] { return choice == 9 && !menu_open (); });
   open ();
   _send ("key Down");
   _wait ([&] { return *editor.current () != image; });

@@ -114,6 +114,9 @@ GtkWidget *chooser (const char *label, const std::vector<option> &options,
 // typed input picks a unique match, otherwise an editable chooser receives the
 // text
 bool choose_text (GtkWidget *chooser, std::string_view text);
+// replace the available choices without publishing an edit
+void set_choices (GtkWidget *chooser, const std::vector<option> &options,
+                  int selected, std::optional<int> reset = {});
 void set_choice (GtkWidget *chooser, int selected);
 // the custom value remains available only while selected
 void set_custom_choice (GtkWidget *chooser, const option &value);

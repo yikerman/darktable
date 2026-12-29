@@ -1390,31 +1390,50 @@ choose_text (GtkWidget *widget, std::string_view text)
   return true;
 }
 
+void
+set_choices (GtkWidget *widget, const std::vector<option> &options,
+             int selected, std::optional<int> reset)
+{
+  auto &state = *gtk::attached<choices> (widget);
+  auto *drop = GTK_DROP_DOWN (widget);
+  auto *strings = GTK_STRING_LIST (gtk_drop_down_get_model (drop));
+  std::vector<const char *> labels;
+  state.ids.clear ();
+  for (const auto &item : options)
+    {
+      state.ids.push_back (item.id);
+      labels.push_back (item.label.c_str ());
+    }
+  labels.push_back (nullptr);
+  state.extra = false;
+  state.selected = state.index (selected);
+  state.reset = state.index (reset.value_or (selected));
+  g_object_freeze_notify (G_OBJECT (drop));
+  gtk_string_list_splice (strings, 0,
+                          g_list_model_get_n_items (G_LIST_MODEL (strings)),
+                          labels.data ());
+  gtk_drop_down_set_selected (drop, state.selected);
+  gtk_drop_down_set_enable_search (drop,
+                                   options.size () > 8 || bool (state.custom));
+  g_object_thaw_notify (G_OBJECT (drop));
+}
+
 GtkWidget *
 chooser (const char *label, const std::vector<option> &options, int selected,
          std::function<void (int)> changed, std::optional<int> reset,
          std::function<void (std::string_view)> custom)
 {
-  choices state;
-  for (const auto &item : options)
-    state.ids.push_back (item.id);
-  state.selected = state.index (selected);
-  state.reset = state.index (reset.value_or (selected));
+  auto *strings = gtk_string_list_new (nullptr);
+  auto *drop = gtk_drop_down_new (G_LIST_MODEL (strings), nullptr);
+  auto &state = gtk::attach<choices> (drop);
   state.changed = std::move (changed);
   state.custom = std::move (custom);
-  auto *strings = gtk_string_list_new (nullptr);
-  for (const auto &item : options)
-    gtk_string_list_append (strings, item.label.c_str ());
-  auto *drop = gtk_drop_down_new (G_LIST_MODEL (strings), nullptr);
+  set_choices (drop, options, selected, reset);
   gtk_widget_add_css_class (drop, "bauhaus-chooser");
   gtk_accessible_update_property (GTK_ACCESSIBLE (drop),
                                   GTK_ACCESSIBLE_PROPERTY_LABEL, label, -1);
-  gtk_drop_down_set_selected (GTK_DROP_DOWN (drop), state.selected);
   gtk::on (drop, "notify::selected", _chosen);
-  const bool search_enabled = options.size () > 8 || bool (state.custom);
-  gtk::attach<choices> (drop, std::move (state));
   auto *dropdown = GTK_DROP_DOWN (drop);
-  gtk_drop_down_set_enable_search (dropdown, search_enabled);
   gtk_drop_down_set_search_match_mode (dropdown,
                                        GTK_STRING_FILTER_MATCH_MODE_SUBSTRING);
   gtk_drop_down_set_list_factory (dropdown, _factory (label, true).get ());
@@ -1430,13 +1449,15 @@ chooser (const char *label, const std::vector<option> &options, int selected,
                  ? gtk_editable_get_text (search)
                  : "";
     };
-  const int count = int (options.size ());
+  const auto count = [strings]
+    { return int (g_list_model_get_n_items (G_LIST_MODEL (strings))); };
   auto move = [dropdown, strings, query, count] (int steps)
     {
       g_autofree char *match = g_utf8_casefold (query (), -1);
       int index = int (gtk_drop_down_get_selected (dropdown));
       const int direction = steps > 0 ? 1 : -1;
-      for (int i = index + direction; steps && i >= 0 && i < count;
+      const auto size = count ();
+      for (int i = index + direction; steps && i >= 0 && i < size;
            i += direction)
         if (_search_matches (strings, i, match))
           {
@@ -1506,11 +1527,11 @@ chooser (const char *label, const std::vector<option> &options, int selected,
               case GDK_KEY_Home:
               case GDK_KEY_KP_Home:
                 navigated = true;
-                return move (-count);
+                return move (-count ());
               case GDK_KEY_End:
               case GDK_KEY_KP_End:
                 navigated = true;
-                return move (count);
+                return move (count ());
               case GDK_KEY_Return:
               case GDK_KEY_KP_Enter:
                 {
@@ -1637,10 +1658,14 @@ void
 append_choice (GtkWidget *widget, const option &item)
 {
   auto &state = *gtk::attached<choices> (widget);
-  state.ids.push_back (item.id);
+  const auto position = state.ids.size () - state.extra;
+  state.ids.insert (state.ids.begin () + position, item.id);
+  if (state.selected == position)
+    ++state.selected;
   auto *drop = GTK_DROP_DOWN (widget);
-  gtk_string_list_append (GTK_STRING_LIST (gtk_drop_down_get_model (drop)),
-                          item.label.c_str ());
+  const std::array<const char *, 2> labels{ item.label.c_str () };
+  gtk_string_list_splice (GTK_STRING_LIST (gtk_drop_down_get_model (drop)),
+                          position, 0, labels.data ());
   gtk_drop_down_set_enable_search (drop, state.ids.size () > 8
                                              || bool (state.custom));
 }
