@@ -9,6 +9,7 @@
 #include "tests/unit/DESK/steps.h"
 #include "tests/unit/INPUT/fixtures.h"
 #include "tests/unit/support/profile.h"
+#include "ui/gui/desktop/dialogs.h"
 #include "ui/libs/file_jobs.hpp"
 
 using namespace dt;
@@ -188,6 +189,36 @@ main ()
   b.clear_selection ();
   click (remove_both (), "abort");
   check (find_version (d.store (), z) && find_version (d.store (), a));
+
+  // revoking the next question must keep the previous answer
+  b.clear_selection ();
+  click (remove_both (), "remove from library");
+  error ();
+  cancel_dialog (GTK_WIDGET (d.window ()));
+  wait ([&] { return !d.busy (); });
+  check (!window ("trashing error") && !find_version (d.store (), a)
+         && find_version (d.store (), z));
+  check (d.run ("catalog/undo"));
+  wait ([&] { return b.size () == 2; });
+
+  // a selected version of a shared file comes back from the worker without
+  // a question. closing the parent at the next error must keep that removal
+  select (a);
+  check (d.run ("image/duplicate"));
+  wait ([&] { return b.size () == 3; });
+  const auto sibling = location_versions (d.store (), original).back ();
+  check (sibling != a);
+  select (a);
+  check (b.select ({ b.generation (), z }, selection_mode::toggle));
+  check (d.run ("image/delete"));
+  wait ([] { return window ("delete images?"); });
+  click (GTK_WIDGET (window ("delete images?")), "yes");
+  error ();
+  d.close ();
+  wait ([&] { return !d.window () && !window ("trashing error"); });
+  auto reopened = catalog_store::read_only (paths.database);
+  check (!find_version (reopened, a) && find_version (reopened, z)
+         && find_version (reopened, sibling));
   std::filesystem::rename (hidden, original);
   std::filesystem::rename (missing, path);
   wait ([&] { return !d.busy (); });

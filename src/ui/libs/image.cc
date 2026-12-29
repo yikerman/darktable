@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <glib/gi18n.h>
+#include <utility>
 
 namespace dt
 {
@@ -96,10 +97,16 @@ struct batch
   std::set<fs::path> empty_folders{};
 
   void
-  finish (desk &d)
+  apply_removals (desk &d)
   {
     if (!removed.empty ())
-      _remove (d, removed);
+      _remove (d, std::exchange (removed, {}));
+  }
+
+  void
+  finish (desk &d)
+  {
+    apply_removals (d);
     _cleanup (d, std::move (empty_folders));
   }
 };
@@ -113,6 +120,10 @@ _failure (desk &d, op action, library_selection rest,
 {
   const bool bin = action == op::trash && !rest.front ().permanent;
   const auto saved = bin ? pending.trash_error : pending.delete_error;
+  // a new question can be revoked without a reply. keep automatic answers
+  // together for undo
+  if (!saved)
+    pending.apply_removals (d);
   auto resume
       = [&d, action, bin, rest = std::move (rest),
          pending = std::move (pending)] (answer choice, bool all) mutable
