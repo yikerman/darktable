@@ -36,19 +36,23 @@ box_columns (const Halide::Target &target, Halide::Func src,
                      src (x, clamp (row, first, last), c), 0.f);
     };
 
-  // i is the first sample of a window. the second scan adds lead to tail and
-  // keeps it in one more row
+  // anchor the sums to absolute coordinates so a crop keeps the same
+  // rounding. finish each partial block in the spare row for the lead
+  const Expr left = first % w, right = (w - left) % w;
   Func sums, mean;
-  RDom r (0, span), s (0, 2, 0, span);
+  RDom r (-right, span + right), s (0, 2, -left, span + left);
   sums (x, y, c, part) = undef<float> ();
   const Expr i = span - 1 - r;
-  sums (x, i, c, part)
+  sums (x, min (i, span), c, part)
       = sample (start + i)
-        + select (i % w == w - 1, 0.f, sums (x, min (i + 1, span), c, part));
+        + select ((r + right) % w == 0, 0.f,
+                  sums (x, min (i + 1, span), c, part));
   const Expr lead = sums (x, span, c, part);
-  sums (x, select (s.x == 0, span, s.y), c, part)
-      = select (s.x == 1, sums (x, s.y, c, part) + lead, s.y % w == 0, 0.f,
-                lead + sample (start + s.y + w - 1));
+  const Expr j = max (s.y, 0);
+  s.where (s.x == 0 || s.y >= 0);
+  sums (x, select (s.x == 0, span, j), c, part)
+      = select (s.x == 1, sums (x, j, c, part) + lead, (s.y + left) % w == 0,
+                0.f, lead + sample (start + s.y + w - 1));
   const Expr count = min (last, y + radius) - max (first, y - radius) + 1;
   const Expr at = y - first;
   mean (y, x, c) = sums (x, at % span, c, at / span) / count;
