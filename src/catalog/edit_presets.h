@@ -45,6 +45,7 @@ pixel_workflow workflow (catalog_store &store);
 void set_workflow (catalog_store &store, pixel_workflow choice,
                    bool per_camera = false,
                    std::string_view preferred_asset = {});
+void set_preset_naming (catalog_store &store, bool automatic);
 settings preferred_settings (const operation_spec &spec,
                              const metadata_fields &facts, bool secondary,
                              input_kind kind, pixel_workflow choice,
@@ -65,12 +66,6 @@ struct initial_recipe
   valid_edit root;
   revision_resources resources;
   bool automatic;
-  struct selected_preset
-  {
-    instance_id target;
-    std::string name, edited_name;
-  };
-  std::vector<selected_preset> presets{};
 
   const instance *unbound (std::string_view operation,
                            std::string_view field) const;
@@ -101,7 +96,8 @@ namespace catalog_detail
 {
 initial_recipe apply_defaults (catalog_store &store, const valid_edit &basic,
                                const metadata_fields &facts,
-                               source_geometry original);
+                               source_geometry original,
+                               std::optional<bool> automatic_names = {});
 revision_id save_initial (catalog_store &store, catalog_write &tx,
                           const version_info &version, const valid_edit &basic,
                           const metadata_fields &facts,

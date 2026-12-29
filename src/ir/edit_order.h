@@ -121,6 +121,8 @@ private:
   std::shared_ptr<const contents> data;
 };
 
+inline constexpr std::size_t max_instance_name_bytes = 4096;
+
 // order covers the whole source stack, including rows left out of the style
 using module_order = std::vector<std::pair<std::string, std::string>>;
 struct fragment_choices
@@ -239,6 +241,13 @@ struct partial_settings
   void apply (operation_values &target, input_kind destination) const;
   bool operator== (const partial_settings &) const = default;
 };
+
+[[nodiscard]] edit_change rename_instance (edit image, instance_id target,
+                                           std::string name);
+[[nodiscard]] edit_change name_preset (const valid_edit &after,
+                                       instance_id target, std::string name,
+                                       bool automatic,
+                                       const std::string &edited_name = {});
 
 [[nodiscard]] edit_change apply_preset (edit image, instance_id target,
                                         const partial_settings &preset,

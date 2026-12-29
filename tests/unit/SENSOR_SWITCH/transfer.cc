@@ -270,6 +270,7 @@ _history (const cases::profile &paths, const photo_import &source,
   check (*apply_defaults (automatic, cases::valid (), {}).root == edit{});
   const auto imported
       = import_photos (automatic, events, std::array{ destination }).front ();
+  cases::step<demosaic_settings> (desired).name = "dual";
   check (*document_session::open (automatic, imported).editor.current ()
          == desired);
   check (!read_activity (automatic, imported).edited

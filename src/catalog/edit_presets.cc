@@ -288,10 +288,9 @@ automatic_preset (catalog_store &store, std::string_view operation,
   return {};
 }
 
-pixel_workflow
-workflow (catalog_store &store)
+static pixel_workflow
+_workflow (const auto &settings)
 {
-  const auto settings = saved_settings (store, "workflow");
   const auto current = settings.find ("default");
   if (current == settings.end ())
     return pixel_workflow::sigmoid;
@@ -302,12 +301,29 @@ workflow (catalog_store &store)
   return pixel_workflow (int (*value));
 }
 
+pixel_workflow
+workflow (catalog_store &store)
+{
+  return _workflow (saved_settings (store, "workflow"));
+}
+
+void
+set_preset_naming (catalog_store &store, bool automatic)
+{
+  const bool previous
+      = !saved_settings (store, "workflow").contains ("manual_names");
+  if (automatic != previous)
+    save_setting (store, "workflow", "manual_names",
+                  automatic ? std::nullopt
+                            : std::optional<std::string>{ "1" });
+}
+
 void
 set_workflow (catalog_store &store, pixel_workflow choice, bool per_camera,
               std::string_view preferred_asset)
 {
   auto options = saved_settings (store, "workflow");
-  if (choice == workflow (store)
+  if (choice == _workflow (options)
       && per_camera == options.contains ("per_camera")
       && preferred_asset == options["asset"])
     return;
@@ -345,11 +361,9 @@ preferred_settings (catalog_store &store, const operation_spec &spec,
                     const metadata_fields &facts, bool secondary,
                     input_kind kind)
 {
-  if (!spec.preferred)
-    return defaults (spec.name);
-  return preferred_settings (
-      spec, facts, secondary, kind, workflow (store),
-      saved_settings (store, "workflow").contains ("per_camera"));
+  const auto options = saved_settings (store, "workflow");
+  return preferred_settings (spec, facts, secondary, kind, _workflow (options),
+                             options.contains ("per_camera"));
 }
 
 settings
@@ -357,6 +371,8 @@ preferred_settings (const operation_spec &spec, const metadata_fields &facts,
                     bool secondary, input_kind kind, pixel_workflow choice,
                     bool per_camera)
 {
+  if (!spec.preferred)
+    return defaults (spec.name);
   const auto get = [&] (const char *key) -> std::string_view
     {
       const auto i = facts.find (key);
@@ -387,9 +403,13 @@ apply_defaults (catalog_store &store, const valid_edit &basic,
 initial_recipe
 catalog_detail::apply_defaults (catalog_store &store, const valid_edit &basic,
                                 const metadata_fields &facts,
-                                source_geometry original)
+                                source_geometry original,
+                                std::optional<bool> automatic_names)
 {
-  const auto chosen = workflow (store);
+  const auto options = saved_settings (store, "workflow");
+  const auto chosen = _workflow (options);
+  const bool naming
+      = automatic_names.value_or (!options.contains ("manual_names"));
   const bool scene
       = chosen != pixel_workflow::display && chosen != pixel_workflow::none;
   const bool sensor = basic->input.kind != input_kind::rgb;
@@ -439,7 +459,8 @@ catalog_detail::apply_defaults (catalog_store &store, const valid_edit &basic,
           if (target.value == INT64_MAX)
             throw std::invalid_argument ("no unused instance identities");
           ++target.value;
-          auto params = preferred_settings (store, *spec, facts, false, kind);
+          auto params = preferred_settings (*spec, facts, false, kind, chosen,
+                                            options.contains ("per_camera"));
           if (selected && layer_of (selected->settings.values))
             params = selected->settings.values;
           result.root = checked (
@@ -451,12 +472,15 @@ catalog_detail::apply_defaults (catalog_store &store, const valid_edit &basic,
         {
           result.root = checked (
               apply_preset (*result.root, target, selected->settings));
+          // auto-apply keeps authored names even when automatic naming is off
+          // (568e41788a src/common/presets.c:1903-1908)
+          const auto &edited = selected->settings.edited_name;
+          result.root = checked (
+              name_preset (result.root, target, std::move (selected->name),
+                           naming || !edited.empty (), edited));
           result.resources.assets.merge (selected->resources.assets);
           result.resources.revisions.merge (selected->resources.revisions);
           result.resources.originals.merge (selected->resources.originals);
-          result.presets.emplace_back (
-              target, std::move (selected->name),
-              std::move (selected->settings.edited_name));
         }
       result.automatic = true;
     }

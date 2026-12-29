@@ -467,7 +467,7 @@ _parts (IO &io, auto &image)
       _number (io, item.opacity);
       _enum (io, item.mode, UINT32_MAX);
       _number (io, item.blend_ev);
-      _text (io, item.name, 4096);
+      _text (io, item.name, max_instance_name_bytes);
       if (io.encoding >= 5)
         {
           _flag (io, item.blend_enabled);
@@ -570,7 +570,8 @@ _mosaic (IO &io, auto &kind)
 bool
 _valid (const partial_settings &preset)
 {
-  if (preset.edited_name.size () > 4096 || preset.edited_name.contains ('\0'))
+  if (preset.edited_name.size () > max_instance_name_bytes
+      || preset.edited_name.contains ('\0'))
     return false;
   if (preset.blend)
     {
@@ -624,7 +625,7 @@ _preset (IO &io, auto &preset)
       _masks (io, b);
     }
   if (io.encoding >= 8)
-    _text (io, preset.edited_name, 4096);
+    _text (io, preset.edited_name, max_instance_name_bytes);
 }
 
 template <typename T>
@@ -666,7 +667,7 @@ encode_fragment (const valid_fragment &parts)
       for (const auto &[operation, name] : options.order)
         {
           _text (out, operation, 255);
-          _text (out, name, 4096);
+          _text (out, name, max_instance_name_bytes);
         }
       _count (out, options.reset.size ());
       for (const auto id : options.reset)
@@ -691,7 +692,7 @@ decode_fragment (std::span<const std::uint8_t> bytes)
       for (auto &[operation, name] : options.order)
         {
           _text (in, operation, 255);
-          _text (in, name, 4096);
+          _text (in, name, max_instance_name_bytes);
         }
       for (auto n = _count (in, 0); n; --n)
         {

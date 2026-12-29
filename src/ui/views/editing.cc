@@ -907,17 +907,11 @@ darkroom::reset_history (session_id id, const valid_edit &before)
   auto initial = catalog_detail::apply_defaults (
       store, checked (validate_order (std::move (fresh))),
       read_metadata (store, before->source),
-      geometry_of (original_frame (shown->source ())));
+      geometry_of (original_frame (shown->source ())),
+      host.preferences ? std::optional (host.preferences->get (automatic_name))
+                       : std::nullopt);
   if (film)
     initial.supply (film_asset (*film));
-  const bool name_automatically = host.preferences
-                                      ? host.preferences->get (automatic_name)
-                                      : automatic_name.initial;
-  // auto-apply keeps hand-edited names (src/common/presets.c:1904-1908)
-  for (auto &[target, name, edited] : initial.presets)
-    initial.root = checked (
-        name_preset (initial.root, target, std::move (name),
-                     name_automatically || !edited.empty (), edited));
   const auto discard = [this, image, id, before,
                         automatic = initial.automatic] (valid_edit root)
     {
@@ -1158,6 +1152,7 @@ extern const part modules{
           &automatic_name, &rename_new, &module_warnings, &header_buttons },
         [] (desk &d)
           {
+            set_preset_naming (d.store (), d.settings ().get (automatic_name));
             if (auto *room = d.editor (); room && room->panels ())
               room->panels ()->refresh ();
           } } }

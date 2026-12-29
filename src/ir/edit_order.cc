@@ -205,7 +205,7 @@ struct checker
         if (!find_operation (item.params.name))
           return at (edit_problem::unknown_operation, item);
         auto op = bind_operation (item.params);
-        if (!op || !_plain (item.name, 4096)
+        if (!op || !_plain (item.name, max_instance_name_bytes)
             || (item.name_edited && item.name.empty ()))
           return at (edit_problem::settings, item);
         const auto &spec = *op->spec;
@@ -562,7 +562,7 @@ validate_fragment (edit_fragment parts, fragment_choices options)
             edit_error{ edit_problem::unknown_operation, {}, {}, name });
       if ((!spec->sensor_blend && !spec->adapt_mosaic
            && spec->formats (input_kind::rgb).reads != picture::rgb)
-          || !_plain (label, 4096))
+          || !_plain (label, max_instance_name_bytes))
         return std::unexpected (
             edit_error{ edit_problem::settings, {}, {}, name });
       if (spec->single_instance && !singles.insert (name).second)
@@ -866,6 +866,52 @@ partial_settings::apply (operation_values &target,
     patch (adapt (values, source_mosaic, destination));
   else
     patch (values);
+}
+
+static std::string
+_trim (std::string name)
+{
+  constexpr auto space = " \t\n\r\f\v";
+  name.erase (0, name.find_first_not_of (space));
+  name.erase (name.find_last_not_of (space) + 1);
+  return name;
+}
+
+edit_change
+rename_instance (edit image, instance_id target, std::string name)
+{
+  const auto item = std::ranges::find (image.stack, target, &instance::id);
+  if (item == image.stack.end ())
+    return std::unexpected (
+        edit_error{ edit_problem::missing_instance, target });
+  if (name != item->name)
+    {
+      if (!name.empty ())
+        item->enabled = true;
+      item->name = _trim (std::move (name));
+      item->name_edited = !item->name.empty ();
+    }
+  return validate_order (std::move (image));
+}
+
+edit_change
+name_preset (const valid_edit &after, instance_id target, std::string name,
+             bool automatic, const std::string &edited_name)
+{
+  const auto item = std::ranges::find (after->stack, target, &instance::id);
+  if (item == after->stack.end ())
+    return std::unexpected (
+        edit_error{ edit_problem::missing_instance, target });
+  if (!automatic || item->name_edited)
+    return after;
+  edit image = *after;
+  auto &next = image.stack[item - after->stack.begin ()];
+  next.name_edited = !edited_name.empty ();
+  next.name = next.name_edited ? edited_name : _trim (std::move (name));
+  // a preset title can exceed the limit for a saved instance name
+  if (!next.name_edited && next.name.size () > max_instance_name_bytes)
+    next.name.clear ();
+  return validate_order (std::move (image));
 }
 
 edit_change

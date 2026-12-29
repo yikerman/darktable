@@ -1,0 +1,6 @@
+dt_test(PRESET_NAMES commands.cc dt_commands TIFF::TIFF)
+if(BUILD_DESKTOP)
+  dt_gtk_test(PRESET_NAMES_PANEL panel.cc TIFF::TIFF)
+  dt_desktop(test_PRESET_NAMES_PANEL)
+  dt_gtk_run(PRESET_NAMES_PANEL_2X env GDK_SCALE=2 $<TARGET_FILE:test_PRESET_NAMES_PANEL>)
+endif()

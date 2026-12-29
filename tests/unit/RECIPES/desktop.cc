@@ -103,8 +103,8 @@ main ()
   check (entry);
   gtk_editable_set_text (GTK_EDITABLE (entry), "saved look");
   auto *order = _option (dialog, "module order");
-  auto *reset = _option (dialog, "reset exposure");
-  auto *include = _option (dialog, "exposure");
+  auto *reset = _option (dialog, "reset exposure raise");
+  auto *include = _option (dialog, "exposure raise");
   check (gtk_check_button_get_active (order)
          && !gtk_check_button_get_active (reset));
   click (dialog, "select none");
@@ -156,13 +156,14 @@ main ()
     };
   dialog = edit_saved ();
   order = _option (dialog, "module order");
-  reset = _option (dialog, "reset exposure");
+  reset = _option (dialog, "reset exposure raise");
   check (gtk_check_button_get_active (order)
          && gtk_check_button_get_active (reset));
   gtk_check_button_set_active (order, false);
   gtk_check_button_set_active (reset, false);
-  gtk_check_button_set_active (_option (dialog, "update exposure"), true);
-  check (!gtk_check_button_get_active (_option (dialog, "exposure")));
+  gtk_check_button_set_active (_option (dialog, "update exposure raise"),
+                               true);
+  check (!gtk_check_button_get_active (_option (dialog, "exposure raise")));
   click (dialog, "save");
   const auto updated = load_style (d.store (), "saved look");
   check (updated.fragment->stack.front ().params.get ("ev") == 3
@@ -170,8 +171,9 @@ main ()
   wait ([&] { return !d.busy (); });
   dialog = edit_saved ();
   gtk_check_button_set_active (_option (dialog, "update module order"), true);
-  gtk_check_button_set_active (_option (dialog, "reset exposure"), true);
-  check (gtk_check_button_get_active (_option (dialog, "update exposure")));
+  gtk_check_button_set_active (_option (dialog, "reset exposure raise"), true);
+  check (
+      gtk_check_button_get_active (_option (dialog, "update exposure raise")));
   click (dialog, "save");
   const auto choices
       = load_style (d.store (), "saved look").fragment.choices ();
@@ -182,7 +184,7 @@ main ()
   click (history, "selective copy...");
   wait ([] { return window ("select parts to copy"); });
   dialog = GTK_WIDGET (window ("select parts to copy"));
-  gtk_check_button_set_active (_option (dialog, "reset exposure"), true);
+  gtk_check_button_set_active (_option (dialog, "reset exposure raise"), true);
   click (dialog, "ok");
   select (ids.back ());
   wait ([&] { return !d.busy (); });
@@ -194,7 +196,7 @@ main ()
   click (history, "selective paste...");
   wait ([] { return window ("select parts to paste"); });
   dialog = GTK_WIDGET (window ("select parts to paste"));
-  reset = _option (dialog, "reset exposure");
+  reset = _option (dialog, "reset exposure raise");
   check (gtk_check_button_get_active (reset));
   gtk_check_button_set_active (reset, false);
   gtk_check_button_set_active (_option (dialog, "module order"), false);

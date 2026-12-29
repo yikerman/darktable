@@ -303,14 +303,16 @@ main ()
   check (prepared.photos.at (0).location == copies / "auto.jpg");
   const auto &recipe
       = std::get<initial_recipe> (prepared.photos.at (0).prepared);
-  check (std::ranges::any_of (
-      recipe.presets, [] (const auto &p)
-        { return p.name == "bright film" && p.edited_name == "warm"; }));
+  const auto &label = step<ops::watermark_settings> (*recipe.root);
+  check (_film (recipe.root).name == "warm" && _film (recipe.root).name_edited
+         && label.name == "label" && !label.name_edited);
+  set_preset_naming (store, false);
   check (remove_style (store, "bright film", film::name));
   check (remove_style (store, "label", ops::watermark_settings::name));
   const auto color = import_photos (store, events, prepared.photos).at (0);
   check (version_location (store, color) == copies / "auto.jpg");
   const auto exposed = read_document (store, color);
+  check (*exposed.root == *recipe.root);
   check (
       _film (exposed.root).params
       == operation_values (film{ .pack = manual.id (), .exposure_ev = 1.5f }));

@@ -111,9 +111,26 @@ _recipes (const cases::profile &paths, catalog_store &store)
   check (checked (name_preset (applied, first, choice.name, false, "1"))
          == applied);
   check (!name_preset (named, second, "sky", true));
-  auto invalid = preset;
-  invalid.edited_name = std::string (1, '\0');
-  check (cases::rejected ([&] { encode_settings (invalid); }));
+  const std::string limit (4096, 'x');
+  const auto longer = limit + 'y';
+  const auto trimmed
+      = checked (name_preset (applied, first, " " + limit + " ", true));
+  check (trimmed->stack.front ().name == limit);
+  const auto unnamed = checked (name_preset (applied, first, longer, true));
+  auto expected = *applied;
+  expected.stack.front ().name.clear ();
+  check (*unnamed == expected);
+  check (*checked (name_preset (applied, first, longer, true, "1"))
+         == *source);
+  check (!rename_instance (*applied, first, longer));
+  check (!name_preset (applied, first, "label", true, longer));
+  auto labeled = preset;
+  labeled.edited_name = limit;
+  check (decode_settings (encode_settings (labeled)).edited_name == limit);
+  labeled.edited_name = longer;
+  check (cases::rejected ([&] { encode_settings (labeled); }));
+  labeled.edited_name = std::string (1, '\0');
+  check (cases::rejected ([&] { encode_settings (labeled); }));
   image.stack.front ().name_edited = true;
   check (!validate_order (image));
 }
