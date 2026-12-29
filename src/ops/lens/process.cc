@@ -54,12 +54,12 @@ lens (device_chain &chain, const image_buffer &input,
 {
   const lens_calibration plan (settings, context.frame);
   const auto &p = plan.settings;
-  const bool mask = input.format ().role == channel_role::coverage;
-  const bool display
-      = !mask && context.view && context.view->as<lens_view> ().vignette;
+  const bool geometry_only = context.frame.monitor_codes
+                             || input.format ().role == channel_role::coverage;
+  const bool display = context.view && context.view->as<lens_view> ().vignette;
   const float cx = plan.center.x, cy = plan.center.y;
   auto data = input;
-  if (!mask && (display || p.v_strength > 0))
+  if (!geometry_only && (display || p.v_strength > 0))
     {
       constexpr int samples = 512;
       auto spline = std::make_shared<table> (samples);
@@ -73,7 +73,7 @@ lens (device_chain &chain, const image_buffer &input,
                            kernels::lens_manual, data, spline, cx, cy,
                            plan.inv_radius, 2 * p.v_strength, display);
     }
-  const bool vignette = !mask && !display && (plan.applied & 2);
+  const bool vignette = !geometry_only && !display && (plan.applied & 2);
   const bool reverse = plan.profile && p.inverse == lens_mode::distort;
   const auto shade = [&]
     {
@@ -107,14 +107,14 @@ lens (device_chain &chain, const image_buffer &input,
               chain, context.window, data.format (), data.grid (),
               kernels::lens_metadata_warp, data, _curve (profile.radii),
               _curve (profile.factors), cx, cy, plan.inv_radius,
-              1 / p.scale_md, mask, width, lanczos);
+              1 / p.scale_md, geometry_only, width, lanczos);
         }
       else
         data = invoke_image (chain, context.window, data.format (),
                              data.grid (), kernels::lensfun_warp, data,
                              _calibration (context.window, [&] (pixel_point q)
                                              { return plan.coordinates (q); }),
-                             width, lanczos);
+                             geometry_only, width, lanczos);
     }
   else
     data = window_of (chain, data, context.window);

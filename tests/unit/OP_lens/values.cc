@@ -156,6 +156,10 @@ main (int argc, char **argv)
       const auto result = run_operation (input.crop (required), op, ctx,
                                          target, memory_budget (4 << 20));
       check (result.stats.target == target);
+      if (ctx.frame.monitor_codes)
+        check (result.stats.submitted == 1 && !result.stats.retry_code
+               && (target == backend::cpu
+                   || (result.stats.uploaded && result.stats.downloaded)));
       return result.pixels;
     };
   const auto close
@@ -226,6 +230,9 @@ main (int argc, char **argv)
   const auto coords = cal.coordinates ({ 87, 47 });
   check (coords[0] > coords[2] && coords[2] > coords[4]);
   p.modify_flags = 7;
+  auto panoramic = p;
+  panoramic.target_geom = lens_target::panoramic;
+  panoramic.scale = .7f;
   for (int target_geom = 0; target_geom < 8; ++target_geom)
     {
       p.target_geom = lens_target (target_geom);
@@ -310,4 +317,59 @@ main (int argc, char **argv)
   check_warp ();
   p.modify_flags = 0;
   check (cases::same (run (p), input, 0));
+
+  // an affine ramp identifies the sampled point under bilinear filtering
+  const auto ramp
+      = [] (double x, double y) { return (x + 9 + .5 * (y - 7)) / 160; };
+  auto mask = image_buffer::allocate (
+      r, { color_model::none, channel_role::coverage });
+  for (int y = r.y; y < r.y + r.height; ++y)
+    for (int x = r.x; x < r.x + r.width; ++x)
+      {
+        mask (x, y) = ramp (x, y);
+        for (int c = 0; c < 3; ++c)
+          input (x, y, c) = mask (x, y) + .01f * c;
+        input (x, y, 3) = .5f * mask (x, y);
+      }
+  const pixel_rect edge{ 80, 31, 31, 24 };
+  const auto passthrough = [&] (lens_settings settings)
+    {
+      settings.interpolation = lens_filter::bilinear;
+      settings.modify_flags = 5;
+      const auto ordinary = run (settings, edge);
+      settings.modify_flags = 7;
+      context.frame.monitor_codes = true;
+      const auto codes = run (settings, edge);
+      check (cases::same (codes, run (settings).crop (edge), 2e-5f));
+      const auto op = present (bind_operation (settings));
+      const auto coverage
+          = run_operation (mask, op, context, target, memory_budget (4 << 20));
+      context.frame.monitor_codes = false;
+      const auto point = op.geometry (context.frame).reverse ({ 87, 47 });
+      close (codes (87, 47), ramp (point.x, point.y));
+      for (int y : { 33, 46, 47 })
+        for (int x : { 86, 87, 103, 107 })
+          {
+            const auto green = ordinary (x, y, 1) - .01f;
+            for (int c = 0; c < 3; ++c)
+              close (codes (x, y, c), green + .01 * c);
+            close (codes (x, y, 3), .5 * green);
+          }
+      check (std::abs (ordinary (87, 47, 0) - codes (87, 47, 0)) > 1e-4f);
+      close (coverage.pixels (87, 47), codes (87, 47));
+      close (coverage.pixels (107, 47), 0);
+      return codes;
+    };
+  f.correction
+      = dng_lens{ .warp
+                  = { { 1.25f, 0, 0, 0 }, { 1, 0, 0, 0 }, { .75f, 0, 0, 0 } },
+                  .vignette = std::array{ .5f, 0.f, 0.f, 0.f, 0.f } };
+  // red fixes the normalization at 1.25, so green scales by 1 / (1.25 * .7)
+  const auto codes
+      = passthrough ({ .method = lens_method::metadata, .scale_md = .7f });
+  close (codes (86, 33), ramp (91, 31));
+  close (codes (87, 47), ramp (51 + 36 * 8. / 7, 47));
+  close (codes (103, 47), ramp (110, 47));
+  close (codes (107, 47), ramp (110, 47));
+  passthrough (panoramic);
 }

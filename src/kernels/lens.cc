@@ -28,18 +28,24 @@ _spline (const Knots &knots, const Values &values, Expr offset, Expr x)
                  values (offset + n - 1), fma (x - knots (lo), slope, a));
 }
 
+Expr
+_plane (Expr c, Expr geometry_only)
+{
+  return select (geometry_only != 0 || c == 3, 1, clamp (c, 0, 2));
+}
+
 template <typename Image>
 Expr
-_sample (const Image &input, Expr x, Expr y, Expr c, Expr width, Expr lanczos,
-         Expr extend)
+_sample (const Image &input, Expr x, Expr y, Expr c, Expr width, Expr lanczos)
 {
+  const Expr mask = input.dim (2).extent () == 1;
   const Expr sx = clamp (x, cast<float> (input.dim (0).min ()),
                          cast<float> (input.dim (0).max ()));
   const Expr sy = clamp (y, cast<float> (input.dim (1).min ()),
                          cast<float> (input.dim (1).max ()));
-  const Expr v = dt::warp (input, select (extend, sx, x),
-                           select (extend, sy, y), c, width, lanczos);
-  return select (input.dim (2).extent () == 1, clamp (v, 0.f, 1.f), v);
+  const Expr v = dt::warp (input, select (mask, x, sx), select (mask, y, sy),
+                           c, width, lanczos);
+  return select (mask, clamp (v, 0.f, 1.f), v);
 }
 
 class LensManual : public Generator<LensManual>
@@ -88,7 +94,8 @@ class LensfunWarp : public Generator<LensfunWarp>
 {
 public:
   Input<Buffer<float, 3>> input{ "input" }, grid{ "grid" };
-  Input<int> width{ "width" }, lanczos{ "lanczos" };
+  Input<int> geometry_only{ "geometry_only" }, width{ "width" },
+      lanczos{ "lanczos" };
   Output<Buffer<float, 3>> output{ "output" };
 
   void
@@ -97,12 +104,11 @@ public:
     Var x, y, c;
     grid.dim (0).set_stride (6);
     grid.dim (2).set_bounds (0, 6).set_stride (1);
-    const Expr mask = input.dim (2).extent () == 1;
-    const Expr plane = select (mask || c == 3, 1, clamp (c, 0, 2));
+    const Expr plane = _plane (c, geometry_only);
     const Expr sx = grid (x, y, 2 * plane);
     const Expr sy = grid (x, y, 2 * plane + 1);
     const Expr valid = is_finite (sx) && is_finite (sy);
-    const Expr value = _sample (input, sx, sy, c, width, lanczos != 0, !mask);
+    const Expr value = _sample (input, sx, sy, c, width, lanczos != 0);
     output (x, y, c) = select (valid, value, 0.f);
     dt::schedule_warp (get_target (), input, output, x, y, c, width,
                        lanczos != 0);
@@ -137,7 +143,8 @@ public:
   Input<Buffer<float, 1>> knots{ "knots" }, factors{ "factors" };
   Input<float> cx{ "cx" }, cy{ "cy" }, radius_scale{ "radius_scale" },
       inv_scale{ "inv_scale" };
-  Input<int> pass{ "pass" }, width{ "width" }, lanczos{ "lanczos" };
+  Input<int> geometry_only{ "geometry_only" }, width{ "width" },
+      lanczos{ "lanczos" };
   Output<Buffer<float, 3>> output{ "output" };
 
   void
@@ -146,12 +153,11 @@ public:
     Var x, y, c;
     const Expr dx = (x - cx) * inv_scale, dy = (y - cy) * inv_scale;
     const Expr radius = hypot (dx, dy) * radius_scale;
-    const Expr plane = select (pass != 0 || c == 3, 1, clamp (c, 0, 2));
+    const Expr plane = _plane (c, geometry_only);
     const Expr dr = _spline (knots, factors,
                              plane * (factors.dim (0).extent () / 3), radius);
     const Expr sx = fma (dr, dx, cx), sy = fma (dr, dy, cy);
-    output (x, y, c)
-        = _sample (input, sx, sy, c, width, lanczos != 0, pass == 0);
+    output (x, y, c) = _sample (input, sx, sy, c, width, lanczos != 0);
     dt::schedule_warp (get_target (), input, output, x, y, c, width,
                        lanczos != 0);
   }

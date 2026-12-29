@@ -11,6 +11,7 @@
 #include "ops/demosaic/settings.h"
 #include "ops/exposure/settings.h"
 #include "ops/highlights/settings.h"
+#include "ops/lens/settings.h"
 #include "runtime/dispatch.h"
 #include "runtime/frame_output.h"
 #include "tests/unit/OP_crop/labels.h"
@@ -289,6 +290,43 @@ _rgb (backend device)
 }
 
 void
+_lens (backend device)
+{
+  cases::labels photo (160, 144);
+  photo.image.facts.decoder = image_decoder::jpeg;
+  auto &pixels = std::get<image_buffer> (photo.image.pixels);
+  for (int y = 0; y < 144; ++y)
+    for (int x = 0; x < 160; ++x)
+      for (int c = 0; c < 3; ++c)
+        pixels (x, y, c) = .25f;
+  const lens_settings lens{ .method = lens_method::manual,
+                            .v_strength = .6f,
+                            .v_radius = 0,
+                            .v_steepness = .75f };
+  auto image = photo.photo (
+      { { high, highlights_settings{ .clip = .5f } }, { { 3 }, lens } });
+  const auto options = _view (image, {}, highlight_mask::clipped);
+  const auto show = [&]
+    { return _show (photo.request (image, options), photo.image, device); };
+  // a corner gains 1 + 2 * .6 * .75 before the eye, never after it
+  const auto codes = show ();
+  check (codes (0, 0) == .05f && codes (80, 72) == .05f);
+  auto normal = options;
+  normal.view.reset ();
+  const auto restored
+      = _render (photo.request (image, normal), photo.image, device);
+  check (std::abs (restored.pixels (0, 0) - .475f) < 1e-6f
+         && restored.pixels (80, 72) == .25f);
+  const auto file = photo.request (
+      image, { .region = {}, .purpose = render_purpose::export_file });
+  const auto delivery
+      = delivery_channels (*file, _render (file, photo.image, device));
+  check (std::lround (255 * delivery (0, 0)) == 183);
+  std::swap (image.stack.front (), image.stack.back ());
+  check (std::abs (show () (0, 0) - .095f) < 1e-6f);
+}
+
+void
 _resize_cache (backend device)
 {
   // every label clips to white. at half size the black frame occupies five
@@ -392,5 +430,6 @@ main (int argc, char **argv)
        { input_kind::bayer, input_kind::xtrans, input_kind::four_color })
     _mosaic (kind, device);
   _rgb (device);
+  _lens (device);
   _resize_cache (device);
 }
