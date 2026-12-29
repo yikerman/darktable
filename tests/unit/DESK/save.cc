@@ -37,6 +37,24 @@ _stored (catalog_store &store, version_id id)
   return _ev (*load_revision (store, *find_version (store, id)->head).root);
 }
 
+static auto
+_when_readable (auto matches)
+{
+  return [matches]
+    {
+      try
+        {
+          return matches ();
+        }
+      catch (const catalog_error &error)
+        {
+          if (!error.busy ())
+            throw;
+          return false;
+        }
+    };
+}
+
 static std::int64_t
 _count (catalog_store &store, const char *sql)
 {
@@ -68,7 +86,8 @@ _within_bound (GtkApplication *app, const std::filesystem::path &catalog,
   _edit (d, id);
   _set (d, 1.5f);
   check (_stored (other, id) != 1.5f);
-  wait ([&] { return _stored (other, id) == 1.5f; }, bound + slack);
+  wait (_when_readable ([&] { return _stored (other, id) == 1.5f; }),
+        bound + slack);
   wait ([&] { return !d.editor ()->current ()->document.dirty (); }, slack);
   check (d.messages ().conditions ().empty ());
 
@@ -77,7 +96,9 @@ _within_bound (GtkApplication *app, const std::filesystem::path &catalog,
   const auto begin = g_get_monotonic_time ();
   const auto before = find_version (other, id)->head;
   float value = 1.5f;
-  while (find_version (other, id)->head == before)
+  const auto advanced = _when_readable (
+      [&] { return find_version (other, id)->head != before; });
+  while (!advanced ())
     {
       _set (d, value += .01f);
       run_for (.05);
@@ -85,7 +106,8 @@ _within_bound (GtkApplication *app, const std::filesystem::path &catalog,
              < (bound + slack) * G_TIME_SPAN_SECOND);
     }
   _set (d, 2);
-  wait ([&] { return _stored (other, id) == 2; }, 2 * bound + slack);
+  wait (_when_readable ([&] { return _stored (other, id) == 2; }),
+        2 * bound + slack);
 
   // the end of a gesture has no event of its own
   auto &actions = d.editor ()->current ()->actions;
@@ -97,11 +119,13 @@ _within_bound (GtkApplication *app, const std::filesystem::path &catalog,
   check (_stored (other, id) == 2
          && d.editor ()->current ()->document.editor.dragging ());
   actions.send (session, end_drag{ drag });
-  wait ([&] { return _stored (other, id) == 2.5f; }, bound + slack);
+  wait (_when_readable ([&] { return _stored (other, id) == 2.5f; }),
+        bound + slack);
 
   // undo works across saves and is saved itself
   check (d.run ("undo"));
-  wait ([&] { return _stored (other, id) == 2; }, bound + slack);
+  wait (_when_readable ([&] { return _stored (other, id) == 2; }),
+        bound + slack);
   check (d.run ("redo"));
 
   // leaving does not wait for the timer, and does not ask
@@ -123,7 +147,8 @@ _killed (const char *self, const std::filesystem::path &catalog, version_id id)
          == 1);
   {
     auto other = catalog_store::read_only (catalog);
-    wait ([&] { return _stored (other, id) == -1.25f; }, bound + slack);
+    wait (_when_readable ([&] { return _stored (other, id) == -1.25f; }),
+          bound + slack);
   }
   g_subprocess_send_signal (child, SIGKILL);
   g_subprocess_wait (child, nullptr, nullptr);
