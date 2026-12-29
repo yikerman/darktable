@@ -89,6 +89,10 @@ changes (where available).
 
 ## Other Changes
 
+- Keep the desktop responsive during shutdown and catalog changes.
+  Preserve completed exports and confirmed removals, including when
+  a later job fails.
+
 - Respect the sidebar scroll preference over panel headers, menus and
   the docked masks panel. Use Ctrl+Alt to switch the wheel's target.
 
