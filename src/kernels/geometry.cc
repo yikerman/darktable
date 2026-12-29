@@ -164,10 +164,14 @@ public:
     // available window
     Var k, x;
     const Expr rate = min (1.f, scale);
-    const Expr center = strict_float ((x + .5f) / scale + offset - .5f);
+    // measure the phase on the coarser grid. a rounded division can move an
+    // integer tap or perturb the central Lanczos weight
+    const Expr center
+        = strict_float (select (scale < 1.f, x + .5f + (offset - .5f) * rate,
+                                (x + .5f) / scale + offset - .5f));
     const Expr first
-        = cast<int> (floor (strict_float (center - width / rate))) + 1;
-    const Expr distance = strict_float ((center - (first + k)) * rate);
+        = cast<int> (floor (strict_float ((center - width) / rate))) + 1;
+    const Expr distance = fma (-cast<float> (first + k), rate, center);
     Func weight, norm, taps;
     weight (k, x)
         = select (abs (distance) < width,
