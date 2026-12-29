@@ -89,6 +89,19 @@ changes (where available).
 
 ## Other Changes
 
+- Reset the input or output color profile directly from its panel header.
+  Each reset leaves the other panel's settings intact.
+
+- Pick a point in color look up table, or hold Ctrl when activating the
+  picker to sample an area. The editor stays responsive while loading
+  a calibration file.
+
+- Show shortcut adjustments briefly above the photo without adding them
+  to the message log.
+
+- Keep the intended area when turning a crop between landscape and
+  portrait. The handle hints fade after two seconds.
+
 - Keep the tone equalizer's exposure mask and shadow detail consistent
   across repeated passes on the CPU and GPU.
 
