@@ -50,7 +50,10 @@ struct trial
   operation_frame
   place () const
   {
-    return { frame, scale, &facts };
+    operation_frame result{ frame, scale, &facts };
+    if (layer)
+      result.layer_bounds = layer->bounds ();
+    return result;
   }
 
   bool
@@ -91,12 +94,26 @@ struct trial
   // the settings as the kernel gets them, with what is measured in the
   // complete input
   bound_operation
-  bind () const
+  bind (const image_buffer &complete, backend device = backend::cpu) const
   {
     auto op = present (bind_operation (values));
+    const auto resolve = resolver_for (spec.name);
+    if (!resolve)
+      return op;
     const auto whole = context (op.geometry (place ()).bounds);
-    if (const auto resolve = resolver_for (spec.name))
-      op.settings = resolve (*input, op.settings, whole);
+    if (spec.analysis)
+      {
+        if (!spec.analysis (op.settings, whole.frame))
+          return op;
+        device_stats stats{ device };
+        device_chain chain (stats, memory_budget (SIZE_MAX), {});
+        op.settings
+            = resolve (rgb_domain{ chain, complete }, op.settings, whole);
+      }
+    else if (spec.reads != picture::rgb)
+      op.settings = resolve (complete, op.settings, whole);
+    else if (!spec.histogram || op.histogram ())
+      op.settings = resolve ({}, op.settings, whole);
     return op;
   }
 };
@@ -177,7 +194,7 @@ _trial (const operation_spec &spec, std::uint64_t seed)
       { t.scale }, light, brightness::common);
   if (layer_of (t.values))
     t.layer = noise (d, { 0, 0, d.from (1, 150), d.from (1, 150) },
-                     { color_model::rgb, channel_role::alpha }, { t.scale }, 1,
+                     { color_model::rgb, channel_role::alpha }, {}, 1,
                      brightness::common);
   return t;
 }
@@ -213,6 +230,13 @@ _whole (const trial &t, const bound_operation &op, const image_buffer &input,
         backend device = backend::cpu)
 {
   return _run (t, op, input, op.geometry (t.place ()).bounds, device);
+}
+
+image_buffer
+_evaluate (const trial &t, const image_buffer &input,
+           backend device = backend::cpu)
+{
+  return _whole (t, t.bind (input, device), input, device);
 }
 
 image_buffer
@@ -279,7 +303,7 @@ _compare (record &seen, const std::string &law, const image_buffer &expected,
 finding
 _frame (const trial &t, record &)
 {
-  const auto op = t.bind ();
+  const auto op = t.bind (*t.input);
   const auto out = _whole (t, op, *t.input);
   const auto wanted = op.geometry (t.place ()).bounds;
   if (out.bounds () != pixel_rect (wanted))
@@ -303,7 +327,7 @@ _frame (const trial &t, record &)
 finding
 _window (const trial &t, record &seen)
 {
-  const auto op = t.bind ();
+  const auto op = t.bind (*t.input);
   const auto whole = _whole (t, op, *t.input);
   auto d = t.own (1);
   for (int i = 0; i < 3; ++i)
@@ -330,7 +354,7 @@ _window (const trial &t, record &seen)
 finding
 _needs (const trial &t, record &seen)
 {
-  const auto op = t.bind ();
+  const auto op = t.bind (*t.input);
   const auto whole = _whole (t, op, *t.input);
   auto d = t.own (2);
   const auto window = _any_window (d, tag<space::output> (whole.bounds ()));
@@ -359,7 +383,7 @@ _finite (const trial &t, record &)
   const auto input = noise (d, t.frame, t.input->format (), t.input->grid (),
                             t.spec.reads == picture::codes ? t.facts.white : 1,
                             brightness::any);
-  if (const auto bad = first_not_finite (_whole (t, t.bind (), input)))
+  if (const auto bad = first_not_finite (_evaluate (t, input)))
     return "finite samples became " + *bad;
   return {};
 }
@@ -370,7 +394,7 @@ finding
 _spoiled (const trial &t, record &)
 {
   auto d = t.own (7);
-  _whole (t, t.bind (), spoiled (*t.input, d));
+  _evaluate (t, spoiled (*t.input, d));
   return {};
 }
 
@@ -379,7 +403,7 @@ _alpha (const trial &t, record &)
 {
   if (t.spec.reads != picture::rgb || t.spec.geometry)
     return {};
-  const auto out = _whole (t, t.bind (), *t.input);
+  const auto out = _evaluate (t, *t.input);
   const auto r = out.bounds ();
   for (int y = r.y; y < r.y + r.height; ++y)
     for (int x = r.x; x < r.x + r.width; ++x)
@@ -396,7 +420,7 @@ _geometry (const trial &t, record &seen)
 {
   if (!t.spec.geometry)
     return {};
-  const auto op = t.bind ();
+  const auto op = t.bind (*t.input);
   const auto change = op.geometry (t.place ());
   const auto to = change.bounds;
   auto d = t.own (4);
@@ -502,7 +526,7 @@ _without_ties (const trial &t, const image_buffer &host,
   for (int i = 0; i < 8; ++i)
     {
       const auto other = _disturbed (t, d, one_ulp);
-      others.push_back (_whole (other, other.bind (), *other.input));
+      others.push_back (_evaluate (other, *other.input));
       if (one_ulp)
         for (int y = r.y; y < r.y + r.height; ++y)
           for (int x = r.x; x < r.x + r.width; ++x)
@@ -544,9 +568,8 @@ _device (const trial &t, record &seen)
 {
   if (seen.device == backend::cpu)
     return {};
-  const auto op = t.bind ();
-  const auto host = _whole (t, op, *t.input);
-  auto out = _whole (t, op, *t.input, seen.device);
+  const auto host = _evaluate (t, *t.input);
+  auto out = _evaluate (t, *t.input, seen.device);
   const auto limit = seen.said.device.limit;
   if (!(difference (host, out, host.bounds ()).relative <= limit))
     out = _without_ties (t, host, out, seen.said);
@@ -567,7 +590,7 @@ _view (const trial &given, record &seen)
     {
       try
         {
-          _whole (t, t.bind (), *t.input);
+          _evaluate (t, *t.input);
         }
       catch (const std::invalid_argument &)
         {
@@ -595,6 +618,10 @@ _half_size (const trial &given, record &seen)
   t.scale = 1;
   const auto seeds = std::pair{ d.next (), d.next () };
   const sample_format format{ t.spec.model, channel_role::alpha };
+  // only the root is resized. both readers see the same native layer
+  if (t.layer)
+    t.layer = smooth (dice (seeds.second), t.frame,
+                      { color_model::rgb, channel_role::alpha }, {});
   auto small = t;
   small.scale = .5;
   small.frame = { 0, 0, frame.width / 2, frame.height / 2 };
@@ -604,12 +631,9 @@ _half_size (const trial &given, record &seen)
     {
       const sample_grid grid{ now->scale };
       now->input = smooth (dice (seeds.first), now->frame, format, grid);
-      if (now->layer)
-        now->layer = smooth (dice (seeds.second), now->frame,
-                             { color_model::rgb, channel_role::alpha }, grid);
     }
-  const auto expected = halved (_whole (t, t.bind (), *t.input));
-  const auto actual = _whole (small, small.bind (), *small.input);
+  const auto expected = halved (_evaluate (t, *t.input));
+  const auto actual = _evaluate (small, *small.input);
   // rounded edges can differ by a sample
   const auto common = intersection (expected.bounds (), actual.bounds ());
   if (!common
@@ -649,7 +673,7 @@ _survives (const operation_spec &spec, std::initializer_list<float> levels)
       if (t.layer)
         t.layer = uniform (t.frame, { color_model::rgb, channel_role::alpha },
                            .5f);
-      const auto out = _whole (t, t.bind (), *t.input);
+      const auto out = _evaluate (t, *t.input);
       const auto r = out.bounds ();
       if (last
           && difference (*last, out,
@@ -668,6 +692,10 @@ _run_law (law_function law, const trial &t, record &seen)
   try
     {
       return law (t, seen);
+    }
+  catch (const device_chain::failure &error)
+    {
+      return std::format ("device analysis failed with {}", error.code);
     }
   catch (const std::exception &error)
     {

@@ -216,6 +216,28 @@ _nested ()
   const auto composed = run (plan);
   _check (composed (2, 3) == 2 && composed (3, 3) == .5f
           && composed (8, 3) == .5f && composed (9, 3) == 2);
+  constexpr pixel_rect reduced{ 0, 0, 6, 4 };
+  const auto scaled
+      = capture_request (cases::valid (main), available,
+                         { .region = reduced,
+                           .grid = { .5 },
+                           .purpose = render_purpose::export_file,
+                           .resize_early = true });
+  const auto half = cases::plan (scaled, original);
+  const auto &nested = half.stages.front ().frame;
+  const auto &reader_frame = half.stages.back ().steps.back ().frame;
+  _check (nested.scale == 1
+          && pixel_rect (nested.bounds) == pixel_rect{ 0, 0, 6, 8 }
+          && reader_frame.layer_bounds == pixel_rect (nested.bounds)
+          && reader_frame.scale == .5
+          && pixel_rect (reader_frame.bounds) == reduced);
+  const auto small
+      = evaluate (
+            half, [&] (const prepared_stage &stage) -> render_input
+              { return { stage.key.revision ? red : base }; }, reduced)
+            .pixels.pixels;
+  _check (std::abs (small (2, 1) - .5f) < 1.e-6f
+          && std::abs (small (5, 1) - 2.f) < 1.e-6f);
   layer.working = DT_COLORSPACE_LIN_REC709;
   const auto converted = run (cases::plan (capture (), original));
   // half a Rec.709 red in linear Rec.2020 (tests/unit/FRAME/frame.cc)
