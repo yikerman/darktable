@@ -89,6 +89,9 @@ changes (where available).
 
 ## Other Changes
 
+- Show automatic workflow names on the modules that received the preset.
+  Changing the naming preference keeps existing edits' names intact.
+
 - Keep the desktop responsive during Lua storage callbacks and prevent
   scripts from starting new edits or transfers during shutdown.
 
