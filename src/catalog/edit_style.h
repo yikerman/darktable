@@ -50,6 +50,9 @@ struct color_preset
   color_change colors;
   std::map<asset_id, pinned_asset> profiles{};
 };
+// compare settings and asset identities without reading every profile
+std::vector<std::pair<std::string, color_change>>
+color_presets (catalog_store &store, std::string_view panel);
 void save_color_preset (catalog_store &store, std::string_view panel,
                         std::string_view name, const color_preset &preset);
 color_preset load_color_preset (catalog_store &store, std::string_view panel,

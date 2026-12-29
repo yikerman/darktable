@@ -228,6 +228,8 @@ struct module_hooks
                       std::function<bool (GtkWidget *, double)>)>
       bind_move{};
   std::function<void (const std::string &)> report{};
+  std::function<void (const std::string &)> toast{};
+  std::function<bool ()> saving{};
   std::function<void ()> create_style{};
   std::function<void (GtkBox *)> history_layout{};
   std::function<GtkToggleButton *(GtkBox *, const valid_edit &)>
@@ -326,6 +328,7 @@ public:
                      std::function<void (edit_session::snapshot)> preview
                      = {});
   bool loading_recipe () const;
+  void resume_presets ();
   void cancel_recipe ();
   GtkPopover *menu (instance_id id);
   // of input_colors and output_colors. a preset that does not fit throws

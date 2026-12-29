@@ -237,6 +237,7 @@ struct partial_settings
   std::optional<input_kind> source_mosaic{};
 
   void apply (operation_values &target, input_kind destination) const;
+  bool operator== (const partial_settings &) const = default;
 };
 
 [[nodiscard]] edit_change apply_preset (edit image, instance_id target,

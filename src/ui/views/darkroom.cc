@@ -718,6 +718,7 @@ darkroom::bind_panels ()
                 request (primary);
             });
     };
+  hooks.saving = [this] { return images.saving (); };
   hooks.analyze = [this] (instance_id id, measurement_grid grid,
                           input_analysis reduce, analysis_receiver receive)
     { return analyze (id, grid, std::move (reduce), std::move (receive)); };
@@ -1916,6 +1917,8 @@ darkroom::poll ()
     }
   if (depart && !images.saving ())
     return leave (std::move (depart));
+  if (modules && !images.saving () && !images.requested ())
+    modules->resume_presets ();
   if (images.requested () && host.sync_focus)
     host.sync_focus ();
   if (images.requested ())

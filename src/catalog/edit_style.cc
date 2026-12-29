@@ -78,6 +78,22 @@ _check_panel (std::string_view panel, const color_change &colors)
     throw std::invalid_argument ("invalid color preset");
 }
 
+std::vector<std::pair<std::string, color_change>>
+color_presets (catalog_store &store, std::string_view panel)
+{
+  statement rows (
+      store, "SELECT name,edit FROM styles WHERE operation=? ORDER BY name",
+      panel);
+  std::vector<std::pair<std::string, color_change>> result;
+  while (rows.step ())
+    {
+      auto colors = decode_colors (rows.blob (1));
+      _check_panel (panel, colors);
+      result.emplace_back (rows.text (0), std::move (colors));
+    }
+  return result;
+}
+
 void
 save_color_preset (catalog_store &store, std::string_view panel,
                    std::string_view name, const color_preset &preset)

@@ -1120,6 +1120,7 @@ desk::modules ()
   hooks.current_photo = [this] (session_id session, version_id id)
     { return collection.current ({ session.value, id }); };
   hooks.monitor = [this] { return output ().device; };
+  hooks.toast = [this] (const auto &text) { toast (text); };
   return hooks;
 }
 

@@ -26,6 +26,41 @@ void delete_preset (GtkWidget *receiver, catalog_store &store,
 const char *workflow_preset_label (const operation_spec &spec,
                                    pixel_workflow choice);
 void prepare_presets (std::span<menu_action> entries, bool builtin = false);
+struct module_presets
+{
+  valid_edit root;
+  instance_id id;
+  settings initial;
+  bool mosaic, hide, first;
+};
+
+struct preset_entry
+{
+  std::string name;
+  std::variant<partial_settings, color_change> value;
+  bool builtin = false;
+  bool operator== (const preset_entry &) const = default;
+};
+
+struct preset_row
+{
+  menu_action menu;
+  preset_entry entry;
+};
+
+struct preset_rows
+{
+  std::vector<preset_row> choices;
+  std::vector<std::string> names;
+  std::string active;
+  bool personal = false;
+};
+
+preset_rows module_choices (catalog_store &store, const module_presets &input,
+                            const revision_resources &resources, bool wheel);
+std::vector<preset_row>
+color_choices (catalog_store &store, std::string_view panel, const edit &root);
+
 std::string update_preset_label (const std::string &name);
 void edit_preset (GtkWidget *receiver, catalog_store &store,
                   const valid_edit &root, instance_id target,

@@ -6,6 +6,7 @@
 */
 
 #include "ui/gui/presets.hpp"
+#include "catalog/catalog_facts.h"
 #include "ops/channelmixerrgb/settings.h"
 #include "ui/gtk_ffi.hpp"
 #include "ui/gui/desktop/input.h"
@@ -69,25 +70,28 @@ workflow_preset_label (const operation_spec &spec, pixel_workflow choice)
   return nullptr;
 }
 
-void
-prepare_presets (std::span<menu_action> entries, bool builtin)
+template <class Entry>
+static void
+_prepare (std::span<Entry> entries, bool builtin, auto menu)
 {
   // edit and delete use the last matching personal preset in catalog order
   if (!builtin)
     {
       bool matched = false;
-      for (auto &entry : entries | std::views::reverse)
+      for (auto &entry :
+           entries | std::views::reverse | std::views::transform (menu))
         if (entry.selected == true)
           entry.selected = !std::exchange (matched, true);
     }
-  const auto key = [] (const menu_action &entry)
+  const auto key = [menu] (const Entry &row)
     {
+      const auto &entry = std::invoke (menu, row);
       g_autofree char *folded = g_utf8_casefold (entry.label.c_str (), -1);
       g_autofree char *key = g_utf8_collate_key (folded, -1);
       return std::string (key);
     };
   std::ranges::stable_sort (entries, {}, key);
-  for (auto &entry : entries)
+  for (auto &entry : entries | std::views::transform (menu))
     {
       if (!entry.label.contains ('|'))
         continue;
@@ -107,6 +111,126 @@ prepare_presets (std::span<menu_action> entries, bool builtin)
             entry.label = text;
         }
     }
+}
+
+void
+prepare_presets (std::span<menu_action> entries, bool builtin)
+{
+  _prepare (entries, builtin, std::identity{});
+}
+
+preset_rows
+module_choices (catalog_store &store, const module_presets &input,
+                const revision_resources &resources, bool wheel)
+{
+  preset_rows rows;
+  auto &[choices, names, active, has_personal] = rows;
+  const auto &root = input.root;
+  const auto id = input.id;
+  const auto &initial = input.initial;
+  const auto *item = find_instance (*root, id);
+  const auto facts = read_metadata (store, root->source);
+
+  names = matching_presets (store, item->params.name, facts, &has_personal);
+  const auto &spec = operation (item->params.name);
+  const auto chosen = workflow (store);
+
+  // a disabled preset has a position on the wheel but no menu mark
+  const bool match = wheel || item->enabled;
+  const auto caption = [&] (std::string label, const partial_settings &preset)
+    {
+      if (preset.values == initial
+          && preset.keys.size () == initial.fields.size ()
+          && (!preset.blend
+              || *preset.blend
+                     == preset_blend{ .producer = preset.blend->producer }))
+        label += std::string (" ") + _ ("(default)");
+      return label;
+    };
+  if (!input.hide)
+    {
+      const preset_blend blend{ {},
+                                item->coverage,
+                                {},
+                                item->opacity,
+                                item->mode,
+                                item->blend_ev,
+                                item->blend_enabled };
+      const auto add = [&] (const char *name, partial_settings preset)
+        {
+          std::string label = _ (name);
+          if (std::ranges::contains (names, label))
+            label += _ (" (built-in)");
+          const bool selected = match && item->enabled == preset.enabled
+                                && item->params == preset.values
+                                && (!preset.blend || *preset.blend == blend);
+          choices.push_back (
+              { { caption (std::move (label), preset), {}, selected },
+                { name, std::move (preset), true } });
+        };
+      if (const auto *name = workflow_preset_label (spec, chosen);
+          name && !initial.name.empty ())
+        {
+          partial_settings preset{ initial, {}, true, preset_blend{} };
+          for (const auto &[key, value] : initial.fields)
+            preset.keys.push_back (key);
+          add (name, std::move (preset));
+        }
+      for (const auto &choice : spec.presets)
+        {
+          if ((spec.scene_default && !input.mosaic)
+              || !eligible (choice, facts, item->params, resources))
+            continue;
+          add (choice.label, builtin_preset (spec, choice));
+        }
+    }
+  _prepare (std::span (choices), true, &preset_row::menu);
+  const auto personal = choices.size ();
+
+  for (const auto &name : names)
+    {
+      auto current = load_preset (store, spec.name, name);
+      const auto after = apply_preset (*root, id, current);
+      const bool selected = match && after && **after == *root;
+      if (selected)
+        active = name;
+      choices.push_back ({ { caption (name, current), {}, selected },
+                           { name, std::move (current) } });
+    }
+  _prepare (std::span (choices).subspan (personal), false, &preset_row::menu);
+  const auto commands = choices.size ();
+  auto separator = choices.begin () + personal;
+  if (!input.first)
+    {
+      separator = std::rotate (choices.begin (), separator, choices.end ());
+      // the last matching radio item owns the menu's edit actions
+      if (std::ranges::any_of (
+              separator, choices.end (), [] (const preset_row &entry)
+                { return entry.menu.selected.value_or (false); }))
+        active.clear ();
+    }
+  if (personal && commands > personal)
+    separator->menu.section = true;
+
+  return rows;
+}
+
+std::vector<preset_row>
+color_choices (catalog_store &store, std::string_view panel, const edit &root)
+{
+  std::vector<preset_row> choices;
+  for (const auto &[name, colors] : color_presets (store, panel))
+    {
+      const bool selected
+          = (!colors.input || colors.input == root.color)
+            && (!colors.working || colors.working == root.working)
+            && (!colors.output
+                || colors.output
+                       == output_color{ root.output, root.output_profile });
+      choices.push_back ({ { name, {}, selected }, { name, colors } });
+    }
+  _prepare (std::span (choices), false, &preset_row::menu);
+  return choices;
 }
 
 std::string

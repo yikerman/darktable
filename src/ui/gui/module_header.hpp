@@ -59,6 +59,16 @@ inline const setting<int> header_buttons{
     { 7, N_ ("glide"), "glide" } }
 };
 
+struct preset_scroll
+{
+  gint64 last = 0;
+  int previous = 0;
+
+  int step (double dx, double dy, bool smooth, gint64 now);
+};
+
+void bind_preset_button (GtkWidget *button, std::function<void (int)> select);
+
 struct module_header
 {
   GtkWidget *heading, *menu;

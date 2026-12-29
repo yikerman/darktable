@@ -10,6 +10,7 @@
 #include "ui/gui/desktop/input.h"
 
 #include <algorithm>
+#include <cmath>
 #include <vector>
 
 namespace dt
@@ -88,6 +89,38 @@ struct button_visibility
 };
 }
 
+int
+preset_scroll::step (double dx, double dy, bool smooth, gint64 now)
+{
+  const int delta = int (std::abs (dx) > std::abs (dy) ? dx : dy);
+  // a swipe can rebound briefly on release. reversing a wheel is deliberate
+  if (!delta
+      || (smooth && previous && (delta > 0) != (previous > 0)
+          && now - last < 250 * G_TIME_SPAN_MILLISECOND))
+    return 0;
+  last = now;
+  return previous = delta;
+}
+
+void
+bind_preset_button (GtkWidget *button, std::function<void (int)> select)
+{
+  gtk::on (button, "clicked", [select] { select (0); });
+  bind_input (button,
+              { .secondary
+                = [button] (pointer_sample) { gtk_widget_activate (button); },
+                .scroll =
+                    [select = std::move (select), wheel = preset_scroll{}] (
+                        pointer_sample p, double dx, double dy) mutable
+                  {
+                    if (const auto delta = wheel.step (
+                            dx, dy, p.smooth, g_get_monotonic_time ()))
+                      select (delta);
+                    return true;
+                  },
+                .discrete = true });
+}
+
 GtkWidget *
 add_module_header_buttons (GtkWidget *heading, GtkWidget *menu,
                            std::function<void ()> reset, GtkWidget *multi,
@@ -151,8 +184,6 @@ add_module_header_buttons (GtkWidget *heading, GtkWidget *menu,
                       automatic ();
                       return true;
                     } });
-  bind_input (menu, { .secondary = [menu] (pointer_sample)
-                        { gtk_widget_activate (menu); } });
   return defaults;
 }
 

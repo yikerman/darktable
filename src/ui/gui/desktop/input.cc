@@ -64,6 +64,10 @@ _sample (GtkEventController *controller, double x, double y)
   if (auto *event = gtk_event_controller_get_current_event (controller))
     {
       point.modifiers = _modifiers (gdk_event_get_modifier_state (event));
+      // a discrete scroll controller reports wheel units even for a touchpad
+      if (gdk_event_get_event_type (event) == GDK_SCROLL)
+        point.smooth
+            = gdk_scroll_event_get_direction (event) == GDK_SCROLL_SMOOTH;
       if (auto *device = gdk_event_get_device (event);
           device && point.source != GDK_SOURCE_PEN)
         point.source = gdk_device_get_source (device);

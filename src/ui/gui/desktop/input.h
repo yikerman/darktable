@@ -28,6 +28,7 @@ struct pointer_sample
   GdkInputSource source = GDK_SOURCE_MOUSE;
   GdkScrollUnit unit = GDK_SCROLL_UNIT_WHEEL;
   unsigned button = GDK_BUTTON_PRIMARY;
+  bool smooth = false;
 };
 
 struct input_handlers
