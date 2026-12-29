@@ -251,7 +251,7 @@ mask_editor::mount_dock ()
   gtk_paned_set_wide_handle (split, true);
   gtk_widget_set_vexpand (GTK_WIDGET (split), true);
   gtk_box_append (box, GTK_WIDGET (split));
-  const auto part = [] (GtkBox *&content)
+  const auto part = [settings = preferences] (GtkBox *&content)
     {
       auto *scroll = GTK_SCROLLED_WINDOW (gtk_scrolled_window_new ());
       gtk_scrolled_window_set_policy (scroll, GTK_POLICY_NEVER,
@@ -260,7 +260,13 @@ mask_editor::mount_dock ()
       gtk_widget_add_css_class (GTK_WIDGET (scroll), "sidebar");
       content = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 0));
       gtk_scrolled_window_set_child (scroll, GTK_WIDGET (content));
-      bind_sidebar_scroll (scroll, false);
+      bind_sidebar_scroll (
+          scroll,
+          [settings]
+            {
+              return settings ? settings->get (sidebar_scroll_default)
+                              : sidebar_scroll_default.initial;
+            });
       return GTK_WIDGET (scroll);
     };
   gtk_paned_set_start_child (split, part (column));
@@ -381,6 +387,10 @@ mask_editor::remove_dock ()
       unbind_input (pin);
       gtk_overlay_remove_overlay (surface, pin);
     }
+  for (auto *content : { column, lower })
+    bind_sidebar_scroll (GTK_SCROLLED_WINDOW (gtk_widget_get_ancestor (
+                             GTK_WIDGET (content), GTK_TYPE_SCROLLED_WINDOW)),
+                         sidebar_scroll_default.initial);
   unbind_input (handle);
   unbind_input (title);
   const auto parent = gtk_widget_get_parent (dock.get ());

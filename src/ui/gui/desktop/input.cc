@@ -199,7 +199,13 @@ _primary (GtkGestureClick *gesture, int count, double x, double y,
 
 struct sidebar_scroll
 {
-  bool by_default;
+  std::function<bool ()> by_default;
+
+  bool
+  scrolls_panel (bool chord) const
+  {
+    return by_default () != chord;
+  }
 };
 constexpr auto invert = GdkModifierType (GDK_CONTROL_MASK | GDK_ALT_MASK);
 
@@ -214,14 +220,17 @@ _scroll (GtkEventControllerScroll *scroll, double dx, double dy,
   point.unit = gtk_event_controller_scroll_get_unit (scroll);
   // gtk.c:595 - a control receives the unmodified step when Ctrl+Alt
   // has already selected the destination of the scroll
-  if (point.modifiers == invert)
-    for (auto *parent = gtk_widget_get_parent (
-             gtk_event_controller_get_widget (GTK_EVENT_CONTROLLER (scroll)));
-         parent; parent = gtk_widget_get_parent (parent))
-      if (const auto *mode = gtk::attached<sidebar_scroll> (parent))
+  const bool chord = point.modifiers == invert;
+  if (chord || !point.modifiers)
+    for (auto *widget
+         = gtk_event_controller_get_widget (GTK_EVENT_CONTROLLER (scroll));
+         widget && !GTK_IS_NATIVE (widget);
+         widget = gtk_widget_get_parent (widget))
+      if (const auto *mode = gtk::attached<sidebar_scroll> (widget))
         {
-          if (mode->by_default)
-            point.modifiers = {};
+          if (mode->scrolls_panel (chord))
+            return false;
+          point.modifiers = {};
           break;
         }
   return state->handlers.scroll (point, dx, dy);
@@ -270,27 +279,37 @@ _detach (GtkWidget *widget)
 }
 
 void
+bind_sidebar_scroll (GtkScrolledWindow *sidebar,
+                     std::function<bool ()> scroll_by_default)
+{
+  auto *content = gtk_scrolled_window_get_child (sidebar);
+  if (auto *mode = gtk::attached<sidebar_scroll> (content))
+    {
+      mode->by_default = std::move (scroll_by_default);
+      return;
+    }
+  auto &mode
+      = gtk::attach<sidebar_scroll> (content, std::move (scroll_by_default));
+  // gtk.c:3473 - controls inside the viewport get the wheel before the gate
+  auto *gate = gtk_event_controller_scroll_new (
+      GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES);
+  gtk_event_controller_set_propagation_phase (gate, GTK_PHASE_BUBBLE);
+  gtk::on (gate, "scroll",
+           [&mode] (GtkEventControllerScroll *scroll, double, double)
+             {
+               const auto mods
+                   = _modifiers (gtk_event_controller_get_current_event_state (
+                       GTK_EVENT_CONTROLLER (scroll)));
+               return !mode.scrolls_panel (mods == invert);
+             });
+  gtk_widget_add_controller (content, gate);
+}
+
+void
 bind_sidebar_scroll (GtkScrolledWindow *sidebar, bool scroll_by_default)
 {
-  gtk::attach<sidebar_scroll> (sidebar, scroll_by_default);
-  bind_input (
-      GTK_WIDGET (sidebar),
-      { .scroll =
-            [sidebar, scroll_by_default] (pointer_sample p, double, double dy)
-          {
-            if (p.modifiers
-                != (scroll_by_default ? GdkModifierType{} : invert))
-              return false;
-            auto *adjustment = gtk_scrolled_window_get_vadjustment (sidebar);
-            const auto unit
-                = p.unit == GDK_SCROLL_UNIT_WHEEL
-                      ? gtk_adjustment_get_step_increment (adjustment)
-                      : 1.;
-            gtk_adjustment_set_value (
-                adjustment, gtk_adjustment_get_value (adjustment) + dy * unit);
-            return true;
-          },
-        .capture = true });
+  bind_sidebar_scroll (sidebar,
+                       [scroll_by_default] { return scroll_by_default; });
 }
 
 void

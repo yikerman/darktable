@@ -30,12 +30,6 @@ const setting<bool> scroll_top{
   "lighttable/ui", "scroll_to_module",
   N_ ("scroll utility modules to the top when expanded")
 };
-const setting<bool> scroll_default{
-  .group = "darkroom/ui",
-  .key = "sidebar_scroll_default",
-  .label = N_ ("mouse wheel scrolls modules side panel by default"),
-  .first_run = welcome_page::scrolling
-};
 const setting<bool> always{ "ui", "panel_scrollbars_always_visible",
                             N_ ("always show panels' scrollbars"), true };
 const setting<int> duration{ "darkroom/ui",
@@ -51,7 +45,7 @@ workspace_preferences ()
 {
   return { "panels",
            N_ ("panels"),
-           { &single, &scroll_top, &scroll_default, &always, &duration,
+           { &single, &scroll_top, &sidebar_scroll_default, &always, &duration,
              &hide_defaults },
            [] (desk &d) { d.panels ().configure (); } };
 }
@@ -99,7 +93,7 @@ panel_host::configure ()
       gtk_scrolled_window_set_policy (
           scroll, GTK_POLICY_AUTOMATIC,
           settings.get (always) ? GTK_POLICY_ALWAYS : GTK_POLICY_AUTOMATIC);
-      bind_sidebar_scroll (scroll, settings.get (scroll_default));
+      bind_sidebar_scroll (scroll, settings.get (sidebar_scroll_default));
     }
   for (auto &p : panels)
     if (p->body)

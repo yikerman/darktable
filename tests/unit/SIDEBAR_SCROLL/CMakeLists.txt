@@ -1,0 +1,7 @@
+dt_gtk_test(SIDEBAR_SCROLL sidebar.cc dt_input)
+if(BUILD_DESKTOP)
+  dt_gtk_run(SIDEBAR_SCROLL_2X env GDK_SCALE=2 $<TARGET_FILE:test_SIDEBAR_SCROLL>)
+  dt_gtk_test(SIDEBAR_SCROLL_HOSTS hosts.cc TIFF::TIFF)
+  dt_desktop(test_SIDEBAR_SCROLL_HOSTS)
+  dt_gtk_run(SIDEBAR_SCROLL_HOSTS_2X env GDK_SCALE=2 $<TARGET_FILE:test_SIDEBAR_SCROLL_HOSTS>)
+endif()

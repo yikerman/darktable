@@ -61,6 +61,13 @@ inline const setting<bool> allow_editing_crop{
   N_ ("allow editing raw cropping boundaries")
 };
 
+inline const setting<bool> sidebar_scroll_default{
+  .group = "darkroom/ui",
+  .key = "sidebar_scroll_default",
+  .label = N_ ("mouse wheel scrolls modules side panel by default"),
+  .first_run = welcome_page::scrolling
+};
+
 using any_setting
     = std::variant<const setting<bool> *, const setting<int> *,
                    const setting<double> *, const setting<std::string> *>;
