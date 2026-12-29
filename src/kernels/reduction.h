@@ -22,7 +22,8 @@ lightness_bin (Halide::Expr l, Halide::Expr last)
 template <typename Histogram>
 void
 schedule_histogram (const Halide::Target &target, Histogram &bins,
-                    Halide::Var i, Halide::RDom r)
+                    Halide::Var i, Halide::RDom r, int lanes = 128,
+                    Halide::Expr rows = 16)
 {
   using namespace Halide;
   Var ii;
@@ -34,7 +35,7 @@ schedule_histogram (const Halide::Target &target, Histogram &bins,
       RVar group, row;
       Func partial
           = bins.update ()
-                .split (r.y, group, row, 16, TailStrategy::GuardWithIf)
+                .split (r.y, group, row, rows, TailStrategy::GuardWithIf)
                 .rfactor (group, stripe);
       partial.compute_root ().gpu_tile (i, stripe, ii, lane, 16, 16,
                                         TailStrategy::GuardWithIf);
@@ -48,7 +49,7 @@ schedule_histogram (const Halide::Target &target, Histogram &bins,
       bins.update ().atomic ().gpu_tile (r.x, r.y, xi, yi, 16, 16,
                                          TailStrategy::GuardWithIf);
     }
-  bins.gpu_tile (i, ii, 128, TailStrategy::GuardWithIf);
+  bins.gpu_tile (i, ii, lanes, TailStrategy::GuardWithIf);
 }
 
 template <typename Histogram>

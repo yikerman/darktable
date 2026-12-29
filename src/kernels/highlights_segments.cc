@@ -157,6 +157,16 @@ public:
 // 0 and 1 are zero for background and unassigned cells
 constexpr int border_bit = 0x40000;
 
+void
+_schedule_components (const Target &target, Func &bins, Var id, RDom sites)
+{
+  // each Metal stripe needs a partial result per component and channel.
+  // limit replication on narrow crops as well as large photographs
+  const Expr stripes = min (sites.x.extent (), 256);
+  const Expr rows = (sites.y.extent () - 1) / stripes + 1;
+  dt::schedule_histogram (target, bins, id, sites, 64, rows);
+}
+
 class Candidates : public Generator<Candidates>
 {
 public:
@@ -241,13 +251,7 @@ public:
       {
         f.compute_root ();
         if (get_target ().has_gpu_feature ())
-          {
-            Var lane;
-            RVar xi, yi;
-            f.gpu_tile (id, lane, 64, TailStrategy::GuardWithIf);
-            f.update ().atomic ().gpu_tile (r.x, r.y, xi, yi, 16, 16,
-                                            TailStrategy::GuardWithIf);
-          }
+          _schedule_components (get_target (), f, id, r);
         else
           f.update ().parallel (c);
       }
@@ -308,10 +312,7 @@ public:
     if (get_target ().has_gpu_feature ())
       {
         Var lane;
-        RVar xi, yi;
-        maxima.gpu_tile (id, lane, 64, TailStrategy::GuardWithIf);
-        maxima.update ().atomic ().gpu_tile (site.x, site.y, xi, yi, 16, 16,
-                                             TailStrategy::GuardWithIf);
+        _schedule_components (get_target (), maxima, id, site);
         depths.gpu_tile (id, lane, 64, TailStrategy::GuardWithIf);
       }
 
