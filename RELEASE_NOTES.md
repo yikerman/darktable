@@ -89,6 +89,12 @@ changes (where available).
 
 ## Other Changes
 
+- Keep clipping indicators aligned with lens corrections without
+  brightening them or adding colored edges.
+
+- Hover over a slider to see the value at the pointer. Near the ends
+  of a restricted range, the tooltip also shows the full limits.
+
 - Keep canceled automation commands from starting a file transfer on
   shutdown. Record the export date for files already written.
 
