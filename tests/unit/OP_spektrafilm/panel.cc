@@ -167,11 +167,33 @@ main ()
   require_film (reopened.editor.current ()->stack.front ().params
                     == operation_values (read ())
                 && reopened.resources.assets.contains (valid));
+  std::filesystem::remove (folder / "profiles" / "paper.json");
+  const auto direct = c.own_asset (ops::film::pin (folder));
+  ops::spektrafilm_settings scan{ .pack = direct,
+                                  .film = "kodak_gold_200",
+                                  .scan_film = true };
+  require_film (actions.send (editor.id (), replace_settings{ id, scan })
+                == action_result::changed);
+  settle ();
+  std::filesystem::remove_all (folder);
+  auto *paper = GTK_DROP_DOWN (find (panel.widget, "paper"));
+  require_film (paper && !gtk_widget_get_visible (notice));
+  gtk_drop_down_set_selected (paper, 1);
+  require_film (!read ().scan_film && read ().pack == direct
+                && gtk_widget_get_visible (notice)
+                && std::string_view (gtk_label_get_text (GTK_LABEL (notice)))
+                       .contains ("no print paper"));
+  gtk_drop_down_set_selected (paper, 0);
+  require_film (read ().scan_film && read ().pack == direct
+                && !gtk_widget_get_visible (notice));
   auto *slider = find (panel.widget, "exposure_ev");
   auto keep = gtk::hold (slider);
+  // leave this binding while the panel still awaits a different pack
+  replace (published.id ());
   panel.unbind ();
   const auto before = editor.current ();
   gtk_spin_button_set_value (bauhaus::entry (slider), 2);
   settle ();
-  require_film (before == editor.current ());
+  require_film (before == editor.current ()
+                && read ().pack == published.id ());
 }

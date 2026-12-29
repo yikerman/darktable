@@ -9,6 +9,7 @@
 #include "codecs/icc.h"
 #include "codecs/input.h"
 #include "runtime/photo.h"
+#include "session/prepare_import.h"
 #include "ui/bauhaus/controls.h"
 #include "ui/dtgtk/paint.hpp"
 #include "ui/gui/metadata_tags.hpp"
@@ -902,10 +903,13 @@ darkroom::reset_history (session_id id, const valid_edit &before)
   fresh.working = default_working;
   fresh.output = before->output;
   fresh.output_profile = before->output_profile;
+  const auto film = image->actions.film_pack;
   auto initial = catalog_detail::apply_defaults (
       store, checked (validate_order (std::move (fresh))),
       read_metadata (store, before->source),
       geometry_of (original_frame (shown->source ())));
+  if (film)
+    initial.supply (film_asset (*film));
   const bool name_automatically = host.preferences
                                       ? host.preferences->get (automatic_name)
                                       : automatic_name.initial;

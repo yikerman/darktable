@@ -7,6 +7,8 @@
 
 #include "session/edit_switch.h"
 #include "catalog/activity.h"
+#include "catalog/catalog_facts.h"
+#include "ops/spektrafilm/pack.h"
 #include "runtime/photo.h"
 
 namespace dt
@@ -157,6 +159,10 @@ edit_switch::poll_open ()
           camera_exposure (opened.source.facts));
       next->document.editor.bind_frame (
           geometry_of (original_frame (opened.source)));
+      if (opened.film_pack)
+        next->document.own (opened.film_pack->file);
+      next->actions.film_pack = std::move (opened.film_pack);
+      next->actions.film_preference = std::move (opened.film_preference);
       bound = std::move (next);
       edited_on_open = opened.edited;
       bound->actions.gesture_ended = wake;
@@ -164,8 +170,13 @@ edit_switch::poll_open ()
     }
   if (!loading)
     {
+      // the selected default belongs to the darkroom, independently of
+      // the stock and table recorded in any photograph
       loading = workers.submit (
-          [path = path, version = *pending] (std::stop_token stop)
+          [path = path, version = *pending,
+           installed = bound ? bound->actions.film_pack : std::nullopt,
+           previous = bound ? bound->actions.film_preference
+                            : std::string{}] (std::stop_token stop)
             {
               check_canceled (stop);
               auto store = catalog_store::read_only (path);
@@ -178,8 +189,14 @@ edit_switch::poll_open ()
               check_canceled (stop);
               if (!data.version.head)
                 data.root = initial_edit (source);
+              auto preferred = saved_settings (store, "workflow")["asset"];
+              auto pack = installed && preferred == previous
+                              ? installed
+                              : ops::film::default_pack (preferred);
+              check_canceled (stop);
               return opened_image{ std::move (data), std::move (source),
-                                   edited };
+                                   edited, std::move (pack),
+                                   std::move (preferred) };
             },
           wake);
       if (!loading)

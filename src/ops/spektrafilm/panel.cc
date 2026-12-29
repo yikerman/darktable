@@ -15,6 +15,7 @@
 #include <cmath>
 #include <format>
 #include <glib/gi18n.h>
+#include <ranges>
 
 namespace dt::ops
 {
@@ -58,6 +59,7 @@ struct loaded
 {
   std::optional<pinned_asset> asset{};
   film::inventory index{};
+  bool printing = false;
   std::optional<film::release> update{};
   std::vector<film::method_source> methods{};
   std::optional<film::method_source> selection{};
@@ -79,12 +81,11 @@ struct panel : std::enable_shared_from_this<panel>
   std::optional<gesture> drag{};
   std::vector<film::method_source> remembered{};
   std::optional<edit_session::snapshot> switching{};
-  gtk::connections links{}, body{};
+  gtk::connections links{};
   gtk::wakeup ready{ [this] { done (); } };
-  gtk::source bind{}, rebuild{};
   std::shared_ptr<const edit_session::snapshot> pending{};
   bool bound = true, showing = false, quick = false, pick_scale = false;
-  std::string emulsion{}, paper{};
+  std::string emulsion{};
   explicit panel (const panel_context &context, instance_id target, bool small)
       : c (context), id (target), quick (small)
   {
@@ -94,7 +95,8 @@ struct panel : std::enable_shared_from_this<panel>
   {
     if (!bound || showing || !current || !c.find (id))
       return;
-    p.fields.at ("pack") = current->asset->id ();
+    if (current->printing || p.get<bool> ("scan_film"))
+      p.fields.at ("pack") = current->asset->id ();
     c.actions.send (c.editor.id (),
                     replace_settings{ id, std::move (p), drag });
   }
@@ -115,27 +117,19 @@ struct panel : std::enable_shared_from_this<panel>
       c.actions.send (c.editor.id (), end_drag{ *end, cancel });
   }
   void
-  clear ()
+  show_controls (bool visible)
   {
-    rebuild = {};
-    body.clear ();
-    for (auto *w : sliders)
-      bauhaus::set_change (w, {});
-    sliders.clear ();
-    controls.clear ();
-    while (auto *w = gtk_widget_get_first_child (main))
-      gtk_box_remove (GTK_BOX (main), w);
-    book = page = update = check = nullptr;
+    gtk_widget_set_visible (main, visible);
+    // a quick control can be mounted outside the module body
+    for (const auto &[key, w] : controls)
+      gtk_widget_set_visible (w, visible);
   }
   void
   unbind ()
   {
     bound = false;
     links.clear ();
-    body.clear ();
     pending.reset ();
-    bind = {};
-    rebuild = {};
     if (reading)
       reading->cancel ();
     if (measuring)
@@ -199,18 +193,8 @@ struct panel : std::enable_shared_from_this<panel>
   {
     if (std::string_view (key) == "upsampling")
       {
-        std::vector<bauhaus::option> choices;
-        for (const auto &m : current->methods)
-          {
-            const bool duplicate
-                = std::ranges::count (current->methods, m.id,
-                                      &film::method_source::id)
-                  > 1;
-            choices.emplace_back (
-                int (choices.size ()),
-                duplicate ? std::format ("{} ({:08x})", m.id, m.hash) : m.id);
-          }
-        append (parent, choice (key, _ ("spectral upsampling"), choices, 0));
+        append (parent,
+                choice (key, _ ("spectral upsampling"), { { 0, "" } }, 0));
         return;
       }
     const auto &fields = operation (params::name).fields;
@@ -219,31 +203,14 @@ struct panel : std::enable_shared_from_this<panel>
     GtkWidget *w = nullptr;
     if (auto value = std::get_if<float> (&f.initial))
       {
-        auto range = field_limits (f);
-        auto p = present (c.find<params> (id));
-        const auto &stock = current->index.negative (p);
-        const auto *medium = current->index.paper (p);
         const std::string_view k = key;
-        if (k == "couplers_diffusion_um")
-          range.reset = stock.spread;
-        if (k == "couplers_tail_um")
-          range.reset = stock.tail;
-        if (k == "couplers_tail_weight")
-          range.reset = stock.weight;
-        if (auto *dev = k == "development_min"         ? &stock
-                        : k == "print_development_min" ? medium
-                                                       : nullptr;
-            dev && dev->times.size () > 1)
-          {
-            range.reset = dev->development ();
-            range.soft_max = std::ranges::max (dev->times);
-          }
         w = bauhaus::slider (
-            _ (f.label), range, *value,
+            _ (f.label), field_limits (f), *value,
             [weak = weak_from_this (), key] (drag_phase phase, double value)
               {
                 auto owner = weak.lock ();
-                if (!owner || !owner->bound || !owner->c.find (owner->id))
+                if (!owner || !owner->bound || !owner->current
+                    || !owner->c.find (owner->id))
                   return;
                 if (phase == drag_phase::begin)
                   owner->drag = owner->c.actions.begin (owner->c.editor.id (),
@@ -261,7 +228,7 @@ struct panel : std::enable_shared_from_this<panel>
           {
             auto *picker = bauhaus::add_picker (w, _ ("pick a white point"));
             gtk_widget_set_sensitive (picker, bool (c.pick_area) && c.workers);
-            body.push_back (gtk::connect (
+            links.push_back (gtk::connect (
                 picker, "clicked", [this, picker, scale = k == "output_scale"]
                   { pick (picker, scale); }));
           }
@@ -269,7 +236,7 @@ struct panel : std::enable_shared_from_this<panel>
     else if (std::holds_alternative<bool> (f.initial))
       {
         w = gtk_check_button_new_with_label (_ (f.label));
-        body.push_back (gtk::connect (
+        links.push_back (gtk::connect (
             w, "toggled", [this, key] (GtkCheckButton *toggle)
               { edit (key, bool (gtk_check_button_get_active (toggle))); }));
       }
@@ -403,7 +370,7 @@ struct panel : std::enable_shared_from_this<panel>
             = c.preferences && c.preferences->text (group, pref) == "1";
         gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (title), expand);
         gtk_widget_set_visible (content, expand);
-        body.push_back (gtk::connect (
+        links.push_back (gtk::connect (
             title, "toggled",
             [this, content, pref] (GtkToggleButton *b)
               {
@@ -415,7 +382,7 @@ struct panel : std::enable_shared_from_this<panel>
       }
     for (auto key : keys)
       control (content, key);
-    body.push_back (gtk::connect (
+    links.push_back (gtk::connect (
         reset, "clicked",
         [this, keys]
           {
@@ -439,35 +406,19 @@ struct panel : std::enable_shared_from_this<panel>
           }));
   }
   void
-  build (const params &p)
+  build ()
   {
-    const auto &index = current->index;
-    const auto *print = index.paper (p);
-    emulsion = index.negative (p).id;
-    paper = print ? print->id : "";
-    const auto active
-        = book ? gtk_notebook_get_current_page (GTK_NOTEBOOK (book)) : 0;
-    clear ();
     if (quick)
       {
         control (main, "exposure_ev");
         return;
       }
-    std::vector<bauhaus::option> films,
-        papers{ { -1, print ? std::format ("{} ({})", _ ("auto"), print->name)
-                            : _ ("auto") },
-                { -2, _ ("none") } },
-        sizes;
-    for (size_t i = 0; i < index.stocks.size (); ++i)
-      {
-        const auto &stock = index.stocks[i];
-        (stock.paper ? papers : films).emplace_back (int (i), stock.name);
-      }
+    std::vector<bauhaus::option> sizes;
     for (auto f : formats)
       sizes.emplace_back (int (sizes.size ()), _ (f.label));
     sizes.emplace_back (custom, _ ("custom"));
-    append (main, choice ("film", _ ("film stock"), films, films.front ().id));
-    append (main, choice ("paper", _ ("print paper"), papers, -1));
+    append (main, choice ("film", _ ("film stock"), { { 0, "" } }, 0));
+    append (main, choice ("paper", _ ("print paper"), { { -1, "" } }, -1));
     append (main, choice ("format", _ ("format"), sizes, 1));
     control (main, "film_format_mm");
     book = gtk_notebook_new ();
@@ -532,8 +483,36 @@ struct panel : std::enable_shared_from_this<panel>
     check = gtk_button_new_with_label (_ ("check for data pack updates"));
     append (gtk_widget_get_parent (controls.at ("upsampling")), update);
     append (gtk_widget_get_parent (controls.at ("upsampling")), check);
-    body.push_back (gtk::connect (check, "clicked", [this] { start (true); }));
-    gtk_notebook_set_current_page (GTK_NOTEBOOK (book), active);
+    links.push_back (
+        gtk::connect (check, "clicked", [this] { start (true); }));
+  }
+
+  void
+  populate ()
+  {
+    if (controls.empty ())
+      build ();
+    show_controls (true);
+    if (quick)
+      return;
+    emulsion.clear ();
+    const auto &index = current->index;
+    std::vector<bauhaus::option> films, methods;
+    for (const auto &[i, stock] : std::views::enumerate (index.stocks))
+      if (!stock.paper)
+        films.emplace_back (int (i), stock.name);
+    bauhaus::set_choices (controls.at ("film"), films,
+                          int (&index.negative ({}) - index.stocks.data ()));
+    for (const auto &m : current->methods)
+      {
+        const bool duplicate = std::ranges::count (current->methods, m.id,
+                                                   &film::method_source::id)
+                               > 1;
+        methods.emplace_back (
+            int (methods.size ()),
+            duplicate ? std::format ("{} ({:08x})", m.id, m.hash) : m.id);
+      }
+    bauhaus::set_choices (controls.at ("upsampling"), methods, 0);
   }
   void
   refresh (const instance &item)
@@ -547,8 +526,7 @@ struct panel : std::enable_shared_from_this<panel>
         requested = p.pack;
         if (!current || !p.pack || current->asset->id () != p.pack)
           {
-            bind = {};
-            clear ();
+            show_controls (false);
             current.reset ();
             start (false);
             return;
@@ -556,38 +534,30 @@ struct panel : std::enable_shared_from_this<panel>
       }
     if (!current)
       return;
-    if (item.enabled && !p.pack && !quick)
-      {
-        bind = gtk::idle (
-            [this]
-              {
-                if (bound && current)
-                  if (auto *now = c.find (id);
-                      now && now->enabled && !now->params.as<params> ().pack)
-                    send (now->params);
-              });
-      }
     showing = true;
+    const bool missing_paper = !p.scan_film && !current->printing;
+    if (missing_paper)
+      gtk_label_set_text (
+          GTK_LABEL (notice),
+          _ ("no print paper available - select none to scan the film"));
+    gtk_widget_set_visible (notice, missing_paper);
     const auto &idx = current->index;
     const auto &selected = idx.negative (p);
     const auto *print = idx.paper (p);
-    if (controls.empty ())
-      build (p);
-    else if (emulsion != selected.id || paper != (print ? print->id : ""))
-      // GTK is still notifying the old stock selector
-      rebuild = gtk::idle (
-          [this]
-            {
-              if (bound && current)
-                if (auto *now = c.find (id))
-                  {
-                    showing = true;
-                    build (now->params.as<params> ());
-                    showing = false;
-                    refresh (*now);
-                  }
-            });
-    gtk_widget_set_visible (main, true);
+    if (!quick && emulsion != selected.id)
+      {
+        emulsion = selected.id;
+        const auto *target = idx.paper ({ .film = selected.id });
+        std::vector<bauhaus::option> papers{
+          { -2, _ ("none (scan the film)") },
+          { -1, target ? std::format ("{} ({})", _ ("auto"), target->name)
+                       : _ ("auto (follow film stock)") }
+        };
+        for (const auto &[i, stock] : std::views::enumerate (idx.stocks))
+          if (stock.paper)
+            papers.emplace_back (int (i), stock.name);
+        bauhaus::set_choices (controls.at ("paper"), papers, -1);
+      }
     for (auto &field : operation (params::name).fields)
       {
         auto it = controls.find (field.key);
@@ -596,7 +566,25 @@ struct panel : std::enable_shared_from_this<panel>
         auto *w = it->second;
         const auto &v = item.params.fields.at (field.key);
         if (auto *value = std::get_if<float> (&v))
-          bauhaus::set_value (w, *value);
+          {
+            auto range = field_limits (field);
+            const std::string_view k = field.key;
+            if (k == "couplers_diffusion_um")
+              range.reset = selected.spread;
+            if (k == "couplers_tail_um")
+              range.reset = selected.tail;
+            if (k == "couplers_tail_weight")
+              range.reset = selected.weight;
+            if (auto *dev = k == "development_min"         ? &selected
+                            : k == "print_development_min" ? print
+                                                           : nullptr;
+                dev && dev->times.size () > 1)
+              {
+                range.reset = dev->development ();
+                range.soft_max = std::ranges::max (dev->times);
+              }
+            bauhaus::set_value (w, *value, range);
+          }
         else if (auto *flag = std::get_if<bool> (&v))
           gtk_check_button_set_active (GTK_CHECK_BUTTON (w), *flag);
         else if (auto *choice = std::get_if<int32_t> (&v))
@@ -625,6 +613,8 @@ struct panel : std::enable_shared_from_this<panel>
         for (const auto &[key, w] : controls)
           {
             bool enabled = true;
+            if (key == "upsampling")
+              enabled = current->methods.size () > 1;
             if (key == "paper")
               enabled = !selected.positive;
             if (key == "adaptation_surface" || key == "adaptation_bandwidth")
@@ -677,16 +667,19 @@ struct panel : std::enable_shared_from_this<panel>
                                "controls appear once one is"));
         return;
       }
-    switching = selection ? std::optional (c.editor.current ()) : std::nullopt;
+    switching = selection || (fetch && !current)
+                    ? std::optional (c.editor.current ())
+                    : std::nullopt;
     const auto key = selection ? selection->pinned : requested;
     auto file = key ? std::optional (c.asset (*key)) : std::nullopt;
+    const auto installed = !selection && !requested && !fetch
+                               ? c.actions.film_pack
+                               : std::nullopt;
     auto pref = [&] (const char *key, const char *value)
       {
         return c.preferences ? c.preferences->text (group, key, value)
                              : std::string (value);
       };
-    std::filesystem::path path = std::filesystem::path (g_get_user_data_dir ())
-                                 / "darktable" / "spektrafilm";
     gtk_widget_set_visible (notice, !current);
     gtk_widget_set_visible (button, !current);
     gtk_label_set_text (GTK_LABEL (notice), fetch ? _ ("fetching manifest")
@@ -695,11 +688,12 @@ struct panel : std::enable_shared_from_this<panel>
     if (check)
       gtk_widget_set_sensitive (check, false);
     reading = c.workers->submit (
-        [file, path, fetch, selection, small = quick,
+        [file, fetch, selection, installed, small = quick,
          repo = pref ("repository", "darktable-org/darktable-spektrafilm"),
          ref = pref ("ref", "main"), preferred = pref ("default_pack", ""),
          checking = current && !current->update] (std::stop_token stop)
           {
+            const auto path = film::directory ();
             loaded result;
             if (fetch)
               {
@@ -713,6 +707,8 @@ struct panel : std::enable_shared_from_this<panel>
               }
             else if (file)
               result.asset = file;
+            else if (installed)
+              result.asset = installed->file;
             else if (selection)
               result.asset
                   = film::pin (selection->directory, selection->published);
@@ -720,7 +716,11 @@ struct panel : std::enable_shared_from_this<panel>
               result.asset = film::installed (path, preferred);
             if (result.asset)
               {
-                result.index = film::inspect (film::unpack (*result.asset));
+                const auto files = film::unpack (*result.asset);
+                result.index = film::inspect (files);
+                result.printing = installed
+                                      ? installed->printing
+                                      : film::can_print (files, result.index);
                 if (selection)
                   {
                     auto found = std::ranges::find (result.index.tables,
@@ -792,7 +792,7 @@ struct panel : std::enable_shared_from_this<panel>
             auto methods = std::move (result.methods);
             combine (result, std::move (methods));
             current = std::move (result);
-            emulsion.clear ();
+            populate ();
             send (*p);
             return;
           }
@@ -811,7 +811,7 @@ struct panel : std::enable_shared_from_this<panel>
                 if (result.asset)
                   {
                     combine (*current, std::move (result.methods));
-                    emulsion.clear ();
+                    populate ();
                     refresh (*c.find (id));
                   }
                 gtk_label_set_text (
@@ -833,18 +833,27 @@ struct panel : std::enable_shared_from_this<panel>
             return;
           }
         c.own_asset (*result.asset);
+        if (!requested)
+          c.actions.film_pack
+              = film::installation{ *result.asset, result.printing };
         auto methods = std::move (result.methods);
         combine (result, std::move (methods));
         current = std::move (result);
         gtk_widget_set_visible (button, false);
         gtk_widget_set_visible (notice, false);
-        refresh (*c.find (id));
+        populate ();
+        const auto &item = present (c.find (id));
+        if (switching == c.editor.current () && !requested && item.enabled)
+          send (item.params);
+        else
+          refresh (item);
       }
     catch (const std::exception &e)
       {
         if (current)
           refresh (*c.find (id));
-        gtk_label_set_text (GTK_LABEL (update ? update : notice), e.what ());
+        gtk_label_set_text (GTK_LABEL (current && update ? update : notice),
+                            e.what ());
       }
   }
 };
@@ -862,6 +871,10 @@ make_panel (const panel_context &c, instance_id id, bool quick)
   append (s->root, s->main);
   s->links.push_back (gtk::connect (s->button, "clicked",
                                     [p = s.get ()] { p->start (true); }));
+  // quick access projects the fields synchronously, before the worker reply
+  if (s->requested || c.actions.film_pack)
+    s->build ();
+  s->show_controls (false);
   s->start (false);
   return { s->root, [s] { s->unbind (); },
            [s] (const instance &item) { s->refresh (item); }, s->button,

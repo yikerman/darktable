@@ -12,6 +12,7 @@
 #include "codecs/geotags.h"
 #include "codecs/input.h"
 #include "core/work_queue.h"
+#include "ops/spektrafilm/pack.h"
 #include "runtime/photo.h"
 
 #include <algorithm>
@@ -21,13 +22,58 @@
 
 namespace dt
 {
+operation_asset
+film_asset (const ops::film::installation &pack)
+{
+  return { ops::spektrafilm_settings::name, "pack", pack.file,
+           pack.printing ? "" : "scan_film" };
+}
+
+prepared_defaults
+import_assets::prepare (const valid_edit &basic, const metadata_fields &facts,
+                        source_geometry original)
+{
+  std::optional<initial_recipe> recipe;
+  if (store)
+    {
+      recipe = catalog_detail::apply_defaults (*store, basic, facts, original);
+      for (auto &[id, file] : recipe->resources.assets)
+        file = shared.try_emplace (id, file).first->second;
+      if (!recipe->unbound (ops::spektrafilm_settings::name, "pack"))
+        return std::move (*recipe);
+    }
+  if (!searched)
+    {
+      auto preferred = store ? saved_settings (*store, "workflow")["asset"]
+                             : std::string{};
+      if (auto file = ops::film::default_pack (preferred))
+        captured = film_asset (*file);
+      searched = true;
+    }
+  if (recipe)
+    {
+      if (captured)
+        recipe->supply (*captured);
+      return std::move (*recipe);
+    }
+  if (captured)
+    return *captured;
+  return {};
+}
+
 void
 set_output (photo_import &photo, dt_colorspaces_color_profile_type_t type)
 {
-  edit next = *photo.defaults;
-  next.output.type = type;
-  next.output.peak = bind_target (next.output).settings.peak;
-  photo.defaults = checked (validate_order (std::move (next)));
+  const auto assign = [type] (valid_edit &root)
+    {
+      edit next = *root;
+      next.output.type = type;
+      next.output.peak = bind_target (next.output).settings.peak;
+      root = checked (validate_order (std::move (next)));
+    };
+  assign (photo.defaults);
+  if (auto *recipe = std::get_if<initial_recipe> (&photo.prepared))
+    assign (recipe->root);
 }
 
 import_file
@@ -56,6 +102,18 @@ prepare_import (const std::filesystem::path &file, std::stop_token stop,
 
 photo_import
 prepare_import (const import_file &file, std::stop_token stop,
+                import_rating rating, import_assets *assets)
+{
+  auto photo = inspect_import (file, stop, rating);
+  import_assets local;
+  photo.prepared
+      = (assets ? *assets : local).prepare (photo.defaults, photo.metadata);
+  check_canceled (stop);
+  return photo;
+}
+
+photo_import
+inspect_import (const import_file &file, std::stop_token stop,
                 import_rating rating)
 {
   check_canceled (stop);

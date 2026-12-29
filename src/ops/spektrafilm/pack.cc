@@ -389,6 +389,34 @@ installed (const fs::path &root, const std::string &preferred)
   const auto &first = all.front ();
   return pin (first.directory, first.published);
 }
+fs::path
+directory ()
+{
+  return fs::path (g_get_user_data_dir ()) / "darktable" / "spektrafilm";
+}
+
+// a missing or unreadable installation must not block opening the original
+std::optional<installation>
+default_pack (const std::string &preferred)
+{
+  try
+    {
+      auto file = installed (directory (), preferred);
+      if (!file)
+        return {};
+      const auto files = unpack (*file);
+      return installation{ *file, can_print (files, inspect (files)) };
+    }
+  catch (const fs::filesystem_error &)
+    {
+      return {};
+    }
+  catch (const std::logic_error &)
+    {
+      return {};
+    }
+}
+
 std::vector<method_source>
 installed_methods (const fs::path &root, const std::string &preferred)
 {

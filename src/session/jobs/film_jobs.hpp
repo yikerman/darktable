@@ -63,7 +63,8 @@ import_thumbnail (catalog_store &catalog, const import_candidate &file,
                   const import_options &settings = {});
 photo_import prepare_photo_import (const import_file &file,
                                    const import_options &settings,
-                                   std::stop_token stop = {});
+                                   std::stop_token stop = {},
+                                   import_assets *assets = nullptr);
 std::string import_datetime (std::string value);
 
 struct import_result

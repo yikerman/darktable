@@ -1036,7 +1036,7 @@ _sf_developer_exhaustion_offset (std::span<const double> centers,
   for (int l = 0; l < n_layers; l++)
     gmix[l] = gumbel_mix;
 
-  std::array<double, SF_GRAIN_MAX_SUBLAYERS> shifted;
+  std::array<double, SF_GRAIN_MAX_SUBLAYERS> shifted{};
   double lo = -0.25, hi = 0.25;
   for (int l = 0; l < n_layers; l++)
     shifted[l] = centers[l] + lo;
@@ -1745,6 +1745,27 @@ struct spectral_data
       throw std::invalid_argument ("missing spectral locus");
     for (unsigned i = 0; i < points.size (); ++i)
       points.at (i).read (locus.emplace_back ());
+  }
+  // an authored direct scan can keep a pack with no usable print data
+  std::optional<sf_profile>
+  paper (const file_map &files, const stock *paper, float time)
+  {
+    if (!paper)
+      return {};
+    try
+      {
+        auto profile = read_profile (files.at (paper->path), *paper, time);
+        light (profile.viewing_illuminant);
+        light ("TH-KG3");
+        for (int i = 0; i < SF_NWL; ++i)
+          root["dichroic_filters"]["custom"].at (i).read (
+              std::span (filters).subspan (i * 3, 3));
+        return profile;
+      }
+    catch (const std::invalid_argument &)
+      {
+        return {};
+      }
   }
   void
   light (const std::string &id)
@@ -2663,7 +2684,24 @@ export_tables (const sf_sim *s)
   return out;
 }
 }
-sf_sim_tables
+bool
+can_print (const file_map &files, const inventory &index)
+{
+  document meta (files.at ("pack.json"));
+  spectral_data pack (meta.root ());
+  for (const auto &method : index.tables)
+    if (method.reflectance)
+      pack.light (method.scene_illuminant);
+  for (const auto &stock : index.stocks)
+    if (!stock.paper)
+      {
+        const auto film = read_profile (files.at (stock.path), stock, 0);
+        pack.light (film.reference_illuminant);
+        pack.light (film.viewing_illuminant);
+      }
+  return pack.paper (files, index.paper ({}), 0).has_value ();
+}
+std::optional<sf_sim_tables>
 prepare (const pinned_asset &asset, const spektrafilm_settings &settings,
          const working_matrices &working)
 {
@@ -2679,19 +2717,15 @@ prepare (const pinned_asset &asset, const spektrafilm_settings &settings,
   pack.light (negative.reference_illuminant);
   if (method.reflectance)
     pack.light (method.scene_illuminant);
-  if (!settings.scan_film)
+  if (settings.scan_film)
+    pack.light (negative.viewing_illuminant);
+  else
     {
-      auto paper = index.paper (settings);
-      if (!paper)
-        throw std::invalid_argument ("film pack contains no papers");
-      print = read_profile (files.at (paper->path), *paper,
-                            settings.print_development_min);
-      pack.light ("TH-KG3");
-      for (int i = 0; i < SF_NWL; ++i)
-        pack.root["dichroic_filters"]["custom"].at (i).read (
-            std::span (pack.filters).subspan (i * 3, 3));
+      print = pack.paper (files, index.paper (settings),
+                          settings.print_development_min);
+      if (!print)
+        return {};
     }
-  pack.light (print ? print->viewing_illuminant : negative.viewing_illuminant);
   sf_sim s{};
   s.p = parameters (&settings, working);
   const table_data lut (method, files.at (method.file));

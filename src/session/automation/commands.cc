@@ -6,6 +6,8 @@
 */
 
 #include "catalog/map_regions.h"
+#include "ops/spektrafilm/activation.h"
+#include "ops/spektrafilm/pack.h"
 #include "runtime/dispatch.h"
 #include "runtime/photo.h"
 #include "session/automation/handlers.h"
@@ -644,17 +646,30 @@ _save_edit (context &c, document_session &document)
 }
 
 work
-_check_original (document_data data, valid_edit next)
+_prepare_edit (document_data data, valid_edit next, bool decode,
+               std::optional<std::string> film)
 {
   return work{
-    [data = std::move (data), next] (std::stop_token stop) mutable -> finish
+    [data = std::move (data), next, decode,
+     film = std::move (film)] (std::stop_token stop) mutable -> finish
       {
         check_canceled (stop);
-        const auto decoded = decode_original (*next, data.resources);
+        if (decode)
+          {
+            const auto decoded = decode_original (*next, data.resources);
+            check_canceled (stop);
+            if (!matches (*next, decoded))
+              reject ("the original does not match this edit");
+            checked (
+                check_frame (next, geometry_of (original_frame (decoded))));
+          }
+        if (film)
+          if (auto pack = ops::film::default_pack (*film))
+            {
+              next = ops::film::bind_pack (*data.root, next, *pack);
+              data.resources.assets.emplace (pack->file.id (), pack->file);
+            }
         check_canceled (stop);
-        if (!matches (*next, decoded))
-          reject ("the original does not match this edit");
-        checked (check_frame (next, geometry_of (original_frame (decoded))));
         return [data = std::move (data), next] (context &now) mutable
           {
             require_closed (now, { &data.version, 1 });
@@ -700,14 +715,16 @@ change_edit (context &c, const record &a)
   edit_actions actions (scratch, unheard);
   change (scratch, actions, changes, editor);
   const auto next = scratch.current ();
+  bool decode = false;
   if (!scratch.frame () && requires_frame (next))
     {
       const auto original = imported_geometry (
           read_metadata (c.store, next->source), next->input.kind);
       if (!original.bounds.width && stored
           && stored->resources.originals.at (version.source))
-        return _check_original (std::move (*stored), next);
-      checked (check_frame (next, original));
+        decode = true;
+      else
+        checked (check_frame (next, original));
     }
   if (live)
     {
@@ -716,6 +733,13 @@ change_edit (context &c, const record &a)
         reject ("the edit does not accept this change");
       return _save_edit (c, live->document);
     }
+  std::optional<std::string> film;
+  if (std::ranges::any_of (
+          next->stack, [&] (const instance &item)
+            { return ops::film::needs_pack (*before, item); }))
+    film = saved_settings (c.store, "workflow")["asset"];
+  if (decode || film)
+    return _prepare_edit (std::move (*stored), next, decode, std::move (film));
   document_session document (std::move (*stored));
   document.editor.apply (next);
   return _save_edit (c, document);

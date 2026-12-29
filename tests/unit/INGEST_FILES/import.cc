@@ -215,6 +215,9 @@ _copy (const cases::profile &paths)
   check (cases::rejected ([&] { prepare_imports ({ card }, settings, {}); }));
   const auto import
       = [&] { return prepare_imports ({ card }, settings, {}, {}, &reader); };
+  save_preset (
+      store, "camera", { exposure_settings{ 2 }, { "ev" } }, {},
+      { .automatic = true, .conditions = { { "model", "test camera" } } });
   const auto files = import ();
   check (files.photos.size () == 2 && files.failures.empty ());
   const auto folder = root / "20230715_voyage";
@@ -225,8 +228,9 @@ _copy (const cases::profile &paths)
   check (pinned_source::read (files.photos[1].location)
          == pinned_source::read (b));
   save_preset (
-      store, "camera", { exposure_settings{ 2 }, { "ev" } }, {},
-      { .automatic = true, .conditions = { { "model", "test camera" } } });
+      store, "changed", { exposure_settings{ 3 }, { "ev" } }, {},
+      { .automatic = true, .conditions = { { "model", "test camera" } } },
+      "camera");
   const auto ids = import_photos (store, events, files.photos);
   const auto first = *find_version (store, ids[1])->head;
   const auto initial = load_revision (store, first);
@@ -234,12 +238,19 @@ _copy (const cases::profile &paths)
              .params.as<exposure_settings> ()
              .ev
          == 2);
-  save_preset (
-      store, "changed", { exposure_settings{ 3 }, { "ev" } }, {},
-      { .automatic = true, .conditions = { { "model", "test camera" } } },
-      "camera");
   check (import_photos (store, events, files.photos) == ids
          && find_version (store, ids[1])->head == first);
+  const auto later = paths.output / "later.dng";
+  fs::copy_file (b, later);
+  const auto fresh = prepare_imports ({ later }, {}, {}, {}, &reader);
+  const auto added = import_photos (store, events, fresh.photos).at (0);
+  const auto revised
+      = load_revision (store, *find_version (store, added)->head);
+  check (added != ids[1]
+         && cases::step<exposure_settings> (*revised.root)
+                    .params.as<exposure_settings> ()
+                    .ev
+                == 3);
   check (read_facts (store, ids[0]).tags
          == std::set<std::string>{ "sea", "summer", "trip|lake" });
   check (read_facts (store, ids[0]).metadata.at ("title") == "A & B");

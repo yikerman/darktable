@@ -43,7 +43,8 @@ std::optional<owned_preset> automatic_preset (catalog_store &store,
                                               const metadata_fields &facts);
 pixel_workflow workflow (catalog_store &store);
 void set_workflow (catalog_store &store, pixel_workflow choice,
-                   bool per_camera = false);
+                   bool per_camera = false,
+                   std::string_view preferred_asset = {});
 settings preferred_settings (const operation_spec &spec,
                              const metadata_fields &facts, bool secondary,
                              input_kind kind, pixel_workflow choice,
@@ -51,6 +52,13 @@ settings preferred_settings (const operation_spec &spec,
 settings preferred_settings (catalog_store &store, const operation_spec &spec,
                              const metadata_fields &facts, bool secondary,
                              input_kind kind = input_kind::rgb);
+
+struct operation_asset
+{
+  std::string operation, field;
+  pinned_asset file;
+  std::string required_flag{};
+};
 
 struct initial_recipe
 {
@@ -63,7 +71,17 @@ struct initial_recipe
     std::string name, edited_name;
   };
   std::vector<selected_preset> presets{};
+
+  const instance *unbound (std::string_view operation,
+                           std::string_view field) const;
+  void supply (const operation_asset &asset);
 };
+
+// a standalone decoder can pin the local default without a catalog.
+// an import job with a catalog resolves its complete recipe before copying
+using prepared_defaults
+    = std::variant<std::monostate, operation_asset, initial_recipe>;
+
 initial_recipe apply_defaults (catalog_store &store, const valid_edit &basic,
                                const metadata_fields &facts);
 struct reset_target
@@ -72,6 +90,7 @@ struct reset_target
   valid_edit defaults;
   std::optional<pinned_asset> output_profile{};
   source_geometry original{};
+  prepared_defaults prepared{};
 };
 
 [[nodiscard]] std::optional<style_change>
@@ -88,7 +107,8 @@ revision_id save_initial (catalog_store &store, catalog_write &tx,
                           const metadata_fields &facts,
                           const std::optional<pinned_asset> &output_profile
                           = {},
-                          source_geometry original = {});
+                          source_geometry original = {},
+                          const prepared_defaults &prepared = {});
 void store_recipe (catalog_write &tx, std::string_view operation,
                    std::string_view name, std::span<const std::uint8_t> bytes,
                    const revision_resources &resources,

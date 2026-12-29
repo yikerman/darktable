@@ -10,6 +10,7 @@
 #include "kernels/spektra_sim.h"
 #include "ops/spektrafilm/settings.h"
 #include "runtime/point.h"
+#include <optional>
 #include <vector>
 namespace dt::ops::film
 {
@@ -67,7 +68,7 @@ struct sf_sim_tables
   int cmax_nl, cmax_nh;
 };
 
-sf_sim_tables prepare (const pinned_asset &asset,
-                       const spektrafilm_settings &settings,
-                       const working_matrices &working);
+std::optional<sf_sim_tables> prepare (const pinned_asset &asset,
+                                      const spektrafilm_settings &settings,
+                                      const working_matrices &working);
 }

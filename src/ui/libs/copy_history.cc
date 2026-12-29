@@ -8,6 +8,7 @@
 #include "catalog/portable.h"
 #include "codecs/input.h"
 #include "runtime/photo.h"
+#include "session/prepare_import.h"
 #include "ui/gui/presets.hpp"
 #include "ui/gui/view_router.hpp"
 #include "ui/libs/history.hpp"
@@ -178,6 +179,7 @@ _reset (const action_call &call)
                                                     job_progress &progress)
                 {
                   auto store = catalog_store::read_only (file);
+                  import_assets assets{ &store };
                   std::vector<reset_target> work;
                   for (const auto &version : targets)
                     {
@@ -187,10 +189,13 @@ _reset (const action_call &call)
                       if (!source)
                         throw unavailable_original ();
                       const auto decoded = decode_source (source->source);
-                      work.push_back ({ .version = version,
-                                        .defaults = initial_edit (decoded),
-                                        .original = geometry_of (
-                                            original_frame (decoded)) });
+                      auto &target = work.emplace_back (
+                          version, initial_edit (decoded));
+                      target.original = geometry_of (original_frame (decoded));
+                      target.prepared = assets.prepare (
+                          target.defaults,
+                          read_metadata (store, version.source),
+                          target.original);
                       progress (work.size (), targets.size ());
                     }
                   return work;

@@ -25,11 +25,33 @@ struct import_file
   std::string modified;
 };
 
+namespace ops::film
+{
+struct installation;
+}
+operation_asset film_asset (const ops::film::installation &pack);
+
+// pin the installed default at most once and share preset bytes across the
+// batch
+struct import_assets
+{
+  catalog_store *store = nullptr;
+  std::optional<operation_asset> captured{};
+  bool searched = false;
+  std::map<asset_id, pinned_asset> shared{};
+  prepared_defaults prepare (const valid_edit &basic,
+                             const metadata_fields &facts,
+                             source_geometry original = {});
+};
+
 import_file read_import_file (const std::filesystem::path &file,
                               std::stop_token stop = {});
+photo_import inspect_import (const import_file &file, std::stop_token stop,
+                             import_rating rating = {});
 photo_import prepare_import (const import_file &file,
                              std::stop_token stop = {},
-                             import_rating rating = {});
+                             import_rating rating = {},
+                             import_assets *assets = nullptr);
 
 photo_import prepare_import (const std::filesystem::path &file,
                              std::stop_token stop = {},

@@ -77,7 +77,8 @@ open (source from, std::stop_token stop)
 {
   if (auto *stored = std::get_if<photo> (&from))
     return std::move (*stored);
-  const auto prepared = prepare_import (std::get<fs::path> (from), stop);
+  const auto prepared = inspect_import (
+      read_import_file (std::get<fs::path> (from), stop), stop);
   photo result{ {}, prepared.defaults, {} };
   auto variables = output_variables{ .path = prepared.location,
                                      .metadata = prepared.metadata };
@@ -150,7 +151,7 @@ preview (const record &a, int extent)
 }
 
 step
-import_images (context &, const record &a)
+import_images (context &owner, const record &a)
 {
   std::vector<fs::path> files;
   for (const auto &path : *find<list> (a, "paths"))
@@ -158,11 +159,14 @@ import_images (context &, const record &a)
   if (files.empty ())
     reject ("no paths given");
   import_options settings;
+  const auto database = owner.store.file ();
   settings.recursive = get (a, "recursive", false);
   settings.ignore_jpeg = get (a, "ignore_jpeg", false);
   return work{ [=] (std::stop_token stop) -> finish
                  {
-                   auto batch = prepare_imports (files, settings, stop);
+                   auto store = catalog_store::read_only (database);
+                   auto batch
+                       = prepare_imports (files, settings, stop, {}, &store);
                    return [batch = std::move (batch)] (context &c)
                      {
                        list images, failures;
@@ -382,6 +386,7 @@ _replace (context &c, const std::vector<version_info> &versions,
       const auto blank = document_session::open (c.store, v.id);
       photos.push_back ({ v, blank.editor.current (), blank.resources });
     }
+  const auto database = c.store.file ();
   return work{
     [=] (std::stop_token stop) -> finish
       {
@@ -425,11 +430,23 @@ _replace (context &c, const std::vector<version_info> &versions,
             next.push_back (std::move (p));
           }
         if (!style)
-          return [resets = std::move (resets)] (context &now)
-            {
-              return _changed (reset_edits (now.store, now.events, resets),
-                               false);
-            };
+          {
+            auto store = catalog_store::read_only (database);
+            import_assets assets{ &store };
+            for (auto &target : resets)
+              {
+                check_canceled (stop);
+                target.prepared = assets.prepare (
+                    target.defaults,
+                    read_metadata (store, target.version.source),
+                    target.original);
+              }
+            return [resets = std::move (resets)] (context &now)
+              {
+                return _changed (reset_edits (now.store, now.events, resets),
+                                 false);
+              };
+          }
         return [next = std::move (next), refused] (context &now)
           {
             auto result = save_all (now, next);

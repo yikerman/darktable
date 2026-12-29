@@ -232,8 +232,9 @@ session::receive (catalog_store &store, const object &file,
 
   try
     {
-      auto photo
-          = prepare_photo_import (read_import_file (path), output.defaults);
+      import_assets assets{ &store };
+      auto photo = prepare_photo_import (read_import_file (path),
+                                         output.defaults, {}, &assets);
       if (photo.defaults->source != original.id ())
         throw std::runtime_error ("transferred file changed");
       photo.initial.metadata.emplace ("jobcode", output.jobcode);

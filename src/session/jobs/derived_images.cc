@@ -401,6 +401,7 @@ derive_images (catalog_store &store, std::span<const original_input> sources,
     network.emplace (s->ai, _task (*s));
   std::vector<std::unique_ptr<output_file>> staged;
   std::vector<photo_import> photos;
+  import_assets assets{ &store };
   derived_result result;
   for (std::size_t index = 0; index < (s ? sources.size () : 1); ++index)
     {
@@ -491,7 +492,8 @@ derive_images (catalog_store &store, std::span<const original_input> sources,
       result.files.emplace_back (file.path);
       if (!s || s->add_to_catalog)
         {
-          auto photo = prepare_import (file.path, stop);
+          auto photo = prepare_import (read_import_file (file.path, stop),
+                                       stop, {}, &assets);
           photo.inputs = std::move (inputs);
           photos.push_back (std::move (photo));
         }

@@ -14,6 +14,7 @@
 #include "ops/crop/panel.hpp"
 #include "ops/demosaic/settings.h"
 #include "ops/denoiseprofile/settings.h"
+#include "ops/spektrafilm/settings.h"
 #include "ui/gui/presets.hpp"
 
 #include <algorithm>
@@ -30,6 +31,9 @@ module_defaults (const panel_context &c, std::string_view name,
     return calibration_defaults (root, monochrome_sensor (root), resetting);
   if (name == ops::colormapping_settings::name)
     return ops::colormapping_defaults (c, resetting.value_or (instance_id{}));
+  if (name == ops::spektrafilm_settings::name && c.actions.film_pack)
+    return ops::spektrafilm_settings{ .pack
+                                      = c.actions.film_pack->key (false) };
 
   if (name == ops::demosaic_settings::name)
     {

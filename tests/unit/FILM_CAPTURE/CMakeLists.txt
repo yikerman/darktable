@@ -1,0 +1,6 @@
+dt_test(FILM_CAPTURE import.cc dt_commands dt_thumbnails TIFF::TIFF)
+if(BUILD_DESKTOP)
+  dt_gtk_test(FILM_CAPTURE_DESKTOP desktop.cc TIFF::TIFF)
+  dt_desktop(test_FILM_CAPTURE_DESKTOP)
+  dt_gtk_run(FILM_CAPTURE_DESKTOP_2X env GDK_SCALE=2 $<TARGET_FILE:test_FILM_CAPTURE_DESKTOP>)
+endif()

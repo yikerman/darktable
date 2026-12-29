@@ -80,6 +80,8 @@ private:
     document_data data;
     decoded_image source;
     bool edited;
+    std::optional<ops::film::installation> film_pack;
+    std::string film_preference;
   };
   std::filesystem::path path;
   edit_events &events;

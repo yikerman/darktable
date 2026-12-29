@@ -303,11 +303,13 @@ workflow (catalog_store &store)
 }
 
 void
-set_workflow (catalog_store &store, pixel_workflow choice, bool per_camera)
+set_workflow (catalog_store &store, pixel_workflow choice, bool per_camera,
+              std::string_view preferred_asset)
 {
-  const auto options = saved_settings (store, "workflow");
+  auto options = saved_settings (store, "workflow");
   if (choice == workflow (store)
-      && per_camera == options.contains ("per_camera"))
+      && per_camera == options.contains ("per_camera")
+      && preferred_asset == options["asset"])
     return;
   catalog_write tx (store);
   statement (tx,
@@ -324,6 +326,16 @@ set_workflow (catalog_store &store, pixel_workflow choice, bool per_camera)
   else
     statement (tx, "DELETE FROM saved_settings WHERE kind='workflow' AND "
                    "name='per_camera'")
+        .run ();
+  if (!preferred_asset.empty ())
+    statement (tx,
+               "INSERT INTO saved_settings VALUES('workflow','asset',?) ON "
+               "CONFLICT DO UPDATE SET value=excluded.value",
+               preferred_asset)
+        .run ();
+  else
+    statement (tx, "DELETE FROM saved_settings WHERE kind='workflow' AND "
+                   "name='asset'")
         .run ();
   tx.commit ();
 }
@@ -457,14 +469,45 @@ catalog_detail::apply_defaults (catalog_store &store, const valid_edit &basic,
   return result;
 }
 
+const instance *
+initial_recipe::unbound (std::string_view name, std::string_view field) const
+{
+  for (const auto &item : root->stack)
+    if (item.enabled && item.params.name == name
+        && !item.params.get<std::optional<asset_id>> (field))
+      return &item;
+  return nullptr;
+}
+
+void
+initial_recipe::supply (const operation_asset &asset)
+{
+  if (const auto *item = unbound (asset.operation, asset.field))
+    {
+      if (!asset.required_flag.empty ()
+          && !item->params.get<bool> (asset.required_flag))
+        return;
+      auto bound = item->params;
+      const auto id = asset.file.id ();
+      bound.fields.at (asset.field) = id;
+      resources.assets.emplace (id, asset.file);
+      root = checked (apply_preset (*root, item->id,
+                                    { std::move (bound), { asset.field } }));
+    }
+}
+
 revision_id
 catalog_detail::save_initial (
     catalog_store &store, catalog_write &tx, const version_info &version,
     const valid_edit &basic, const metadata_fields &facts,
     const std::optional<pinned_asset> &output_profile,
-    source_geometry original)
+    source_geometry original, const prepared_defaults &prepared)
 {
-  auto result = apply_defaults (store, basic, facts, original);
+  const auto *recipe = std::get_if<initial_recipe> (&prepared);
+  auto result
+      = recipe ? *recipe : apply_defaults (store, basic, facts, original);
+  if (const auto *asset = std::get_if<operation_asset> (&prepared))
+    result.supply (*asset);
   if (output_profile)
     result.resources.assets.emplace (output_profile->id (), *output_profile);
   const auto saved
@@ -482,7 +525,7 @@ reset_edits (catalog_store &store, edit_events &events,
   catalog_write tx (store);
   catalog_change notice;
   style_change change;
-  for (const auto &[version, basic, profile, original] : targets)
+  for (const auto &[version, basic, profile, original, prepared] : targets)
     {
       statement row (store,
                      "SELECT initial FROM versions WHERE id=? AND source=? "
@@ -496,7 +539,7 @@ reset_edits (catalog_store &store, edit_events &events,
                            : std::optional (revision_id{ row.integer (0) });
       const auto saved = catalog_detail::save_initial (
           store, tx, version, basic, read_metadata (store, version.source),
-          profile, original);
+          profile, original, prepared);
       change.updates.push_back (
           { version, saved,
             facts_change::delta<std::optional<revision_id>>{ old, saved } });

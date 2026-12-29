@@ -160,7 +160,8 @@ _apply_processing (desk &d)
   options.cache_bytes = std::size_t (s.get (cache)) << 20;
   d.set_engine (std::make_shared<render_dispatch> (options));
   set_workflow (d.store (), pixel_workflow (s.get (workflow_choice)),
-                s.get (per_camera));
+                s.get (per_camera),
+                s.text ("plugins/darkroom/spektrafilm", "default_pack"));
   if (auto *room = d.editor ())
     {
       room->layouts ().refresh_workflow ();

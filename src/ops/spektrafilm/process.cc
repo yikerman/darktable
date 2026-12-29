@@ -936,7 +936,10 @@ film::match_white (const pinned_asset &asset, spektrafilm_settings p,
   p.scan_blur = p.scan_usm_amount = p.glare_percent = p.boost_ev = 0;
   if (!scale)
     p.gamut_compress = false;
-  auto t = prepare (asset, p, working_profile (working));
+  auto tables = prepare (asset, p, working_profile (working));
+  if (!tables)
+    throw std::invalid_argument ("film pack contains no papers");
+  auto &t = *tables;
   const pixel_rect bounds{ 0, 0, 1, 1 };
   auto sample = image_buffer::allocate (
       bounds, { color_model::rgb, channel_role::alpha });
@@ -987,8 +990,10 @@ spektrafilm (device_chain &chain, const image_buffer &input,
 {
   if (!p.pack)
     return input;
-  auto t = film::prepare (context.assets->at (*p.pack), p,
-                          working_profile (context.working));
+  auto tables = film::prepare (context.assets->at (*p.pack), p,
+                               working_profile (context.working));
+  if (!tables)
+    return input;
   auto bounds = input.bounds ();
   auto edge
       = std::max (context.frame.bounds.width, context.frame.bounds.height);
@@ -997,7 +1002,7 @@ spektrafilm (device_chain &chain, const image_buffer &input,
     salt = film::_grain_hash (salt ^ byte);
   film::render r{ chain,
                   &p,
-                  &t,
+                  &*tables,
                   bounds,
                   p.film_format_mm * 1000.f / edge,
                   float (std::min (input.grid ().scale, 1.0)),

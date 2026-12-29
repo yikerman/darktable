@@ -7,7 +7,7 @@
 
 #pragma once
 
-#include "catalog/edit_style.h"
+#include "catalog/edit_presets.h"
 #include "catalog/file_ops.h"
 
 namespace dt
@@ -28,6 +28,7 @@ struct photo_import
   facts_patch
       initial{}; // what the user says, for a photograph new to the library
   std::vector<derived_input> inputs{};
+  prepared_defaults prepared{};
 };
 
 // originals of the same name in one folder form a group, led by the raw file

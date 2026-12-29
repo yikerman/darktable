@@ -72,6 +72,20 @@ pinned_asset pin (const std::filesystem::path &directory,
                   bool published = false);
 std::optional<pinned_asset> installed (const std::filesystem::path &root,
                                        const std::string &preferred = {});
+std::filesystem::path directory ();
+struct installation
+{
+  pinned_asset file;
+  bool printing;
+
+  std::optional<asset_id>
+  key (bool scan) const
+  {
+    return scan || printing ? std::optional (file.id ()) : std::nullopt;
+  }
+};
+bool can_print (const file_map &files, const inventory &index);
+std::optional<installation> default_pack (const std::string &preferred);
 struct method_source
 {
   std::string id;

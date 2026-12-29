@@ -81,7 +81,8 @@ import_photos (catalog_store &store, edit_events &events,
       if (!version.head)
         {
           catalog_detail::save_initial (store, tx, version, photo.defaults,
-                                        photo.metadata);
+                                        photo.metadata, {}, {},
+                                        photo.prepared);
           facts_change described;
           catalog_detail::change_version (tx, id, photo.initial, described);
           _pair (tx, id, photo);

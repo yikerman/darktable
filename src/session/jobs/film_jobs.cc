@@ -146,8 +146,9 @@ import_thumbnail (catalog_store &catalog, const import_candidate &candidate,
   const auto file = read_import_file (candidate.path, stop);
   if (file.source.id () != candidate.source)
     throw std::invalid_argument (_ ("file changed - reload the folder"));
-  auto photo = prepare_photo_import (file, settings, stop);
-  auto recipe = apply_defaults (catalog, photo.defaults, photo.metadata);
+  import_assets assets{ &catalog };
+  auto photo = prepare_photo_import (file, settings, stop, &assets);
+  auto recipe = std::get<initial_recipe> (std::move (photo.prepared));
   recipe.resources.originals.at (candidate.source) = file.source;
   thumbnail_request request{ {},
                              { {}, candidate.source, {} },
@@ -170,9 +171,9 @@ import_thumbnail (catalog_store &catalog, const import_candidate &candidate,
 
 photo_import
 prepare_photo_import (const import_file &file, const import_options &settings,
-                      std::stop_token stop)
+                      std::stop_token stop, import_assets *assets)
 {
-  auto photo = prepare_import (file, stop, settings.rating);
+  auto photo = inspect_import (file, stop, settings.rating);
   set_output (photo, settings.output);
   for (const auto &[key, value] : settings.metadata)
     photo.initial.metadata[key] = value;
@@ -180,6 +181,10 @@ prepare_photo_import (const import_file &file, const import_options &settings,
     photo.initial.tags.clear ();
   for (const auto &tag : settings.tags)
     photo.initial.tags.emplace (tag, true);
+  import_assets local;
+  photo.prepared
+      = (assets ? *assets : local).prepare (photo.defaults, photo.metadata);
+  check_canceled (stop);
   return photo;
 }
 
@@ -362,6 +367,7 @@ prepare_imports (
   const bool copy = settings.base_pattern || !settings.copy_to.empty ();
   const auto total = candidates.size () * (copy ? 2 : 1);
   std::set<source_id> seen;
+  import_assets assets{ catalog };
   for (std::size_t i = 0; i < candidates.size (); ++i)
     {
       const auto &path = candidates[i];
@@ -384,7 +390,7 @@ prepare_imports (
                   || !source_versions (*catalog, source).empty ()))
             continue;
           result.photos.push_back (
-              prepare_photo_import (file, settings, stop));
+              prepare_photo_import (file, settings, stop, &assets));
         }
       catch (const job_canceled &)
         {

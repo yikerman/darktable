@@ -11,6 +11,7 @@
 #include "ir/edit_order.h"
 #include "ops/exposure/edit.h"
 #include "ops/flip/settings.h"
+#include "ops/spektrafilm/pack.h"
 #include "session/edit_session.h"
 
 namespace dt
@@ -195,6 +196,8 @@ public:
                                 std::optional<exposure_field> field = {});
   action_result send (session_id id, edit_command command);
 
+  std::optional<ops::film::installation> film_pack{};
+  std::string film_preference{};
   // the end of a gesture that changed nothing has no event. must not throw
   std::function<void ()> gesture_ended{};
   // committing a preview or reshaping history leaves the live image alone

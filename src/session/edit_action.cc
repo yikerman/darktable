@@ -8,6 +8,7 @@
 #include "session/edit_action.h"
 #include "ops/channelmixerrgb/settings.h"
 #include "ops/crop/settings.h"
+#include "ops/spektrafilm/activation.h"
 
 #include <algorithm>
 #include <limits>
@@ -258,8 +259,7 @@ edit_actions::apply (const edit_command &command)
 
   // a saved float mosaic can still meter the sensor. only a new
   // automatic setting needs an integer original
-  const auto accept
-      = [&] (const valid_edit &next, std::optional<gesture> drag = {})
+  const auto accept = [&] (valid_edit next, std::optional<gesture> drag = {})
     {
       if (facts.sensor && !facts.automatic)
         for (const auto &item : next->stack)
@@ -272,6 +272,8 @@ edit_actions::apply (const edit_command &command)
                   || !before->params.as<exposure_settings> ().deflicker)
                 return edit_result::rejected;
             }
+      if (film_pack)
+        next = ops::film::bind_pack (*session.current (), next, *film_pack);
       return drag ? session.update (*drag, next) : session.apply (next);
     };
   if (const auto *change = std::get_if<apply_revision> (&command))

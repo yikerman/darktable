@@ -269,7 +269,8 @@ operate_files (catalog_store &store, edit_events &events,
                 }
               else
                 {
-                  auto photo = prepare_import (file.path, stop);
+                  auto photo = inspect_import (
+                      read_import_file (file.path, stop), stop);
                   if (photo.defaults->source != file.source)
                     {
                       result.replaced.push_back (file.path);
