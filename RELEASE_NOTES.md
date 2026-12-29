@@ -89,6 +89,12 @@ changes (where available).
 
 ## Other Changes
 
+- Keep the film stock chooser open when refreshing the available choices.
+
+- Keep installed Spektrafilm data with the edit, including when exporting
+  before the first visit to the darkroom. Enabling the module takes one
+  undo step. A direct scan can use a pack without paper data.
+
 - Reset the input or output color profile directly from its panel header.
   Each reset leaves the other panel's settings intact.
 
