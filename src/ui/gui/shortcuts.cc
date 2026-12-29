@@ -180,14 +180,12 @@ pointed (desk &d, GtkWidget *w)
       else if (address->key.empty ())
         result.effect = GTK_IS_CHECK_BUTTON (w) ? shortcut_effect::toggle
                                                 : shortcut_effect::focus;
-      else if (const auto spec = parameter (result))
+      else if (parameter (result) || panel_element::find (result))
         {
           if (!d.editor ()->panels ()->field (item->id, address->key,
                                               field_lookup::active))
             return {};
-          result.effect = std::holds_alternative<bool> (spec->initial)
-                              ? shortcut_effect::toggle
-                              : shortcut_effect::edit;
+          result.effect = effects_for (result).front ();
         }
       else
         return {};
@@ -232,7 +230,8 @@ struct controller::edit
 {
   struct scalar
   {
-    const field_spec &spec;
+    const field_spec *spec;
+    const char *label;
     bauhaus::limits limits;
   };
   using graph = gtk::weak<GtkWidget>;
@@ -259,17 +258,33 @@ struct controller::edit
            && image->document.editor.control (id);
   }
 
-  double
-  value () const
+  GtkWidget *
+  field (desk &d) const
   {
-    const auto &spec = std::get<scalar> (target).spec;
-    return display_value (spec, _number (params.fields.at (spec.key)));
+    return d.editor ()->panels ()->field (id, binding.target.name,
+                                          field_lookup::active);
   }
 
-  void
-  set (double displayed)
+  double
+  value (GtkWidget *widget) const
   {
-    const auto &spec = std::get<scalar> (target).spec;
+    if (bauhaus::is_slider (widget))
+      return bauhaus::value (widget);
+    return _number (params.fields.at (binding.target.name));
+  }
+
+  bool
+  set (GtkWidget *widget, double displayed)
+  {
+    if (const auto *change = gtk::attached<control_change> (widget))
+      {
+        auto next = (*change) (params, displayed);
+        if (next == params)
+          return true;
+        params = std::move (next);
+        return apply ();
+      }
+    const auto &spec = present (std::get<scalar> (target).spec);
     const auto authored = displayed / spec.display_scale;
     auto v = params.fields.at (spec.key);
     if (std::holds_alternative<float> (v))
@@ -279,10 +294,10 @@ struct controller::edit
     else
       v = std::int32_t (std::lround (authored));
     params.patch ({ { spec.key, v } });
-    apply (authored);
+    return apply (authored);
   }
 
-  void
+  bool
   apply (std::optional<float> authored = {})
   {
     auto &editor = image->document.editor;
@@ -291,13 +306,15 @@ struct controller::edit
     if (!token)
       token = actions.begin (editor.id (), id, exposure);
     if (!token)
-      return;
-    if (exposure)
-      actions.send (editor.id (),
-                    set_exposure{ id, *exposure, present (authored), token });
-    else
-      actions.send (editor.id (), replace_settings{ id, params, token });
+      return false;
+    const auto result
+        = exposure ? actions.send (editor.id (),
+                                   set_exposure{ id, *exposure,
+                                                 present (authored), token })
+                   : actions.send (editor.id (),
+                                   replace_settings{ id, params, token });
     params = present (editor.control (id)).params;
+    return result != action_result::rejected;
   }
 
   void
@@ -308,26 +325,26 @@ struct controller::edit
       {
         auto &control = *gtk::attached<graph_control> (area->get ());
         auto action = binding.target;
-        if (mods && !graph_element::find (action)->fallback (action, mods))
+        if (mods && !panel_element::find (action)->fallback (action, mods))
           return;
         const auto message
             = control.adjust (params, action, amount * action.speed);
         const auto &item = present (image->document.editor.control (id));
-        if (item.params != params)
-          apply ();
+        if (item.params != params && !apply ())
+          return;
         d.report (std::format ("{} / {} : {}",
                                _ (operation (action.operation).label),
                                _ ("graph"), message));
         return;
       }
-    const auto &[spec, limits] = std::get<scalar> (target);
-    auto *widget
-        = d.editor ()->panels ()->field (id, spec.key, field_lookup::active);
+    const auto &limits = std::get<scalar> (target).limits;
+    auto *widget = field (d);
     if (!widget)
       return;
     const auto menu = bauhaus::offered (widget);
     using enum shortcut_effect;
-    double x = menu ? menu->ids[menu->selected] : value ();
+    const double previous = menu ? menu->ids[menu->selected] : value (widget);
+    double x = previous;
     const double speed = binding.target.speed;
     const auto lo = std::min (limits.soft_min, x),
                hi = std::max (limits.soft_max, x);
@@ -355,6 +372,8 @@ struct controller::edit
         x = menu ? menu->ids.front () : lo;
         break;
       case set:
+        if (!limits.accepts (speed))
+          return;
         x = menu ? speed : std::clamp (speed, limits.min, limits.max);
         break;
       case toggle:
@@ -375,19 +394,23 @@ struct controller::edit
       case left:
         broken_contract ("not a field shortcut");
       }
-    if (menu)
-      {
-        if (x == menu->ids[menu->selected]
-            || !std::ranges::contains (menu->ids, x))
-          return;
-        if (const auto *change = gtk::attached<choice_change> (widget))
-          {
-            params = (*change) (params, int (x));
-            apply (x);
-            return;
-          }
-      }
-    this->set (x);
+    if (menu && !std::ranges::contains (menu->ids, x))
+      return;
+    // keep the reason for a rejected adjustment visible
+    if (x != previous && !this->set (widget, x))
+      return;
+    if (!current (d) || !(widget = field (d)))
+      return;
+    std::string feedback;
+    if (bauhaus::is_slider (widget))
+      feedback = bauhaus::value_text (widget);
+    else if (GTK_IS_DROP_DOWN (widget))
+      feedback = gtk_string_object_get_string (GTK_STRING_OBJECT (
+          gtk_drop_down_get_selected_item (GTK_DROP_DOWN (widget))));
+    else if (!gtk_widget_is_visible (widget))
+      feedback = value (widget) ? _ ("on") : _ ("off");
+    if (!feedback.empty ())
+      d.report (std::format ("{} : {}", name (binding.target), feedback));
   }
 
   void
@@ -439,9 +462,8 @@ controller::open (std::shared_ptr<edit> request)
   if (!request->current (d))
     return;
   auto *room = d.editor ();
-  const auto &[spec, limits] = std::get<edit::scalar> (request->target);
-  auto *control
-      = room->panels ()->field (request->id, spec.key, field_lookup::active);
+  const auto &scalar = std::get<edit::scalar> (request->target);
+  auto *control = request->field (d);
   if (!control)
     return;
   if (bauhaus::offered (control))
@@ -449,8 +471,8 @@ controller::open (std::shared_ptr<edit> request)
       if (!gtk_widget_get_mapped (control))
         {
           room->panels ()->focus (request->id);
-          control = room->panels ()->field (request->id, spec.key,
-                                            field_lookup::reveal);
+          control = room->panels ()->field (
+              request->id, request->binding.target.name, field_lookup::reveal);
         }
       if (control)
         bauhaus::open_chooser (control);
@@ -458,14 +480,17 @@ controller::open (std::shared_ptr<edit> request)
     }
   interrupt ();
   auto *widget = bauhaus::slider (
-      _ (spec.label), limits, request->value (),
+      _ (scalar.label), scalar.limits, request->value (control),
       [weak = weak_from_this (), request] (drag_phase phase, double value)
         {
           const auto self = weak.lock ();
           if (!self)
             return;
           if (phase == drag_phase::update && request->current (self->d))
-            request->set (value);
+            {
+              if (auto *source = request->field (self->d))
+                request->set (source, value);
+            }
           else if (phase == drag_phase::end || phase == drag_phase::cancel)
             {
               request->finish (self->d, phase == drag_phase::cancel);
@@ -633,11 +658,69 @@ controller::assign_at_pointer (control input)
     {
       if (input.type == kind::scroll || input.type == kind::knob
           || input.type == kind::axis)
-        if (const auto *element = graph_element::find (*target))
+        if (const auto *element = panel_element::find (*target);
+            element
+            && (element->type == panel_element::kind::graph
+                || element->type == panel_element::kind::tab))
           target->effect = element->movement;
       propose (d, GTK_WIDGET (d.window ()), { input, *target });
     }
   return true;
+}
+
+static void
+_activate (desk &d, GtkWidget *widget, const shortcut_target &target,
+           double amount)
+{
+  using enum shortcut_effect;
+  auto title = name (target);
+  auto *parent = gtk_widget_get_parent (widget);
+  if (bauhaus::is_slider (parent))
+    title = name ({ present (gtk::attached<field_address> (parent)).key,
+                    target.operation });
+  std::string feedback;
+  if (GTK_IS_TOGGLE_BUTTON (widget))
+    {
+      auto *button = GTK_TOGGLE_BUTTON (widget);
+      const bool desired = target.effect == toggle
+                               ? !gtk_toggle_button_get_active (button)
+                               : target.effect == on;
+      gtk_toggle_button_set_active (button, desired);
+      feedback = gtk_toggle_button_get_active (button) ? _ ("button on")
+                                                       : _ ("button off");
+    }
+  else if (GTK_IS_BUTTON (widget))
+    {
+      g_signal_emit_by_name (widget, "clicked");
+      feedback = _ ("button pressed");
+    }
+  else if (const auto *tab = gtk::attached<tab_address> (widget))
+    {
+      title = std::format ("{} / {}", _ (operation (target.operation).label),
+                           _ ("channel"));
+      auto *book
+          = GTK_NOTEBOOK (gtk_widget_get_ancestor (widget, GTK_TYPE_NOTEBOOK));
+      if (target.effect == activate)
+        gtk_notebook_set_current_page (book, tab->page);
+      else if (target.effect != reset)
+        {
+          if ((target.effect == up) == (amount > 0))
+            gtk_notebook_next_page (book);
+          else
+            gtk_notebook_prev_page (book);
+        }
+      // the graph is outside the pages. a tab reset has no fields to reset
+      const auto index = target.effect == reset
+                             ? tab->page
+                             : gtk_notebook_get_current_page (book);
+      auto *page = gtk_notebook_get_nth_page (book, index);
+      feedback = gtk_notebook_get_tab_label_text (book, page);
+      if (target.effect == reset)
+        feedback += std::string (" ") + _ ("reset");
+    }
+  else
+    feedback = _ ("not active");
+  d.report (std::format ("{} : {}", title, feedback));
 }
 
 bool
@@ -694,10 +777,12 @@ controller::dispatch (event next)
         if (auto base = actions.lookup (simple, d.view ()))
           {
             const auto extra = input.modifiers & optional;
-            if (parameter (base->target))
+            const auto *element = panel_element::find (base->target);
+            if (parameter (base->target)
+                || (element && element->type == panel_element::kind::slider))
               mods = extra;
-            else if (const auto *element = graph_element::find (base->target);
-                     !element || !element->fallback (base->target, extra))
+            else if (!element || !element->fallback
+                     || !element->fallback (base->target, extra))
               return false;
             hit = *base;
           }
@@ -773,8 +858,10 @@ controller::dispatch (event next)
       if (!panels)
         return false;
       edit::control control;
-      if (const auto *spec = parameter (target))
+      const auto *element = panel_element::find (target);
+      if (!element || element->type != panel_element::kind::graph)
         {
+          const auto *spec = parameter (target);
           if (!id)
             id = panels->prepare (target.operation);
           if (!id)
@@ -782,14 +869,25 @@ controller::dispatch (event next)
           auto *widget
               = panels->field (*id, target.name, field_lookup::active);
           if (!widget)
-            return false;
-          auto limits = field_limits (*spec);
+            {
+              d.report (
+                  std::format ("{} : {}", name (target), _ ("not active")));
+              return false;
+            }
+          if (!spec && element->type != panel_element::kind::slider)
+            {
+              if (next.action == phase::press)
+                held.emplace (_identity (input), [] (desk &) {});
+              _activate (d, widget, target, next.amount);
+              return true;
+            }
+          bauhaus::limits limits;
           if (bauhaus::is_slider (widget))
             {
-              const auto original = limits;
               limits = bauhaus::visible_limits (widget);
-              if (!d.settings ().get (zoom_step))
+              if (spec && !d.settings ().get (zoom_step))
                 {
+                  const auto original = field_limits (*spec);
                   if (original.reciprocal_step)
                     limits.reciprocal_step = original.reciprocal_step;
                   else
@@ -797,10 +895,13 @@ controller::dispatch (event next)
                                                       original.soft_max);
                 }
             }
-          else if (!bauhaus::offered (widget)
-                   && !std::holds_alternative<bool> (spec->initial))
+          else if (bauhaus::offered (widget)
+                   || std::holds_alternative<bool> (spec->initial))
+            limits = field_limits (*spec);
+          else
             return false;
-          control.emplace<edit::scalar> (*spec, std::move (limits));
+          control.emplace<edit::scalar> (
+              spec, spec ? spec->label : element->label, std::move (limits));
         }
       else
         {

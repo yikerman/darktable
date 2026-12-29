@@ -7,6 +7,7 @@
 
 #include "ops/highlights/settings.h"
 #include "ui/gtk_ffi.hpp"
+#include "ui/gui/actions.hpp"
 #include "ui/panels/operation_gui.hpp"
 
 #include <glib/gi18n.h>
@@ -16,6 +17,15 @@ namespace dt::ops
 namespace
 {
 using s = highlights_settings;
+constexpr auto buttons = std::to_array<panel_element> (
+    { { "combine/button", N_ ("visualize combined segments"),
+        panel_element::kind::toggle },
+      { "candidating/button", N_ ("visualize candidates"),
+        panel_element::kind::toggle },
+      { "strength/button", N_ ("visualize recovery"),
+        panel_element::kind::toggle },
+      { "clip/button", N_ ("visualize clipped highlights"),
+        panel_element::kind::toggle } });
 
 struct controls : std::enable_shared_from_this<controls>
 {
@@ -132,6 +142,8 @@ struct controls : std::enable_shared_from_this<controls>
                                     GTK_ACCESSIBLE_PROPERTY_LABEL, text, -1);
     gtk_widget_set_margin_end (gtk_widget_get_first_child (slider), 0);
     gtk_box_append (GTK_BOX (slider), widget);
+    gtk::attach<field_address> (widget, id,
+                                buttons[std::size_t (which) - 1].key);
     links.push_back (gtk::connect (widget, "toggled",
                                    [this, which] (GtkToggleButton *button)
                                      { toggle (button, which); }));
@@ -199,17 +211,31 @@ _build (const panel_context &context, instance_id id, bool quick)
                               guided || recover);
     };
   refresh (present (context.find (id)));
-  return { fields.widget,
-           [state, unbind = fields.unbind]
-             {
-               state->bound = false;
-               state->links.clear ();
-               state->clear ();
-               if (unbind)
-                 unbind ();
-             },
-           refresh, fields.primary ? fields.primary : fields.widget };
+  panel_content content{ fields.widget,
+                         [state, unbind = fields.unbind]
+                           {
+                             state->bound = false;
+                             state->links.clear ();
+                             state->clear ();
+                             if (unbind)
+                               unbind ();
+                           },
+                         refresh,
+                         fields.primary ? fields.primary : fields.widget };
+  content.reset = [state] { state->clear (); };
+  content.focus = [state] (bool active)
+    {
+      if (!active)
+        state->clear ();
+    };
+  return content;
 }
+}
+
+std::span<const panel_element>
+highlights_actions ()
+{
+  return buttons;
 }
 
 panel_content

@@ -25,6 +25,10 @@ struct limits
   bool logarithmic = false;
   double reciprocal_step = 0;
   bool zoom_step = true;
+  bool strict_entry = false;
+
+  bool operator== (const limits &) const = default;
+  bool accepts (double value) const;
 
   // zero step follows the displayed range, including after zooming
   double increment (double lo, double hi) const;
@@ -67,6 +71,9 @@ GtkWidget *range (const char *label, limits bounds, std::vector<double> reset,
 // old binding.
 void set_label (GtkWidget *slider, const char *label);
 void set_value (GtkWidget *slider, double value);
+void set_value (GtkWidget *slider, double value, const limits &bounds);
+double value (GtkWidget *slider);
+std::string value_text (GtkWidget *slider);
 void set_range (GtkWidget *range, std::vector<double> values);
 void set_change (GtkWidget *slider, change changed);
 void set_range_change (GtkWidget *range, range_change changed);

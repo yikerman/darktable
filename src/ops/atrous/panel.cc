@@ -77,21 +77,23 @@ _node_fallback (shortcut_target &target, unsigned mods)
   return true;
 }
 
-constexpr graph_element
+constexpr panel_element
 _node (const char *key, const char *label)
 {
-  return { key, label, node_effects, effect::boost, _node_fallback };
+  return { key,          label,         panel_element::kind::graph,
+           node_effects, effect::boost, _node_fallback };
 }
 
-constexpr std::array elements{ graph_element{ "graph/radius", N_ ("radius"),
-                                              radius_effects, effect::up,
-                                              _radius_fallback },
-                               _node ("graph/coarsest", N_ ("coarsest")),
-                               _node ("graph/coarser", N_ ("coarser")),
-                               _node ("graph/coarse", N_ ("coarse")),
-                               _node ("graph/fine", N_ ("fine")),
-                               _node ("graph/finer", N_ ("finer")),
-                               _node ("graph/finest", N_ ("finest")) };
+constexpr std::array elements{
+  panel_element{ "graph/radius", N_ ("radius"), panel_element::kind::graph,
+                 radius_effects, effect::up, _radius_fallback },
+  _node ("graph/coarsest", N_ ("coarsest")),
+  _node ("graph/coarser", N_ ("coarser")),
+  _node ("graph/coarse", N_ ("coarse")),
+  _node ("graph/fine", N_ ("fine")),
+  _node ("graph/finer", N_ ("finer")),
+  _node ("graph/finest", N_ ("finest"))
+};
 
 struct plot
 {
@@ -345,7 +347,7 @@ struct graph
           double amount)
   {
     const auto element
-        = std::ranges::find (elements, target.name, &graph_element::key);
+        = std::ranges::find (elements, target.name, &panel_element::key);
     const auto action = target.effect;
     if (element == elements.begin ())
       {
@@ -606,8 +608,8 @@ struct graph
 };
 }
 
-std::span<const graph_element>
-atrous_graph ()
+std::span<const panel_element>
+atrous_actions ()
 {
   return elements;
 }
@@ -636,7 +638,7 @@ atrous_panel (const panel_context &context, instance_id id)
   state->area = area;
   gtk::attach<field_address> (area, id, "graph");
   gtk::attach<graph_control> (
-      area, [state] () -> const graph_element &
+      area, [state] () -> const panel_element &
         { return elements[state->selected.value_or (-1) + 1]; },
       [state] (operation_values &p, const shortcut_target &target,
                double amount) { return state->adjust (p, target, amount); });

@@ -1,1 +1,1 @@
-dt_operation(rawprepare PANEL KERNELS rawprepare_mosaic rawprepare_linear rawprepare_gain sensor_gains reorient dng_gain_map)
+dt_operation(rawprepare PANEL ACTIONS KERNELS rawprepare_mosaic rawprepare_linear rawprepare_gain sensor_gains reorient dng_gain_map)

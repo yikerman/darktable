@@ -12,16 +12,39 @@
 #include <glib/gi18n.h>
 #include <map>
 #include <stdexcept>
+#include <utility>
 
 namespace dt
 {
-const graph_element *
-graph_element::find (const shortcut_target &target)
+const panel_element *
+panel_element::find (const shortcut_target &target)
 {
   for (const auto &element : list (target.operation))
     if (target.name == element.key)
       return &element;
   return nullptr;
+}
+
+const char *
+panel_element::type_name () const
+{
+  switch (type)
+    {
+    case kind::slider:
+      return _ ("slider");
+    case kind::dropdown:
+      return _ ("dropdown");
+    case kind::button:
+      return _ ("button");
+    case kind::toggle:
+      return _ ("toggle");
+    case kind::tab:
+      return _ ("tab");
+    case kind::graph:
+    case kind::passive:
+      return _ ("graph");
+    }
+  std::unreachable ();
 }
 
 namespace shortcuts
@@ -36,8 +59,27 @@ effects_for (const shortcut_target &target)
     return {};
   if (target.name.empty ())
     return { focus, toggle, reset };
-  if (const auto *element = graph_element::find (target))
-    return { element->effects.begin (), element->effects.end () };
+  if (const auto *element = panel_element::find (target))
+    {
+      using kind = panel_element::kind;
+      switch (element->type)
+        {
+        case kind::button:
+        case kind::passive:
+          return { activate };
+        case kind::toggle:
+          return { toggle, on, off };
+        case kind::tab:
+          return { activate, up, down, reset };
+        case kind::dropdown:
+          // keep saved toggle bindings for a switch presented as a dropdown
+          return { edit, up, down, reset, top, bottom, set, toggle, on, off };
+        case kind::slider:
+          return { edit, up, down, reset, top, bottom, set };
+        case kind::graph:
+          return { element->effects.begin (), element->effects.end () };
+        }
+    }
   const auto *spec = parameter (target);
   if (!spec)
     return {};

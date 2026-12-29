@@ -8,6 +8,7 @@
 #include "ops/demosaic/capture.h"
 #include "ops/demosaic/settings.h"
 #include "ui/dtgtk/paint.hpp"
+#include "ui/gui/actions.hpp"
 #include "ui/gui/module_defaults.hpp"
 #include "ui/gui/settings.hpp"
 #include "ui/panels/typed_panel.hpp"
@@ -19,6 +20,16 @@ namespace dt::ops
 namespace
 {
 using s = demosaic_settings;
+constexpr auto buttons = std::to_array<panel_element> (
+    { { "dual_threshold/button", N_ ("toggle mask visualization"),
+        panel_element::kind::toggle },
+      { "sensitivity/button", N_ ("visualize sharpened areas"),
+        panel_element::kind::toggle },
+      { "boost/button", N_ ("visualize the overall radius"),
+        panel_element::kind::toggle },
+      { "radius/button",
+        N_ ("calculate the capture sharpen radius from raw sensor data"),
+        panel_element::kind::button } });
 
 const setting<int> crossover{ "plugins/darkroom/demosaic",
                               "fdc_xover_iso",
@@ -204,10 +215,11 @@ struct controls
   }
 
   void
-  toggle (GtkWidget *slider, demosaic_mask which, const char *text)
+  toggle (GtkWidget *slider, demosaic_mask which)
   {
+    const auto &element = buttons[std::size_t (which)];
     auto *button = toggle_button (
-        text,
+        _ (element.label),
         [] (const paint_context &ctx)
           {
             _square (ctx);
@@ -217,6 +229,7 @@ struct controls
             cairo_fill (ctx.cr);
           });
     _append (slider, button);
+    gtk::attach<field_address> (button, id, element.key);
     links.push_back (gtk::connect (button, "toggled",
                                    [this, which] (GtkToggleButton *widget)
                                      { show (widget, which); }));
@@ -252,18 +265,19 @@ struct controls
   void
   calculate (GtkWidget *slider)
   {
-    auto *button = icon_button (
-        _ ("calculate the capture sharpen radius from raw sensor data"),
-        [] (const paint_context &ctx)
-          {
-            _square (ctx);
-            cairo_set_line_width (ctx.cr, .07);
-            cairo_arc (ctx.cr, .5, .5, .46, 0, 2 * G_PI);
-            cairo_move_to (ctx.cr, .5, .32);
-            cairo_line_to (ctx.cr, .5, .68);
-            cairo_stroke (ctx.cr);
-          });
+    auto *button
+        = icon_button (_ (buttons.back ().label),
+                       [] (const paint_context &ctx)
+                         {
+                           _square (ctx);
+                           cairo_set_line_width (ctx.cr, .07);
+                           cairo_arc (ctx.cr, .5, .5, .46, 0, 2 * G_PI);
+                           cairo_move_to (ctx.cr, .5, .32);
+                           cairo_line_to (ctx.cr, .5, .68);
+                           cairo_stroke (ctx.cr);
+                         });
     _append (slider, button);
+    gtk::attach<field_address> (button, id, buttons.back ().key);
     gtk_widget_set_sensitive (button, bool (context.analyze));
     links.push_back (
         gtk::connect (button, "clicked",
@@ -336,7 +350,6 @@ _build (const panel_context &context, instance_id id, bool quick)
   auto *sharpen = gtk_check_button_new_with_label (_ ("enabled"));
   gtk::attach<field_address> (sharpen, id, "sharpen");
   auto *row = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0);
-  gtk_widget_set_can_target (sharpen, false);
   gtk_widget_set_hexpand (sharpen, true);
   gtk_box_append (GTK_BOX (row), sharpen);
   _bind_switch (row, sharpen, context, id);
@@ -397,12 +410,10 @@ _build (const panel_context &context, instance_id id, bool quick)
       boost, _ ("further increase sharpen radius at image corners,\nthe sharp "
                 "center of the image will not be affected"));
   gtk_widget_set_tooltip_text (center, _ ("adjust to the sharp image center"));
-  state->toggle (dual, demosaic_mask::dual, _ ("toggle mask visualization"));
+  state->toggle (dual, demosaic_mask::dual);
   state->calculate (radius);
-  state->toggle (sensitivity, demosaic_mask::contrast,
-                 _ ("visualize sharpened areas"));
-  state->toggle (boost, demosaic_mask::radius,
-                 _ ("visualize the overall radius"));
+  state->toggle (sensitivity, demosaic_mask::contrast);
+  state->toggle (boost, demosaic_mask::radius);
 
   auto content = panel.content (
       [=] (const s &p)
@@ -456,6 +467,12 @@ _build (const panel_context &context, instance_id id, bool quick)
     };
   return content;
 }
+}
+
+std::span<const panel_element>
+demosaic_actions ()
+{
+  return buttons;
 }
 
 panel_content

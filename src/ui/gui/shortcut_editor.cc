@@ -335,13 +335,16 @@ struct editor : std::enable_shared_from_this<editor>
         auto *items = flat ? root : _group (operations_group, _ (op->label));
         add (items, { "", op->name, shortcut_effect::focus },
              _ ("processing module"));
-        for (const auto &element : graph_element::list (op->name))
-          add (items, { element.key, op->name, element.effects.front () },
-               _ ("graph"));
+        for (const auto &element : panel_element::list (op->name))
+          {
+            shortcut_target t{ element.key, op->name };
+            t.effect = effects_for (t).front ();
+            add (items, t, element.type_name ());
+          }
         for (const auto &spec : op->fields)
           {
             shortcut_target t{ spec.key, op->name, shortcut_effect::edit };
-            if (!parameter (t))
+            if (!parameter (t) || panel_element::find (t))
               continue;
             if (spec.hidden
                 && (!requested || requested->operation != t.operation

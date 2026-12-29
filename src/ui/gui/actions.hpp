@@ -91,7 +91,7 @@ enum class shortcut_effect
 
 struct shortcut_target
 {
-  // a command name, field key or graph element within an operation
+  // a command name, field key or panel element within an operation
   std::string name;
   std::string operation{};
   shortcut_effect effect = shortcut_effect::activate;
@@ -100,21 +100,34 @@ struct shortcut_target
   bool operator== (const shortcut_target &) const = default;
 };
 
-struct graph_element
+struct panel_element
 {
+  enum class kind
+  {
+    slider,
+    dropdown,
+    button,
+    toggle,
+    tab,
+    graph,
+    passive
+  };
   const char *key, *label;
-  std::span<const shortcut_effect> effects;
-  shortcut_effect movement;
-  bool (*fallback) (shortcut_target &, unsigned);
+  kind type;
+  std::span<const shortcut_effect> effects{};
+  shortcut_effect movement = shortcut_effect::activate;
+  bool (*fallback) (shortcut_target &, unsigned) = nullptr;
 
-  static std::span<const graph_element> list (std::string_view operation);
-  static const graph_element *find (const shortcut_target &target);
+  const char *type_name () const;
+
+  static std::span<const panel_element> list (std::string_view operation);
+  static const panel_element *find (const shortcut_target &target);
 };
 
 struct operation_values;
 struct graph_control
 {
-  std::function<const graph_element &()> pointed;
+  std::function<const panel_element &()> pointed;
   std::function<std::string (operation_values &, const shortcut_target &,
                              double)>
       adjust;

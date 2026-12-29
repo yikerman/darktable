@@ -1,0 +1,6 @@
+if(BUILD_DESKTOP)
+  dt_gtk_test(SENSOR_ACTIONS actions.cc TIFF::TIFF)
+  dt_desktop(test_SENSOR_ACTIONS)
+  dt_gtk_run(SENSOR_ACTIONS_2X env GDK_SCALE=2 $<TARGET_FILE:test_SENSOR_ACTIONS>)
+  set_tests_properties(SENSOR_ACTIONS SENSOR_ACTIONS_2X PROPERTIES TIMEOUT 90)
+endif()

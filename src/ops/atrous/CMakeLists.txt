@@ -1,1 +1,1 @@
-dt_operation(atrous PANEL GRAPH KERNELS atrous)
+dt_operation(atrous PANEL ACTIONS KERNELS atrous)

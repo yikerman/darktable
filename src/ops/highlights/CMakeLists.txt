@@ -1,4 +1,4 @@
-dt_operation(highlights PANEL QUICK KERNELS
+dt_operation(highlights PANEL QUICK ACTIONS KERNELS
   highlights_clip highlights_raster highlights_analyze highlights_opposed
   highlights_analyze_linear highlights_opposed_linear
   highlights_lch highlights_lch_xtrans highlights_inpaint

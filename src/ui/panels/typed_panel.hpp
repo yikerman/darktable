@@ -95,11 +95,11 @@ public:
           std::optional<int> reset = {}, std::function<void (T &)> adjust = {})
   {
     const auto &spec = slider_spec (T::name, key);
-    auto change = [field, adjust = std::move (adjust)] (const settings &params,
-                                                        int value) -> settings
+    auto change = [field, adjust = std::move (adjust)] (
+                      const settings &params, double value) -> settings
       {
         auto p = params.as<T> ();
-        p.*field = V (value);
+        p.*field = V (int (value));
         if (adjust)
           adjust (p);
         return p;
@@ -118,7 +118,7 @@ public:
                 replace_settings{ s->id, change (now->params, value) });
           },
         reset.value_or (int (T{}.*field)));
-    gtk::attach<choice_change> (w, std::move (change));
+    gtk::attach<control_change> (w, std::move (change));
     owner->refresh.emplace_back (
         [field, w] (const T &p) { bauhaus::set_choice (w, int (p.*field)); });
     return append (w, spec);

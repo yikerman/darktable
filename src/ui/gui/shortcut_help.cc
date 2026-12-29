@@ -62,8 +62,14 @@ name (const shortcut_target &target)
   std::string result = op ? _ (op->label) : target.operation;
   if (const auto *spec = parameter (target))
     result += std::string (" / ") + _ (spec->label);
-  else if (const auto *element = graph_element::find (target))
-    result += std::format (" / {} / {}", _ ("graph"), _ (element->label));
+  else if (const auto *element = panel_element::find (target))
+    {
+      if (element->type == panel_element::kind::graph)
+        result += std::string (" / ") + _ ("graph");
+      if (element->type == panel_element::kind::tab)
+        result += std::string (" / ") + _ ("channel");
+      result += std::string (" / ") + _ (element->label);
+    }
   return result;
 }
 

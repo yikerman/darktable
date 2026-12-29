@@ -27,8 +27,13 @@ struct field_address
   std::string key;
 };
 
-// a choice can set other fields in the same edit
-using choice_change = std::function<settings (const settings &, int)>;
+// a control can set several fields in the same edit
+using control_change = std::function<settings (const settings &, double)>;
+
+struct tab_address
+{
+  int page;
+};
 
 struct exposure_target
 {

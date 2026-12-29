@@ -420,6 +420,11 @@ struct control : std::enable_shared_from_this<control>
             if (*text)
               {
                 const auto x = calculate (values[selected], text);
+                if (!bounds.accepts (x))
+                  {
+                    close (false);
+                    break;
+                  }
                 if (std::isfinite (x))
                   update (adjusted (bounds.quantize (x)));
               }
@@ -435,6 +440,8 @@ struct control : std::enable_shared_from_this<control>
   std::string
   format (double x) const
   {
+    if (bounds.strict_entry && !bounds.digits && std::trunc (x) != x)
+      return std::format ("{}", x);
     auto number = std::format (
         "{}{:.{}f}",
         bounds.min < 0 && bounds.max > 0 && !std::signbit (x) ? "+" : "", x,
@@ -874,6 +881,14 @@ limits::increment (double lo, double hi) const
   return std::pow (10., power) * (order - power > .5 ? 5 : 1);
 }
 
+bool
+limits::accepts (double value) const
+{
+  return !strict_entry
+         || (value >= min && value <= max
+             && (digits || std::trunc (value) == value));
+}
+
 double
 limits::quantize (double value) const
 {
@@ -961,10 +976,8 @@ add_picker (GtkWidget *slider, const char *label)
   return button;
 }
 
-GtkWidget *
-range (const char *label, limits bounds, std::vector<double> reset,
-       std::vector<double> values, range_change changed,
-       std::vector<stop> gradient)
+static void
+_check (const limits &bounds)
 {
   if (!std::isfinite (bounds.max - bounds.min) || !std::isfinite (bounds.step)
       || !(bounds.min <= bounds.soft_min && bounds.soft_min < bounds.soft_max
@@ -974,6 +987,14 @@ range (const char *label, limits bounds, std::vector<double> reset,
       || (bounds.reciprocal_step
           && (bounds.min <= 0 || bounds.step || bounds.logarithmic)))
     throw std::invalid_argument ("invalid slider limits");
+}
+
+GtkWidget *
+range (const char *label, limits bounds, std::vector<double> reset,
+       std::vector<double> values, range_change changed,
+       std::vector<stop> gradient)
+{
+  _check (bounds);
   auto state = std::make_shared<control> ();
   state->bounds = bounds;
   state->reset = std::move (reset);
@@ -1059,7 +1080,13 @@ range (const char *label, limits bounds, std::vector<double> reset,
              {
                if (const auto s = weak.lock ();
                    s && !s->syncing && !s->editing)
-                 s->commit (s->adjusted (gtk_spin_button_get_value (spin)));
+                 {
+                   const auto value = gtk_spin_button_get_value (spin);
+                   if (s->bounds.accepts (value))
+                     s->commit (s->adjusted (value));
+                   else
+                     s->refresh ();
+                 }
              });
   bind_input (GTK_WIDGET (state->popup),
               { .key = [state] (guint key, GdkModifierType mods)
@@ -1160,6 +1187,37 @@ set_value (GtkWidget *widget, double value)
 {
   set_range (widget, { value });
 }
+
+void
+set_value (GtkWidget *widget, double value, const limits &bounds)
+{
+  auto state = _control (widget);
+  if (state->bounds != bounds)
+    {
+      _check (bounds);
+      state->bounds = bounds;
+      state->check ({ bounds.reset });
+      state->reset.front () = bounds.reset;
+      state->minimum = bounds.soft_min;
+      state->maximum = bounds.soft_max;
+      gtk_spin_button_set_digits (state->spin, bounds.digits);
+    }
+  set_value (widget, value);
+}
+
+double
+value (GtkWidget *widget)
+{
+  const auto state = _control (widget);
+  return state->values[state->selected];
+}
+
+std::string
+value_text (GtkWidget *widget)
+{
+  return gtk_label_get_text (_control (widget)->value);
+}
+
 GtkWidget *
 track (GtkWidget *widget)
 {
