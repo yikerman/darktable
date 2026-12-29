@@ -89,6 +89,9 @@ changes (where available).
 
 ## Other Changes
 
+- Keep the navigator and scopes on the current photo while checking
+  clipping or an image processing module's mask.
+
 - Show personal preset names consistently after import and history reset.
   Keep a custom instance name even when automatic naming is off.
 
