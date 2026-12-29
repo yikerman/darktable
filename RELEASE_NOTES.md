@@ -89,6 +89,12 @@ changes (where available).
 
 ## Other Changes
 
+- Keep the tone equalizer's exposure mask and shadow detail consistent
+  across repeated passes on the CPU and GPU.
+
+- Keep the preset buttons aligned when opening color calibration and
+  tone equalizer. Show the exposure mask control below the nine bands.
+
 - Automation applies each edit command in one undo step. Exports use the
   last accepted edit, check the requested revision and record successful
   disk deliveries in the library.
