@@ -89,6 +89,9 @@ changes (where available).
 
 ## Other Changes
 
+- Apply matching automatic input and output profile presets on import
+  and history reset. Report a profile that cannot be used for the photo.
+
 - Show the manual lens vignette correction in yellow over the corrected
   photograph, following rotation and cropping.
 
