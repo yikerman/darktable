@@ -89,6 +89,10 @@ changes (where available).
 
 ## Other Changes
 
+- Show highlight clipping at the selected threshold without applying
+  later color adjustments to the indicator. Reduce preview memory use
+  on high-resolution RAW files.
+
 - Keep earlier removals from the library when closing the desktop during
   a later question in the same batch.
 
