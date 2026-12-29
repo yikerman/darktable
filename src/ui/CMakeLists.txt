@@ -30,7 +30,7 @@ target_link_libraries(dt_thumbtable PUBLIC dt_thumbnails dt_canvas dt_focus dt_t
 # editing
 add_library(dt_settings STATIC gui/settings.cc)
 target_link_libraries(dt_settings PUBLIC PkgConfig::GTK4)
-target_link_libraries(dt_guides PUBLIC dt_settings PRIVATE dt_bauhaus)
+target_link_libraries(dt_guides PUBLIC dt_settings PRIVATE dt_bauhaus dt_paint)
 
 add_library(dt_control STATIC panels/imageop_gui.cc)
 target_link_libraries(dt_control PUBLIC dt_bauhaus dt_action)
@@ -45,7 +45,7 @@ add_library(dt_panels STATIC libs/lib.cc libs/history.cc gui/presets.cc gui/desk
   panels/color_boundary.cc masks/tree.cc masks/shape_tool.cc masks/resize.cc ${sources})
 target_include_directories(dt_panels PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/panels")
 target_link_libraries(dt_panels PUBLIC dt_settings dt_mask_resize dt_quick dt_canvas dt_switch dt_style dt_theme dt_dialogs dt_paint dt_operations
-  PRIVATE dt_hl_colorize_pick_cpu dt_files dt_input_image dt_camera_profile ${libraries})
+  PRIVATE dt_guides dt_hl_colorize_pick_cpu dt_files dt_input_image dt_camera_profile ${libraries})
 
 add_library(dt_picker STATIC gui/color_picker_proxy.cc)
 target_link_libraries(dt_picker PUBLIC dt_switch dt_views dt_cpu)

@@ -91,6 +91,7 @@ public:
   // state without a declaration, such as the layout
   std::string text (const std::string &group, const std::string &key,
                     const std::string &initial = {}) const;
+  std::map<std::string, std::string> entries (const std::string &group) const;
   // every value, to undo a change that was refused
   struct snapshot;
   std::shared_ptr<const snapshot> capture () const;

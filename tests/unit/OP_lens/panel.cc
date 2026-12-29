@@ -134,15 +134,11 @@ main ()
     if (!manual || gtk_spin_button_get_value (bauhaus::entry (manual)) != 50)
       return 15;
     auto *mask = GTK_TOGGLE_BUTTON (gtk_widget_get_last_child (manual));
-    auto *guides = GTK_CHECK_BUTTON (
-        gtk_widget_get_first_child (gtk_widget_get_last_child (box)));
     const auto before = room.current ()->document.editor.current ();
     gtk_toggle_button_set_active (mask, true);
-    gtk_check_button_set_active (guides, true);
     if (room.current ()->document.editor.current () != before
         || !room.panels ()->reset (item.id)
-        || gtk_toggle_button_get_active (mask)
-        || gtk_check_button_get_active (guides))
+        || gtk_toggle_button_get_active (mask))
       return 16;
   }
   gtk_window_destroy (host);

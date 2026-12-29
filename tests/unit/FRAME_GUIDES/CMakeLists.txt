@@ -1,0 +1,8 @@
+if(BUILD_DESKTOP)
+  dt_gtk_test(FRAME_GUIDES panels.cc)
+  dt_gtk_test(FRAME_GUIDES_RATIOS ratios.cc)
+  foreach(id FRAME_GUIDES FRAME_GUIDES_RATIOS)
+    dt_desktop(test_${id})
+    dt_gtk_run(${id}_2X env GDK_SCALE=2 $<TARGET_FILE:test_${id}>)
+  endforeach()
+endif()

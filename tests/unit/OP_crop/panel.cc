@@ -11,7 +11,7 @@
 #include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 #include "tests/unit/support/render.h"
-#include "ui/gui/guides.hpp"
+#include "ui/gui/settings.hpp"
 #include "ui/views/darkroom.hpp"
 
 #include <cmath>
@@ -87,44 +87,19 @@ _find (GtkWidget *root, const Match &match)
   return nullptr;
 }
 
-static GtkWidget *
-_labeled (GtkWidget *root, std::string_view label)
-{
-  auto *found
-      = _find (root,
-               [label] (GtkWidget *w)
-                 {
-                   return GTK_IS_BUTTON (w)
-                          && gtk_button_get_label (GTK_BUTTON (w))
-                          && label == gtk_button_get_label (GTK_BUTTON (w));
-                 });
-  _check (found);
-  return found;
-}
-
-// the widgets of one crop panel, found from its first control
 struct widgets
 {
-  GtkWidget *aspect, *ratio, *turn, *panel, *tool, *reset;
+  GtkWidget *aspect, *turn, *panel;
   explicit widgets (GtkWidget *primary)
-      : aspect (primary), ratio (gtk_widget_get_next_sibling (primary)),
-        turn (gtk_widget_get_next_sibling (ratio)),
-        panel (gtk_widget_get_parent (gtk_widget_get_parent (primary))),
-        tool (_labeled (panel, "edit crop")),
-        reset (_labeled (panel, "reset area"))
+      : aspect (primary), turn (gtk_widget_get_next_sibling (primary)),
+        panel (gtk_widget_get_parent (gtk_widget_get_parent (primary)))
   {
   }
 
   void
   type (const char *text) const
   {
-    gtk_editable_set_text (GTK_EDITABLE (ratio), text);
-    g_signal_emit_by_name (ratio, "activate");
-  }
-  std::string
-  shown () const
-  {
-    return gtk_editable_get_text (GTK_EDITABLE (ratio));
+    _check (bauhaus::choose_text (aspect, text));
   }
   std::string
   choice () const
@@ -205,31 +180,27 @@ main ()
 
     // a typed ratio, its other orientation and a named one, each a single undo
     // step
-    _check (ui.choice () == "freehand" && ui.shown ().empty ()
-            && !gtk_widget_get_sensitive (ui.turn));
+    _check (ui.choice () == "freehand" && !gtk_widget_get_sensitive (ui.turn));
     const auto steps = editor.revisions ().size ();
     ui.type ("2.5:1");
     _check (crop ().aspect == crop_aspect::fixed
-            && crop ().ratio == proportion{ 5, 2 } && ui.choice () == "custom"
-            && ui.shown () == "5:2" && area () == pixel_rect{ 0, 8, 60, 24 }
+            && crop ().ratio == proportion{ 5, 2 }
+            && ui.choice () == "5:2  2.50"
+            && area () == pixel_rect{ 0, 8, 60, 24 }
             && editor.revisions ().size () == steps + 1);
     g_signal_emit_by_name (ui.turn, "clicked");
     _check (crop ().ratio == proportion{ 2, 5 }
-            && area () == pixel_rect{ 22, 0, 16, 40 } && ui.shown () == "2:5");
+            && area () == pixel_rect{ 22, 0, 16, 40 }
+            && ui.choice () == "5:2  2.50");
     undone ();
-    _check (ui.shown () == "5:2" && area () == pixel_rect{ 0, 8, 60, 24 });
+    _check (ui.choice () == "5:2  2.50"
+            && area () == pixel_rect{ 0, 8, 60, 24 });
     ui.choose ("3:2");
-    _check (ui.shown () == "3:2" && area () == input
+    _check (ui.choice ().starts_with ("3:2") && area () == input
             && editor.revisions ().size () == steps + 2);
-    const auto kept = editor.current ();
-    ui.type ("3x2");
-    _check (gtk_widget_has_css_class (ui.ratio, "error")
-            && editor.current () == kept);
-    ui.choose ("custom");
-    _check (ui.choice ().starts_with ("3:2") && editor.current () == kept);
     ui.choose ("original image");
     _check (crop ().aspect == crop_aspect::original && area () == input
-            && ui.shown () == "3:2");
+            && ui.choice () == "original image");
     ui.type ("2/5");
     // a ratio follows the orientation of the photograph until it is turned
     _check (crop ().ratio == proportion{ 5, 2 });
@@ -258,10 +229,12 @@ main ()
         graphene_point_t to;
         _check (gtk_widget_compute_point (canvas, GTK_WIDGET (window), &from,
                                           &to));
+        const int scale = gtk_widget_get_scale_factor (canvas);
         return "mousemove --window %1 "
-               + std::to_string (int (std::lround (to.x))) + " "
-               + std::to_string (int (std::lround (to.y))) + " ";
+               + std::to_string (int (std::lround (to.x * scale))) + " "
+               + std::to_string (int (std::lround (to.y * scale))) + " ";
       };
+    _check (room.panels ()->focus (light));
     _send ("windowraise windowfocus --sync");
     _wait (
         [&]
@@ -269,7 +242,7 @@ main ()
             return ready () && gtk_window_is_active (window)
                    && shown () == pixel_rect{ 0, 0, 16, 40 };
           });
-    gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (ui.tool), true);
+    _check (room.panels ()->focus (frame));
     _wait ([&] { return ready () && shown () == input; });
     gtk_test_widget_wait_for_draw (canvas);
     const auto drag
@@ -308,24 +281,26 @@ main ()
     _send ("key Escape");
     _wait ([&] { return editor.current () == plain; });
     _send ("mouseup 1");
-    _check (gtk_toggle_button_get_active (GTK_TOGGLE_BUTTON (ui.tool)));
+    _check (!canvas_free (canvas));
     _send ("key Escape");
     _wait ([&] { return ready () && shown () == pixel_rect{ 0, 0, 22, 30 }; });
-    _check (!gtk_toggle_button_get_active (GTK_TOGGLE_BUTTON (ui.tool))
-            && editor.current () == plain);
+    _check (canvas_free (canvas) && editor.current () == plain);
 
-    // return accepts. the tool turns on a crop that was off
+    // focusing an inactive crop alone must leave the history unchanged
+    _check (room.panels ()->focus (light));
     actions.send (editor.id (), set_enabled{ frame, false });
-    gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (ui.tool), true);
-    _check (editor.current ()->stack.at (1).enabled);
+    const auto disabled = editor.current ();
+    _check (room.panels ()->focus (frame));
+    _check (editor.current () == disabled);
+    actions.send (editor.id (), set_enabled{ frame, true });
     _wait ([&] { return ready () && shown () == input; });
     gtk_widget_grab_focus (canvas);
     _send ("key Return");
     _wait ([&] { return ready () && shown () == pixel_rect{ 0, 0, 22, 30 }; });
-    _check (!gtk_toggle_button_get_active (GTK_TOGGLE_BUTTON (ui.tool)));
+    _check (canvas_free (canvas));
 
+    _check (room.panels ()->reset (frame));
     ui.type ("5:2");
-    g_signal_emit_by_name (ui.reset, "clicked");
     _check (area () == pixel_rect{ 0, 8, 60, 24 });
     _check (room.panels ()->reset (frame) && crop () == crop_settings{}
             && ui.choice () == "freehand");
@@ -333,6 +308,12 @@ main ()
     g_signal_emit_by_name (ui.turn, "clicked");
     _check (area () == pixel_rect{ 22, 0, 16, 40 }
             && room.current ()->document.save (store, events));
+
+    const auto kept = editor.current ();
+    ui.type ("3x2");
+    _check (gtk_widget_has_css_class (ui.aspect, "error")
+            && room.error ().contains ("invalid ratio format")
+            && ui.choice () == "5:2  2.50" && editor.current () == kept);
 
     // an unbound panel is inert, even with a drag in progress
     const auto original
@@ -352,26 +333,16 @@ main ()
                quick = definition->quick (context, frame);
     g_object_ref_sink (direct.widget);
     g_object_ref_sink (quick.widget);
-    _check (!gtk_widget_get_sensitive (widgets (direct.primary).tool));
-    const auto before_guides = editor.current ();
-    auto *guide_row = gtk_widget_get_last_child (direct.widget);
-    auto *guide_toggle
-        = GTK_CHECK_BUTTON (gtk_widget_get_first_child (guide_row));
-    gtk_check_button_set_active (guide_toggle, true);
-    _check (preferences.get (crop_guides)
-            && editor.current () == before_guides);
+    _check (!direct.focus);
     gtk_drop_down_set_selected (GTK_DROP_DOWN (quick.primary), 0);
     _check (crop ().aspect == crop_aspect::free);
     undone ();
     const auto last = editor.current ();
     quick.unbind ();
     direct.unbind ();
-    gtk_check_button_set_active (guide_toggle, false);
-    _check (preferences.get (crop_guides));
     const widgets stale (direct.primary);
     stale.type ("7:3");
     g_signal_emit_by_name (stale.turn, "clicked");
-    g_signal_emit_by_name (stale.reset, "clicked");
     stale.choose ("square");
     gtk_spin_button_set_value (bauhaus::entry (stale.margin (2)), 30);
     gtk_drop_down_set_selected (GTK_DROP_DOWN (quick.primary), 3);
@@ -394,7 +365,7 @@ main ()
         = room.current ()->document.editor.current ()->stack.at (1).params;
     _check (values.get<std::int32_t> ("aspect_width") == 2
             && values.get<std::int32_t> ("aspect_height") == 5
-            && ui.shown () == "2:5" && ui.choice () == "custom");
+            && ui.choice () == "5:2  2.50");
     _check (canvas_mapping (room.canvas ())->bounds
             == pixel_rect{ 0, 0, 16, 40 });
     gtk_window_close (room.window ());

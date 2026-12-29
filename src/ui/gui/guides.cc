@@ -7,6 +7,7 @@
 
 #include "ui/gui/guides.hpp"
 #include "ui/bauhaus/controls.h"
+#include "ui/dtgtk/paint.hpp"
 #include "ui/gtk_ffi.hpp"
 
 #include <algorithm>
@@ -37,10 +38,6 @@ guide_names ()
 
 const setting<bool> show_guides{ "guides/darkroom/global", "show",
                                  N_ ("show guides") };
-const setting<bool> crop_guides{ "guides/darkroom/crop", "autoshow",
-                                 N_ ("show guides") };
-const setting<bool> borders_guides{ "guides/darkroom/borders", "autoshow",
-                                    N_ ("show guides") };
 const setting<bool> show_guide_controls{
   "plugins/darkroom", "show_guides_in_ui",
   N_ ("show the guides widget in modules UI"), true
@@ -242,36 +239,100 @@ guide_options (settings_store &settings, std::function<void ()> redraw,
   return GTK_WIDGET (box);
 }
 
-GtkWidget *
-module_guide_controls (settings_store &settings, guide_module module,
+const setting<bool> *
+guide_autoshow (std::string_view operation)
+{
+  static const std::array<setting<bool>, 5> keys{ {
+      { "guides/darkroom/ashift", "autoshow", N_ ("show guides") },
+      { "guides/darkroom/borders", "autoshow", N_ ("show guides") },
+      { "guides/darkroom/crop", "autoshow", N_ ("show guides") },
+      { "guides/darkroom/flip", "autoshow", N_ ("show guides") },
+      { "guides/darkroom/lens", "autoshow", N_ ("show guides") },
+  } };
+  for (const auto &key : keys)
+    {
+      const std::string_view group = key.group;
+      if (group.substr (group.rfind ('/') + 1) == operation)
+        return &key;
+    }
+  return nullptr;
+}
+
+bool
+guides_visible (const settings_store &settings, std::string_view operation)
+{
+  const auto *key = guide_autoshow (operation);
+  return settings.get (show_guides) || (key && settings.get (*key));
+}
+
+void
+guide_controls::refresh (const settings_store &settings) const
+{
+  gtk_check_button_set_active (toggle, settings.get (*key));
+  gtk_widget_set_visible (widget, settings.get (show_guide_controls));
+}
+
+void
+paint_guide_grid (const paint_context &ctx)
+{
+  auto *cr = ctx.cr;
+  cairo_set_line_cap (cr, CAIRO_LINE_CAP_ROUND);
+  cairo_arc (cr, .9, .1, .1, -pi / 2, 0);
+  cairo_arc (cr, .9, .9, .1, 0, pi / 2);
+  cairo_arc (cr, .1, .9, .1, pi / 2, pi);
+  cairo_arc (cr, .1, .1, .1, pi, 1.5 * pi);
+  cairo_close_path (cr);
+  for (const double t : { .35, .65 })
+    {
+      cairo_move_to (cr, t, .15);
+      cairo_line_to (cr, t, .85);
+      cairo_move_to (cr, .15, t);
+      cairo_line_to (cr, .85, t);
+    }
+  cairo_stroke (cr);
+}
+
+guide_controls
+module_guide_controls (settings_store &settings, const setting<bool> &key,
                        std::function<void ()> redraw,
                        std::function<bool ()> active)
 {
-  const auto *key
-      = module == guide_module::crop ? &crop_guides : &borders_guides;
   auto *box = GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 4));
   auto *toggle
-      = GTK_CHECK_BUTTON (gtk_check_button_new_with_label (_ (key->label)));
+      = GTK_CHECK_BUTTON (gtk_check_button_new_with_label (_ (key.label)));
   gtk_widget_set_hexpand (GTK_WIDGET (toggle), true);
-  gtk_check_button_set_active (toggle, settings.get (*key));
   gtk_widget_set_tooltip_text (
       GTK_WIDGET (toggle),
       _ ("show guide overlay when this module has focus"));
   gtk_box_append (box, GTK_WIDGET (toggle));
   gtk::on (toggle, "toggled",
-           [&settings, key, redraw, active] (GtkCheckButton *button)
+           [&settings, &key, redraw, active] (GtkCheckButton *button)
              {
-               if (active ())
+               const bool on = gtk_check_button_get_active (button);
+               if (active () && settings.get (key) != on)
                  {
-                   settings.set (*key,
-                                 bool (gtk_check_button_get_active (button)));
+                   settings.set (key, on);
                    if (redraw)
                      redraw ();
                  }
              });
   auto *menu = GTK_MENU_BUTTON (gtk_menu_button_new ());
-  gtk_menu_button_set_icon_name (menu, "view-grid-symbolic");
-  gtk_widget_add_css_class (GTK_WIDGET (menu), "flat");
+  gtk_menu_button_set_has_frame (menu, false);
+  gtk_menu_button_set_child (
+      menu, drawing_area (nullptr, 22, 22,
+                          [] (const paint_context &ctx)
+                            {
+                              const double size
+                                  = std::min (ctx.width, ctx.height) - 2;
+                              cairo_translate (ctx.cr, (ctx.width - size) / 2,
+                                               (ctx.height - size) / 2);
+                              cairo_scale (ctx.cr, size, size);
+                              cairo_set_line_width (ctx.cr, 1.2 / size);
+                              paint_guide_grid (ctx);
+                            }));
+  gtk_accessible_update_property (GTK_ACCESSIBLE (menu),
+                                  GTK_ACCESSIBLE_PROPERTY_LABEL,
+                                  _ ("global guide overlay settings"), -1);
   gtk_widget_set_tooltip_text (
       GTK_WIDGET (menu),
       _ ("change global guide settings\nnote that these settings are applied "
@@ -282,9 +343,9 @@ module_guide_controls (settings_store &settings, guide_module module,
                                                  std::move (active)));
   gtk_menu_button_set_popover (menu, GTK_WIDGET (popover));
   gtk_box_append (box, GTK_WIDGET (menu));
-  gtk_widget_set_visible (GTK_WIDGET (box),
-                          settings.get (show_guide_controls));
-  return GTK_WIDGET (box);
+  const guide_controls controls{ GTK_WIDGET (box), toggle, &key };
+  controls.refresh (settings);
+  return controls;
 }
 
 static void

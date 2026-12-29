@@ -301,18 +301,7 @@ extern const part inspection_controls{
         67,
         {},
         [] (desk &d) { return d.settings ().get (show_guides); },
-        [] (const paint_context &ctx)
-          {
-            cairo_rectangle (ctx.cr, .04, .04, .92, .92);
-            for (double t : { .35, .65 })
-              {
-                cairo_move_to (ctx.cr, t, 0);
-                cairo_line_to (ctx.cr, t, 1);
-                cairo_move_to (ctx.cr, 0, t);
-                cairo_line_to (ctx.cr, 1, t);
-              }
-            cairo_stroke (ctx.cr);
-          },
+        paint_guide_grid,
         [] (desk &d)
           {
             return guide_options (

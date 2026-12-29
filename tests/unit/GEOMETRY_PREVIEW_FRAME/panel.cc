@@ -152,7 +152,7 @@ main ()
   check (panels->focus ({ 1 }));
   wait ([&] { return !d.busy (); });
   auto *aspect = panels->control ({ 1 });
-  auto *ratio = GTK_EDITABLE (gtk_widget_get_next_sibling (aspect));
+  const auto prior = d.settings ().text ("plugins/darkroom/crop", "ratio_d");
   auto *box = gtk_widget_get_parent (gtk_widget_get_parent (aspect));
   auto *margins
       = find (box, [] (GtkWidget *w) { return GTK_IS_EXPANDER (w); });
@@ -163,10 +163,10 @@ main ()
   gtk_drop_down_set_selected (GTK_DROP_DOWN (aspect), 1);
   check (editor.current () == accepted);
   check (gtk_drop_down_get_selected (GTK_DROP_DOWN (aspect)) == 0);
-  gtk_editable_set_text (ratio, "16:9");
-  g_signal_emit_by_name (ratio, "activate");
+  check (bauhaus::choose_text (aspect, "16:9"));
   check (editor.current () == accepted);
-  check (std::string_view (gtk_editable_get_text (ratio)).empty ());
+  check (gtk_drop_down_get_selected (GTK_DROP_DOWN (aspect)) == 0);
+  check (d.settings ().text ("plugins/darkroom/crop", "ratio_d") == prior);
   gtk_spin_button_set_value (right, 0);
   check (!editor.dragging () && editor.current () == accepted);
   check (gtk_spin_button_get_value (right) == 43.75);

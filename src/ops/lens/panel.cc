@@ -7,7 +7,6 @@
 
 #include "ops/lens/calibration.h"
 #include "ui/gtk_ffi.hpp"
-#include "ui/gui/guides.hpp"
 #include "ui/gui/settings.hpp"
 #include "ui/panels/operation_gui.hpp"
 #include <charconv>
@@ -51,15 +50,13 @@ struct panel
       = facts.active.width ? facts.active : pixel_rect{ 0, 0, 1, 1 };
   gtk::connections links{};
   GtkWidget *method{}, *status{}, *warning{}, *corrections{}, *projection{},
-      *override{}, *body{}, *metadata{}, *camera{}, *lens{}, *show{},
-      *guides{};
+      *override{}, *body{}, *metadata{}, *camera{}, *lens{}, *show{};
   std::array<GtkWidget *, 3> properties{}, units{};
   std::vector<GtkWidget *> buttons{};
   std::optional<lens_match> match{};
   std::shared_ptr<canvas_claim> claim{};
   std::optional<gesture> drag{};
-  guide_kind guide = guide_kind::thirds;
-  bool attached = true, ending = false;
+  bool attached = true;
 
   panel (const panel_context &context, instance_id instance)
       : c (context), id (instance), fields (field_panel (c, id))
@@ -286,54 +283,28 @@ struct panel
   void
   end_tool ()
   {
-    // turning the two switches off must not take the canvas back
-    ending = true;
-    claim.reset ();
-    gtk_check_button_set_active (GTK_CHECK_BUTTON (guides), false);
     gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (show), false);
-    ending = false;
   }
 
   void
   preview ()
   {
-    if (ending || !c.take_canvas || !c.find (id))
-      return;
-    const bool mask = gtk_toggle_button_get_active (GTK_TOGGLE_BUTTON (show));
-    const bool grid = gtk_check_button_get_active (GTK_CHECK_BUTTON (guides));
     claim.reset ();
-    if (!mask && !grid)
+    if (!c.take_canvas || !c.find (id)
+        || !gtk_toggle_button_get_active (GTK_TOGGLE_BUTTON (show)))
       return;
-    claim = c.take_canvas (
-        { .overlay =
-              [this, grid] (GtkSnapshot *snapshot, const canvas_frame &frame)
-            {
-              if (!grid)
-                return;
-              const auto &b = frame.map.bounds;
-              const auto corner = frame.map.forward ({ b.x - .5, b.y - .5 });
-              const double w = b.width * frame.map.scale,
-                           h = b.height * frame.map.scale;
-              const auto rect = GRAPHENE_RECT_INIT (
-                  float (corner.x), float (corner.y), float (w), float (h));
-              auto *cr = gtk_snapshot_append_cairo (snapshot, &rect);
-              draw_guides (cr, { guide }, corner.x, corner.y, w, h);
-              cairo_destroy (cr);
-            },
-          .view =
-              [this, mask] (render_options &options)
-            {
-              const auto *item = c.find (id);
-              if (mask && item && item->enabled)
-                {
-                  options.view
-                      = view_of<lens_settings> (id, lens_view{ true });
-                  options.through = id;
-                }
-            },
-          .ended = [this] { end_tool (); } });
-    if (claim)
-      claim->render ();
+    claim = c.take_canvas ({ .view =
+                                 [this] (render_options &options)
+                               {
+                                 const auto *item = c.find (id);
+                                 if (item && item->enabled)
+                                   {
+                                     options.view = view_of<lens_settings> (
+                                         id, lens_view{ true });
+                                     options.through = id;
+                                   }
+                               },
+                             .ended = [this] { end_tool (); } });
   }
 
   void
@@ -592,30 +563,6 @@ struct panel
         show, _ ("show applied optical vignette correction mask"));
     gtk_box_append (GTK_BOX (field ("v_strength")), show);
     links.push_back (gtk::connect (show, "toggled", [this] { preview (); }));
-    auto *tools = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 2);
-    guides = gtk_check_button_new_with_label (_ ("show guides"));
-    gtk_widget_set_hexpand (guides, true);
-    gtk_box_append (GTK_BOX (tools), guides);
-    links.push_back (gtk::connect (guides, "toggled", [this] { preview (); }));
-    auto *kind = gtk_button_new_from_icon_name ("view-grid-symbolic");
-    buttons.push_back (kind);
-    links.push_back (gtk::connect (
-        kind, "clicked",
-        [this, kind]
-          {
-            std::vector<menu_action> actions;
-            for (auto name : guide_names ())
-              actions.push_back ({ _ (name), [this, index = actions.size ()]
-                                     {
-                                       guide = guide_kind (index);
-                                       if (claim)
-                                         claim->redraw ();
-                                     } });
-            popup_menu (kind, std::move (actions));
-          }));
-    gtk_box_append (GTK_BOX (tools), kind);
-    gtk_box_append (box, tools);
-    gtk_widget_set_sensitive (tools, bool (c.take_canvas));
     gtk_widget_set_sensitive (show, bool (c.take_canvas));
     refresh (present (c.find (id)));
   }

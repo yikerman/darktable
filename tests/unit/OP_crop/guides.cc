@@ -107,10 +107,12 @@ shared_controls (const std::filesystem::path &config)
   unsigned redraws = 0;
   const auto redraw = [&] { ++redraws; };
   const auto active = [] { return true; };
+  const auto &crop_guides = *guide_autoshow ("crop");
+  const auto &borders_guides = *guide_autoshow ("borders");
   const auto crop = gtk::hold (
-      module_guide_controls (settings, guide_module::crop, redraw, active));
+      module_guide_controls (settings, crop_guides, redraw, active).widget);
   const auto framing = gtk::hold (
-      module_guide_controls (settings, guide_module::borders, redraw, active));
+      module_guide_controls (settings, borders_guides, redraw, active).widget);
   const auto toggle = [] (GtkWidget *row)
     { return GTK_CHECK_BUTTON (gtk_widget_get_first_child (row)); };
   check (!gtk_check_button_get_active (toggle (crop.get ()))

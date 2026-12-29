@@ -124,6 +124,7 @@ struct panel_context
                       analysis_receiver)>
       pick_input{};
   std::function<bool ()> canvas_free{};
+  std::function<void (const std::string &)> report{};
   graph_sizing graph (const setting<int> &height) const;
   graph_sizing graph (instance_id id) const;
   bool linear_histogram () const;
@@ -171,6 +172,7 @@ struct panel_content
   std::function<void (const slider_profile &)> display{};
   std::function<void (bool)> focus{};
   std::function<void (const view_frame *)> preview{};
+  bool draws_guides = false;
 };
 
 void draw_input_histogram (const paint_context &ctx,
@@ -297,6 +299,8 @@ public:
   // prepare a dormant panel without showing it or adding a history entry
   std::optional<instance_id> prepare (std::string_view operation);
   std::optional<instance_id> focused () const;
+  bool frame_guides () const;
+  void refresh_guides ();
   bool expanded (instance_id id) const;
   void publish (const operation_readings &readings,
                 const view_frame *frame = nullptr);

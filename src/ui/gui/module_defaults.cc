@@ -11,6 +11,7 @@
 #include "ops/ashift/settings.h"
 #include "ops/channelmixerrgb/settings.h"
 #include "ops/colormapping/panel.hpp"
+#include "ops/crop/panel.hpp"
 #include "ops/demosaic/settings.h"
 #include "ops/denoiseprofile/settings.h"
 #include "ui/gui/presets.hpp"
@@ -79,6 +80,8 @@ module_defaults (const panel_context &c, std::string_view name,
       if (spec.initial)
         if (auto initial = spec.initial (c.original->facts))
           return { spec.name, spec.write (initial->params) };
+      if (name == crop_settings::name && !resetting && c.preferences)
+        return ops::crop_defaults (c);
     }
   return defaults (name);
 }

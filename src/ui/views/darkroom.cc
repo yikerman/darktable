@@ -880,23 +880,7 @@ darkroom::draw_overlays (GtkSnapshot *snapshot, const canvas_frame &frame)
   if (samples)
     samples->draw (snapshot, frame);
   const auto *settings = host.preferences;
-  if (!settings)
-    return;
-  const auto &root = *frame.image->request->closure.root;
-  for (const auto id : frame.image->request->options.unframed)
-    if (present (find_instance (root, id)).params.name == "crop")
-      return;
-  bool show = settings->get (show_guides);
-  if (modules)
-    if (auto id = modules->focused ())
-      if (const auto *item = find_instance (root, *id); item)
-        {
-          if (item->params.name == "borders")
-            show |= settings->get (borders_guides);
-          if (item->params.name == "crop")
-            show |= settings->get (crop_guides);
-        }
-  if (!show)
+  if (!settings || !modules || !modules->frame_guides ())
     return;
   const auto &map = frame.map;
   const auto area = GRAPHENE_RECT_INIT (
@@ -944,6 +928,8 @@ darkroom::update_information ()
 void
 darkroom::configure_inspection ()
 {
+  if (modules)
+    modules->refresh_guides ();
   const auto *prefs = host.preferences;
   const auto read = [prefs] (const auto &setting)
     { return prefs ? prefs->get (setting) : setting.initial; };

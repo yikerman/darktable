@@ -16,6 +16,9 @@
 
 namespace dt
 {
+struct paint_context;
+void paint_guide_grid (const paint_context &ctx);
+
 enum class guide_kind
 {
   grid,
@@ -40,8 +43,7 @@ struct guide_settings
   int horizontal = 3, vertical = 3, subdivisions = 3; // lines of the grid
 };
 
-extern const setting<bool> show_guides, crop_guides, borders_guides,
-    show_guide_controls;
+extern const setting<bool> show_guides, show_guide_controls;
 extern const setting<int> guide_type, guide_horizontal, guide_vertical,
     guide_subdivisions, guide_color;
 extern const std::array<setting<int>, 5> guide_flips;
@@ -79,19 +81,24 @@ struct overlay_color
 
 overlay_color current_guide_color (const settings_store &settings);
 
-enum class guide_module
-{
-  crop,
-  borders
-};
+const setting<bool> *guide_autoshow (std::string_view operation);
+bool guides_visible (const settings_store &settings,
+                     std::string_view operation);
 
 GtkWidget *guide_options (settings_store &settings,
                           std::function<void ()> redraw,
                           std::function<bool ()> active = {});
-GtkWidget *module_guide_controls (settings_store &settings,
-                                  guide_module module,
-                                  std::function<void ()> redraw,
-                                  std::function<bool ()> active);
+struct guide_controls
+{
+  GtkWidget *widget;
+  GtkCheckButton *toggle;
+  const setting<bool> *key;
+  void refresh (const settings_store &settings) const;
+};
+guide_controls module_guide_controls (settings_store &settings,
+                                      const setting<bool> &key,
+                                      std::function<void ()> redraw,
+                                      std::function<bool ()> active);
 
 void draw_guides (cairo_t *cr, const guide_settings &guide, double x, double y,
                   double width, double height,

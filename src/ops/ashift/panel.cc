@@ -92,8 +92,6 @@ struct controls : std::enable_shared_from_this<controls>
   GtkWidget *message = gtk_label_new (nullptr);
   std::array<GtkWidget *, 3> toggles{}, fit_buttons{};
   GtkWidget *crop = nullptr, *lens = nullptr;
-  GtkWidget *show = nullptr;
-  guide_kind grid = guide_kind::thirds;
   std::vector<std::pair<GtkWidget *, float s::*>> sliders;
   std::optional<gesture> active;
   bool invalid = false, portrait = false;
@@ -561,6 +559,8 @@ struct controls : std::enable_shared_from_this<controls>
                  y = origin.y + h * std::min (a.y, z.y);
     const double width = w * std::abs (z.x - a.x),
                  height = h * std::abs (z.y - a.y);
+    const auto color = c.preferences ? current_guide_color (*c.preferences)
+                                     : overlay_color{};
     if (area.cl || area.ct || area.cr != 1 || area.cb != 1)
       {
         cairo_set_fill_rule (cr, CAIRO_FILL_RULE_EVEN_ODD);
@@ -569,12 +569,13 @@ struct controls : std::enable_shared_from_this<controls>
         cairo_set_source_rgba (cr, .2, .2, .2, .8);
         cairo_fill (cr);
         cairo_rectangle (cr, x, y, width, height);
-        cairo_set_source_rgba (cr, 1, 1, 1, .9);
+        color.set (cr, true, 1);
         cairo_set_line_width (cr, 1.5);
         cairo_stroke (cr);
       }
-    if (gtk_check_button_get_active (GTK_CHECK_BUTTON (show)))
-      draw_guides (cr, { grid }, x, y, width, height);
+    if (c.preferences && guides_visible (*c.preferences, s::name))
+      draw_guides (cr, current_guides (*c.preferences), x, y, width, height,
+                   color);
     cairo_set_line_cap (cr, CAIRO_LINE_CAP_ROUND);
     for (const auto &guide : lines)
       {
@@ -998,30 +999,6 @@ struct controls : std::enable_shared_from_this<controls>
         slider (specific, "f_length", &s::f_length);
         slider (specific, "crop_factor", &s::crop_factor);
         slider (specific, "aspect", &s::aspect);
-        auto *row = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 4);
-        show = gtk_check_button_new_with_label (_ ("show guides"));
-        links.push_back (gtk::connect (show, "toggled",
-                                       [this]
-                                         {
-                                           take ();
-                                           redraw ();
-                                         }));
-        gtk_box_append (GTK_BOX (row), show);
-        std::vector<bauhaus::option> names;
-        for (auto name : guide_names ())
-          names.push_back ({ int (names.size ()), _ (name) });
-        auto *chooser = bauhaus::chooser (
-            "", names, int (grid),
-            [weak = weak_from_this ()] (int pick)
-              {
-                if (auto self = weak.lock (); self && self->bound)
-                  {
-                    self->grid = guide_kind (pick);
-                    self->redraw ();
-                  }
-              });
-        gtk_box_append (GTK_BOX (row), chooser);
-        gtk_box_append (GTK_BOX (box), row);
       }
     gtk_label_set_wrap (GTK_LABEL (message), true);
     gtk_box_append (GTK_BOX (box), message);
@@ -1064,6 +1041,7 @@ _panel (const panel_context &context, instance_id id, bool quick)
                          } };
   if (!quick)
     {
+      panel.draws_guides = true;
       panel.preview = [state] (const view_frame *frame)
         {
           if (state->bound)

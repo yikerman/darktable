@@ -11,6 +11,7 @@
 #include "ui/gtk_ffi.hpp"
 
 #include <algorithm>
+#include <array>
 #include <clocale>
 #include <cmath>
 #include <glib/gi18n.h>
@@ -772,8 +773,9 @@ struct choices
 {
   std::vector<int> ids;
   std::function<void (int)> changed;
+  std::function<void (std::string_view)> custom;
   guint selected, reset;
-  bool deferred = false;
+  bool deferred = false, extra = false;
 
   guint
   index (int id) const
@@ -847,13 +849,14 @@ _search_entry (GtkWidget *widget)
 }
 
 static bool
-_search_matches (GtkStringList *model, int position, std::string_view query)
+_search_matches (GtkStringList *model, int position, std::string_view query,
+                 bool exact = false)
 {
   if (query.empty ())
     return true;
   g_autofree char *name
       = g_utf8_casefold (gtk_string_list_get_string (model, position), -1);
-  return std::string_view (name).contains (query);
+  return exact ? query == name : std::string_view (name).contains (query);
 }
 
 static void
@@ -1357,9 +1360,40 @@ open_chooser (GtkWidget *widget)
   gtk_popover_popup (popup);
 }
 
+bool
+choose_text (GtkWidget *widget, std::string_view text)
+{
+  auto &state = *gtk::attached<choices> (widget);
+  auto *drop = GTK_DROP_DOWN (widget);
+  auto *strings = GTK_STRING_LIST (gtk_drop_down_get_model (drop));
+  g_autofree char *query = g_utf8_casefold (text.data (), text.size ());
+  const int count = int (state.ids.size ()) - state.extra;
+  int found = -1;
+  for (int i = 0; i < count; ++i)
+    // an editable chooser must accept "1:1" even if "1.91:1" is its only
+    // substring match (568e41788a src/bauhaus/bauhaus.c:2835-2838)
+    if (_search_matches (strings, i, query, bool (state.custom)))
+      {
+        if (found >= 0)
+          {
+            found = -1;
+            break;
+          }
+        found = i;
+      }
+  if (found >= 0)
+    gtk_drop_down_set_selected (drop, found);
+  else if (state.custom)
+    state.custom (text);
+  else
+    return false;
+  return true;
+}
+
 GtkWidget *
 chooser (const char *label, const std::vector<option> &options, int selected,
-         std::function<void (int)> changed, std::optional<int> reset)
+         std::function<void (int)> changed, std::optional<int> reset,
+         std::function<void (std::string_view)> custom)
 {
   choices state;
   for (const auto &item : options)
@@ -1367,6 +1401,7 @@ chooser (const char *label, const std::vector<option> &options, int selected,
   state.selected = state.index (selected);
   state.reset = state.index (reset.value_or (selected));
   state.changed = std::move (changed);
+  state.custom = std::move (custom);
   auto *strings = gtk_string_list_new (nullptr);
   for (const auto &item : options)
     gtk_string_list_append (strings, item.label.c_str ());
@@ -1376,9 +1411,10 @@ chooser (const char *label, const std::vector<option> &options, int selected,
                                   GTK_ACCESSIBLE_PROPERTY_LABEL, label, -1);
   gtk_drop_down_set_selected (GTK_DROP_DOWN (drop), state.selected);
   gtk::on (drop, "notify::selected", _chosen);
+  const bool search_enabled = options.size () > 8 || bool (state.custom);
   gtk::attach<choices> (drop, std::move (state));
   auto *dropdown = GTK_DROP_DOWN (drop);
-  gtk_drop_down_set_enable_search (dropdown, options.size () > 8);
+  gtk_drop_down_set_enable_search (dropdown, search_enabled);
   gtk_drop_down_set_search_match_mode (dropdown,
                                        GTK_STRING_FILTER_MATCH_MODE_SUBSTRING);
   gtk_drop_down_set_list_factory (dropdown, _factory (label, true).get ());
@@ -1483,23 +1519,8 @@ chooser (const char *label, const std::vector<option> &options, int selected,
                   if (!navigated && !GTK_IS_EDITABLE (focus))
                     return false;
                   auto target = gtk::hold (drop);
-                  // typed search accepts an unambiguous match, as in
-                  // src/bauhaus/bauhaus.c:3996 of color-management-export
-                  if (!navigated && *query ())
-                    {
-                      g_autofree char *match = g_utf8_casefold (query (), -1);
-                      int found = -1;
-                      for (int i = 0; i < count; ++i)
-                        if (_search_matches (strings, i, match))
-                          {
-                            if (found >= 0)
-                              return true;
-                            found = i;
-                          }
-                      if (found < 0)
-                        return true;
-                      gtk_drop_down_set_selected (dropdown, found);
-                    }
+                  if (!navigated && *query () && !choose_text (drop, query ()))
+                    return true;
                   gtk_popover_popdown (popup);
                   return true;
                 }
@@ -1620,7 +1641,8 @@ append_choice (GtkWidget *widget, const option &item)
   auto *drop = GTK_DROP_DOWN (widget);
   gtk_string_list_append (GTK_STRING_LIST (gtk_drop_down_get_model (drop)),
                           item.label.c_str ());
-  gtk_drop_down_set_enable_search (drop, state.ids.size () > 8);
+  gtk_drop_down_set_enable_search (drop, state.ids.size () > 8
+                                             || bool (state.custom));
 }
 
 void
@@ -1628,6 +1650,38 @@ set_choice (GtkWidget *widget, int selected)
 {
   auto &state = *gtk::attached<choices> (widget);
   state.selected = state.index (selected);
-  gtk_drop_down_set_selected (GTK_DROP_DOWN (widget), state.selected);
+  auto *drop = GTK_DROP_DOWN (widget);
+  gtk_drop_down_set_selected (drop, state.selected);
+  if (state.extra && selected != state.ids.back ())
+    {
+      state.extra = false;
+      state.ids.pop_back ();
+      gtk_string_list_remove (GTK_STRING_LIST (gtk_drop_down_get_model (drop)),
+                              state.ids.size ());
+    }
+}
+
+void
+set_custom_choice (GtkWidget *widget, const option &value)
+{
+  auto &state = *gtk::attached<choices> (widget);
+  if (!state.extra)
+    {
+      append_choice (widget, value);
+      state.extra = true;
+    }
+  else
+    {
+      auto *strings
+          = GTK_STRING_LIST (gtk_drop_down_get_model (GTK_DROP_DOWN (widget)));
+      const auto index = state.ids.size () - 1;
+      state.ids.back () = value.id;
+      if (value.label != gtk_string_list_get_string (strings, index))
+        {
+          const std::array<const char *, 2> labels{ value.label.c_str () };
+          gtk_string_list_splice (strings, index, 1, labels.data ());
+        }
+    }
+  set_choice (widget, value.id);
 }
 }

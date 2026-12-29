@@ -12,6 +12,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace dt::bauhaus
@@ -108,8 +109,14 @@ std::optional<selection> offered (GtkWidget *widget);
 void open_chooser (GtkWidget *chooser);
 GtkWidget *chooser (const char *label, const std::vector<option> &options,
                     int selected, std::function<void (int)> changed,
-                    std::optional<int> reset = {});
+                    std::optional<int> reset = {},
+                    std::function<void (std::string_view)> custom = {});
+// typed input picks a unique match, otherwise an editable chooser receives the
+// text
+bool choose_text (GtkWidget *chooser, std::string_view text);
 void set_choice (GtkWidget *chooser, int selected);
+// the custom value remains available only while selected
+void set_custom_choice (GtkWidget *chooser, const option &value);
 void append_choice (GtkWidget *chooser, const option &item);
 // while the list is open only its final choice changes the collection
 void mute_scrolling (GtkWidget *chooser);

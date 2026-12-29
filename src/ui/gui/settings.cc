@@ -205,6 +205,17 @@ settings_store::text (const std::string &group, const std::string &key,
   return raw (group.c_str (), key.c_str ()).value_or (initial);
 }
 
+std::map<std::string, std::string>
+settings_store::entries (const std::string &group) const
+{
+  std::map<std::string, std::string> result;
+  for (const auto *source : { &overrides, &values })
+    for (auto it = source->lower_bound ({ group, {} });
+         it != source->end () && it->first.first == group; ++it)
+      result.try_emplace (it->first.second, it->second);
+  return result;
+}
+
 void
 settings_store::set_text (const std::string &group, const std::string &key,
                           const std::string &value)

@@ -5,15 +5,20 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "ops/crop/panel.hpp"
 #include "ops/crop/tool.h"
+#include "ui/dtgtk/paint.hpp"
 #include "ui/gtk_ffi.hpp"
 #include "ui/gui/guides.hpp"
 #include "ui/panels/operation_gui.hpp"
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cmath>
+#include <format>
 #include <glib/gi18n.h>
+#include <numbers>
 #include <utility>
 
 namespace dt::ops
@@ -22,55 +27,132 @@ namespace
 {
 struct named_ratio
 {
-  const char *label;
+  std::string label;
   proportion ratio;
 };
 
-// from the most square to the least
-constexpr named_ratio ratios[]{ { N_ ("square"), { 1, 1 } },
-                                { N_ ("10:8 in print"), { 2445, 2032 } },
-                                { N_ ("5:4, 4x5, 8x10"), { 5, 4 } },
-                                { N_ ("11x14"), { 14, 11 } },
-                                { N_ ("45x35, portrait"), { 45, 35 } },
-                                { N_ ("8.5x11, letter"), { 110, 85 } },
-                                { N_ ("4:3, VGA, TV"), { 4, 3 } },
-                                { N_ ("5x7"), { 7, 5 } },
-                                { N_ ("ISO 216, DIN 476, A4"),
-                                  { 14142136, 10000000 } },
-                                { N_ ("3:2, 4x6, 35mm"), { 3, 2 } },
-                                { N_ ("16:10, 8x5"), { 16, 10 } },
-                                { N_ ("golden cut"), { 16180340, 10000000 } },
-                                { N_ ("16:9, HDTV"), { 16, 9 } },
-                                { N_ ("widescreen"), { 185, 100 } },
-                                { N_ ("1.91:1"), { 1080, 566 } },
-                                { N_ ("2:1, Univisium"), { 2, 1 } },
-                                { N_ ("CinemaScope"), { 235, 100 } },
-                                { N_ ("21:9"), { 237, 100 } },
-                                { N_ ("anamorphic"), { 239, 100 } },
-                                { N_ ("65:24, XPan"), { 65, 24 } },
-                                { N_ ("3:1, panorama"), { 300, 100 } } };
+constexpr auto group = "plugins/darkroom/crop";
+constexpr int limit = 1'000'000'000;
+const setting<int> ratio_d{ group, "ratio_d", N_ ("aspect width"),
+                            -1,    -1,        limit };
+const setting<int> ratio_n{ group, "ratio_n", N_ ("aspect height"),
+                            -1,    -1,        limit };
+const setting<bool> expand_margins{ group, "expand_margins", N_ ("margins") };
+
+proportion
+_landscape (proportion ratio)
+{
+  return ratio.width < ratio.height ? ratio.turned () : ratio;
+}
+
+std::optional<proportion>
+_extra (std::string_view text)
+{
+  const auto number = [] (std::string_view value) -> int
+    {
+      while (!value.empty () && g_ascii_isspace (value.front ()))
+        value.remove_prefix (1);
+      while (!value.empty () && g_ascii_isspace (value.back ()))
+        value.remove_suffix (1);
+      int n;
+      const auto end = value.data () + value.size ();
+      const auto [after, ec] = std::from_chars (value.data (), end, n);
+      return ec == std::errc{} && after == end && n > 0 && n <= limit ? n : 0;
+    };
+  const auto at = text.find_first_of (":/");
+  if (at == text.npos)
+    return {};
+  const proportion p{ number (text.substr (0, at)),
+                      number (text.substr (at + 1)) };
+  if (!p.width || !p.height)
+    return {};
+  return _landscape (p);
+}
+
+std::vector<named_ratio>
+_ratios (const panel_context &context)
+{
+  std::vector<named_ratio> list{ { _ ("square"), { 1, 1 } },
+                                 { _ ("10:8 in print"), { 2445, 2032 } },
+                                 { _ ("5:4, 4x5, 8x10"), { 5, 4 } },
+                                 { _ ("11x14"), { 14, 11 } },
+                                 { _ ("45x35, portrait"), { 45, 35 } },
+                                 { _ ("8.5x11, letter"), { 110, 85 } },
+                                 { _ ("4:3, VGA, TV"), { 4, 3 } },
+                                 { _ ("5x7"), { 7, 5 } },
+                                 { _ ("ISO 216, DIN 476, A4"),
+                                   { 14142136, 10000000 } },
+                                 { _ ("3:2, 4x6, 35mm"), { 3, 2 } },
+                                 { _ ("16:10, 8x5"), { 16, 10 } },
+                                 { _ ("golden cut"), { 16180340, 10000000 } },
+                                 { _ ("16:9, HDTV"), { 16, 9 } },
+                                 { _ ("widescreen"), { 185, 100 } },
+                                 { _ ("1.91:1"), { 1080, 566 } },
+                                 { _ ("2:1, Univisium"), { 2, 1 } },
+                                 { _ ("CinemaScope"), { 235, 100 } },
+                                 { _ ("21:9"), { 237, 100 } },
+                                 { _ ("anamorphic"), { 239, 100 } },
+                                 { _ ("65:24, XPan"), { 65, 24 } },
+                                 { _ ("3:1, panorama"), { 300, 100 } } };
+
+  if (!context.preferences)
+    return list;
+  const auto extras = context.preferences->entries (
+      "plugins/darkroom/clipping/extra_aspect_ratios");
+  if (extras.empty ())
+    return list;
+  for (const auto &[name, text] : extras)
+    if (auto value = _extra (text))
+      list.push_back ({ name, *value });
+    else if (context.report)
+      context.report (
+          std::string (_ ("invalid crop ratio, expected number:number"))
+          + " - " + name);
+
+  // equal named pairs keep the first label, including a built-in one
+  std::ranges::stable_sort (
+      list,
+      [] (proportion a, proportion b)
+        {
+          const auto x = std::int64_t (a.width) * b.height;
+          const auto y = std::int64_t (b.width) * a.height;
+          return x != y ? x < y : a.width < b.width;
+        },
+      &named_ratio::ratio);
+  list.erase (std::ranges::unique (list, {}, &named_ratio::ratio).begin (),
+              list.end ());
+  return list;
+}
+
+std::string
+_caption (std::string_view name, proportion ratio)
+{
+  return std::format ("{}  {:.2f}", name, double (ratio.width) / ratio.height);
+}
+
+void
+_remember (settings_store &prefs, crop_aspect aspect, proportion ratio)
+{
+  const bool fixed = aspect == crop_aspect::fixed;
+  prefs.set (ratio_d, fixed ? ratio.width : int (aspect != crop_aspect::free));
+  prefs.set (ratio_n, fixed ? ratio.height : 0);
+}
+
+crop_settings
+_choose (crop_settings prior, crop_aspect aspect, proportion ratio,
+         pixel_rect input, pixel_rect original)
+{
+  auto crop = choose_aspect (prior, aspect, ratio, input, original);
+  // named ratios can have equal slopes but distinct integer pairs
+  if (aspect == crop_aspect::fixed)
+    crop.ratio
+        = crop.ratio.width < crop.ratio.height ? ratio.turned () : ratio;
+  return crop;
+}
 
 // entries of the menu. the edit stores the proportion itself
 constexpr int freehand = 0, original_image = 1, first_ratio = 2;
-constexpr int custom = first_ratio + int (std::size (ratios));
-
-int
-_entry (const crop_settings &crop)
-{
-  if (crop.aspect == crop_aspect::free)
-    return freehand;
-  if (crop.aspect != crop_aspect::fixed)
-    return original_image;
-  const auto r = reduced (crop.ratio);
-  const auto *found
-      = std::ranges::find_if (ratios,
-                              [r] (const named_ratio &entry)
-                                {
-                                  const auto named = reduced (entry.ratio);
-                                  return r == named || r == named.turned ();
-                                });
-  return first_ratio + int (found - std::begin (ratios));
-}
+constexpr int custom = -1;
 
 struct edge_slider
 {
@@ -99,8 +181,8 @@ struct controls : std::enable_shared_from_this<controls>
   operation_frame picture; // see photo_frame
   pixel_rect original;     // its bounds
   GtkWidget *box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 4);
-  GtkWidget *aspect = nullptr, *ratio = nullptr, *turn = nullptr,
-            *tool = nullptr;
+  GtkWidget *aspect = nullptr, *turn = nullptr;
+  std::vector<proportion> ratios;
   std::array<GtkWidget *, 4> margins{};
   bool attached = true;
 
@@ -140,14 +222,15 @@ struct controls : std::enable_shared_from_this<controls>
         .bounds;
   }
 
-  void
+  bool
   send (const crop_settings &crop, std::optional<gesture> token = {})
   {
-    if (context.actions.send (context.editor.id (),
-                              replace_settings{ id, crop, token })
-            == action_result::rejected
-        && usable ())
+    const auto result = context.actions.send (
+        context.editor.id (), replace_settings{ id, crop, token });
+    if (result == action_result::rejected && usable ())
       refresh ();
+    return result == action_result::changed
+           || result == action_result::unchanged;
   }
 
   bool
@@ -207,16 +290,27 @@ struct controls : std::enable_shared_from_this<controls>
   refresh ()
   {
     const auto crop = current ();
-    bauhaus::set_choice (aspect, _entry (crop));
     gtk_widget_set_sensitive (turn, crop.aspect != crop_aspect::free);
-    const auto r = crop_ratio (crop, original);
-    const auto shown = r ? reduced (*r) : proportion{};
-    gtk_editable_set_text (GTK_EDITABLE (ratio),
-                           r ? (std::to_string (shown.width) + ":"
-                                + std::to_string (shown.height))
-                                   .c_str ()
-                             : "");
-    gtk_widget_remove_css_class (ratio, "error");
+    if (crop.aspect == crop_aspect::fixed)
+      {
+        const auto r = _landscape (crop.ratio);
+        auto found = std::ranges::find (ratios, r);
+        if (found == ratios.end ())
+          found = std::ranges::find (ratios, reduced (r), reduced);
+        if (found == ratios.end ())
+          bauhaus::set_custom_choice (
+              aspect,
+              { custom,
+                _caption (std::format ("{}:{}", r.width, r.height), r) });
+        else
+          bauhaus::set_choice (aspect,
+                               first_ratio + int (found - ratios.begin ()));
+      }
+    else
+      bauhaus::set_choice (aspect, crop.aspect == crop_aspect::free
+                                       ? freehand
+                                       : original_image);
+    gtk_widget_remove_css_class (aspect, "error");
     const double values[]{ crop.left, 1. - crop.right, crop.top,
                            1. - crop.bottom };
     for (std::size_t i = 0; i < margins.size (); ++i)
@@ -227,19 +321,36 @@ struct controls : std::enable_shared_from_this<controls>
   }
 
   void
+  choose (crop_aspect kind, proportion value = {})
+  {
+    if (send (_choose (current (), kind, value, input (), original))
+        && context.preferences)
+      _remember (*context.preferences, kind, value);
+  }
+
+  void
   choose (int entry)
   {
-    if (!usable ())
-      return;
-    if (entry == custom)
-      return refresh (); // only typing a ratio gets there
-    const auto kind = entry == freehand         ? crop_aspect::free
-                      : entry == original_image ? crop_aspect::original
-                                                : crop_aspect::fixed;
-    const auto value = kind == crop_aspect::fixed
-                           ? ratios[entry - first_ratio].ratio
-                           : proportion{};
-    send (choose_aspect (current (), kind, value, input (), original));
+    if (entry == freehand)
+      choose (crop_aspect::free);
+    else if (entry == original_image)
+      choose (crop_aspect::original);
+    else
+      choose (crop_aspect::fixed, ratios[entry - first_ratio]);
+  }
+
+  void
+  type (std::string_view text)
+  {
+    if (const auto wanted = parse_proportion (text))
+      choose (crop_aspect::fixed, _landscape (*wanted));
+    else
+      {
+        gtk_widget_add_css_class (aspect, "error");
+        if (context.report)
+          context.report (_ ("invalid ratio format, expected a positive "
+                             "number or number:number"));
+      }
   }
 
   // the canvas
@@ -258,14 +369,16 @@ struct controls : std::enable_shared_from_this<controls>
     if (!view || !context.find (id))
       return {};
     const auto area = current ().area (view->bounds);
-    const auto corner = frame.map.forward (
-        view->forward (point_in<space::input>{ area.x - .5, area.y - .5 }));
-    return placement{ *view,
-                      view->bounds,
-                      area,
-                      corner,
-                      area.width * frame.map.scale,
-                      area.height * frame.map.scale };
+    // the preview may resize after the crop, before the canvas transform
+    const auto edge = [&] (int x, int y)
+      {
+        return frame.map.forward (
+            view->forward (point_in<space::input>{ x - .5, y - .5 }));
+      };
+    const auto first = edge (area.x, area.y);
+    const auto last = edge (area.x + area.width, area.y + area.height);
+    return placement{ *view, view->bounds,     area,
+                      first, last.x - first.x, last.y - first.y };
   }
 
   static std::optional<crop_handle>
@@ -372,8 +485,7 @@ struct controls : std::enable_shared_from_this<controls>
         cairo_line_to (cr, x + w, at);
       }
     cairo_stroke (cr);
-    if (preferences
-        && (preferences->get (show_guides) || preferences->get (crop_guides)))
+    if (preferences && guides_visible (*preferences, crop_settings::name))
       draw_guides (cr, current_guides (*preferences), x, y, w, h, color);
 
     color.set (cr, true, 1);
@@ -418,7 +530,7 @@ struct controls : std::enable_shared_from_this<controls>
   }
 
   void
-  take (bool wanted, bool activate)
+  take (bool wanted)
   {
     if (!attached || wanted == bool (claim))
       return;
@@ -428,9 +540,6 @@ struct controls : std::enable_shared_from_this<controls>
         claim.reset ();
         return;
       }
-    if (const auto *item = context.find (id);
-        activate && item && !item->enabled)
-      context.actions.send (context.editor.id (), set_enabled{ id, true });
     const auto weak = weak_from_this ();
     const auto call = [weak] (auto run)
       {
@@ -453,19 +562,22 @@ struct controls : std::enable_shared_from_this<controls>
           .overlay
           = call ([] (controls &s, GtkSnapshot *snapshot,
                       const canvas_frame &f) { s.overlay (snapshot, f); }),
-          .key
-          = call ([] (controls &s, tool_key key)
-                    { return key == tool_key::accept && (s.leave (), true); }),
+          .key = call (
+              [] (controls &s, tool_key key)
+                { return key == tool_key::accept && (s.take (false), true); }),
           .view = call (
               [] (controls &s, render_options &options)
-                { unframe (options, *s.context.editor.current (), s.id); }),
-          .ended = call ([] (controls &s) { s.leave (); }) });
-  }
-
-  void
-  leave ()
-  {
-    gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (tool), false);
+                {
+                  if (const auto *item = s.context.find (s.id))
+                    {
+                      const auto draft
+                          = checked (s.context.editor.with_instance (s.id));
+                      unframe (options, *draft, s.id);
+                      if (!item->enabled)
+                        options.unframed.erase (s.id);
+                    }
+                }),
+          .ended = call ([] (controls &s) { s.take (false); }) });
   }
 
   void
@@ -500,97 +612,70 @@ _aspect (const std::shared_ptr<controls> &s)
   std::vector<bauhaus::option> options{
     { freehand, _ ("freehand") }, { original_image, _ ("original image") }
   };
-  for (const auto &[label, ratio] : ratios)
+  for (const auto &[name, ratio] : _ratios (s->context))
     {
-      char value[16];
-      std::snprintf (value, sizeof value, "  %4.2f",
-                     double (ratio.width) / ratio.height);
-      options.push_back (
-          { int (options.size ()), std::string (_ (label)) + value });
+      options.push_back ({ int (options.size ()), _caption (name, ratio) });
+      s->ratios.push_back (ratio);
     }
-  options.push_back ({ custom, _ ("custom") });
-  s->aspect = bauhaus::chooser (_ ("aspect"), options, _entry (s->current ()),
-                                [weak = std::weak_ptr (s)] (int entry)
-                                  {
-                                    if (const auto s = weak.lock ())
-                                      s->choose (entry);
-                                  });
+  const auto weak = std::weak_ptr (s);
+  s->aspect = bauhaus::chooser (
+      _ ("aspect"), options, freehand,
+      [weak] (int entry)
+        {
+          if (const auto s = weak.lock (); s && s->usable ())
+            s->choose (entry);
+        },
+      freehand,
+      [weak] (std::string_view text)
+        {
+          if (const auto s = weak.lock (); s && s->usable ())
+            s->type (text);
+        });
   gtk_widget_set_tooltip_text (
       s->aspect, _ ("set the aspect ratio\n"
-                    "the list is sorted: from most square to least square"));
+                    "the list is sorted: from most square to least square\n"
+                    "to enter custom aspect ratio open the combobox and type "
+                    "ratio in x:y or decimal format"));
   gtk_widget_set_hexpand (s->aspect, true);
-  s->turn = gtk_button_new_from_icon_name ("object-rotate-right-symbolic");
-  gtk_widget_set_tooltip_text (
-      s->turn, _ ("flip crop orientation between horizontal and vertical"));
+  s->turn = icon_button (
+      _ ("flip crop orientation between horizontal and vertical"),
+      [] (const paint_context &ctx)
+        {
+          auto *cr = ctx.cr;
+          const double size = std::min (ctx.width, ctx.height) - 2;
+          cairo_translate (cr, (ctx.width - size) / 2,
+                           (ctx.height - size) / 2);
+          cairo_scale (cr, size, size);
+          cairo_set_line_width (cr, 1.2 / size);
+          cairo_set_line_cap (cr, CAIRO_LINE_CAP_ROUND);
+          cairo_move_to (cr, .65, 0);
+          cairo_line_to (cr, .5, .05);
+          cairo_line_to (cr, .6, .25);
+          cairo_new_sub_path (cr);
+          cairo_arc (cr, .5, .5, .45, -4 * std::numbers::pi / 9,
+                     11 * std::numbers::pi / 9);
+          cairo_stroke (cr);
+        });
+  gtk_widget_add_css_class (s->turn, "flat");
   _connect (
       s, s->turn, "clicked", [] (controls &s)
         { s.send (turn_aspect (s.current (), s.input (), s.original)); });
-  s->ratio = gtk_entry_new ();
-  gtk_editable_set_width_chars (GTK_EDITABLE (s->ratio), 8);
-  gtk_editable_set_max_width_chars (GTK_EDITABLE (s->ratio), 8);
-  gtk_entry_set_placeholder_text (GTK_ENTRY (s->ratio), "x:y");
-  gtk_widget_set_tooltip_text (s->ratio,
-                               _ ("type ratio in x:y or decimal format"));
-  _connect (s, s->ratio, "activate",
-            [] (controls &s)
-              {
-                const auto wanted = parse_proportion (
-                    gtk_editable_get_text (GTK_EDITABLE (s.ratio)));
-                if (wanted)
-                  s.send (choose_aspect (s.current (), crop_aspect::fixed,
-                                         *wanted, s.input (), s.original));
-                else
-                  gtk_widget_add_css_class (s.ratio, "error");
-              });
 
-  auto *title = gtk_label_new (_ ("aspect"));
-  gtk_label_set_xalign (GTK_LABEL (title), 0);
-  auto *row = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 4);
-  for (auto *widget : { s->aspect, s->ratio, s->turn })
-    gtk_box_append (GTK_BOX (row), widget);
-  gtk_box_append (GTK_BOX (s->box), title);
-  gtk_box_append (GTK_BOX (s->box), row);
+  auto *row = GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 4));
+  gtk_box_append (row, s->aspect);
+  gtk_box_append (row, s->turn);
+  gtk_box_append (GTK_BOX (s->box), GTK_WIDGET (row));
 }
 
 void
-_tools (const std::shared_ptr<controls> &s)
+_margins (const std::shared_ptr<controls> &s)
 {
-  s->tool = gtk_toggle_button_new_with_label (_ ("edit crop"));
-  gtk_widget_set_sensitive (s->tool, bool (s->context.take_canvas));
-  gtk_widget_set_hexpand (s->tool, true);
-  gtk_widget_set_tooltip_text (
-      s->tool,
-      _ ("resize: drag, keep center: shift+drag\n"
-         "move vertically: shift+drag, move horizontally: ctrl+drag"));
-  _connect (s, s->tool, "toggled",
-            [] (controls &s)
-              {
-                s.take (
-                    gtk_toggle_button_get_active (GTK_TOGGLE_BUTTON (s.tool)),
-                    true);
-              });
-  auto *reset = gtk_button_new_with_label (_ ("reset area"));
-  _connect (s, reset, "clicked",
-            [] (controls &s)
-              {
-                auto crop = s.current ();
-                const auto input = s.input ();
-                crop.set_area (
-                    input,
-                    fit_crop (input, input, crop_ratio (crop, s.original)));
-                s.send (crop);
-              });
-  auto *row = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 4);
-  gtk_box_append (GTK_BOX (row), s->tool);
-  gtk_box_append (GTK_BOX (row), reset);
-  gtk_box_append (GTK_BOX (s->box), row);
-
   auto *margins = gtk_box_new (GTK_ORIENTATION_VERTICAL, 4);
   for (std::size_t i = 0; i < std::size (edges); ++i)
     {
       const auto &edge = edges[i];
       s->margins[i] = bauhaus::slider (
-          _ (edge.label), { 0, 100, 0, 0, 2, 0, 100, "%" }, 0,
+          _ (edge.label), { 0, 100, 0, 0, 4, 0, 100, "%" }, 0,
           [weak = std::weak_ptr (s), &edge] (drag_phase phase, double value)
             {
               if (const auto s = weak.lock ())
@@ -601,18 +686,20 @@ _tools (const std::shared_ptr<controls> &s)
     }
   auto *expander = gtk_expander_new (_ ("margins"));
   gtk_expander_set_child (GTK_EXPANDER (expander), margins);
+  if (s->context.preferences)
+    {
+      gtk_expander_set_expanded (GTK_EXPANDER (expander),
+                                 s->context.preferences->get (expand_margins));
+      _connect (s, expander, "notify::expanded",
+                [expander] (controls &s)
+                  {
+                    s.context.preferences->set (
+                        expand_margins, bool (gtk_expander_get_expanded (
+                                            GTK_EXPANDER (expander))));
+                  });
+    }
   gtk_box_append (GTK_BOX (s->box), expander);
 
-  if (s->context.preferences)
-    gtk_box_append (
-        GTK_BOX (s->box),
-        module_guide_controls (*s->context.preferences, guide_module::crop,
-                               s->context.redraw_canvas,
-                               [weak = std::weak_ptr (s)]
-                                 {
-                                   const auto panel = weak.lock ();
-                                   return panel && panel->usable ();
-                                 }));
 }
 
 panel_content
@@ -624,7 +711,7 @@ _panel (const panel_context &context, instance_id id, bool quick)
   auto s = std::make_shared<controls> (context, id);
   _aspect (s);
   if (!quick)
-    _tools (s);
+    _margins (s);
   s->refresh ();
   panel_content panel{ s->box, [s] { s->unbind (); },
                        [s] (const instance &)
@@ -633,14 +720,39 @@ _panel (const panel_context &context, instance_id id, bool quick)
                              s->refresh ();
                          },
                        s->aspect };
-  if (s->tool && context.take_canvas)
-    panel.focus = [s] (bool on)
-      {
-        s->take (on, false);
-        gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (s->tool), on);
-      };
+  panel.draws_guides = !quick;
+  if (!quick && context.take_canvas)
+    panel.focus = [s] (bool on) { s->take (on); };
+  if (context.preferences)
+    panel.reset
+        = [s] { _remember (*s->context.preferences, crop_aspect::free, {}); };
   return panel;
 }
+}
+
+crop_settings
+crop_defaults (const panel_context &context)
+{
+  const auto &prefs = *context.preferences;
+  const auto width = prefs.get (ratio_d), height = prefs.get (ratio_n);
+  if (width <= 0 || height < 0 || (height == 0 && width != 1))
+    return {};
+  // a later frame can be portrait even when the crop input is landscape
+  const auto id = context.editor.next_instance ();
+  if (!id)
+    return {};
+  const auto draft = insert_default (*context.editor.current (),
+                                     { *id, crop_settings{}, false });
+  if (!draft)
+    return {};
+  const auto original = photo_frame (*context.original).bounds;
+  const auto input
+      = controls_before (**draft, *id, original_frame (*context.original))
+            .input.bounds;
+  if (height == 0)
+    return _choose ({}, crop_aspect::original, {}, input, original);
+  return _choose ({}, crop_aspect::fixed, _landscape ({ width, height }),
+                  input, original);
 }
 
 panel_content

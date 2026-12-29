@@ -7,7 +7,6 @@
 
 #include "ops/borders/settings.h"
 #include "ui/gtk_ffi.hpp"
-#include "ui/gui/guides.hpp"
 #include "ui/panels/operation_gui.hpp"
 
 #include <glib/gi18n.h>
@@ -338,16 +337,6 @@ borders_panel (const panel_context &context, instance_id id)
   state->add_color (box, state->frame, &s::frame_color, _ ("frame line color"),
                     _ ("select frame line color"),
                     _ ("pick frame line color from image"));
-  if (context.preferences)
-    gtk_box_append (box, module_guide_controls (
-                             *context.preferences, guide_module::borders,
-                             context.redraw_canvas,
-                             [weak = std::weak_ptr (state)]
-                               {
-                                 const auto panel = weak.lock ();
-                                 return panel && panel->attached
-                                        && panel->context.find (panel->id);
-                               }));
   state->refresh (current);
   panel.refresh
       = [state, refresh = std::move (panel.refresh)] (const instance &item)

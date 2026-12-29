@@ -13,6 +13,7 @@
 #include "ui/gui/desktop/curve.h"
 #include "ui/gui/desktop/dialogs.h"
 #include "ui/gui/desktop/theme.h"
+#include "ui/gui/guides.hpp"
 #include "ui/gui/import_metadata.hpp"
 #include "ui/gui/module_defaults.hpp"
 #include "ui/gui/module_header.hpp"
@@ -56,6 +57,7 @@ struct row
   bool overlay = false, live = false;
   std::optional<module_header> header{};
   std::vector<std::string> controls{};
+  std::optional<guide_controls> guides{};
   GtkWidget *
   module () const
   {
@@ -367,6 +369,16 @@ struct panel_stack::state : std::enable_shared_from_this<state>
   }
 
   void
+  refresh_guides ()
+  {
+    for (const auto &r : rows)
+      if (r.guides)
+        r.guides->refresh (*context.preferences);
+    if (context.redraw_canvas)
+      context.redraw_canvas ();
+  }
+
+  void
   select (std::optional<instance_id> id)
   {
     const auto previous = std::exchange (selected, id);
@@ -389,6 +401,8 @@ struct panel_stack::state : std::enable_shared_from_this<state>
           if (std::exchange (r->overlay, on) != on)
             r->content.focus (on);
         }
+    if (previous != id && context.redraw_canvas)
+      context.redraw_canvas ();
   }
 
   void
@@ -980,6 +994,18 @@ struct panel_stack::state : std::enable_shared_from_this<state>
                   }) });
     if (commands > builtin)
       choices[commands].section = true;
+    if (context.preferences)
+      if (const auto *key = guide_autoshow (spec.name))
+        choices.push_back ({ .label = _ (key->label),
+                             .activate = run (
+                                 [key] (state &s)
+                                   {
+                                     auto &store = *s.context.preferences;
+                                     store.set (*key, !store.get (*key));
+                                     s.refresh_guides ();
+                                   }),
+                             .section = true,
+                             .checked = context.preferences->get (*key) });
     if (hooks.menu && r->live)
       for (auto &entry : hooks.menu (id))
         choices.push_back (std::move (entry));
@@ -1509,6 +1535,20 @@ struct panel_stack::state : std::enable_shared_from_this<state>
     r.content = r.definition->build (binding, id);
     if (r.content.widget)
       gtk_box_append (r.body, r.content.widget);
+    if (binding.preferences)
+      if (const auto *key = guide_autoshow (r.definition->name))
+        {
+          r.guides = module_guide_controls (
+              *binding.preferences, *key,
+              run ([] (state &s) { s.refresh_guides (); }),
+              [weak = weak_from_this (), id, body = gtk::weak (r.body)]
+                {
+                  auto s = weak.lock ();
+                  auto *r = s && s->attached ? s->find (id) : nullptr;
+                  return r && r->body == body.get () && s->context.find (id);
+                });
+          gtk_box_append (r.body, r.guides->widget);
+        }
     if (!groups && r.definition->quick)
       r.quick = r.definition->quick (binding, id);
     for (const auto *panel : { &r.content, &r.quick })
@@ -1808,6 +1848,7 @@ panel_stack::panel_stack (GtkBox *parent, catalog_store &store,
   binding->context.harmony = hooks.harmony;
   binding->context.may_display_mask = std::move (hooks.may_display_mask);
   binding->context.redraw_canvas = std::move (hooks.redraw_canvas);
+  binding->context.report = hooks.report;
   binding->context.cancel_pick = std::move (hooks.cancel_pick);
   binding->context.force_pan = std::move (hooks.force_pan);
   binding->context.pick = std::move (pick);
@@ -1887,6 +1928,25 @@ std::optional<instance_id>
 panel_stack::focused () const
 {
   return binding->selected;
+}
+
+bool
+panel_stack::frame_guides () const
+{
+  auto &s = *binding;
+  if (const auto claim = s.tool.lock (); claim && claim->active ())
+    if (const auto *r = s.find (*s.owner); r && r->content.draws_guides)
+      return false;
+  const auto *item = s.selected ? s.context.find (*s.selected) : nullptr;
+  return s.context.preferences
+         && guides_visible (*s.context.preferences,
+                            item ? item->params.name : "");
+}
+
+void
+panel_stack::refresh_guides ()
+{
+  binding->refresh_guides ();
 }
 
 void

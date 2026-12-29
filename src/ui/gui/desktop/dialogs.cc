@@ -101,13 +101,15 @@ static void
 _attach (const owner &p, GVariant *selected = nullptr)
 {
   auto *group = g_simple_action_group_new ();
-  auto add = [&] (GSimpleAction *action)
+  auto add
+      = [&] (GSimpleAction *action, guint index = GTK_INVALID_LIST_POSITION)
     {
       gtk::on (action, "activate",
-               [target = ticket (p)] (GSimpleAction *, GVariant *value)
+               [target = ticket (p), index] (GSimpleAction *, GVariant *value)
                  {
                    if (auto state = target.lock ())
-                     _answer (*state, g_variant_get_uint32 (value));
+                     _answer (*state,
+                              value ? g_variant_get_uint32 (value) : index);
                  });
       g_action_map_add_action (G_ACTION_MAP (group), G_ACTION (action));
       g_object_unref (action);
@@ -119,6 +121,15 @@ _attach (const owner &p, GVariant *selected = nullptr)
   if (selected)
     add (g_simple_action_new_stateful ("select", G_VARIANT_TYPE_UINT32,
                                        selected));
+  for (guint i = 0; i < p->actions.size (); ++i)
+    if (const auto checked = p->actions[i].checked)
+      {
+        auto *toggle = g_simple_action_new_stateful (
+            ("toggle" + std::to_string (i)).c_str (), nullptr,
+            g_variant_new_boolean (*checked));
+        g_simple_action_set_enabled (toggle, bool (p->actions[i].activate));
+        add (toggle, i);
+      }
   gtk_widget_insert_action_group (p->popup, "prompt", G_ACTION_GROUP (group));
   g_object_unref (group);
 }
@@ -218,11 +229,16 @@ popup_menu (GtkWidget *receiver, std::vector<menu_action> actions,
           if (*action.selected)
             selected = i;
         }
-      g_menu_item_set_action_and_target (item,
-                                         !action.activate  ? "prompt.disabled"
-                                         : action.selected ? "prompt.select"
-                                                           : "prompt.activate",
-                                         "u", i);
+      if (action.checked)
+        g_menu_item_set_detailed_action (
+            item, ("prompt.toggle" + std::to_string (i)).c_str ());
+      else
+        g_menu_item_set_action_and_target (item,
+                                           !action.activate ? "prompt.disabled"
+                                           : action.selected
+                                               ? "prompt.select"
+                                               : "prompt.activate",
+                                           "u", i);
       auto *parent = section ? section : model;
       for (const auto &name : action.path)
         {
