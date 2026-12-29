@@ -6,6 +6,7 @@
 */
 
 #include "curves.h"
+#include "plane.h"
 #include "pointwise.h"
 #include "warp.h"
 
@@ -36,17 +37,43 @@ _plane (Expr c, Expr geometry_only)
 
 template <typename Image>
 Expr
-_sample (const Image &input, Expr x, Expr y, Expr c, Expr width, Expr lanczos)
+_sample (const Image &input, Expr x, Expr y, Expr c, Expr extend, Expr width,
+         Expr lanczos)
 {
-  const Expr mask = input.dim (2).extent () == 1;
   const Expr sx = clamp (x, cast<float> (input.dim (0).min ()),
                          cast<float> (input.dim (0).max ()));
   const Expr sy = clamp (y, cast<float> (input.dim (1).min ()),
                          cast<float> (input.dim (1).max ()));
-  const Expr v = dt::warp (input, select (mask, x, sx), select (mask, y, sy),
-                           c, width, lanczos);
-  return select (mask, clamp (v, 0.f, 1.f), v);
+  const Expr v = dt::warp (input, select (extend, sx, x),
+                           select (extend, sy, y), c, width, lanczos);
+  return select (input.dim (2).extent () == 1, clamp (v, 0.f, 1.f), v);
 }
+
+Expr
+_manual_gain (const auto &spline, Expr dx, Expr dy, Expr radius_scale,
+              Expr strength)
+{
+  const Expr radius = hypot (dx, dy) * radius_scale;
+  return max (0.f, strength * dt::interpolate_lut (spline, radius));
+}
+
+class LensGain : public Generator<LensGain>
+{
+public:
+  Input<Buffer<float, 1>> spline{ "spline" };
+  Input<float> cx{ "cx" }, cy{ "cy" }, radius_scale{ "radius_scale" },
+      strength{ "strength" };
+  Output<Buffer<float, 3>> output{ "output" };
+
+  void
+  generate ()
+  {
+    Var x, y, c;
+    output (x, y, c)
+        = _manual_gain (spline, x - cx, y - cy, radius_scale, strength);
+    dt::schedule_plane (get_target (), output, x, y, c);
+  }
+};
 
 class LensManual : public Generator<LensManual>
 {
@@ -55,20 +82,16 @@ public:
   Input<Buffer<float, 1>> spline{ "spline" };
   Input<float> cx{ "cx" }, cy{ "cy" }, radius_scale{ "radius_scale" },
       strength{ "strength" };
-  Input<int> display{ "display" };
   Output<Buffer<float, 3>> output{ "output" };
 
   void
   generate ()
   {
     Var x, y, c;
-    const Expr dx = x - cx, dy = y - cy;
-    const Expr radius = hypot (dx, dy) * radius_scale;
     const Expr gain
-        = max (0.f, strength * dt::interpolate_lut (spline, radius));
+        = _manual_gain (spline, x - cx, y - cy, radius_scale, strength);
     const Expr value = input (x, y, c);
-    output (x, y, c)
-        = select (c == 3, value, display != 0, gain, (1.f + gain) * value);
+    output (x, y, c) = select (c == 3, value, (1.f + gain) * value);
     dt::schedule_rgba (get_target (), input, output, x, y, c);
   }
 };
@@ -94,8 +117,8 @@ class LensfunWarp : public Generator<LensfunWarp>
 {
 public:
   Input<Buffer<float, 3>> input{ "input" }, grid{ "grid" };
-  Input<int> geometry_only{ "geometry_only" }, width{ "width" },
-      lanczos{ "lanczos" };
+  Input<int> geometry_only{ "geometry_only" }, extend{ "extend" },
+      width{ "width" }, lanczos{ "lanczos" };
   Output<Buffer<float, 3>> output{ "output" };
 
   void
@@ -108,7 +131,8 @@ public:
     const Expr sx = grid (x, y, 2 * plane);
     const Expr sy = grid (x, y, 2 * plane + 1);
     const Expr valid = is_finite (sx) && is_finite (sy);
-    const Expr value = _sample (input, sx, sy, c, width, lanczos != 0);
+    const Expr value
+        = _sample (input, sx, sy, c, extend != 0, width, lanczos != 0);
     output (x, y, c) = select (valid, value, 0.f);
     dt::schedule_warp (get_target (), input, output, x, y, c, width,
                        lanczos != 0);
@@ -143,8 +167,8 @@ public:
   Input<Buffer<float, 1>> knots{ "knots" }, factors{ "factors" };
   Input<float> cx{ "cx" }, cy{ "cy" }, radius_scale{ "radius_scale" },
       inv_scale{ "inv_scale" };
-  Input<int> geometry_only{ "geometry_only" }, width{ "width" },
-      lanczos{ "lanczos" };
+  Input<int> geometry_only{ "geometry_only" }, extend{ "extend" },
+      width{ "width" }, lanczos{ "lanczos" };
   Output<Buffer<float, 3>> output{ "output" };
 
   void
@@ -157,7 +181,8 @@ public:
     const Expr dr = _spline (knots, factors,
                              plane * (factors.dim (0).extent () / 3), radius);
     const Expr sx = fma (dr, dx, cx), sy = fma (dr, dy, cy);
-    output (x, y, c) = _sample (input, sx, sy, c, width, lanczos != 0);
+    output (x, y, c)
+        = _sample (input, sx, sy, c, extend != 0, width, lanczos != 0);
     dt::schedule_warp (get_target (), input, output, x, y, c, width,
                        lanczos != 0);
   }
@@ -165,6 +190,7 @@ public:
 }
 
 HALIDE_REGISTER_GENERATOR (LensManual, dt_lens_manual)
+HALIDE_REGISTER_GENERATOR (LensGain, dt_lens_gain)
 HALIDE_REGISTER_GENERATOR (LensfunVignette, dt_lensfun_vignette)
 HALIDE_REGISTER_GENERATOR (LensfunWarp, dt_lensfun_warp)
 HALIDE_REGISTER_GENERATOR (LensMetadataVignette, dt_lens_metadata_vignette)

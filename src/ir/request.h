@@ -55,6 +55,7 @@ struct operation_view
   instance_id id;
   operation_fields fields;
   bool monitor_codes = false;
+  float mask_scale = 1; // geometry transports normalized coverage
   bool operator== (const operation_view &) const = default;
 };
 
@@ -68,6 +69,8 @@ view_of (instance_id id, const auto &view)
   };
   if constexpr (requires { view.monitor_codes (); })
     result.monitor_codes = view.monitor_codes ();
+  if constexpr (requires { view.mask_scale; })
+    result.mask_scale = view.mask_scale;
   return result;
 }
 

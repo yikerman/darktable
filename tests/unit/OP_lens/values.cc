@@ -193,13 +193,33 @@ main (int argc, char **argv)
       close (manual (x, y, 2), 2 * gain);
       close (manual (x, y, 3), .25);
     }
-  const typed_settings gain (lens_view{ true });
-  context.view = &gain;
-  const auto diagnostic = run (p);
-  close (diagnostic (-9, 7), .9);
-  close (diagnostic (51, 47), 0);
-  close (diagnostic (-9, 7, 3), .25);
-  context.view = nullptr;
+  const auto preview = [&] (const lens_settings &settings, pixel_rect window)
+    {
+      const auto expected = run (settings, window);
+      const auto op = present (bind_operation (settings));
+      const typed_settings eye (lens_view{});
+      auto ctx = context;
+      ctx.view = ctx.frame.view = &eye;
+      ctx.window = tag<space::output> (window);
+      const auto source = input.crop (op.needs (ctx.frame, ctx.window));
+      const auto selected
+          = run_device (target, memory_budget (4 << 20), {},
+                        [&] (device_chain &chain)
+                          {
+                            std::optional<image_buffer> plane;
+                            ctx.raster = &plane;
+                            const auto photo
+                                = apply_operation (chain, source, op, ctx);
+                            chain.complete (photo);
+                            check (cases::same (photo, expected, 2e-5f));
+                            return plane.value ();
+                          });
+      check (selected.stats.target == target && !selected.stats.retry_code);
+      return selected.pixels;
+    };
+  const auto gain = preview (p, r);
+  close (gain (-9, 7), .45);
+  close (gain (51, 47), 0);
   const pixel_rect tile{ 19, 16, 21, 17 };
   check (cases::same (run (p, tile), manual.crop (tile), 1e-6));
   f.exif_orientation = 6;
@@ -372,4 +392,32 @@ main (int argc, char **argv)
   close (codes (103, 47), ramp (110, 47));
   close (codes (107, 47), ramp (110, 47));
   passthrough (panoramic);
+
+  // a unit green channel reveals the gain after its subpixel displacement
+  for (int y = r.y; y < r.y + r.height; ++y)
+    for (int x = r.x; x < r.x + r.width; ++x)
+      input (x, y, 1) = 1;
+  const auto projected = [&] (lens_settings settings)
+    {
+      settings.interpolation = lens_filter::bilinear;
+      settings.v_radius = 0;
+      settings.v_strength = settings.v_steepness = 1;
+      settings.modify_flags = 7;
+      const auto shown = preview (settings, edge);
+      check (cases::same (shown, preview (settings, r).crop (edge), 2e-5f));
+      settings.modify_flags = 5;
+      const auto unshaded = run (settings, edge);
+      for (int x : { 86, 87, 103, 107 })
+        close (shown (x, 47), (unshaded (x, 47, 1) - 1) / 2);
+      return shown;
+    };
+  const auto mapped
+      = projected ({ .method = lens_method::metadata, .scale_md = .7f });
+  // the projected green center is beyond the image. extend the last
+  // sample at x=110 even though inherited coverage there would be zero
+  const auto radius = 59 / std::hypot (60., 40.);
+  close (mapped (107, 47), 1 - std::tanh (1 - radius) / std::tanh (1.));
+  projected (panoramic);
+  panoramic.inverse = lens_mode::distort;
+  projected (panoramic);
 }

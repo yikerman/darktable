@@ -5,6 +5,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "kernels/lens_gain.h"
 #include "kernels/lens_manual.h"
 #include "kernels/lens_metadata_vignette.h"
 #include "kernels/lens_metadata_warp.h"
@@ -54,12 +55,12 @@ lens (device_chain &chain, const image_buffer &input,
 {
   const lens_calibration plan (settings, context.frame);
   const auto &p = plan.settings;
-  const bool geometry_only = context.frame.monitor_codes
-                             || input.format ().role == channel_role::coverage;
-  const bool display = context.view && context.view->as<lens_view> ().vignette;
+  const bool coverage = input.format ().role == channel_role::coverage;
+  const bool geometry_only = context.frame.monitor_codes || coverage;
+  std::optional<image_buffer> gain;
   const float cx = plan.center.x, cy = plan.center.y;
   auto data = input;
-  if (!geometry_only && (display || p.v_strength > 0))
+  if (!geometry_only && (context.view || p.v_strength > 0))
     {
       constexpr int samples = 512;
       auto spline = std::make_shared<table> (samples);
@@ -69,11 +70,19 @@ lens (device_chain &chain, const image_buffer &input,
                         * (1
                            - std::tanh (b * (1 - double (i) / (samples - 1)))
                                  / std::tanh (b));
-      data = invoke_image (chain, data.bounds (), data.format (), data.grid (),
-                           kernels::lens_manual, data, spline, cx, cy,
-                           plan.inv_radius, 2 * p.v_strength, display);
+      const float strength = 2 * p.v_strength;
+      if (context.view)
+        gain = invoke_image (
+            chain, plan.warp ? input.bounds () : pixel_rect (context.window),
+            { color_model::none, channel_role::coverage }, input.grid (),
+            kernels::lens_gain, spline, cx, cy, plan.inv_radius,
+            strength / lens_view::mask_scale);
+      if (p.v_strength > 0)
+        data = invoke_image (chain, data.bounds (), data.format (),
+                             data.grid (), kernels::lens_manual, data, spline,
+                             cx, cy, plan.inv_radius, strength);
     }
-  const bool vignette = !geometry_only && !display && (plan.applied & 2);
+  const bool vignette = !geometry_only && (plan.applied & 2);
   const bool reverse = plan.profile && p.inverse == lens_mode::distort;
   const auto shade = [&]
     {
@@ -100,26 +109,40 @@ lens (device_chain &chain, const image_buffer &input,
                               : pixel_filter (p.interpolation);
       const int width = filter_width (filter);
       const bool lanczos = is_lanczos (filter);
+      const auto warp = [&] (const auto &kernel, const auto &...calibration)
+        {
+          const auto project = [&] (const image_buffer &source)
+            {
+              // the gain follows green to the image edge. only inherited
+              // coverage is zero beyond the photograph
+              const bool green = geometry_only || source.channels () == 1;
+              return invoke_image (chain, context.window, source.format (),
+                                   source.grid (), kernel, source,
+                                   calibration..., green, !coverage, width,
+                                   lanczos);
+            };
+          data = project (data);
+          if (gain)
+            gain = project (*gain);
+        };
       if (plan.embedded)
         {
           const auto &profile = *plan.embedded;
-          data = invoke_image (
-              chain, context.window, data.format (), data.grid (),
-              kernels::lens_metadata_warp, data, _curve (profile.radii),
-              _curve (profile.factors), cx, cy, plan.inv_radius,
-              1 / p.scale_md, geometry_only, width, lanczos);
+          warp (kernels::lens_metadata_warp, _curve (profile.radii),
+                _curve (profile.factors), cx, cy, plan.inv_radius,
+                1 / p.scale_md);
         }
       else
-        data = invoke_image (chain, context.window, data.format (),
-                             data.grid (), kernels::lensfun_warp, data,
-                             _calibration (context.window, [&] (pixel_point q)
-                                             { return plan.coordinates (q); }),
-                             geometry_only, width, lanczos);
+        warp (kernels::lensfun_warp,
+              _calibration (context.window, [&] (pixel_point q)
+                              { return plan.coordinates (q); }));
     }
   else
     data = window_of (chain, data, context.window);
   if (vignette && reverse)
     data = shade ();
+  if (gain)
+    *context.raster = std::move (gain);
   return data;
 }
 }

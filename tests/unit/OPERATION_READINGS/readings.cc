@@ -11,7 +11,6 @@
 #include "ops/exposure/settings.h"
 #include "ops/highlights/settings.h"
 #include "ops/hotpixels/settings.h"
-#include "ops/lens/settings.h"
 #include "ops/rgbcurve/settings.h"
 #include "ops/rgblevels/settings.h"
 #include "ops/satcurvergb/settings.h"
@@ -102,10 +101,6 @@ _displays ()
       = show (satcurvergb_settings{},
               view_of<satcurvergb_settings> (id, satcurvergb_view{}));
   _check (sat (0, 0, 1) < sat (0, 0));
-  const auto lens = show (
-      lens_settings{ .method = lens_method::manual, .v_strength = .5f },
-      view_of<lens_settings> (id, lens_view{ true }));
-  _check (lens (0, 0) > lens (16, 16));
 }
 
 static void

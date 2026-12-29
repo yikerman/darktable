@@ -8,6 +8,7 @@
 #include "ir/request.h"
 
 #include <algorithm>
+#include <cmath>
 #include <stdexcept>
 
 namespace dt
@@ -190,9 +191,12 @@ capture_request (const valid_edit &root, const revision_resources &available,
       const auto *spec = item == end || !item->enabled
                              ? nullptr
                              : &operation (item->params.name);
+      const float scale = options.view->mask_scale;
       if (spec && spec->view
           && (spec->view_kind == view_result::mask) == options.show_mask
-          && !(options.show_mask && options.view->monitor_codes))
+          && (options.show_mask ? !options.view->monitor_codes && scale > 0
+                                      && std::isfinite (scale)
+                                : scale == 1))
         view = spec->view->parse (options.view->fields);
       if (!view)
         throw std::invalid_argument ("missing or invalid operation view");

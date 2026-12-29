@@ -136,6 +136,18 @@ main ()
     auto *mask = GTK_TOGGLE_BUTTON (gtk_widget_get_last_child (manual));
     const auto before = room.current ()->document.editor.current ();
     gtk_toggle_button_set_active (mask, true);
+    _wait ([&] { return !room.busy (); });
+    const auto frame = room.view ()->accepted ();
+    if (!frame || !frame->request->options.mask_view ()
+        || frame->request->options.through
+        || frame->request->options.view->id != item.id
+        || !frame->frame->mask_displayed)
+      return 17;
+    gtk_toggle_button_set_active (mask, false);
+    _wait ([&] { return !room.busy (); });
+    if (room.view ()->accepted ()->frame->mask_displayed)
+      return 18;
+    gtk_toggle_button_set_active (mask, true);
     if (room.current ()->document.editor.current () != before
         || !room.panels ()->reset (item.id)
         || gtk_toggle_button_get_active (mask))

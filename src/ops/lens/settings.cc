@@ -156,22 +156,22 @@ extern const operation_spec lens_spec = operation_definition<s>{
   .needs = [] (const s &p, const operation_frame &f, output_area w)
     { return lens_calibration (p, f).needs (f.bounds, w); },
   .memory =
-      [] (const s &p, const operation_frame &)
+      [] (const s &p, const operation_frame &frame)
     {
       // at most one calibration table at a time (six coordinates or
       // four gains), a 512-sample spline and two intermediate images
+      // plus the unwarped plane when displaying the manual gain
       if (p.method == lens_method::manual)
         return operation_memory{ .fixed_bytes = 512 * sizeof (float) };
       return operation_memory{ .bytes_per_pixel = 6 * sizeof (float),
                                .fixed_bytes = (512 + 2 * 6 * 16) * sizeof (float),
-                               .managed_bytes_per_pixel = 8 * sizeof (float) };
+                               .managed_bytes_per_pixel = (8 + (frame.view != nullptr)) * sizeof (float) };
     },
   .geometry = [] (const s &p, const operation_frame &f)
     { return lens_calibration (p, f).geometry (f.bounds); },
   .fixed_bounds = true,
   .order = 13,
-  .view = parameters<lens_view> (
-      { { "vignette", &lens_view::vignette,
-          N_ ("show applied optical vignette correction mask") } })
+  .view = parameters<lens_view> ({}),
+  .view_kind = view_result::mask
 };
 }

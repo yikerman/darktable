@@ -72,14 +72,14 @@ public:
   Input<Buffer<float, 3>> codes{ "codes" }, plane{ "plane" },
       channel{ "channel" };
   Input<int> overlay{ "overlay" }, component{ "component" }, color{ "color" };
-  Input<float> mix{ "mix" };
+  Input<float> mix{ "mix" }, scale{ "scale" };
   Output<Buffer<float, 3>> output{ "output" };
 
   void
   generate ()
   {
     Var x, y, c;
-    const Expr a = select (overlay != 0, plane (x, y, 0), 0.f);
+    const Expr a = select (overlay != 0, scale * plane (x, y, 0), 0.f);
     const Expr gray = .3f * codes (x, y, 0) + .59f * codes (x, y, 1)
                       + .11f * codes (x, y, 2);
     const Expr value = channel (x, y, 0);

@@ -300,8 +300,8 @@ struct panel
                                  if (item && item->enabled)
                                    {
                                      options.view = view_of<lens_settings> (
-                                         id, lens_view{ true });
-                                     options.through = id;
+                                         id, lens_view{});
+                                     options.show_mask = true;
                                    }
                                },
                              .ended = [this] { end_tool (); } });

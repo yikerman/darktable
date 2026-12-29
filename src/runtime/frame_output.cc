@@ -810,7 +810,8 @@ make_frame (const render_request &request, const evaluated_image &image,
       if (dt_hl_mask_display_cpu (
               codes.raw (), plane.raw (), probe.raw (), int (overlay),
               image.channel ? int (options.channel->component) : -1,
-              int (options.false_color), options.mask_mix, painted.raw ()))
+              int (options.false_color), options.mask_mix,
+              view ? view->mask_scale : 1.f, painted.raw ()))
         throw std::runtime_error ("mask display failed");
       monitor_codes = painted;
       if (const auto transfer
