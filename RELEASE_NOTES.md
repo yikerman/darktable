@@ -89,6 +89,8 @@ changes (where available).
 
 ## Other Changes
 
+- Reduce memory use when refining an object mask with multiple passes.
+
 - Keep the desktop responsive during shutdown and catalog changes.
   Preserve completed exports and confirmed removals, including when
   a later job fails.
