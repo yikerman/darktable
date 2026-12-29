@@ -196,7 +196,10 @@ selection (desktop &d)
   check (d.run ("return dt.gui.hovered.id .. #dt.gui.action_images .. "
                 "#dt.collection")
          == "112");
+  check (d.run ("return first.rating .. second.rating") == "11");
   d.browse.refresh (d.store, { .minimum_rating = 1 });
+  check (d.run ("return #dt.collection") == "2");
+  d.browse.refresh (d.store, { .minimum_rating = 2 });
   check (d.run ("return #dt.collection .. #dt.database") == "02");
   check (d.run ("return select(2, pcall(dt.gui.selection, { first }))")
              .find ("not in the collection")
