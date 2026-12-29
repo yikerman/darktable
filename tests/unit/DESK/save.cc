@@ -13,9 +13,11 @@
 #include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 #include "ui/bauhaus/controls.h"
+#include "ui/gui/desktop/dialogs.h"
 #include "ui/gui/welcome.hpp"
 
 #include <csignal>
+#include <semaphore>
 
 using namespace dt;
 using namespace dt::cases;
@@ -196,7 +198,24 @@ _failing (GtkApplication *app, const std::filesystem::path &catalog,
     _set (d, 3.25f);
     check (shown ());
 
-    // closing asks only now, and dismissing the question stays
+    // a rejected leave must keep the editor and its admitted work
+    std::binary_semaphore release{ 0 };
+    bool delivered = false;
+    d.jobs ().start (
+        "held",
+        [&] (std::stop_token, job_progress &)
+          {
+            release.acquire ();
+            return 42;
+          },
+        [&] (std::optional<int> result, bool canceled)
+          {
+            delivered = !canceled && result == 42;
+            confirm (GTK_WIDGET (d.window ()), "selection", "continue?",
+                     [] {});
+            return job_report{};
+          });
+    const auto *editor = d.editor ();
     gtk_window_close (d.window ());
     const auto question = []
       {
@@ -212,9 +231,19 @@ _failing (GtkApplication *app, const std::filesystem::path &catalog,
         return static_cast<GtkWindow *> (nullptr);
       };
     wait ([&] { return question () != nullptr; });
+    auto *first = question ();
+    d.close ();
+    check (question () == first && d.jobs ().busy ());
+    release.release ();
+    wait ([&] { return delivered && window ("selection"); });
+    click (GTK_WIDGET (window ("selection")), "no");
+    check (question () == first);
+    click (GTK_WIDGET (first), "cancel");
+    check (d.window () && !question () && d.editor () == editor);
+    check (d.show ("lighttable"));
+    wait ([&] { return question (); });
     click (GTK_WIDGET (question ()), "cancel");
-    run_for (.1);
-    check (d.window () && !question () && d.editor ());
+    check (d.editor () == editor && !question ());
 
     run ("DROP TRIGGER broken");
     click (GTK_WIDGET (d.window ()), "try again");
@@ -241,6 +270,18 @@ _failing (GtkApplication *app, const std::filesystem::path &catalog,
     wait ([&] { return d.messages ().conditions ().empty (); },
           2 * bound + slack);
     run ("DROP TRIGGER broken");
+
+    fail ();
+    _set (d, 3.75f);
+    unsigned left = 0;
+    d.leave ([&] { ++left; });
+    wait ([&] { return question (); });
+    d.close ();
+    run ("DROP TRIGGER broken");
+    click (GTK_WIDGET (question ()), "try again");
+    wait ([&] { return left; });
+    check (left == 1 && !d.window () && !d.busy ()
+           && _stored (store, id) == 3.75f);
   }
 
   // another program holds the catalog. the interface goes on meanwhile

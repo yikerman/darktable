@@ -62,7 +62,7 @@ import_files (desk &owner, std::vector<std::filesystem::path> files,
           auto *batch = &result->batch;
           if (result->notice)
             owner.events ().publish (std::move (*result->notice));
-          if (browser && !ids.empty () && !canceled)
+          if (browser && !ids.empty () && !canceled && owner.window ())
             {
               auto q = owner.browse ().filter ();
               collections::reset_filters (q);
@@ -244,7 +244,7 @@ _submit (desk &owner, const browse_targets &targets,
     {
       owner.jobs ().start (sidecars ? _ ("write XMP sidecars")
                                     : _ ("export photographs"),
-                           std::move (prepare), finish);
+                           std::move (prepare), finish, job_scope::catalog);
     };
   if (ask && !sidecars && owner.settings ().get (ask_replace))
     confirm (GTK_WIDGET (owner.window ()), _ ("overwrite existing files?"),

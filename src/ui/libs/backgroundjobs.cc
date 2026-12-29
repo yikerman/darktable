@@ -6,20 +6,61 @@
 */
 
 #include "ui/libs/backgroundjobs.hpp"
-#include "ui/gui/preferences_dialogs.hpp"
 
 #include <algorithm>
 #include <glib/gi18n.h>
+#include <system_error>
 
 namespace dt
 {
-job_board::~job_board ()
+job_board::~job_board () { stop (); }
+
+void
+job_board::stop ()
 {
-  for (const auto &job : std::exchange (running, {}))
+  if (std::exchange (stopping, true))
+    return;
+  for (const auto &job : running)
     job.stop ();
   // the display can outlive the board
-  if (changed)
-    changed ();
+  if (auto clear = std::exchange (changed, {}))
+    clear ();
+}
+
+void
+job_board::drain (std::function<void ()> ready)
+{
+  workers.close ();
+  settled = std::move (ready);
+  const auto join = [this, wake = done.remote ()]
+    {
+      workers.drain ();
+      joined = true;
+      wake ();
+    };
+  try
+    {
+      joining = std::jthread (join);
+    }
+  catch (const std::system_error &)
+    {
+      // even when thread creation fails we must release the application hold
+      join ();
+    }
+}
+
+void
+job_board::wait ()
+{
+  // a directly destroyed desk has no further main-loop turns
+  settled = {};
+  if (joining.joinable ())
+    joining.join ();
+  else
+    workers.drain ();
+  joined = true;
+  if (!running.empty ())
+    poll ();
 }
 
 std::uint64_t
@@ -48,6 +89,8 @@ std::vector<job_entry>
 job_board::entries () const
 {
   std::vector<job_entry> result;
+  if (stopping)
+    return result;
   for (const auto &job : running)
     result.push_back (
         { job.id, job.label, job.progress->fraction, job.canceled });
@@ -57,21 +100,21 @@ job_board::entries () const
 void
 job_board::poll ()
 {
-  // a finished job can start another one
-  std::vector<item> done;
-  for (auto it = running.begin (); it != running.end ();)
+  // a finish can submit a job or start closing. while draining, wait for
+  // all workers to release their catalog writers before settling any more
+  const auto terminal = [] (const item &job)
     {
-      const auto status = it->status ();
-      if (status == job_status::accepted || status == job_status::running)
-        {
-          ++it;
-          continue;
-        }
-      done.push_back (std::move (*it));
-      it = running.erase (it);
-    }
-  for (auto &job : done)
+      const auto status = job.status ();
+      return status != job_status::accepted && status != job_status::running;
+    };
+  delivering = true;
+  while (!stopping || joined)
     {
+      auto it = std::ranges::find_if (running, terminal);
+      if (it == running.end ())
+        break;
+      auto job = std::move (*it);
+      running.erase (it);
       job_report report;
       try
         {
@@ -85,8 +128,13 @@ job_board::poll ()
         log.post (std::move (line), report.level);
       log.post (std::move (report.summary), report.level);
     }
+  delivering = false;
   if (changed)
     changed ();
+  // only this non-recursive source delivers results. even a close from a
+  // finish must let the outermost callback return before deleting the desk
+  if (settled && joined && running.empty ())
+    std::exchange (settled, {}) ();
 }
 
 namespace
@@ -96,6 +144,7 @@ struct list
   job_board &board;
   GtkBox *rows;
   std::map<std::uint64_t, GtkProgressBar *> bars{};
+  gtk::connections cancel{};
   gtk::source animation{};
 
   void
@@ -105,6 +154,7 @@ struct list
     if (!std::ranges::equal (entries, bars, {}, &job_entry::id,
                              [] (const auto &bar) { return bar.first; }))
       {
+        cancel.clear ();
         bars.clear ();
         while (auto *child = gtk_widget_get_first_child (GTK_WIDGET (rows)))
           gtk_box_remove (rows, child);
@@ -116,8 +166,11 @@ struct list
             gtk_progress_bar_set_ellipsize (bar, PANGO_ELLIPSIZE_END);
             gtk_widget_set_hexpand (GTK_WIDGET (bar), true);
             gtk_box_append (row, GTK_WIDGET (bar));
-            files::button (row, _ ("cancel"),
-                           [this, id = job.id] { board.cancel (id); });
+            auto *button = gtk_button_new_with_label (_ ("cancel"));
+            cancel.push_back (gtk::connect (button, "clicked",
+                                            [this, id = job.id]
+                                              { board.cancel (id); }));
+            gtk_box_append (row, button);
             gtk_box_append (rows, GTK_WIDGET (row));
             bars.emplace (job.id, bar);
           }

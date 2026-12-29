@@ -1,0 +1,5 @@
+if(BUILD_DESKTOP)
+  dt_gtk_test(DESK_DRAIN drain.cc TIFF::TIFF)
+  dt_desktop(test_DESK_DRAIN)
+  dt_gtk_run(DESK_DRAIN_2X env GDK_SCALE=2 $<TARGET_FILE:test_DESK_DRAIN>)
+endif()

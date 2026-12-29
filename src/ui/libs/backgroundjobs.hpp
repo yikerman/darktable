@@ -40,9 +40,14 @@ struct job_entry
   bool canceling;
 };
 
-// background work the user sees. every job has its own progress, cancellation
-// and result. finish runs on the owner's thread, not at all once the board is
-// gone
+// only a catalog finish can be called after the window closes. it must
+// account for completed work even when canceled, without starting more
+enum class job_scope
+{
+  window,
+  catalog
+};
+
 class job_board
 {
 public:
@@ -54,13 +59,16 @@ public:
   job_board (const job_board &) = delete;
 
   // T work(std::stop_token, job_progress &) on a worker
-  // job_report finish(std::optional<T>, bool canceled). without a result it
-  // was canceled before one existed. a failure of the work is reported by the
-  // board
+  // job_report finish(std::optional<T>, bool canceled). a catalog finish
+  // must settle earlier work even if this job fails before returning a
+  // result. the board reports the failure
   template <typename Work, typename Finish>
   std::uint64_t
-  start (std::string label, Work work, Finish finish)
+  start (std::string label, Work work, Finish finish,
+         job_scope scope = job_scope::window)
   {
+    if (stopping)
+      throw std::runtime_error ("job queue closed");
     using T = std::invoke_result_t<Work &, std::stop_token, job_progress &>;
     auto progress = std::make_shared<job_progress> ();
     auto task = workers.submit (
@@ -72,7 +80,8 @@ public:
     return add ({ 0, std::move (label), progress,
                   [shared] { return shared->status (); },
                   [shared] { shared->cancel (); },
-                  [shared, finish = std::move (finish)] (bool canceled) mutable
+                  [this, shared, scope,
+                   finish = std::move (finish)] (bool canceled) mutable
                     {
                       std::optional<T> result;
                       try
@@ -83,15 +92,27 @@ public:
                         {
                           canceled = true;
                         }
-                      return finish (std::move (result), canceled);
+                      catch (const std::exception &)
+                        {
+                          if (scope == job_scope::catalog)
+                            finish (std::move (result), true);
+                          throw;
+                        }
+                      if (stopping && scope == job_scope::window)
+                        return job_report{};
+                      return finish (std::move (result), canceled || stopping);
                     } });
   }
 
   void cancel (std::uint64_t id);
+  void stop ();
+  // after the other queue clients have submitted their final work
+  void drain (std::function<void ()> settled);
+  void wait ();
   bool
   busy () const
   {
-    return !running.empty ();
+    return delivering || !running.empty () || settled;
   }
   std::vector<job_entry> entries () const;
   // for the one display, when a job starts, ends or is being canceled. the
@@ -116,7 +137,11 @@ private:
   message_log &log;
   std::vector<item> running;
   std::uint64_t serial = 0;
+  bool stopping = false, delivering = false;
+  std::function<void ()> settled;
+  std::atomic_bool joined = false;
   gtk::wakeup done{ [this] { poll (); } };
+  std::jthread joining;
 };
 
 // one row per job with its progress and a cancel button

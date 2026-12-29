@@ -107,7 +107,8 @@ struct batch
   finish (desk &d)
   {
     apply_removals (d);
-    _cleanup (d, std::move (empty_folders));
+    if (d.window ())
+      _cleanup (d, std::move (empty_folders));
   }
 };
 
@@ -123,7 +124,12 @@ _failure (desk &d, op action, library_selection rest,
   // a new question can be revoked without a reply. keep automatic answers
   // together for undo
   if (!saved)
-    pending.apply_removals (d);
+    {
+      pending.apply_removals (d);
+      // a listener can close the desk during the removal notification
+      if (!d.window ())
+        return;
+    }
   auto resume
       = [&d, action, bin, rest = std::move (rest),
          pending = std::move (pending)] (answer choice, bool all) mutable
@@ -193,12 +199,12 @@ _files (desk &d, op action, library_selection files, fs::path to,
                 refresh_photos (d.store (), d.events (), result->refreshed));
           else
             d.events ().publish (catalog_change{});
-          if (!result->remaining.empty () && !canceled)
+          if (!result->remaining.empty () && !canceled && d.window ())
             _failure (d, action, std::move (result->remaining),
                       result->failures.back (), std::move (pending));
           else
             pending.finish (d);
-          if (!result->replaced.empty () && !canceled)
+          if (!result->replaced.empty () && !canceled && d.window ())
             ask (GTK_WIDGET (d.window ()),
                  _ ("the file changed - copy and import as a new original?"),
                  { { _ ("copy & import..."),
@@ -208,7 +214,8 @@ _files (desk &d, op action, library_selection files, fs::path to,
             return { _ ("some files could not be processed"),
                      severity::warning, std::move (result->failures) };
           return { canceled ? _ ("canceled") : _ ("images updated") };
-        });
+        },
+      job_scope::catalog);
 }
 
 void

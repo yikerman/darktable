@@ -25,10 +25,11 @@ struct desktop
   std::vector<fs::path> photos{};
   std::unique_ptr<dt::desk> desk{};
   bool failed = false;
-  bool starting = true;
+  bool starting = true, preparing = false;
   dt::gtk::source switching{};
 
   void open (const fs::path &path);
+  void prepare (const fs::path &path);
   void
   fail (const fs::path &path, const std::exception &error)
   {
@@ -47,8 +48,8 @@ struct desktop
     switching = dt::gtk::idle (
         [this, path = std::move (path)]
           {
-            if (desk)
-              desk->leave ([this, path] { open (path); });
+            if (desk && desk->window ())
+              open (path);
           });
   }
 };
@@ -69,15 +70,27 @@ desktop::open (const fs::path &path)
       fail (path, error);
       return;
     }
-  // its lock would keep the preparation out. hold the application without a
-  // window
-  g_application_hold (G_APPLICATION (app));
-  desk.reset ();
+  if (desk)
+    return desk->leave (
+        [this, path]
+          {
+            // release the old catalog lock before preparing the next one
+            desk.reset ();
+            prepare (path);
+          });
+  prepare (path);
+}
+
+void
+desktop::prepare (const fs::path &path)
+{
+  preparing = true;
   const bool startup = std::exchange (starting, false);
   dt::prepare_catalog (
       app, path,
       [this, path, startup] (std::string notice)
         {
+          preparing = false;
           try
             {
               desk = std::make_unique<dt::desk> (
@@ -98,15 +111,17 @@ desktop::open (const fs::path &path)
         },
       startup ? dt::show_startup_splash (app, *settings, DT_VERSION)
               : dt::startup_window{});
-  g_application_release (G_APPLICATION (app));
 }
 
 static void
 _activate (GtkApplication *app, desktop *state)
 {
+  if (state->preparing)
+    return;
   if (state->desk)
     {
-      gtk_window_present (state->desk->window ());
+      if (auto *window = state->desk->window ())
+        gtk_window_present (window);
       return;
     }
   state->app = app;

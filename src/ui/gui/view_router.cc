@@ -280,28 +280,10 @@ desk::desk (GtkApplication *app, options options)
                            || (shown.key && shown.key (key, modifiers));
                   } });
   closer = gtk::connect (host.get (), "close-request",
-                         [this] (GtkWindow *window)
+                         [this]
                            {
-                             if (!closing)
-                               {
-                                 // GTK ignores a close within this signal, so
-                                 // only a late answer closes again
-                                 const auto late
-                                     = std::make_shared<bool> (false);
-                                 leave (
-                                     [this, window, late]
-                                       {
-                                         closing = true;
-                                         if (*late)
-                                           gtk_window_close (window);
-                                       });
-                                 *late = true;
-                                 if (!closing)
-                                   return true;
-                               }
-                             finish ();
-                             let_go ();
-                             return false;
+                             leave ({});
+                             return true;
                            });
   if (!views.empty ())
     show (views.front ()->name);
@@ -320,18 +302,30 @@ desk::desk (GtkApplication *app, options options)
 
 desk::~desk ()
 {
-  listener.reset ();
-  collection.observe ({});
-  commands.changed = {};
   if (host)
     finish ();
-  pending = {};
-  screen.reset ();
-  utilities.reset ();
-  if (auto *window = host.get ())
+  board.wait ();
+}
+
+// GTK's destroy-with-parent follows finalization. a file chooser can keep
+// the parent alive, leaving an open share sheet able to send
+static void
+_close_dialogs (GtkWindow *parent)
+{
+  auto *windows = gtk_window_get_toplevels ();
+  std::vector<gtk::owned<GtkWindow>> children;
+  for (guint i = 0; i < g_list_model_get_n_items (windows); ++i)
     {
-      let_go ();
-      gtk_window_destroy (window);
+      gtk::owned<GtkWindow> child (
+          GTK_WINDOW (g_list_model_get_item (windows, i)));
+      if (gtk_window_get_transient_for (child.get ()) == parent
+          && gtk_window_get_destroy_with_parent (child.get ()))
+        children.push_back (std::move (child));
+    }
+  for (auto &child : children)
+    {
+      _close_dialogs (child.get ());
+      gtk_window_destroy (child.get ());
     }
 }
 
@@ -360,10 +354,25 @@ desk::let_go ()
 void
 desk::finish ()
 {
+  board.stop ();
+  listener.reset ();
+  collection.observe ({});
+  commands.changed = {};
+  log.changed = {};
   preparing.reset ();
-  services.clear ();
+  if (profile)
+    profile->cancel ();
+  profile.reset ();
+  auto *window = host.get ();
+  _close_dialogs (window);
   remember_sizes ();
   unmount ();
+  services.clear ();
+  pending = {};
+  screen.reset ();
+  utilities.reset ();
+  let_go ();
+  gtk_window_destroy (window);
   (void)queue.submit (
       [write = settings ().final_save ()] (std::stop_token)
         {
@@ -497,6 +506,29 @@ desk::hide_all (bool hidden)
 void
 desk::leave (std::function<void ()> then)
 {
+  if (!host || std::exchange (closing, true))
+    return;
+  leave_view (
+      [this, then = std::move (then)]
+        {
+          // the last window can disappear before a worker publishes its result
+          auto *app = G_APPLICATION (gtk_window_get_application (host.get ()));
+          g_application_hold (app);
+          auto keep
+              = std::shared_ptr<GApplication> (app, g_application_release);
+          finish ();
+          board.drain (
+              [keep, then]
+                {
+                  if (then)
+                    then ();
+                });
+        });
+}
+
+void
+desk::leave_view (std::function<void ()> then)
+{
   preparing.reset ();
   if (commands.cancel)
     commands.cancel ();
@@ -513,13 +545,15 @@ desk::finish_leave (const std::string &reason, std::function<void ()> then)
 {
   if (reason.empty ())
     return then ();
-  ask (GTK_WIDGET (host.get ()),
+  // a job can ask a separate question on the window while we wait
+  ask (shown.widget,
        (reason + "\n\n" + _ ("the last changes are not in the catalog"))
            .c_str (),
        { { _ ("leave without saving"), then },
-         { _ ("try again"), [this, then] { leave (then); } } },
+         { _ ("try again"), [this, then] { leave_view (then); } } },
        [this]
          {
+           closing = false;
            if (shown.editor)
              shown.editor->resume_saving ();
          });
@@ -529,8 +563,8 @@ bool
 desk::show (std::string_view name)
 {
   preparing.reset ();
-  if (!host || name == current)
-    return bool (host);
+  if (!host || closing || name == current)
+    return host && !closing;
   const auto next = std::ranges::find_if (views, [&] (const auto *v)
                                             { return name == v->name; });
   if (next == views.end ())
@@ -538,7 +572,7 @@ desk::show (std::string_view name)
   const auto *view = *next;
   auto enter = [this, view] (view_spec::builder build)
     {
-      leave (
+      leave_view (
           [this, view, build = std::move (build)]
             {
               try
@@ -622,7 +656,8 @@ desk::unmount ()
 bool
 desk::open (version_id photo)
 {
-  if (!collection.focus ({ collection.generation (), photo })
+  if (!host || closing
+      || !collection.focus ({ collection.generation (), photo })
       || !show ("darkroom"))
     return false;
   if (shown.update)
@@ -671,6 +706,8 @@ desk::targets (bool include_group) const
 bool
 desk::run (const action_spec &action, std::optional<instance_id> module)
 {
+  if (!host)
+    return false;
   const action_call call{ *this, targets (), module };
   if (!action.available (current)
       || (action.enabled && !action.enabled (call)))

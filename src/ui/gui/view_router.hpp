@@ -262,7 +262,8 @@ public:
     return alone;
   }
   void help (const char *page = nullptr) const;
-  // store what is pending, ask if that fails, then go on. can answer later
+  // close this catalog after permission to leave. then may destroy the desk
+  // and open the next catalog once all work has settled
   void leave (std::function<void ()> then);
   void close (); // as the window's button does
   bool busy () const;
@@ -270,6 +271,7 @@ public:
 private:
   void mount (view_instance next, const view_spec &spec);
   void unmount ();
+  void leave_view (std::function<void ()> then);
   void finish_leave (const std::string &reason, std::function<void ()> then);
   void finish ();
   void let_go (); // of the window

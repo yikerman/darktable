@@ -50,6 +50,8 @@ film_menu (desk &d, GtkWidget *anchor, const std::string &folder,
                                          severity::warning };
                               d.events ().publish (
                                   catalog_change{ roll.versions });
+                              if (!d.window ())
+                                return { _ ("film roll updated") };
                               auto q = session (d)->current ();
                               for (auto &r : q.filters)
                                 if (auto *t = std::get_if<collection_test> (
