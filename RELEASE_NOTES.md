@@ -89,6 +89,9 @@ changes (where available).
 
 ## Other Changes
 
+- Scroll over the preset button to step through the presets offered
+  by that module, including the input and output color profiles.
+
 - Keep clipping indicators aligned with lens corrections without
   brightening them or adding colored edges.
 
