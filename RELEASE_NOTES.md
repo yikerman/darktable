@@ -89,6 +89,10 @@ changes (where available).
 
 ## Other Changes
 
+- Scroll over operation tabs to switch pages and double-click to reset
+  the page's controls. Tab shortcuts now address the named channels,
+  including those in profiled denoise.
+
 - Show automatic workflow names on the modules that received the preset.
   Changing the naming preference keeps existing edits' names intact.
 
