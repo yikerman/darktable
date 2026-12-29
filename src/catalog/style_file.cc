@@ -18,6 +18,10 @@ _transfer (catalog_store &from, catalog_store &to, const recipe_name &recipe,
 {
   const auto &[operation, name] = recipe;
   const auto options = recipe_settings (from, operation, name);
+  if (color_panel_name (operation))
+    return save_color_preset (to, operation, name,
+                              load_color_preset (from, operation, name),
+                              options, replace);
   catalog_write tx (to);
   catalog_change change;
   revision_resources resources;
@@ -35,16 +39,6 @@ _transfer (catalog_store &from, catalog_store &to, const recipe_name &recipe,
         catalog_detail::rebind_layer (item.params, ids);
       bytes = encode_fragment (checked (validate_fragment (
           std::move (fragment), style.fragment.choices ())));
-    }
-  else if (operation == input_color_panel || operation == output_color_panel)
-    {
-      const auto preset = load_color_preset (from, operation, name);
-      bytes = encode_colors (preset.colors);
-      const auto &[input, working, output] = preset.colors;
-      for (const auto &id : { input ? input->icc : std::nullopt,
-                              output ? output->profile : std::nullopt })
-        if (id)
-          resources.assets.emplace (*id, preset.profiles.at (*id));
     }
   else
     {

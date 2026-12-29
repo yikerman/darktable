@@ -1,0 +1,8 @@
+dt_test(PROFILE_DEFAULTS profiles.cc dt_commands dt_cpu dt_input_image TIFF::TIFF PkgConfig::EXIV2)
+if((DT_RAWSPEED OR DT_LIBRAW) AND EXISTS "${DT_RAW_FIXTURES}/mire1.cr2")
+  add_test(NAME PROFILE_DEFAULTS_camera COMMAND test_PROFILE_DEFAULTS "${DT_RAW_FIXTURES}/mire1.cr2")
+endif()
+if(BUILD_DESKTOP)
+  dt_gtk_test(PROFILE_DEFAULTS_DESKTOP desktop.cc TIFF::TIFF)
+  dt_desktop(test_PROFILE_DEFAULTS_DESKTOP)
+endif()

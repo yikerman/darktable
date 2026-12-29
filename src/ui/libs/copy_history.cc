@@ -188,14 +188,15 @@ _reset (const action_call &call)
                       auto *source = std::get_if<resolved_source> (&input);
                       if (!source)
                         throw unavailable_original ();
-                      const auto decoded = decode_source (source->source);
+                      auto decoded = decode_source (source->source);
                       auto &target = work.emplace_back (
                           version, initial_edit (decoded));
                       target.original = geometry_of (original_frame (decoded));
-                      target.prepared = assets.prepare (
-                          target.defaults,
-                          read_metadata (store, version.source),
-                          target.original);
+                      target.prepared
+                          = defaults_for (std::move (decoded.facts));
+                      assets.prepare (target.prepared, target.defaults,
+                                      read_metadata (store, version.source),
+                                      target.original);
                       progress (work.size (), targets.size ());
                     }
                   return work;

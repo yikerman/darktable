@@ -45,16 +45,28 @@ std::vector<std::string> preset_names (catalog_store &store,
 inline constexpr char input_color_panel[] = "colorin";
 inline constexpr char output_color_panel[] = "colorout";
 
+inline bool
+color_panel_name (std::string_view name)
+{
+  return name == input_color_panel || name == output_color_panel;
+}
+
 struct color_preset
 {
   color_change colors;
   std::map<asset_id, pinned_asset> profiles{};
 };
+// an empty change means to use this panel's defaults on the target photo
+color_change resolve_color_preset (std::string_view panel,
+                                   const color_change &colors,
+                                   const input_color &initial);
 // compare settings and asset identities without reading every profile
 std::vector<std::pair<std::string, color_change>>
 color_presets (catalog_store &store, std::string_view panel);
 void save_color_preset (catalog_store &store, std::string_view panel,
-                        std::string_view name, const color_preset &preset);
+                        std::string_view name, const color_preset &preset,
+                        const recipe_options &options = {},
+                        std::string_view replace = {});
 color_preset load_color_preset (catalog_store &store, std::string_view panel,
                                 std::string_view name);
 

@@ -9,7 +9,6 @@
 #include "catalog/edit_style.h"
 #include "codecs/icc.h"
 #include "codecs/input.h"
-#include "runtime/camera_profile.h"
 #include "runtime/photo.h"
 #include "ui/bauhaus/controls.h"
 #include "ui/gtk_ffi.hpp"
@@ -282,22 +281,13 @@ _takes_file (const input_facts &facts)
          && assignable (DT_COLORSPACE_FILE, facts.traits ());
 }
 
-bool
-_has_look (const input_facts &facts)
-{
-  return facts.dng && facts.dng->profile
-         && std::ranges::any_of (
-             facts.dng->profile->lights, [] (const auto &light)
-               { return light.forward || !light.map.empty (); });
-}
-
 // only what this original can use, without a second name for its own colors
 std::vector<bauhaus::option>
 _profiles (const input_facts &facts, int selected)
 {
   std::vector<bauhaus::option> list{ { DT_COLORSPACE_NONE,
                                        _original_name (facts) } };
-  if (_has_look (facts)
+  if (has_dng_look (facts)
       && assignable (DT_COLORSPACE_DNG_LOOK, facts.traits ()))
     {
       const bool forward = std::ranges::any_of (
@@ -823,30 +813,17 @@ color_document::change (color_change colors,
         _ ("the profile does not fit this photograph"));
   if (const auto &input = colors.input)
     {
-      const auto &facts = original->facts;
-      if (input->profile != DT_COLORSPACE_NONE
-          && (facts.samples == color_model::lab
-              || (facts.samples == color_model::cmyk && !input->icc)))
+      const auto &assets = input->icc && profiles.contains (*input->icc)
+                               ? profiles
+                               : document.resources.assets;
+      const bool legacy = document.editor.current ()->color.profile
+                          == DT_COLORSPACE_DNG_LOOK;
+      if (original->source != (*next)->source
+          || !input_profile_fits (*next, original->facts, assets, legacy))
         throw std::invalid_argument (
-            _ ("the profile does not fit this photograph"));
-      if (facts.raw () && input->profile != DT_COLORSPACE_NONE)
-        {
-          if (!matches (**next, *original)
-              || (input->profile == DT_COLORSPACE_DNG_LOOK
-                  && !_has_look (facts)
-                  && document.editor.current ()->color.profile
-                         != DT_COLORSPACE_DNG_LOOK))
-            throw std::invalid_argument (_ ("this photograph has no profile"));
-          // a profile can be valid on its own and still fail to balance this
-          // sensor
-          const auto &assets = input->icc && profiles.contains (*input->icc)
-                                   ? profiles
-                                   : document.resources.assets;
-          camera_profile (facts, *input, assets, (*next)->working,
-                          camera_levels (*next, original_frame (*original)));
-        }
-      else if (input->icc)
-        check_input_profile (profile (*input->icc), facts);
+            original->facts.raw ()
+                ? _ ("this photograph has no profile")
+                : _ ("the profile does not fit this photograph"));
     }
   if (auto &output = colors.output)
     {

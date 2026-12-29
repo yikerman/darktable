@@ -9,6 +9,8 @@
 
 #include "catalog/edit_style.h"
 
+#include <functional>
+
 namespace dt
 {
 void check_preset_condition (const fact_condition &condition);
@@ -41,6 +43,9 @@ struct owned_preset
 std::optional<owned_preset> automatic_preset (catalog_store &store,
                                               std::string_view operation,
                                               const metadata_fields &facts);
+std::optional<std::pair<std::string, color_preset>>
+automatic_color_preset (catalog_store &store, std::string_view panel,
+                        const metadata_fields &facts);
 const char *workflow_preset_label (const operation_spec &spec,
                                    pixel_workflow choice);
 pixel_workflow workflow (catalog_store &store);
@@ -74,10 +79,15 @@ struct initial_recipe
   void supply (const operation_asset &asset);
 };
 
-// a standalone decoder can pin the local default without a catalog.
-// an import job with a catalog resolves its complete recipe before copying
-using prepared_defaults
-    = std::variant<std::monostate, operation_asset, initial_recipe>;
+// without a catalog, keep the decoder's facts and any installed fallback
+// until the automatic choices are known. never keep the decoded pixels
+struct deferred_defaults
+{
+  std::function<void (const initial_recipe &)> check_input{};
+  std::optional<operation_asset> fallback{};
+};
+
+using prepared_defaults = std::variant<deferred_defaults, initial_recipe>;
 
 initial_recipe apply_defaults (catalog_store &store, const valid_edit &basic,
                                const metadata_fields &facts);

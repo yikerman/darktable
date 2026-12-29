@@ -31,6 +31,10 @@ struct installation;
 }
 operation_asset film_asset (const ops::film::installation &pack);
 
+deferred_defaults defaults_for (input_facts source);
+void check_default_profile (const initial_recipe &recipe,
+                            const input_facts &source);
+
 // pin the installed default at most once and share preset bytes across the
 // batch
 struct import_assets
@@ -39,9 +43,8 @@ struct import_assets
   std::optional<operation_asset> captured{};
   bool searched = false;
   std::map<asset_id, pinned_asset> shared{};
-  prepared_defaults prepare (const valid_edit &basic,
-                             const metadata_fields &facts,
-                             source_geometry original = {});
+  void prepare (prepared_defaults &prepared, const valid_edit &basic,
+                const metadata_fields &facts, source_geometry original = {});
 };
 
 import_file read_import_file (const std::filesystem::path &file,

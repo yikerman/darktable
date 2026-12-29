@@ -35,9 +35,8 @@ decode_binding::decode_binding (const decoded_image &original)
 }
 
 bool
-matches (const edit &image, const decoded_image &original)
+supports_input (const edit &image, const input_facts &facts)
 {
-  const auto &facts = original.facts;
   const auto profile = image.color.profile;
   if (facts.raw () && profile != DT_COLORSPACE_NONE
       && profile != DT_COLORSPACE_FILE && !builtin_input (profile))
@@ -59,7 +58,13 @@ matches (const edit &image, const decoded_image &original)
   const auto available = facts.traits ();
   return available.kind == image.input.kind
          && available.color >= image.input.color
-         && facts.quality == decode_quality::full
+         && facts.quality == decode_quality::full;
+}
+
+bool
+matches (const edit &image, const decoded_image &original)
+{
+  return supports_input (image, original.facts)
          && decode_binding (image) == decode_binding (original);
 }
 

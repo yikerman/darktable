@@ -45,6 +45,8 @@ struct decode_binding
   auto operator<=> (const decode_binding &) const = default;
 };
 
+bool supports_input (const edit &image, const input_facts &facts);
+
 // whether the samples were decoded for this edit, in their full quality, and
 // their file has what the edit recorded of it
 bool matches (const edit &image, const decoded_image &original);

@@ -27,6 +27,43 @@ initial_color (const input_traits &input)
              : input_color{};
 }
 
+bool
+has_dng_look (const input_facts &facts)
+{
+  return facts.dng && facts.dng->profile
+         && std::ranges::any_of (
+             facts.dng->profile->lights, [] (const auto &light)
+               { return light.forward || !light.map.empty (); });
+}
+
+bool
+input_profile_fits (const valid_edit &image, const input_facts &facts,
+                    const std::map<asset_id, pinned_asset> &assets,
+                    bool legacy_look)
+{
+  const auto &input = image->color;
+  if (input.profile == DT_COLORSPACE_NONE)
+    return true;
+  if (facts.samples == color_model::lab
+      || (facts.samples == color_model::cmyk && !input.icc))
+    return false;
+  if (facts.raw ())
+    {
+      if (!supports_input (*image, facts)
+          || (input.profile == DT_COLORSPACE_DNG_LOOK && !legacy_look
+              && !has_dng_look (facts)))
+        return false;
+      // a profile can be valid on its own and still fail to balance this
+      // sensor
+      const operation_frame frame{ tag<space::input> (facts.full), 1, &facts };
+      camera_profile (facts, input, assets, image->working,
+                      camera_levels (image, frame));
+    }
+  else if (input.icc)
+    check_input_profile (assets.at (*input.icc), facts);
+  return true;
+}
+
 valid_edit
 initial_edit (const decoded_image &image)
 {

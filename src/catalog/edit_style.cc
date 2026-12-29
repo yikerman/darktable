@@ -72,10 +72,21 @@ imported_geometry (const metadata_fields &source, input_kind kind)
 static void
 _check_panel (std::string_view panel, const color_change &colors)
 {
-  const bool input = colors.input || colors.working;
-  if (input == colors.output.has_value ()
-      || panel != (input ? input_color_panel : output_color_panel))
+  if (!color_panel_name (panel)
+      || (panel == input_color_panel && colors.output)
+      || (panel == output_color_panel && (colors.input || colors.working)))
     throw std::invalid_argument ("invalid color preset");
+}
+
+color_change
+resolve_color_preset (std::string_view panel, const color_change &colors,
+                      const input_color &initial)
+{
+  if (colors != color_change{})
+    return colors;
+  if (panel == input_color_panel)
+    return { .input = initial, .working = default_working };
+  return { .output = output_color{ edit{}.output } };
 }
 
 std::vector<std::pair<std::string, color_change>>
@@ -96,7 +107,8 @@ color_presets (catalog_store &store, std::string_view panel)
 
 void
 save_color_preset (catalog_store &store, std::string_view panel,
-                   std::string_view name, const color_preset &preset)
+                   std::string_view name, const color_preset &preset,
+                   const recipe_options &options, std::string_view replace)
 {
   _check_panel (panel, preset.colors);
   const auto &[input, working, output] = preset.colors;
@@ -112,7 +124,7 @@ save_color_preset (catalog_store &store, std::string_view panel,
       }
   catalog_write tx (store);
   catalog_detail::store_recipe (tx, panel, name, encode_colors (preset.colors),
-                                used, {});
+                                used, options, replace);
   tx.commit ();
 }
 

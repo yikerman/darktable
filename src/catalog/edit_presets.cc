@@ -8,6 +8,7 @@
 #include "catalog/edit_presets.h"
 #include "catalog/activity.h"
 #include "catalog/catalog_schema/sql.h"
+#include "core/bound_target.h"
 #include "ir/operation_definition.hpp"
 
 #include <algorithm>
@@ -264,6 +265,21 @@ eligible (const operation_preset &entry, const metadata_fields &facts,
   return matches_preset (conditions, facts);
 }
 
+static auto
+_automatic (catalog_store &store, std::string_view operation,
+            const metadata_fields &facts, auto load)
+    -> std::optional<decltype (load (std::string{}))>
+{
+  statement rows (store,
+                  "SELECT id,name FROM styles WHERE automatic AND operation=? "
+                  "ORDER BY rank DESC,id DESC",
+                  operation);
+  while (rows.step ())
+    if (matches_preset (_conditions (store, rows.integer (0)), facts))
+      return load (rows.text (1));
+  return {};
+}
+
 std::optional<owned_preset>
 automatic_preset (catalog_store &store, std::string_view operation,
                   const metadata_fields &facts)
@@ -273,20 +289,25 @@ automatic_preset (catalog_store &store, std::string_view operation,
     if (const auto *spec = find_operation (operation);
         spec && spec->sensor_denoise)
       return {};
-  statement rows (store,
-                  "SELECT id,name FROM styles WHERE automatic AND operation=? "
-                  "ORDER BY rank DESC,id DESC",
-                  operation);
-  while (rows.step ())
-    if (matches_preset (_conditions (store, rows.integer (0)), facts))
-      {
-        owned_preset selected{};
-        selected.name = rows.text (1);
-        selected.settings = load_preset (store, operation, selected.name,
-                                         &selected.resources);
-        return selected;
-      }
-  return {};
+  return _automatic (store, operation, facts,
+                     [&] (std::string name)
+                       {
+                         owned_preset selected{};
+                         selected.name = std::move (name);
+                         selected.settings
+                             = load_preset (store, operation, selected.name,
+                                            &selected.resources);
+                         return selected;
+                       });
+}
+
+std::optional<std::pair<std::string, color_preset>>
+automatic_color_preset (catalog_store &store, std::string_view panel,
+                        const metadata_fields &facts)
+{
+  return _automatic (
+      store, panel, facts, [&] (const std::string &name)
+        { return std::pair{ name, load_color_preset (store, panel, name) }; });
 }
 
 const char *
@@ -465,6 +486,29 @@ catalog_detail::apply_defaults (catalog_store &store, const valid_edit &basic,
     pending.insert (rows.text (0));
   for (const auto &name : pending)
     {
+      if (color_panel_name (name))
+        {
+          if (auto selected = automatic_color_preset (store, name, facts))
+            {
+              auto &preset = selected->second;
+              auto colors
+                  = resolve_color_preset (name, preset.colors, basic->color);
+              if (auto &output = colors.output)
+                {
+                  const auto icc = output->profile
+                                       ? std::optional (preset.profiles.at (
+                                             *output->profile))
+                                       : std::nullopt;
+                  output->target.peak
+                      = bind_target (output->target, icc).settings.peak;
+                }
+              result.root = checked (
+                  validate_order (with_colors (*result.root, colors)));
+              result.resources.assets.merge (preset.profiles);
+              result.automatic = true;
+            }
+          continue;
+        }
       const auto *spec = find_operation (name);
       if (!spec)
         throw std::invalid_argument ("unknown image operation: " + name);
@@ -560,8 +604,13 @@ catalog_detail::save_initial (
   const auto *recipe = std::get_if<initial_recipe> (&prepared);
   auto result
       = recipe ? *recipe : apply_defaults (store, basic, facts, original);
-  if (const auto *asset = std::get_if<operation_asset> (&prepared))
-    result.supply (*asset);
+  if (const auto *pending = std::get_if<deferred_defaults> (&prepared))
+    {
+      if (pending->check_input)
+        pending->check_input (result);
+      if (pending->fallback)
+        result.supply (*pending->fallback);
+    }
   if (output_profile)
     result.resources.assets.emplace (output_profile->id (), *output_profile);
   const auto saved

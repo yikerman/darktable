@@ -396,7 +396,7 @@ _replace (context &c, const std::vector<version_info> &versions,
         for (auto p : photos)
           {
             check_canceled (stop);
-            const auto decoded = decode_source (original (p));
+            auto decoded = decode_source (original (p));
             edit fresh = *initial_edit (decoded);
             // the delivery target is not part of the edit history
             fresh.output = p.root->output;
@@ -406,6 +406,7 @@ _replace (context &c, const std::vector<version_info> &versions,
                 auto &target = resets.emplace_back (
                     p.version, checked (validate_order (std::move (fresh))));
                 target.original = geometry_of (original_frame (decoded));
+                target.prepared = defaults_for (std::move (decoded.facts));
                 if (p.root->output_profile)
                   target.output_profile
                       = p.resources.assets.at (*p.root->output_profile);
@@ -436,10 +437,9 @@ _replace (context &c, const std::vector<version_info> &versions,
             for (auto &target : resets)
               {
                 check_canceled (stop);
-                target.prepared = assets.prepare (
-                    target.defaults,
-                    read_metadata (store, target.version.source),
-                    target.original);
+                assets.prepare (target.prepared, target.defaults,
+                                read_metadata (store, target.version.source),
+                                target.original);
               }
             return [resets = std::move (resets)] (context &now)
               {

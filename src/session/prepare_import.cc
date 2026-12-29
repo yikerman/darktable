@@ -29,36 +29,52 @@ film_asset (const ops::film::installation &pack)
            pack.printing ? "" : "scan_film" };
 }
 
-prepared_defaults
-import_assets::prepare (const valid_edit &basic, const metadata_fields &facts,
-                        source_geometry original)
+void
+check_default_profile (const initial_recipe &recipe, const input_facts &source)
 {
-  std::optional<initial_recipe> recipe;
-  if (store)
+  if (!input_profile_fits (recipe.root, source, recipe.resources.assets))
+    throw std::invalid_argument (
+        _ ("the profile does not fit this photograph"));
+}
+
+deferred_defaults
+defaults_for (input_facts source)
+{
+  return { [source = std::move (source)] (const initial_recipe &recipe)
+             { check_default_profile (recipe, source); } };
+}
+
+void
+import_assets::prepare (prepared_defaults &prepared, const valid_edit &basic,
+                        const metadata_fields &facts, source_geometry original)
+{
+  auto &pending = std::get<deferred_defaults> (prepared);
+  const auto installed = [&] () -> const std::optional<operation_asset> &
     {
-      recipe = catalog_detail::apply_defaults (*store, basic, facts, original);
-      for (auto &[id, file] : recipe->resources.assets)
-        file = shared.try_emplace (id, file).first->second;
-      if (!recipe->unbound (ops::spektrafilm_settings::name, "pack"))
-        return std::move (*recipe);
-    }
-  if (!searched)
+      if (!searched)
+        {
+          auto preferred = store ? saved_settings (*store, "workflow")["asset"]
+                                 : std::string{};
+          if (auto file = ops::film::default_pack (preferred))
+            captured = film_asset (*file);
+          searched = true;
+        }
+      return captured;
+    };
+  if (!store)
     {
-      auto preferred = store ? saved_settings (*store, "workflow")["asset"]
-                             : std::string{};
-      if (auto file = ops::film::default_pack (preferred))
-        captured = film_asset (*file);
-      searched = true;
+      pending.fallback = installed ();
+      return;
     }
-  if (recipe)
-    {
-      if (captured)
-        recipe->supply (*captured);
-      return std::move (*recipe);
-    }
-  if (captured)
-    return *captured;
-  return {};
+  auto recipe
+      = catalog_detail::apply_defaults (*store, basic, facts, original);
+  pending.check_input (recipe);
+  for (auto &[id, file] : recipe.resources.assets)
+    file = shared.try_emplace (id, file).first->second;
+  if (recipe.unbound (ops::spektrafilm_settings::name, "pack"))
+    if (const auto &asset = installed ())
+      recipe.supply (*asset);
+  prepared = std::move (recipe);
 }
 
 void
@@ -106,8 +122,8 @@ prepare_import (const import_file &file, std::stop_token stop,
 {
   auto photo = inspect_import (file, stop, rating);
   import_assets local;
-  photo.prepared
-      = (assets ? *assets : local).prepare (photo.defaults, photo.metadata);
+  (assets ? *assets : local)
+      .prepare (photo.prepared, photo.defaults, photo.metadata);
   check_canceled (stop);
   return photo;
 }
@@ -171,6 +187,7 @@ inspect_import (const import_file &file, std::stop_token stop,
     fields["kind"] = "hdr";
   else
     fields.emplace ("kind", "standard");
+  photo.prepared = defaults_for (std::move (decoded.facts));
   return photo;
 }
 }

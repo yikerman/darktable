@@ -806,7 +806,14 @@ _discard_history (desk &d)
   const auto discard = [&d, id = editor.id (), before = editor.accepted ()]
     {
       if (auto *room = d.editor ())
-        room->reset_history (id, before);
+        try
+          {
+            room->reset_history (id, before);
+          }
+        catch (const std::exception &error)
+          {
+            d.report (error.what (), severity::error);
+          }
     };
   if (!d.settings ().get (ask_discard))
     return discard ();
@@ -910,6 +917,7 @@ darkroom::reset_history (session_id id, const valid_edit &before)
       geometry_of (original_frame (shown->source ())),
       host.preferences ? std::optional (host.preferences->get (automatic_name))
                        : std::nullopt);
+  check_default_profile (initial, shown->source ().facts);
   if (film)
     initial.supply (film_asset (*film));
   const auto discard = [this, image, id, before,

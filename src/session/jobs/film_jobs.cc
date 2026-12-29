@@ -182,8 +182,8 @@ prepare_photo_import (const import_file &file, const import_options &settings,
   for (const auto &tag : settings.tags)
     photo.initial.tags.emplace (tag, true);
   import_assets local;
-  photo.prepared
-      = (assets ? *assets : local).prepare (photo.defaults, photo.metadata);
+  (assets ? *assets : local)
+      .prepare (photo.prepared, photo.defaults, photo.metadata);
   check_canceled (stop);
   return photo;
 }

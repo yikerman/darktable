@@ -22,7 +22,7 @@ add_library(dt_revision STATIC revision.cc)
 target_link_libraries(dt_revision PUBLIC dt_versions dt_refs dt_codec)
 
 add_library(dt_style STATIC edit_style.cc edit_presets.cc style_file.cc)
-target_link_libraries(dt_style PUBLIC dt_revision dt_browse dt_codec PRIVATE dt_portable dt_grid)
+target_link_libraries(dt_style PUBLIC dt_revision dt_browse dt_codec PRIVATE dt_portable dt_grid dt_target)
 
 add_library(dt_file_ops STATIC file_ops.cc local_copy.cc)
 target_link_libraries(dt_file_ops PUBLIC dt_versions PRIVATE dt_queue PkgConfig::GLIB)

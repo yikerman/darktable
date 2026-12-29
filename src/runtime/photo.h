@@ -13,6 +13,12 @@ namespace dt
 {
 input_color initial_color (const input_traits &input);
 valid_edit initial_edit (const decoded_image &image);
+bool has_dng_look (const input_facts &facts);
+// test a new assignment before decoding with it. older edits can name DNG
+// calibration without a forward matrix or a hue map
+bool input_profile_fits (const valid_edit &image, const input_facts &facts,
+                         const std::map<asset_id, pinned_asset> &assets,
+                         bool legacy_look = false);
 // the original of an edit, with the colors that the edit gives it. the
 // resources hold both files
 decoded_image decode_original (const edit &image,
