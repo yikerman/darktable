@@ -89,6 +89,9 @@ changes (where available).
 
 ## Other Changes
 
+- Keep desktop automation on the active catalog. Scripted edits now use
+  the editor's save queue and wait for the result before replying.
+
 - Keep the ends of long module instance names visible so you can tell
   similar names apart in the sidebar.
 
