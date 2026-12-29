@@ -89,6 +89,9 @@ changes (where available).
 
 ## Other Changes
 
+- Prevent a replacement export destination from receiving files
+  prepared for a previous registration with the same name.
+
 - Scroll over the preset button to step through the presets offered
   by that module, including the input and output color profiles.
 
