@@ -92,8 +92,8 @@ record describe (const instance &item);
 value operation_schema (std::string_view name);
 settings default_settings (std::string_view name);
 settings patch (settings params, const record &fields);
-void change (edit_session &session, edit_actions &actions,
-             const list &changes);
+void change (edit_session &session, edit_actions &actions, const list &changes,
+             const edit_session *live = nullptr);
 
 step import_images (context &, const record &);
 step render (context &, const record &);

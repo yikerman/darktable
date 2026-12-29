@@ -672,17 +672,18 @@ change_edit (context &c, const record &a)
                      : std::optional (read_document (c.store, version.id));
   _require_current (version,
                     live ? live->document.version () : stored->version);
-  edit_session scratch (live ? live->document.editor.current ()
-                             : stored->root);
-  if (live)
-    if (const auto &frame = live->document.editor.frame ())
+  const auto *editor = live ? &live->document.editor : nullptr;
+  const auto before = editor ? editor->accepted () : stored->root;
+  edit_session scratch (before);
+  if (editor)
+    if (const auto &frame = editor->frame ())
       {
         scratch.bind_frame (*frame);
         scratch.rejected_frame = [] (const char *reason) { reject (reason); };
       }
   edit_events unheard;
   edit_actions actions (scratch, unheard);
-  change (scratch, actions, changes);
+  change (scratch, actions, changes, editor);
   const auto next = scratch.current ();
   if (!scratch.frame () && requires_frame (next))
     {
@@ -695,7 +696,9 @@ change_edit (context &c, const record &a)
     }
   if (live)
     {
-      change (live->document.editor, live->actions, changes);
+      if (live->actions.send (editor->id (), apply_revision{ before, next })
+          == action_result::rejected)
+        reject ("the edit does not accept this change");
       return _save_edit (c, live->document);
     }
   document_session document (std::move (*stored));

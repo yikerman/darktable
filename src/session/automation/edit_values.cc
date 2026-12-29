@@ -421,7 +421,8 @@ _instance (const record &change, std::string_view name)
 }
 
 void
-change (edit_session &session, edit_actions &actions, const list &changes)
+change (edit_session &session, edit_actions &actions, const list &changes,
+        const edit_session *live)
 {
   const auto send = [&] (edit_command command)
     {
@@ -451,15 +452,12 @@ change (edit_session &session, edit_actions &actions, const list &changes)
           const auto name = get<std::string> (*c, "operation");
           if (name.empty ())
             reject ("name an instance to change or an operation to add");
-          instance item{ { 1 },
-                         patch (default_settings (name), fields),
+          // dormant controls and redo branches reserve IDs outside the draft
+          auto id = checked (session.next_instance ());
+          if (live)
+            id = std::max (id, checked (live->next_instance ()));
+          instance item{ id, patch (default_settings (name), fields),
                          get (*c, "enabled", true) };
-          // undone branches keep their instance IDs
-          for (const auto &past : session.revisions ())
-            for (const auto &used : past->stack)
-              item.id.value = std::max (item.id.value, used.id.value + 1);
-          for (const auto &used : stack)
-            item.id.value = std::max (item.id.value, used.id.value + 1);
           item.opacity = float (
               number (c->contains ("opacity") ? c->at ("opacity") : value (1.))
                   .value_or (-1));
