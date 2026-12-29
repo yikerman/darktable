@@ -11,6 +11,7 @@
 #include "ui/gtk_ffi.hpp"
 #include "ui/gui/settings.hpp"
 #include "ui/panels/operation_gui.hpp"
+#include "ui/panels/tabs.hpp"
 #include <algorithm>
 #include <cmath>
 #include <format>
@@ -19,6 +20,19 @@
 
 namespace dt::ops
 {
+std::span<const panel_element>
+spektrafilm_actions ()
+{
+  static constexpr std::array tabs{
+    tab_element ("page/film", N_ ("film")),
+    tab_element ("page/print", N_ ("print")),
+    tab_element ("page/grain", N_ ("grain")),
+    tab_element ("page/halation", N_ ("halation")),
+    tab_element ("page/scanner", N_ ("scanner"))
+  };
+  return tabs;
+}
+
 namespace
 {
 using params = spektrafilm_settings;
@@ -70,8 +84,8 @@ struct panel : std::enable_shared_from_this<panel>
   instance_id id;
   GtkWidget *root = box (), *main = box (), *notice = gtk_label_new (nullptr),
             *button = gtk_button_new_with_label (_ ("download data pack"));
-  GtkWidget *book = nullptr, *page = nullptr, *update = nullptr,
-            *check = nullptr;
+  panel_content tabs{ nullptr };
+  GtkWidget *page = nullptr, *update = nullptr, *check = nullptr;
   std::map<std::string, GtkWidget *, std::less<>> controls;
   std::vector<GtkWidget *> sliders{};
   std::optional<job<loaded>> reading{};
@@ -128,6 +142,8 @@ struct panel : std::enable_shared_from_this<panel>
   unbind ()
   {
     bound = false;
+    if (tabs.unbind)
+      tabs.unbind ();
     links.clear ();
     pending.reset ();
     if (reading)
@@ -344,8 +360,8 @@ struct panel : std::enable_shared_from_this<panel>
     auto *label = gtk_label_new (title);
     gtk_widget_add_css_class (label, "caption");
     gtk_widget_set_tooltip_text (label, title);
-    gtk_notebook_append_page (GTK_NOTEBOOK (book), content, label);
-    g_object_set (gtk_notebook_get_page (GTK_NOTEBOOK (book), content),
+    gtk_notebook_append_page (GTK_NOTEBOOK (tabs.widget), content, label);
+    g_object_set (gtk_notebook_get_page (GTK_NOTEBOOK (tabs.widget), content),
                   "tab-expand", true, "tab-fill", true, nullptr);
     return content;
   }
@@ -421,9 +437,9 @@ struct panel : std::enable_shared_from_this<panel>
     append (main, choice ("paper", _ ("print paper"), { { -1, "" } }, -1));
     append (main, choice ("format", _ ("format"), sizes, 1));
     control (main, "film_format_mm");
-    book = gtk_notebook_new ();
-    gtk_widget_add_css_class (book, "selection-actions");
-    append (main, book);
+    tabs.widget = gtk_notebook_new ();
+    gtk_widget_add_css_class (tabs.widget, "selection-actions");
+    append (main, tabs.widget);
     page = tab (_ ("film"));
     section (page, _ ("exposure"), "", { "exposure_ev", "push_pull_stops" });
     section (page, _ ("chemistry"), "expand_film_chemistry",
@@ -479,6 +495,11 @@ struct panel : std::enable_shared_from_this<panel>
              { "scan_black_correction", "scan_black_level",
                "scan_white_correction", "scan_white_level" });
 
+    std::vector<tab_fields> pages (5);
+    pages[2].add (controls.at ("grain_on"));
+    pages[3].add (controls.at ("halation_on"));
+    bind_tabs (tabs, c, id, GTK_NOTEBOOK (tabs.widget),
+               { .elements = spektrafilm_actions () }, std::move (pages));
     update = gtk_label_new (nullptr);
     check = gtk_button_new_with_label (_ ("check for data pack updates"));
     append (gtk_widget_get_parent (controls.at ("upsampling")), update);
@@ -650,6 +671,8 @@ struct panel : std::enable_shared_from_this<panel>
           }
       }
     showing = false;
+    if (tabs.refresh)
+      tabs.refresh (item);
   }
   void
   start (bool fetch, std::optional<film::method_source> selection = {})
@@ -880,8 +903,9 @@ make_panel (const panel_context &c, instance_id id, bool quick)
            [s] (const instance &item) { s->refresh (item); }, s->button,
            [s]
              {
-               if (s->book)
-                 gtk_notebook_set_current_page (GTK_NOTEBOOK (s->book), 0);
+               if (s->tabs.widget)
+                 gtk_notebook_set_current_page (GTK_NOTEBOOK (s->tabs.widget),
+                                                0);
              } };
 }
 }

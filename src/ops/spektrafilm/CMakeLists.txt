@@ -1,6 +1,6 @@
 add_library(dt_spektra STATIC model.cc pack.cc download.cc)
 target_link_libraries(dt_spektra PRIVATE dt_source dt_point PkgConfig::JSON_GLIB CURL::libcurl)
-dt_operation(spektrafilm PANEL QUICK KERNELS
+dt_operation(spektrafilm PANEL ACTIONS QUICK KERNELS
   spektra_expose spektra_inhibitor spektra_develop
   spektra_spectral spektra_print spektra_convolve
   spektra_recursive spektra_reduce spektra_expand

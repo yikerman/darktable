@@ -30,9 +30,11 @@ struct field_address
 // a control can set several fields in the same edit
 using control_change = std::function<settings (const settings &, double)>;
 
+enum class shortcut_effect;
 struct tab_address
 {
-  int page;
+  std::function<std::string (shortcut_effect, double)> activate;
+  bool linked;
 };
 
 struct exposure_target

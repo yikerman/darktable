@@ -85,6 +85,8 @@ GtkSpinButton *entry (GtkWidget *control);
 void open_editor (GtkWidget *control);
 limits visible_limits (GtkWidget *control);
 bool is_slider (GtkWidget *widget);
+bool changed (GtkWidget *widget);
+void reset_zoom (GtkWidget *slider);
 
 // return false if there is no matching automatic preset for this field
 void set_preset (GtkWidget *control, std::function<bool ()> apply);

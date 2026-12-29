@@ -53,6 +53,8 @@ struct input_handlers
   std::function<void (pointer_sample, double factor)> pinch{};
   // keep the second drag when the current tool has no double-click action
   std::function<bool ()> double_click_enabled{};
+  // handle all mouse buttons on press, including the native click count
+  std::function<bool (pointer_sample, int)> any_press{};
 };
 
 // one binding per widget. callbacks capture their action target by value.

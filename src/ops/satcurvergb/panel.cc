@@ -12,6 +12,7 @@
 #include "ui/gtk_ffi.hpp"
 #include "ui/gui/settings.hpp"
 #include "ui/panels/operation_gui.hpp"
+#include "ui/panels/tabs.hpp"
 
 #include <cmath>
 #include <glib/gi18n.h>
@@ -19,6 +20,16 @@
 
 namespace dt::ops
 {
+std::span<const panel_element>
+satcurvergb_actions ()
+{
+  static constexpr std::array tabs{
+    tab_element ("page/saturation", N_ ("saturation")),
+    tab_element ("page/brilliance", N_ ("brilliance"))
+  };
+  return tabs;
+}
+
 namespace
 {
 constexpr auto group = "plugins/darkroom/satcurve";
@@ -513,6 +524,7 @@ satcurvergb_panel (const panel_context &context, instance_id id)
       state->finish (true);
       unbind ();
     };
+  bind_tabs (panel, context, id, book, { .elements = satcurvergb_actions () });
   return panel;
 }
 }

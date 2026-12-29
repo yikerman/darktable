@@ -159,6 +159,15 @@ main ()
           == cacorrect_settings::passes::three
       && shortcut_feedback (d, "iterations : \nthree times"));
   press (ev);
+  check (shortcut_feedback (
+      d, "exposure \u2022 scene-referred default / exposure : "));
+  const auto exposure = present (panels.prepare ("exposure"));
+  const auto before = editor.current ();
+  const auto unnamed = checked (rename_instance (*before, exposure, ""));
+  check (room.current ()->actions.send (editor.id (),
+                                        apply_revision{ before, unnamed })
+         == action_result::changed);
+  press (ev);
   check (std::string_view (gtk_label_get_text (GTK_LABEL (notice)))
              .starts_with ("exposure : "));
   check (room.add_operation ("exposure"));

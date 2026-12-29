@@ -8,11 +8,24 @@
 #include "ops/denoiseprofile/panel.hpp"
 #include "ops/denoiseprofile/process.h"
 #include "ui/panels/denoise_graph.hpp"
+#include "ui/panels/tabs.hpp"
 
 #include <format>
 
 namespace dt::ops
 {
+std::span<const panel_element>
+denoiseprofile_actions ()
+{
+  static constexpr std::array tabs{
+    tab_element ("channel/all", N_ ("all")),
+    tab_element ("channel/red", N_ ("red")),
+    tab_element ("channel/green", N_ ("green")),
+    tab_element ("channel/blue", N_ ("blue"))
+  };
+  return tabs;
+}
+
 namespace
 {
 const setting<int> graph_height{ "plugins/darkroom/denoiseprofile",
@@ -327,6 +340,10 @@ denoiseprofile_panel (const panel_context &context, instance_id id)
       gtk::detach<readout> (panel);
       unbind ();
     };
+  bind_tabs (fields, context, id, state->graph.rgb,
+             { .elements = denoiseprofile_actions (), .focusable = true });
+  bind_tabs (fields, context, id, state->graph.yuv,
+             { .elements = {}, .focusable = true });
   return fields;
 }
 }

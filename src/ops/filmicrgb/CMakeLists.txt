@@ -1,2 +1,2 @@
-dt_operation(filmicrgb PANEL QUICK PANEL_LIBRARIES dt_hl_filmicrgb_graph_cpu dt_hl_filmicrgb_pick_cpu KERNELS filmicrgb filmicrgb_legacy filmicrgb_mask filmicrgb_clipping
+dt_operation(filmicrgb PANEL ACTIONS QUICK PANEL_LIBRARIES dt_hl_filmicrgb_graph_cpu dt_hl_filmicrgb_pick_cpu KERNELS filmicrgb filmicrgb_legacy filmicrgb_mask filmicrgb_clipping
   filmicrgb_inpaint filmicrgb_ratios filmicrgb_wavelet SOURCES curve.cc LIBRARIES dt_point PkgConfig::LCMS2)

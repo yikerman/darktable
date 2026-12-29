@@ -132,6 +132,11 @@ notebook.operation-tabs > header tab {
   color: var(--dt-muted);
 }
 
+notebook > header tab label.changed {
+  color: var(--dt-text);
+  background: var(--dt-selected);
+}
+
 notebook.operation-tabs > header tab:checked {
   color: var(--dt-text);
   box-shadow: inset 0 -2px var(--dt-accent);

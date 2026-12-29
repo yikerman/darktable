@@ -8,6 +8,6 @@ add_custom_target(dt_noiseprofiles DEPENDS "${table}")
 add_dependencies(dt_operation_settings dt_noiseprofiles)
 set_source_files_properties(profiles.cc TARGET_DIRECTORY dt_operation_settings
   PROPERTIES INCLUDE_DIRECTORIES "${CMAKE_CURRENT_BINARY_DIR}")
-dt_operation(denoiseprofile RGB_RESOLVE PANEL SOURCES profiles.cc
+dt_operation(denoiseprofile RGB_RESOLVE PANEL ACTIONS SOURCES profiles.cc
   KERNELS denoiseprofile_vst denoiseprofile_inverse denoiseprofile_wavelet
           denoiseprofile_threshold denoiseprofile_shrink denoiseprofile_variance nlmeans_profiled)

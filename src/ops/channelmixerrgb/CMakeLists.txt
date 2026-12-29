@@ -1,4 +1,4 @@
-dt_operation(channelmixerrgb PANEL SOURCES light.cc KERNELS channelmixerrgb checker_patches
+dt_operation(channelmixerrgb PANEL ACTIONS SOURCES light.cc KERNELS channelmixerrgb checker_patches
   LIBRARIES dt_camera_profile PkgConfig::LCMS2 PANEL_LIBRARIES dt_camera_profile PkgConfig::LCMS2)
 target_sources(dt_operation_code PRIVATE checker.cc)
 

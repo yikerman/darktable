@@ -1,2 +1,2 @@
-dt_operation(tonecurve REPORT PANEL KERNELS tonecurve_channels tonecurve_lab tonecurve_xyz tonecurve_rgb
+dt_operation(tonecurve REPORT PANEL ACTIONS KERNELS tonecurve_channels tonecurve_lab tonecurve_xyz tonecurve_rgb
   LIBRARIES dt_analysis dt_curve dt_hl_tonecurve_derive_cpu dt_point PANEL_LIBRARIES dt_curve)

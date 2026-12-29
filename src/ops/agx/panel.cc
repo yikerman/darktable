@@ -13,6 +13,7 @@
 #include "ui/gtk_ffi.hpp"
 #include "ui/gui/settings.hpp"
 #include "ui/panels/operation_gui.hpp"
+#include "ui/panels/tabs.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -22,6 +23,17 @@
 
 namespace dt::ops
 {
+std::span<const panel_element>
+agx_actions ()
+{
+  static constexpr std::array tabs{
+    tab_element ("page/settings", N_ ("settings")),
+    tab_element ("page/curve", N_ ("curve")),
+    tab_element ("page/primaries", N_ ("primaries"))
+  };
+  return tabs;
+}
+
 namespace
 {
 constexpr auto group = "plugins/darkroom/agx";
@@ -137,6 +149,31 @@ enum class sample
   output
 };
 
+void
+_set_slider (agx_settings &p, const field_spec &field, double value)
+{
+  const std::string_view key = field.key;
+  const float v = value / field.display_scale;
+  if (key == "range_white_relative_ev")
+    p.set_range (p.black_ev, v);
+  else if (key == "range_black_relative_ev")
+    p.set_range (v, p.white_ev);
+  else if (key == "dynamic_range_scaling")
+    {
+      const float ratio = (1 + v) / (1 + p.scaling);
+      p.set_range (p.black_ev * ratio, p.white_ev * ratio);
+      p.scaling = v;
+    }
+  else if (key == "curve_pivot_x")
+    p.pivot_x = std::clamp ((v - p.black_ev) / p.range (), 0.f, 1.f);
+  else
+    {
+      operation_values params = p;
+      params.fields.at (field.key) = v;
+      p = params.as<agx_settings> ();
+    }
+}
+
 struct controls : std::enable_shared_from_this<controls>
 {
   panel_context c;
@@ -227,31 +264,7 @@ struct controls : std::enable_shared_from_this<controls>
       {
         if (!active)
           return;
-        change (
-            [&] (agx_settings &p)
-              {
-                const std::string_view key = field.key;
-                const float v = value / field.display_scale;
-                if (key == "range_white_relative_ev")
-                  p.set_range (p.black_ev, v);
-                else if (key == "range_black_relative_ev")
-                  p.set_range (v, p.white_ev);
-                else if (key == "dynamic_range_scaling")
-                  {
-                    const float ratio = (1 + v) / (1 + p.scaling);
-                    p.set_range (p.black_ev * ratio, p.white_ev * ratio);
-                    p.scaling = v;
-                  }
-                else if (key == "curve_pivot_x")
-                  p.pivot_x
-                      = std::clamp ((v - p.black_ev) / p.range (), 0.f, 1.f);
-                else
-                  {
-                    operation_values params = p;
-                    params.fields.at (field.key) = v;
-                    p = params.as<agx_settings> ();
-                  }
-              });
+        change ([&] (agx_settings &p) { _set_slider (p, field, value); });
       }
     else
       finish (phase == drag_phase::cancel);
@@ -744,10 +757,39 @@ agx_panel (const panel_context &c, instance_id id)
 {
   const auto state = std::make_shared<controls> (c, id);
   auto *root = state->build ();
-  return { root, [state] { state->unbind (); },
-           [state] (const instance &item) { state->refresh (item); },
-           state->sliders.at (
-               &slider_spec ("agx", "range_white_relative_ev")) };
+  panel_content result{
+    root, [state] { state->unbind (); },
+    [state] (const instance &item) { state->refresh (item); },
+    state->sliders.at (&slider_spec ("agx", "range_white_relative_ev"))
+  };
+  auto *book = GTK_NOTEBOOK (root);
+  std::vector<tab_fields> pages (gtk_notebook_get_n_pages (book));
+  for (const auto key : { "range_white_relative_ev", "range_black_relative_ev",
+                          "dynamic_range_scaling" })
+    pages.front ().add (state->sliders.at (&slider_spec ("agx", key)));
+  pages.back ().add (state->base);
+  pages.back ().add (state->switches.at (
+      &slider_spec ("agx", "disable_primaries_adjustments")));
+  auto names = agx_actions ();
+  const std::array compact{ names.front (), names.back () };
+  if (pages.size () == 2)
+    names = compact;
+  bind_tabs (result, c, id, book, { .elements = names }, std::move (pages),
+             [] (settings &next, const settings &before, std::string_view key)
+               {
+                 auto p = next.as<agx_settings> ();
+                 const auto &field = slider_spec ("agx", key);
+                 if (std::holds_alternative<float> (field.initial))
+                   {
+                     p = before.as<agx_settings> ();
+                     _set_slider (p, field,
+                                  display_value (field, next.get (field.key)));
+                   }
+                 if (p.auto_gamma)
+                   p.gamma = agx_curve (p).gamma;
+                 next = p;
+               });
+  return result;
 }
 
 panel_content

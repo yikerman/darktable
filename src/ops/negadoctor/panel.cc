@@ -8,12 +8,24 @@
 #include "ops/negadoctor/pick.h"
 #include "ui/gtk_ffi.hpp"
 #include "ui/panels/operation_gui.hpp"
+#include "ui/panels/tabs.hpp"
 
 #include <glib/gi18n.h>
 #include <utility>
 
 namespace dt::ops
 {
+std::span<const panel_element>
+negadoctor_actions ()
+{
+  static constexpr std::array tabs{
+    tab_element ("page/film properties", N_ ("film properties")),
+    tab_element ("page/corrections", N_ ("corrections")),
+    tab_element ("page/print properties", N_ ("print properties"))
+  };
+  return tabs;
+}
+
 namespace
 {
 using s = negadoctor_settings;
@@ -43,6 +55,8 @@ struct controls
   panel_context context;
   instance_id id;
   panel_content fields = field_panel (context, id);
+  GtkNotebook *tabs = GTK_NOTEBOOK (gtk_notebook_new ());
+  std::vector<tab_fields> pages{};
   GtkWidget *mono = nullptr, *color = nullptr;
   GtkColorDialogButton *base = nullptr, *low = nullptr, *high = nullptr;
   gtk::connections links{};
@@ -54,6 +68,7 @@ struct controls
   move (GtkBox *box, const char *key)
   {
     auto *widget = field_control (fields, key);
+    pages.back ().add (widget);
     auto keep = gtk::hold (widget);
     gtk_box_remove (GTK_BOX (fields.widget), widget);
     gtk_box_append (box, widget);
@@ -148,6 +163,8 @@ struct controls
         gtk::attach<field_address> (visible, id, "base_red");
       }
     gtk_widget_set_visible (color, !bw);
+    for (auto key : { "base_green", "base_blue" })
+      gtk_widget_set_visible (field_control (fields, key), !bw);
     gtk_widget_set_visible (mono, bw);
     bauhaus::set_value (
         mono, display_value (slider_spec (s::name, "base_red"), p.base[0]));
@@ -166,9 +183,9 @@ struct controls
   void
   build ()
   {
-    auto *tabs = GTK_NOTEBOOK (gtk_notebook_new ());
     gtk_widget_add_css_class (GTK_WIDGET (tabs), "operation-tabs");
     gtk_box_append (GTK_BOX (fields.widget), GTK_WIDGET (tabs));
+    pages.emplace_back ();
     auto *film = _page (tabs, _ ("film properties"));
     _section (film, C_ ("section", "color of the film base"));
     base = swatch (film, film_pick::base,
@@ -208,6 +225,7 @@ struct controls
     slider (film, "dmax", film_pick::dmax);
     _section (film, C_ ("section", "scanner exposure settings"));
     slider (film, "offset", film_pick::offset);
+    pages.emplace_back ();
     auto *corrections = _page (tabs, _ ("corrections"));
     _section (corrections, C_ ("section", "shadows color cast"));
     low = swatch (corrections, film_pick::shadows,
@@ -222,6 +240,7 @@ struct controls
     for (const auto *key :
          { "illuminant_red", "illuminant_green", "illuminant_blue" })
       move (corrections, key);
+    pages.emplace_back ();
     auto *print = _page (tabs, _ ("print properties"));
     _section (print, C_ ("section", "virtual paper properties"));
     slider (print, "black", film_pick::black);
@@ -249,8 +268,11 @@ negadoctor_panel (const panel_context &context, instance_id id)
 {
   auto state = std::make_shared<controls> (context, id);
   state->build ();
-  return { state->fields.widget, [state] { state->unbind (); },
-           [state] (const instance &item) { state->refresh (item); },
-           state->fields.primary };
+  panel_content result{ state->fields.widget, [state] { state->unbind (); },
+                        [state] (const instance &item)
+                          { state->refresh (item); }, state->fields.primary };
+  bind_tabs (result, context, id, state->tabs,
+             { .elements = negadoctor_actions () }, std::move (state->pages));
+  return result;
 }
 }

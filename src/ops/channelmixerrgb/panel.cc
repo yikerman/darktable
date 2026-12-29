@@ -19,6 +19,7 @@
 #include "ui/gui/presets.hpp"
 #include "ui/gui/settings.hpp"
 #include "ui/panels/operation_gui.hpp"
+#include "ui/panels/tabs.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -29,6 +30,21 @@
 
 namespace dt::ops
 {
+std::span<const panel_element>
+channelmixerrgb_actions ()
+{
+  static constexpr std::array tabs{
+    tab_element ("page/CAT", N_ ("CAT")),
+    tab_element ("page/R", N_ ("R")),
+    tab_element ("page/G", N_ ("G")),
+    tab_element ("page/B", N_ ("B")),
+    tab_element ("page/colorfulness", N_ ("colorfulness")),
+    tab_element ("page/brightness", N_ ("brightness")),
+    tab_element ("page/gray", N_ ("gray"))
+  };
+  return tabs;
+}
+
 namespace
 {
 using namespace calibration;
@@ -503,13 +519,6 @@ struct controls : std::enable_shared_from_this<controls>
           p.temperature = sun;
         if (p.illuminant == lamp::black_body)
           p.temperature = black_body;
-      }
-    if (key == "temperature")
-      {
-        if (p.illuminant == lamp::daylight)
-          sun = p.temperature;
-        else
-          black_body = p.temperature;
       }
     if (key == "illuminant" || key == "temperature" || key == "tint"
         || key == "fluorescent" || key == "led")
@@ -1330,6 +1339,10 @@ struct controls : std::enable_shared_from_this<controls>
       }
     gradients (p);
     const auto mode = p.illuminant;
+    if (mode == lamp::daylight)
+      sun = p.temperature;
+    else if (mode == lamp::black_body)
+      black_body = p.temperature;
     const bool cat = p.adaptation != space::rgb,
                manual = cat && (mode == lamp::custom || mode == lamp::manual);
     const bool thermal
@@ -1419,9 +1432,10 @@ struct controls : std::enable_shared_from_this<controls>
     return _append (box, control);
   }
 
-  void
+  std::vector<tab_fields>
   build ()
   {
+    std::vector<tab_fields> pages;
     status = _append (root, gtk_label_new (""));
     gtk_label_set_wrap (GTK_LABEL (status), true);
     _append (root, tabs);
@@ -1429,6 +1443,7 @@ struct controls : std::enable_shared_from_this<controls>
     gtk_notebook_set_show_border (GTK_NOTEBOOK (tabs), false);
     auto page = [&] (const char *label, const char *tip)
       {
+        pages.emplace_back ();
         auto *box = _column ();
         auto *title = gtk_label_new (label);
         gtk_widget_set_margin_start (title, 1);
@@ -1497,6 +1512,13 @@ struct controls : std::enable_shared_from_this<controls>
     bauhaus::set_gradient (temperature, temps);
     field (cat, "gamut");
     field (cat, "clip");
+    for (auto key : { "adaptation", "illuminant", "fluorescent", "led",
+                      "temperature", "gamut", "clip" })
+      pages.back ().add (fields.at (key));
+    // hue and chroma edit the white point without separate saved fields
+    pages.back ().controls.push_back ({ "x", hue, false });
+    pages.back ().controls.push_back ({ "y", chroma, false });
+    pages.back ().controls.push_back ({ "tint", fields.at ("tint"), false });
     mapping (cat);
     const std::array titles
         = { _ ("R"),          _ ("G"),   _ ("B"), _ ("colorfulness"),
@@ -1512,10 +1534,10 @@ struct controls : std::enable_shared_from_this<controls>
         auto *box = page (titles[i], tips[i]);
         ++i;
         for (auto suffix : { "_r", "_g", "_b" })
-          field (box, name + suffix);
-        field (box, "normalize_" + name);
+          pages.back ().add (field (box, name + suffix));
+        pages.back ().add (field (box, "normalize_" + name));
         if (name == "saturation")
-          field (box, "version");
+          pages.back ().add (field (box, "version"));
       }
     gtk_notebook_set_current_page (GTK_NOTEBOOK (tabs), get (_page));
     links.push_back (gtk::connect (tabs, "switch-page",
@@ -1523,6 +1545,7 @@ struct controls : std::enable_shared_from_this<controls>
                                      { save (_page, int (n)); }));
     checker ();
     refresh (present (c.find<s> (id)));
+    return pages;
   }
 };
 }
@@ -1531,7 +1554,7 @@ panel_content
 channelmixerrgb_panel (const panel_context &c, instance_id id)
 {
   auto self = std::make_shared<controls> (c, id);
-  self->build ();
+  auto pages = self->build ();
   panel_content panel{
     self->root, [self] { self->unbind (); }, [self] (const instance &i)
       { self->refresh (i.params.as<channelmixerrgb_settings> ()); },
@@ -1555,6 +1578,8 @@ channelmixerrgb_panel (const panel_context &c, instance_id id)
       else
         host.invalidate ();
     };
+  bind_tabs (panel, c, id, GTK_NOTEBOOK (self->tabs),
+             { .elements = channelmixerrgb_actions () }, std::move (pages));
   return panel;
 }
 }

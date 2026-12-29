@@ -41,7 +41,7 @@ target_link_libraries(dt_quick PUBLIC dt_control)
 get_property(sources GLOBAL PROPERTY DT_PANEL_SOURCES)
 get_property(libraries GLOBAL PROPERTY DT_PANEL_LIBRARIES)
 dt_write_panels("${CMAKE_CURRENT_BINARY_DIR}/panels/operation_panels.inc")
-add_library(dt_panels STATIC libs/lib.cc libs/history.cc gui/presets.cc gui/desktop/curve.cc panels/operation_gui.cc
+add_library(dt_panels STATIC libs/lib.cc libs/history.cc gui/presets.cc gui/desktop/curve.cc panels/operation_gui.cc panels/tabs.cc
   panels/color_boundary.cc masks/tree.cc masks/shape_tool.cc masks/resize.cc ${sources})
 target_include_directories(dt_panels PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/panels")
 target_link_libraries(dt_panels PUBLIC dt_settings dt_mask_resize dt_quick dt_canvas dt_switch dt_style dt_theme dt_dialogs dt_paint dt_operations

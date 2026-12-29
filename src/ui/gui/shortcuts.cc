@@ -687,7 +687,7 @@ controller::assign_at_pointer (control input)
   return true;
 }
 
-static void
+static bool
 _activate (desk &d, GtkWidget *widget, const shortcut_target &target,
            double amount)
 {
@@ -698,7 +698,20 @@ _activate (desk &d, GtkWidget *widget, const shortcut_target &target,
     title = name ({ present (gtk::attached<field_address> (parent)).key,
                     target.operation });
   std::string feedback;
-  if (GTK_IS_TOGGLE_BUTTON (widget))
+  if (const auto *tab = gtk::attached<tab_address> (widget))
+    {
+      title = std::format ("{} / {}", _ (operation (target.operation).label),
+                           tab_group (target.name));
+      feedback = tab->activate (target.effect, amount);
+      if (feedback.empty ())
+        {
+          d.toast (std::format ("{} : {}", name (target), _ ("not active")));
+          return false;
+        }
+      if (target.effect == reset)
+        feedback += std::string (" ") + _ ("reset");
+    }
+  else if (GTK_IS_TOGGLE_BUTTON (widget))
     {
       auto *button = GTK_TOGGLE_BUTTON (widget);
       const bool desired = target.effect == toggle
@@ -713,33 +726,10 @@ _activate (desk &d, GtkWidget *widget, const shortcut_target &target,
       g_signal_emit_by_name (widget, "clicked");
       feedback = _ ("button pressed");
     }
-  else if (const auto *tab = gtk::attached<tab_address> (widget))
-    {
-      title = std::format ("{} / {}", _ (operation (target.operation).label),
-                           _ ("channel"));
-      auto *book
-          = GTK_NOTEBOOK (gtk_widget_get_ancestor (widget, GTK_TYPE_NOTEBOOK));
-      if (target.effect == activate)
-        gtk_notebook_set_current_page (book, tab->page);
-      else if (target.effect != reset)
-        {
-          if ((target.effect == up) == (amount > 0))
-            gtk_notebook_next_page (book);
-          else
-            gtk_notebook_prev_page (book);
-        }
-      // the graph is outside the pages. a tab reset has no fields to reset
-      const auto index = target.effect == reset
-                             ? tab->page
-                             : gtk_notebook_get_current_page (book);
-      auto *page = gtk_notebook_get_nth_page (book, index);
-      feedback = gtk_notebook_get_tab_label_text (book, page);
-      if (target.effect == reset)
-        feedback += std::string (" ") + _ ("reset");
-    }
   else
     feedback = _ ("not active");
   d.toast (std::format ("{} : {}", title, feedback));
+  return true;
 }
 
 bool
@@ -887,6 +877,13 @@ controller::dispatch (event next)
             return false;
           auto *widget
               = panels->field (*id, target.name, field_lookup::active);
+          // a linked curve still has addressable channels when its strip is
+          // hidden
+          if (!widget && element && element->type == panel_element::kind::tab)
+            if (auto *hidden = panels->field (*id, target.name))
+              if (const auto *tab = gtk::attached<tab_address> (hidden);
+                  tab && tab->linked && gtk_widget_is_sensitive (hidden))
+                widget = hidden;
           if (!widget)
             {
               d.toast (
@@ -895,9 +892,10 @@ controller::dispatch (event next)
             }
           if (!spec && element->type != panel_element::kind::slider)
             {
+              if (!_activate (d, widget, target, next.amount))
+                return false;
               if (next.action == phase::press)
                 held.emplace (_identity (input), [] (desk &) {});
-              _activate (d, widget, target, next.amount);
               return true;
             }
           bauhaus::limits limits;

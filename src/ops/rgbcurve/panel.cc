@@ -14,6 +14,7 @@
 #include "ui/gtk_ffi.hpp"
 #include "ui/gui/desktop/curve.h"
 #include "ui/panels/operation_gui.hpp"
+#include "ui/panels/tabs.hpp"
 
 #include <HalideBuffer.h>
 #include <algorithm>
@@ -24,6 +25,17 @@
 
 namespace dt::ops
 {
+std::span<const panel_element>
+rgbcurve_actions ()
+{
+  static constexpr std::array tabs{
+    tab_element ("channel/red", N_ ("red")),
+    tab_element ("channel/green", N_ ("green")),
+    tab_element ("channel/blue", N_ ("blue"))
+  };
+  return tabs;
+}
+
 namespace
 {
 using s = rgbcurve_settings;
@@ -342,7 +354,8 @@ struct panel : std::enable_shared_from_this<panel>
             button, "toggled",
             [this, i]
               {
-                if (updating || !gtk_toggle_button_get_active (buttons[i]))
+                if (updating || !gtk_widget_get_visible (tabs)
+                    || !gtk_toggle_button_get_active (buttons[i]))
                   return;
                 if (const auto p = context.find<s> (id))
                   {
@@ -455,31 +468,34 @@ panel_content
 rgbcurve_panel (const panel_context &context, instance_id id)
 {
   auto state = std::make_shared<panel> (context, id);
-  return { state->build (),
-           [state] { state->unbind (); },
-           [state] (const instance &item)
-             {
-               if (state->bound)
-                 {
-                   state->clear ();
-                   state->refresh (item.params.as<s> ());
-                 }
-             },
-           state->mode,
-           {},
-           [state] (const scope_counts *value)
-             {
-               state->histogram
-                   = value ? std::optional (*value) : std::nullopt;
-               gtk_widget_queue_draw (state->area);
-             },
-           {},
-           {},
-           [state] (std::span<const picker_values> working,
-                    std::span<const picker_values>)
-             {
-               state->live.assign (working.begin (), working.end ());
-               gtk_widget_queue_draw (state->area);
-             } };
+  panel_content result{ state->build (),
+                        [state] { state->unbind (); },
+                        [state] (const instance &item)
+                          {
+                            if (state->bound)
+                              {
+                                state->clear ();
+                                state->refresh (item.params.as<s> ());
+                              }
+                          },
+                        state->mode,
+                        {},
+                        [state] (const scope_counts *value)
+                          {
+                            state->histogram = value ? std::optional (*value)
+                                                     : std::nullopt;
+                            gtk_widget_queue_draw (state->area);
+                          },
+                        {},
+                        {},
+                        [state] (std::span<const picker_values> working,
+                                 std::span<const picker_values>)
+                          {
+                            state->live.assign (working.begin (),
+                                                working.end ());
+                            gtk_widget_queue_draw (state->area);
+                          } };
+  bind_channels (result, context, id, state->buttons, rgbcurve_actions ());
+  return result;
 }
 }

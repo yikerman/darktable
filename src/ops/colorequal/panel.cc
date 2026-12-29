@@ -17,6 +17,7 @@
 #include "ui/gtk_ffi.hpp"
 #include "ui/gui/settings.hpp"
 #include "ui/panels/operation_gui.hpp"
+#include "ui/panels/tabs.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -27,6 +28,17 @@
 
 namespace dt::ops
 {
+std::span<const panel_element>
+colorequal_actions ()
+{
+  static constexpr std::array tabs{
+    tab_element ("page/hue", N_ ("hue")),
+    tab_element ("page/saturation", N_ ("saturation")),
+    tab_element ("page/brightness", N_ ("brightness"))
+  };
+  return tabs;
+}
+
 namespace
 {
 using s = colorequal_settings;
@@ -1079,6 +1091,8 @@ colorequal_panel (const panel_context &context, instance_id id)
       unbind_input (state->graph);
       unbind ();
     };
+  bind_tabs (panel, context, id, p->book,
+             { .elements = colorequal_actions () });
   return panel;
 }
 }

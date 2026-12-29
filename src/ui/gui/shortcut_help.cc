@@ -53,6 +53,12 @@ label (control input)
   g_assert_not_reached ();
 }
 
+const char *
+tab_group (std::string_view key)
+{
+  return key.starts_with ("channel/") ? _ ("channel") : _ ("page");
+}
+
 std::string
 name (const shortcut_target &target)
 {
@@ -67,7 +73,7 @@ name (const shortcut_target &target)
       if (element->type == panel_element::kind::graph)
         result += std::string (" / ") + _ ("graph");
       if (element->type == panel_element::kind::tab)
-        result += std::string (" / ") + _ ("channel");
+        result += std::string (" / ") + tab_group (target.name);
       result += std::string (" / ") + _ (element->label);
     }
   return result;

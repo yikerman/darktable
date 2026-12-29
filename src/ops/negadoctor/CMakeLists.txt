@@ -1,1 +1,1 @@
-dt_operation(negadoctor PANEL KERNELS negadoctor LIBRARIES dt_hl_negadoctor_pick_cpu)
+dt_operation(negadoctor PANEL ACTIONS KERNELS negadoctor LIBRARIES dt_hl_negadoctor_pick_cpu)

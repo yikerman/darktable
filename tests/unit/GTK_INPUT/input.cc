@@ -245,6 +245,25 @@ main ()
     return 4;
   g_object_unref (pen);
 
+  for (const bool replace : { false, true })
+    {
+      int presses = 0, resets = 0;
+      bind_input (control,
+                  { .double_click = [&] (pointer_sample) { ++resets; },
+                    .press =
+                        [&] (pointer_sample)
+                      {
+                        if (++presses == 2 && replace)
+                          bind_input (control, {});
+                        return false;
+                      } });
+      _send (move (50, 150) + " click --repeat 2 --delay 50 1");
+      _wait ([&] { return presses == 2; });
+      if (resets != (replace ? 0 : 1))
+        return 13;
+      unbind_input (control);
+    }
+
   // a canceled edit may immediately rebind to the newly selected instance
   bind_input (label, { .drag = [&] (drag_phase phase, pointer_sample)
                          {

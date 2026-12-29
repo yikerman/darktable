@@ -14,6 +14,7 @@
 #include "ui/gtk_ffi.hpp"
 #include "ui/gui/settings.hpp"
 #include "ui/panels/operation_gui.hpp"
+#include "ui/panels/tabs.hpp"
 
 #include <HalideBuffer.h>
 #include <algorithm>
@@ -24,6 +25,19 @@
 
 namespace dt::ops
 {
+std::span<const panel_element>
+filmicrgb_actions ()
+{
+  static constexpr std::array tabs{
+    tab_element ("page/scene", N_ ("scene")),
+    tab_element ("page/reconstruct", N_ ("reconstruct")),
+    tab_element ("page/look", N_ ("look")),
+    tab_element ("page/display", N_ ("display")),
+    tab_element ("page/options", N_ ("options"))
+  };
+  return tabs;
+}
+
 namespace
 {
 using samples = Halide::Runtime::Buffer<float, 2>;
@@ -606,6 +620,8 @@ _build (const panel_context &c, instance_id id, bool quick)
                     w, _ (slider_spec (filmicrgb_settings::name, key).label)),
                 pick);
 
+  std::vector<tab_fields> pages;
+  GtkNotebook *book = nullptr;
   if (!quick)
     {
       auto *box = GTK_BOX (panel.widget);
@@ -622,12 +638,13 @@ _build (const panel_context &c, instance_id id, bool quick)
                                    { state->chart.draw (ctx); });
       chart.bind ();
       gtk_box_prepend (box, chart.area);
-      auto *book = GTK_NOTEBOOK (gtk_notebook_new ());
+      book = GTK_NOTEBOOK (gtk_notebook_new ());
       gtk_notebook_set_show_border (book, false);
       gtk_widget_add_css_class (GTK_WIDGET (book), "operation-tabs");
       gtk_box_append (box, GTK_WIDGET (book));
       const auto page = [&] (const char *name)
         {
+          pages.emplace_back ();
           auto *content = gtk_box_new (GTK_ORIENTATION_VERTICAL, 3);
           auto *tab = gtk_label_new (name);
           gtk_label_set_ellipsize (GTK_LABEL (tab), PANGO_ELLIPSIZE_END);
@@ -643,6 +660,7 @@ _build (const panel_context &c, instance_id id, bool quick)
           for (const auto key : keys)
             {
               auto *widget = s.fields.at (key);
+              pages.back ().add (widget);
               auto held = gtk::hold (widget);
               gtk_box_remove (box, widget);
               gtk_box_append (destination, widget);
@@ -672,6 +690,7 @@ _build (const panel_context &c, instance_id id, bool quick)
           reconstruct,
           s.toggle ("enable_highlight_reconstruction",
                     &filmicrgb_settings::enable_highlight_reconstruction));
+      pages.back ().add (s.fields.at ("enable_highlight_reconstruction"));
       move (reconstruct, { "reconstruct_threshold", "reconstruct_feather" });
       s.mask = toggle_button (_ ("display highlight reconstruction mask"),
                               [] (const paint_context &ctx)
@@ -698,6 +717,8 @@ _build (const panel_context &c, instance_id id, bool quick)
           options, s.toggle ("custom_grey", &filmicrgb_settings::custom_grey));
       gtk_box_append (options, s.toggle ("auto_hardness",
                                          &filmicrgb_settings::auto_hardness));
+      pages.back ().add (s.fields.at ("custom_grey"));
+      pages.back ().add (s.fields.at ("auto_hardness"));
       move (options, { "high_quality_reconstruction", "noise_level",
                        "noise_distribution" });
     }
@@ -719,6 +740,18 @@ _build (const panel_context &c, instance_id id, bool quick)
       if (auto token = std::exchange (state->drag, {}))
         state->context.actions.send (token->session, end_drag{ *token, true });
     };
+  if (book)
+    {
+      bind_tabs (
+          panel, c, id, book, { .elements = filmicrgb_actions () },
+          std::move (pages),
+          [] (settings &next, const settings &before, std::string_view key)
+            {
+              auto p = next.as<filmicrgb_settings> ();
+              p.changed (key, before.as<filmicrgb_settings> ());
+              next = p;
+            });
+    }
   return panel;
 }
 }

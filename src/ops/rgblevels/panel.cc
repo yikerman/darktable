@@ -12,6 +12,7 @@
 #include "ui/gtk_ffi.hpp"
 #include "ui/gui/settings.hpp"
 #include "ui/panels/operation_gui.hpp"
+#include "ui/panels/tabs.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -19,6 +20,17 @@
 
 namespace dt::ops
 {
+std::span<const panel_element>
+rgblevels_actions ()
+{
+  static constexpr std::array tabs{
+    tab_element ("channel/red", N_ ("red")),
+    tab_element ("channel/green", N_ ("green")),
+    tab_element ("channel/blue", N_ ("blue"))
+  };
+  return tabs;
+}
+
 namespace
 {
 constexpr int inset = 5, resize_handle = 6;
@@ -345,7 +357,8 @@ rgblevels_panel (const panel_context &context, instance_id id)
       s->tabs, "switch-page",
       [self = s.get ()] (GtkNotebook *, GtkWidget *, guint page)
         {
-          if (self->channel != page && self->context.find (self->id))
+          if (self->mode == levels_mode::independent && self->channel != page
+              && self->context.find (self->id))
             {
               self->stop_sample ();
               self->finish (true);
@@ -481,6 +494,9 @@ rgblevels_panel (const panel_context &context, instance_id id)
           gtk_widget_queue_draw (self->area);
         }
     };
+  bind_tabs (
+      panel, context, id, s->tabs,
+      { .elements = rgblevels_actions (), .focusable = true, .linked = true });
   return panel;
 }
 }

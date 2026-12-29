@@ -179,9 +179,19 @@ _primary (GtkGestureClick *gesture, int count, double x, double y,
                              GTK_EVENT_SEQUENCE_CLAIMED);
       return;
     }
-  if (state->handlers.press
-      && state->handlers.press (
-          _sample (GTK_EVENT_CONTROLLER (gesture), x, y)))
+  auto point = _sample (GTK_EVENT_CONTROLLER (gesture), x, y);
+  bool claimed = false;
+  if (state->handlers.any_press)
+    {
+      point.button = gtk_gesture_single_get_current_button (
+          GTK_GESTURE_SINGLE (gesture));
+      claimed = state->handlers.any_press (point, count);
+    }
+  else if (state->handlers.press)
+    claimed = state->handlers.press (point);
+  if (state->links.empty ())
+    return; // the press replaced this binding
+  if (claimed)
     {
       gtk_gesture_set_state (GTK_GESTURE (gesture),
                              GTK_EVENT_SEQUENCE_CLAIMED);
@@ -193,8 +203,7 @@ _primary (GtkGestureClick *gesture, int count, double x, double y,
   if (!state->second_press || state->active)
     return;
   gtk_gesture_set_state (GTK_GESTURE (gesture), GTK_EVENT_SEQUENCE_CLAIMED);
-  state->handlers.double_click (
-      _sample (GTK_EVENT_CONTROLLER (gesture), x, y));
+  state->handlers.double_click (point);
 }
 
 struct sidebar_scroll
@@ -375,11 +384,13 @@ bind_input (GtkWidget *widget, input_handlers handlers)
       link (widget, "unmap", [widget] { _binding (widget)->cancel (); });
     }
   if (state->handlers.click || state->handlers.double_click
-      || state->handlers.press)
+      || state->handlers.press || state->handlers.any_press)
     {
       // group at the same propagation phase so claiming a drag cannot reset
       // the click count. GTK delivers to the last controller first
       auto *click = gtk_gesture_click_new ();
+      if (state->handlers.any_press)
+        gtk_gesture_single_set_button (GTK_GESTURE_SINGLE (click), 0);
       link (click, "pressed",
             [widget] (GtkGestureClick *from, int count, double x, double y)
               { _primary (from, count, x, y, _binding (widget)); });

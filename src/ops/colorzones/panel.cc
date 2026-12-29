@@ -14,6 +14,7 @@
 #include "ui/gtk_ffi.hpp"
 #include "ui/gui/settings.hpp"
 #include "ui/panels/operation_gui.hpp"
+#include "ui/panels/tabs.hpp"
 
 #include <HalideBuffer.h>
 #include <format>
@@ -22,6 +23,17 @@
 
 namespace dt::ops
 {
+std::span<const panel_element>
+colorzones_actions ()
+{
+  static constexpr std::array tabs{
+    tab_element ("channel/lightness", N_ ("lightness")),
+    tab_element ("channel/chroma", N_ ("chroma")),
+    tab_element ("channel/hue", N_ ("hue"))
+  };
+  return tabs;
+}
+
 namespace
 {
 using settings = colorzones_settings;
@@ -605,7 +617,8 @@ struct controls : std::enable_shared_from_this<controls>
     if (!p || !dy || editing)
       return false;
     if (pointer.modifiers == GDK_ALT_MASK)
-      gtk_notebook_set_current_page (tabs, (axis + (dy > 0 ? 1 : 2)) % 3);
+      gtk_notebook_set_current_page (
+          tabs, std::clamp (axis + (dy > 0 ? 1 : -1), 0, 2));
     else if (pointer.modifiers == (GDK_SHIFT_MASK | GDK_ALT_MASK))
       resize (gtk_widget_get_height (area) + int (dy), true);
     else if (pan ())
@@ -937,6 +950,8 @@ colorzones_panel (const panel_context &context, instance_id id,
       state->finish (true);
       unbind ();
     };
+  bind_tabs (result, context, id, s->tabs,
+             { .elements = colorzones_actions () });
   return result;
 }
 

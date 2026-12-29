@@ -29,6 +29,7 @@ void import_bindings (desk &d, GtkWidget *receiver, const std::string &text,
                       std::function<void ()> saved = {});
 std::optional<instance_id> resolve (desk &d, const shortcut_target &target);
 std::optional<shortcut_target> pointed (desk &d, GtkWidget *widget);
+const char *tab_group (std::string_view key);
 std::string name (const shortcut_target &target);
 std::string label (control input);
 

@@ -1,2 +1,2 @@
-dt_operation(colorzones REPORT PANEL KERNELS colorzones colorzones_display histogram_lch
+dt_operation(colorzones REPORT PANEL ACTIONS KERNELS colorzones colorzones_display histogram_lch
   LIBRARIES dt_analysis dt_curve PANEL_LIBRARIES dt_analysis dt_point dt_curve dt_hl_colorzones_graph_cpu)

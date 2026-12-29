@@ -11,6 +11,7 @@
 #include "ui/gtk_ffi.hpp"
 #include "ui/gui/settings.hpp"
 #include "ui/panels/operation_gui.hpp"
+#include "ui/panels/tabs.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -21,6 +22,17 @@
 
 namespace dt::ops
 {
+std::span<const panel_element>
+toneequal_actions ()
+{
+  static constexpr std::array tabs{
+    tab_element ("page/simple", N_ ("simple")),
+    tab_element ("page/advanced", N_ ("advanced")),
+    tab_element ("page/masking", N_ ("masking"))
+  };
+  return tabs;
+}
+
 namespace
 {
 constexpr double circle = 2 * std::numbers::pi;
@@ -509,6 +521,7 @@ toneequal_panel (const panel_context &context, instance_id id)
                     nullptr);
       return GTK_BOX (box);
     };
+  std::vector<tab_fields> pages (3);
   auto *simple = tab (_ ("simple"));
   auto *advanced = tab (_ ("advanced"));
   auto *masking = tab (_ ("masking"));
@@ -518,8 +531,14 @@ toneequal_panel (const panel_context &context, instance_id id)
       gtk_box_remove (GTK_BOX (widget), control);
       gtk_box_append (destination, control);
     };
-  for (int i = 0; i < 9; ++i)
-    move (simple, gtk_widget_get_first_child (widget));
+  for (const auto *key :
+       { "noise", "ultra_deep_blacks", "deep_blacks", "blacks", "shadows",
+         "midtones", "highlights", "whites", "speculars" })
+    {
+      auto *slider = field_control (fields, key);
+      pages[0].add (slider);
+      move (simple, slider);
+    }
   auto *area = drawing_area (_ ("tone equalizer graph"), 0, 224,
                              [state] (const paint_context &ctx)
                                { state->paint (ctx); });
@@ -529,7 +548,10 @@ toneequal_panel (const panel_context &context, instance_id id)
   gtk_widget_set_tooltip_text (area, _ ("double-click to reset the curve"));
   gtk_widget_set_vexpand (area, true);
   gtk_box_append (advanced, area);
-  move (advanced, field_control (fields, "smoothing"));
+  auto *smoothing = field_control (fields, "smoothing");
+  move (advanced, smoothing);
+  // the graph's custom smoothing control has no changed marker
+  pages[1].controls.push_back ({ "smoothing", smoothing, false });
   for (bool contrast : { false, true })
     {
       auto *row = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0);
@@ -546,18 +568,27 @@ toneequal_panel (const panel_context &context, instance_id id)
       gtk_widget_add_css_class (button, "flat");
       gtk_widget_set_valign (button, GTK_ALIGN_CENTER);
       gtk_widget_set_hexpand (slider, true);
+      pages[1].add (slider);
       move (GTK_BOX (row), slider);
       gtk_box_append (GTK_BOX (row), button);
       gtk_box_append (advanced, row);
       if (contrast)
-        state->contrast = row;
+        {
+          state->contrast = row;
+          g_object_bind_property (row, "visible", slider, "visible",
+                                  G_BINDING_SYNC_CREATE);
+        }
       state->links.push_back (
           gtk::connect (button, "clicked",
                         [state, contrast] { state->automatic (contrast); }));
     }
   for (const char *key : { "method", "details", "iterations", "blending",
                            "feathering", "quantization" })
-    move (masking, field_control (fields, key));
+    {
+      auto *control = field_control (fields, key);
+      pages[2].add (control);
+      move (masking, control);
+    }
   state->filters = { field_control (fields, "iterations"),
                      field_control (fields, "blending"),
                      field_control (fields, "feathering"),
@@ -674,6 +705,8 @@ toneequal_panel (const panel_context &context, instance_id id)
       state->reading = value ? std::optional (*value) : std::nullopt;
       state->probe = {};
     };
+  bind_tabs (fields, context, id, tabs, { .elements = toneequal_actions () },
+             std::move (pages));
   return fields;
 }
 }

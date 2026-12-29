@@ -9,23 +9,18 @@
 #include "ops/rawdenoise/settings.h"
 #include "ui/gui/actions.hpp"
 #include "ui/panels/denoise_graph.hpp"
+#include "ui/panels/tabs.hpp"
 
 namespace dt::ops
 {
 namespace
 {
-constexpr panel_element
-_channel (const char *key, const char *label)
-{
-  return { key, label, panel_element::kind::tab, {}, shortcut_effect::up };
-}
-
-constexpr std::array elements{
-  _channel ("channel/all", N_ ("all")), _channel ("channel/red", N_ ("red")),
-  _channel ("channel/green", N_ ("green")),
-  _channel ("channel/blue", N_ ("blue")),
-  panel_element{ "graph", N_ ("graph"), panel_element::kind::passive }
-};
+constexpr std::array elements{ tab_element ("channel/all", N_ ("all")),
+                               tab_element ("channel/red", N_ ("red")),
+                               tab_element ("channel/green", N_ ("green")),
+                               tab_element ("channel/blue", N_ ("blue")),
+                               panel_element{ "graph", N_ ("graph"),
+                                              panel_element::kind::passive } };
 
 const setting<int> graph_height{ "plugins/darkroom/rawdenoise",
                                  "graphheight",
@@ -62,14 +57,6 @@ rawdenoise_panel (const panel_context &context, instance_id id)
       graph_height, &tab, context, id);
   graph->insert (GTK_BOX (fields.widget), nullptr, _ ("raw denoise graph"));
   gtk::attach<field_address> (graph->area, id, elements.back ().key);
-  for (int i = 0; i < gtk_notebook_get_n_pages (graph->rgb); ++i)
-    {
-      auto *page = gtk_notebook_get_nth_page (graph->rgb, i);
-      auto *label = gtk_notebook_get_tab_label (graph->rgb, page);
-      auto *target = gtk_widget_get_parent (label);
-      gtk::attach<field_address> (target, id, elements[i].key);
-      gtk::attach<tab_address> (target, i);
-    }
   fields.unbind = [graph, unbind = std::move (fields.unbind)]
     {
       graph->unbind ();
@@ -81,6 +68,9 @@ rawdenoise_panel (const panel_context &context, instance_id id)
       refresh (item);
       gtk_widget_queue_draw (graph->area);
     };
+  bind_tabs (
+      fields, context, id, graph->rgb,
+      { .elements = std::span (elements).first<4> (), .focusable = true });
   return fields;
 }
 }

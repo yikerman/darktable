@@ -10,6 +10,7 @@
 #include "ui/gtk_ffi.hpp"
 #include "ui/gui/desktop/curve.h"
 #include "ui/panels/operation_gui.hpp"
+#include "ui/panels/tabs.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -19,6 +20,15 @@
 
 namespace dt::ops
 {
+std::span<const panel_element>
+tonecurve_actions ()
+{
+  static constexpr std::array tabs{ tab_element ("channel/L", N_ ("L")),
+                                    tab_element ("channel/a", N_ ("a")),
+                                    tab_element ("channel/b", N_ ("b")) };
+  return tabs;
+}
+
 namespace
 {
 using settings = tonecurve_settings;
@@ -140,10 +150,8 @@ struct panel
     const auto p = item.params.as<settings> ();
     const bool independent = p.space == tone_space::independent;
     if (!independent)
-      {
-        channel = 0;
-        gtk_toggle_button_set_active (buttons.front (), true);
-      }
+      channel = 0;
+    gtk_toggle_button_set_active (buttons[channel], true);
     if (item.params == defaults (settings::name))
       {
         base = 0;
@@ -232,7 +240,8 @@ struct panel
             gtk::connect (tab, "toggled",
                           [this, i] (GtkToggleButton *button)
                             {
-                              if (gtk_toggle_button_get_active (button))
+                              if (gtk_widget_get_visible (tabs)
+                                  && gtk_toggle_button_get_active (button))
                                 {
                                   channel = i;
                                   update ();
@@ -344,6 +353,7 @@ tonecurve_panel (const panel_context &context, instance_id id)
       state->live.assign (lab.begin (), lab.end ());
       gtk_widget_queue_draw (state->graph);
     };
+  bind_channels (fields, context, id, state->buttons, tonecurve_actions ());
   return fields;
 }
 }

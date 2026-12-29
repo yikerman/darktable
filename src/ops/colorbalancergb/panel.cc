@@ -16,6 +16,7 @@
 #include "ui/gtk_ffi.hpp"
 #include "ui/gui/settings.hpp"
 #include "ui/panels/operation_gui.hpp"
+#include "ui/panels/tabs.hpp"
 
 #include <HalideBuffer.h>
 #include <algorithm>
@@ -24,6 +25,15 @@
 
 namespace dt::ops
 {
+std::span<const panel_element>
+colorbalancergb_actions ()
+{
+  static constexpr std::array tabs{ tab_element ("page/master", N_ ("master")),
+                                    tab_element ("page/4 ways", N_ ("4 ways")),
+                                    tab_element ("page/masks", N_ ("masks")) };
+  return tabs;
+}
+
 namespace
 {
 constexpr auto group = "plugins/darkroom/colorbalancergb";
@@ -291,12 +301,14 @@ colorbalancergb_panel (const panel_context &context, instance_id id)
   auto panel = field_panel (context, id);
   auto state = std::make_shared<controls> (context, id);
   auto *s = state.get ();
+  std::vector<tab_fields> pages;
   auto *book = GTK_NOTEBOOK (gtk_notebook_new ());
   gtk_widget_add_css_class (GTK_WIDGET (book), "operation-tabs");
   gtk_notebook_set_show_border (book, false);
   gtk_box_append (GTK_BOX (panel.widget), GTK_WIDGET (book));
   const auto page = [&] (const char *title, const char *tip)
     {
+      pages.emplace_back ();
       auto *body = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
       auto *tab = gtk_label_new (title);
       gtk_widget_set_tooltip_text (tab, tip);
@@ -309,6 +321,7 @@ colorbalancergb_panel (const panel_context &context, instance_id id)
   const auto move = [&] (const char *key)
     {
       auto *w = field_control (panel, key);
+      pages.back ().add (w);
       auto keep = gtk::hold (w);
       gtk_box_remove (GTK_BOX (panel.widget), w);
       gtk_box_append (box, w);
@@ -502,6 +515,9 @@ colorbalancergb_panel (const panel_context &context, instance_id id)
       bauhaus::set_change (state->size, {});
       unbind ();
     };
+  pages.back ().extra = [s] { bauhaus::reset (s->size); };
+  bind_tabs (panel, context, id, book,
+             { .elements = colorbalancergb_actions () }, std::move (pages));
   return panel;
 }
 }

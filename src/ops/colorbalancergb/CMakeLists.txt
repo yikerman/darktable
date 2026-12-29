@@ -1,3 +1,3 @@
-dt_operation(colorbalancergb PANEL KERNELS colorbalancergb_jz colorbalancergb_ucs
+dt_operation(colorbalancergb PANEL ACTIONS KERNELS colorbalancergb_jz colorbalancergb_ucs
   LIBRARIES dt_gamut dt_hl_colorbalancergb_params_cpu
   PANEL_LIBRARIES dt_hl_colorbalancergb_pick_cpu dt_hl_colorbalancergb_curves_cpu dt_hl_colorbalancergb_gradient_cpu)

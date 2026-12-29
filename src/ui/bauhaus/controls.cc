@@ -354,10 +354,16 @@ struct control : std::enable_shared_from_this<control>
   }
 
   void
-  restore ()
+  reset_zoom ()
   {
     minimum = bounds.soft_min;
     maximum = bounds.soft_max;
+  }
+
+  void
+  restore ()
+  {
+    reset_zoom ();
     if (reset == values)
       refresh ();
     else
@@ -1320,6 +1326,34 @@ bool
 is_slider (GtkWidget *widget)
 {
   return gtk::attached<owner> (widget);
+}
+
+void
+reset_zoom (GtkWidget *widget)
+{
+  auto state = _control (widget);
+  state->reset_zoom ();
+  state->refresh ();
+}
+
+bool
+changed (GtkWidget *widget)
+{
+  if (const auto menu = offered (widget))
+    return !menu->ids.empty () && menu->selected != menu->reset;
+  const auto state = _control (widget);
+  // the tab marker uses the distance on the track (bauhaus.c:1458-1466)
+  return !std::ranges::equal (state->values, state->reset,
+                              [&] (double a, double b)
+                                {
+                                  if (state->bounds.logarithmic)
+                                    return std::abs (state->fraction (a)
+                                                     - state->fraction (b))
+                                           <= .001;
+                                  // a zoomed track may exclude its default
+                                  const auto [lo, hi] = state->track_limits ();
+                                  return std::abs (a - b) <= .001 * (hi - lo);
+                                });
 }
 
 void

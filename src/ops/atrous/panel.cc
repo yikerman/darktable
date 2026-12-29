@@ -11,6 +11,7 @@
 #include "ui/gui/actions.hpp"
 #include "ui/gui/settings.hpp"
 #include "ui/panels/operation_gui.hpp"
+#include "ui/panels/tabs.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -92,7 +93,10 @@ constexpr std::array elements{
   _node ("graph/coarse", N_ ("coarse")),
   _node ("graph/fine", N_ ("fine")),
   _node ("graph/finer", N_ ("finer")),
-  _node ("graph/finest", N_ ("finest"))
+  _node ("graph/finest", N_ ("finest")),
+  tab_element ("channel/luma", N_ ("luma")),
+  tab_element ("channel/chroma", N_ ("chroma")),
+  tab_element ("channel/edges", N_ ("edges"))
 };
 
 struct plot
@@ -656,14 +660,6 @@ atrous_panel (const panel_context &context, instance_id id)
       tabs, "switch-page",
       [g = state.get ()] (GtkNotebook *, GtkWidget *, guint page)
         { g->switch_to (page); });
-  bind_input (GTK_WIDGET (tabs),
-              { .scroll =
-                    [state] (auto, double dx, double dy)
-                  {
-                    return state->step_page (
-                        std::abs (dx) > std::abs (dy) ? dx : dy);
-                  },
-                .discrete = true });
   bind_graph (
       area, context.graph (graph_height),
       { .drag = [state] (auto phase, auto p) { state->drag (phase, p); },
@@ -680,7 +676,6 @@ atrous_panel (const panel_context &context, instance_id id)
       state->switched = {};
       gtk::detach<graph_control> (state->area);
       gtk::detach<field_address> (state->area);
-      unbind_input (GTK_WIDGET (state->tabs));
       unbind_input (state->area);
       gtk_drawing_area_set_draw_func (GTK_DRAWING_AREA (state->area), nullptr,
                                       nullptr, nullptr);
@@ -703,6 +698,8 @@ atrous_panel (const panel_context &context, instance_id id)
       state->scale = scale;
       state->refresh ();
     };
+  bind_tabs (fields, context, id, tabs,
+             { .elements = std::span (elements).last<3> () });
   return fields;
 }
 }
