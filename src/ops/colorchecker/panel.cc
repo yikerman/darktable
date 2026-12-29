@@ -5,6 +5,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "core/work_queue.h"
 #include "runtime/analysis.h"
 #include "session/chart/calibration.h"
 #include "settings.h"
@@ -15,7 +16,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <filesystem>
 #include <fstream>
+#include <functional>
 #include <glib/gi18n.h>
 #include <utility>
 
@@ -39,6 +42,19 @@ _distance (const lab &a, const lab &b)
                      double (a[2]) - b[2]);
 }
 
+chart::calibration
+_read_chart (const std::filesystem::path &path, std::stop_token stop)
+{
+  std::ifstream stream (path);
+  auto chart = chart::read_csv (stream);
+  check_canceled (stop);
+  if (chart.patches.size () > checker_limit)
+    throw std::invalid_argument (
+        _ ("fit this chart to at most 49 patches in darktable-chart"));
+  chart::checker_table (chart.patches);
+  return chart;
+}
+
 struct checker : std::enable_shared_from_this<checker>
 {
   panel_context context;
@@ -57,6 +73,8 @@ struct checker : std::enable_shared_from_this<checker>
   patch initial;
   gtk::connections links;
   gtk::source resize;
+  std::optional<job<chart::calibration>> loading;
+  gtk::wakeup ready{ [this] { loaded (); } };
 
   checker (const panel_context &context, instance_id id)
       : context (context), id (id)
@@ -274,9 +292,11 @@ struct checker : std::enable_shared_from_this<checker>
   }
 
   void
-  clear_sample ()
+  clear ()
   {
     ++epoch;
+    if (auto task = std::exchange (loading, {}))
+      task->cancel ();
     sample.reset ();
     gtk_widget_set_sensitive (add, false);
     message ("");
@@ -285,7 +305,7 @@ struct checker : std::enable_shared_from_this<checker>
   void
   refresh (const colorchecker_settings &params)
   {
-    clear_sample ();
+    clear ();
     auto next = params.patches;
     if (!std::ranges::equal (next, patches, {}, &patch::source,
                              &patch::source))
@@ -315,7 +335,7 @@ struct checker : std::enable_shared_from_this<checker>
     if (active || index >= patches.size ())
       return;
     selected = index;
-    clear_sample ();
+    clear ();
     display ();
   }
 
@@ -386,8 +406,11 @@ struct checker : std::enable_shared_from_this<checker>
   }
 
   void
-  request ()
+  request (GdkModifierType modifiers)
   {
+    if (context.cancel_pick
+        && (gtk_widget_get_state_flags (pick) & GTK_STATE_FLAG_CHECKED))
+      return context.cancel_pick (pick);
     const auto *item = context.find (id);
     if (!item
         || (!item->enabled
@@ -395,17 +418,23 @@ struct checker : std::enable_shared_from_this<checker>
                                      set_enabled{ id, true })
                    == action_result::rejected))
       return;
-    clear_sample ();
-    message (_ ("pick a color or drag over an area in the image"));
+    clear ();
+    // the picker on a patch selector uses Ctrl for areas on either button
+    const auto extent = modifiers == GDK_CONTROL_MASK ? sample_extent::area
+                                                      : sample_extent::point;
+    message (extent == sample_extent::area
+                 ? _ ("drag on the image to sample an area")
+                 : _ ("click the image to pick a color"));
     context.pick_area (
         { .button = pick,
           .id = id,
           .space = measurement_space::lab,
+          .extent = extent,
           .canceled =
               [weak = weak_from_this ()]
             {
               if (auto s = weak.lock (); s && s->attached)
-                s->clear_sample ();
+                s->clear ();
             } },
         [this]
           {
@@ -438,42 +467,54 @@ struct checker : std::enable_shared_from_this<checker>
   }
 
   void
+  loaded ()
+  {
+    auto done = take_finished (loading);
+    if (!done || active || !context.find (id))
+      return;
+    const auto self = shared_from_this ();
+    try
+      {
+        const auto chart = done->get ();
+        if (!commit (chart.patches))
+          throw std::invalid_argument (
+              _ ("could not apply chart calibration"));
+        if (!attached)
+          return;
+        select (0);
+        if (!chart.tone.empty ())
+          message (_ ("load the same calibration in rgb curve "
+                      "after this operation"));
+      }
+    catch (const std::exception &e)
+      {
+        if (attached)
+          message (e.what ());
+      }
+  }
+
+  void
   open ()
   {
     if (context.cancel_pick)
       context.cancel_pick (pick);
-    const auto ticket = ++epoch;
+    clear ();
     choose_files (load, file_choice::open, _ ("load chart calibration"),
-                  [weak = weak_from_this (), ticket] (file_reply reply)
+                  [weak = weak_from_this (), ticket = epoch] (file_reply reply)
                     {
                       auto s = weak.lock ();
-                      if (!s || !s->attached || s->epoch != ticket)
+                      if (!s || !s->attached || s->epoch != ticket
+                          || !s->context.find (s->id))
                         return;
                       s->message (reply.error.c_str ());
                       if (reply.paths.empty ())
                         return;
-                      try
-                        {
-                          std::ifstream stream (reply.paths.front ());
-                          auto chart = chart::read_csv (stream);
-                          if (chart.patches.size () > checker_limit)
-                            throw std::invalid_argument (
-                                _ ("fit this chart to at most 49 patches in "
-                                   "darktable-chart"));
-                          chart::checker_table (chart.patches);
-                          if (!s->commit (chart.patches))
-                            throw std::invalid_argument (
-                                _ ("could not apply chart calibration"));
-                          s->select (0);
-                          if (!chart.tone.empty ())
-                            s->message (
-                                _ ("load the same calibration in rgb curve "
-                                   "after this operation"));
-                        }
-                      catch (const std::exception &e)
-                        {
-                          s->message (e.what ());
-                        }
+                      s->loading = s->context.workers->submit (
+                          std::bind_front (_read_chart,
+                                           std::move (reply.paths.front ())),
+                          s->ready.remote ());
+                      if (!s->loading)
+                        s->message (_ ("could not load chart calibration"));
                     });
   }
 
@@ -483,9 +524,11 @@ struct checker : std::enable_shared_from_this<checker>
     for (auto *slider : sliders)
       bauhaus::set_change (slider, {});
     attached = false;
+    clear ();
     cancel_dialog (load);
     finish (true);
     unbind_input (grid);
+    unbind_input (pick);
     resize = {};
     links.clear ();
   }
@@ -547,10 +590,24 @@ colorchecker_panel (const panel_context &context, instance_id id)
                if (!s->updating)
                  s->choose (gtk_drop_down_get_selected (d));
              });
-  s->pick = bauhaus::picker_button (_ ("pick"));
+  s->pick = bauhaus::picker_button (_ ("pick color from image"));
   gtk_widget_set_sensitive (s->pick, bool (context.pick_area));
   if (context.pick_area)
-    connect (s->pick, "clicked", [s = s.get ()] { s->request (); });
+    {
+      auto &modifiers = gtk::attach<GdkModifierType> (s->pick);
+      connect (s->pick, "clicked", [s = s.get (), &modifiers]
+                 { s->request (std::exchange (modifiers, {})); });
+      const auto press
+          = [s = s.get ()] (pointer_sample p) { s->request (p.modifiers); };
+      bind_input (s->pick, { .secondary = press,
+                             .middle = press,
+                             .capture = true,
+                             .press = [&modifiers] (pointer_sample p)
+                               {
+                                 modifiers = p.modifiers;
+                                 return false;
+                               } });
+    }
   gtk_box_append (GTK_BOX (row), s->pick);
   const auto button = [row] (const char *icon, const char *label)
     {
@@ -566,7 +623,9 @@ colorchecker_panel (const panel_context &context, instance_id id)
   connect (s->add, "clicked",
            [s = s.get ()] { s->use_sample (s->patches.size ()); });
   s->load = button ("folder-open-symbolic", _ ("load chart calibration"));
-  connect (s->load, "clicked", [s = s.get ()] { s->open (); });
+  gtk_widget_set_sensitive (s->load, context.workers != nullptr);
+  if (context.workers)
+    connect (s->load, "clicked", [s = s.get ()] { s->open (); });
 
   auto *mode = bauhaus::chooser (
       _ ("target color"), { { 0, _ ("relative") }, { 1, _ ("absolute") } }, 0,

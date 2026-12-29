@@ -5,17 +5,20 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "core/work_queue.h"
 #include "ops/colorchecker/settings.h"
 #include "runtime/analysis.h"
 #include "session/chart/calibration.h"
 #include "tests/unit/RECIPES/menu.h"
 #include "tests/unit/support/profile.h"
+#include "tests/unit/support/render.h"
 #include "ui/gtk_ffi.hpp"
 #include "ui/panels/operation_gui.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <fstream>
+#include <future>
 #include <source_location>
 
 using namespace dt;
@@ -82,6 +85,8 @@ main ()
   sample_receiver callback;
   std::function<void ()> cancel;
   GtkWidget *armed = nullptr;
+  sample_extent extent{};
+  int activations = 0;
   const auto arm = [&] (picker_control control, prepare_sample prepare)
     {
       if (control.id == id && control.space == measurement_space::lab)
@@ -89,6 +94,10 @@ main ()
           if (editor.current ()->stack.empty ()
               || !editor.control (id)->enabled)
             g_error ("picker needs an enabled stage");
+          if (control.grid != measurement_grid::native)
+            g_error ("chart samples must use native pixels");
+          ++activations;
+          extent = control.extent;
           armed = control.button;
           cancel = control.canceled;
           callback = prepare ();
@@ -134,15 +143,22 @@ main ()
   gtk_scrolled_window_set_child (scroll, GTK_WIDGET (host));
   gtk_window_set_default_size (window, 320, 440);
   gtk_window_set_child (window, GTK_WIDGET (scroll));
+  work_queue workers;
+  const auto pixels = image_buffer::allocate (
+      { 0, 0, 4, 4 }, { color_model::rgb, channel_role::alpha });
+  const auto decoded = std::make_shared<const decoded_image> (
+      cases::rgb_original (original->source, pixels));
   GtkWidget *offset;
   {
     panel_stack panels (host, store, image, events, {}, 0, editor_panels (),
-                        {}, {}, arm, {}, {},
-                        { .cancel_pick = [&] (GtkWidget *button)
+                        {}, {}, arm, decoded, {},
+                        { .cancel_pick =
+                              [&] (GtkWidget *button)
                             {
                               if (button == armed)
                                 armed = nullptr;
-                            } });
+                            } },
+                        &workers);
     gtk_window_present (window);
     if (!panels.focus (id))
       return 1;
@@ -208,6 +224,28 @@ main ()
       };
     const auto pointer = [&] (int col, int line, const char *sequence)
       { send_at (grid, (col + .5) / 6, (line + .5) / 4, sequence); };
+    const auto activate = [&] (const char *sequence, sample_extent expected)
+      {
+        const auto count = activations;
+        send_at (pick, .5, .5, sequence);
+        _wait ([&] { return activations > count; });
+        gtk_test_widget_wait_for_draw (pick);
+        if (activations != count + 1 || extent != expected
+            || editor.current () != original)
+          g_error ("wrong picker mode for %s", sequence);
+        cancel ();
+      };
+    activate ("click 1", sample_extent::point);
+    activate ("keydown Control_L click 1 keyup Control_L",
+              sample_extent::area);
+    activate ("keydown Control_L mousedown 1 keyup Control_L mouseup 1",
+              sample_extent::area);
+    activate ("click 3", sample_extent::point);
+    activate ("keydown Control_L click 3 keyup Control_L",
+              sample_extent::area);
+    activate ("keydown Control_L keydown Shift_L click 1 keyup Shift_L keyup "
+              "Control_L",
+              sample_extent::point);
     pointer (1, 0, "click 1");
     _wait ([&] { return gtk_drop_down_get_selected (choice) == 1; });
     if (editor.current () != original)
@@ -396,12 +434,27 @@ main ()
     _wait ([&] { return GTK_IS_EDITABLE (gtk_window_get_focus (dialog)); });
     gtk_editable_set_text (GTK_EDITABLE (gtk_window_get_focus (dialog)),
                            file.c_str ());
+
+    // GTK can dismiss the chooser while the chart is waiting for a worker
+    std::promise<void> release;
+    auto blocker = workers.submit ([gate = release.get_future ().share ()] (
+                                       std::stop_token) { gate.wait (); });
     _send ("key Return");
-    _wait ([&] { return !_chooser () && patches ().size () == 25; });
+    _wait ([] { return !_chooser (); });
+    gtk_test_widget_wait_for_draw (load);
+    if (editor.current () != reenabled)
+      return 48;
+    release.set_value ();
+    blocker->get ();
+    _wait ([&] { return patches ().size () == 25; });
     if (!gtk_widget_get_visible (status)
         || values ().get<std::vector<float>> ("patches")
                != ops::checker_values (fitted.patches))
       return 19;
+    actions.send (editor.id (), undo{});
+    if (editor.current () != reenabled)
+      return 49;
+    actions.send (editor.id (), redo{});
     square_cells (7, 7);
     if (!image->document.save (store, events)
         || *document_session::open (store, version).editor.current ()
