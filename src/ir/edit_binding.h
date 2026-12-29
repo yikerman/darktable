@@ -29,6 +29,7 @@
 namespace dt
 {
 struct input_facts;
+class typed_settings;
 enum class render_purpose;
 struct render_options;
 
@@ -179,6 +180,8 @@ struct operation_frame
   std::optional<pixel_rect> native{}; // before rounding onto the delivery grid
   pixel_point native_offset{};        // sampling offset relative to its origin
   bool uncropped = false;
+  const typed_settings *view = nullptr; // requested of this operation
+  bool monitor_codes = false; // the input is already a diagnostic picture
 };
 
 // what the samples between two operations are. a stack starts with what the
@@ -358,6 +361,15 @@ enum class reading_domain
   focused_input
 };
 
+// tiled pictures and coverage masks use the operation's declared support
+// and output grid. other diagnostic pictures may measure the whole frame
+enum class view_result
+{
+  whole_picture,
+  tiled_picture,
+  mask
+};
+
 template <class T> struct initial_settings
 {
   T params;
@@ -471,12 +483,9 @@ struct operation_spec : parameter_spec
   std::vector<operation_preset> presets{};
   std::vector<operation_upgrade>
       upgrades{}; // from version 1 to 2, 2 to 3 and so on
-  // a view can request a diagnostic picture in place of the result. these
-  // settings never belong to an edit. a replacement picture may measure the
-  // whole frame
+  // a diagnostic replaces the result. its settings never belong to an edit
   std::optional<parameter_spec> view{};
-  // a mask uses the operation's declared support and output grid
-  bool mask_view = false;
+  view_result view_kind = view_result::whole_picture;
   // whether this purpose needs its own rendered pixels
   std::function<bool (const typed_settings &, render_purpose)>
       purpose_variant{};

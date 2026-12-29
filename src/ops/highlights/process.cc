@@ -145,7 +145,10 @@ _reconstruct (device_chain &chain, const image_buffer &input,
   const auto grid = input.grid ();
   if (visualize || method == highlight_method::clip)
     {
-      const auto thresholds = visualize ? g : sensor_levels{ 1, 1, 1, 1 };
+      // only sensor indicators follow channel gains. on a rendered original
+      // the threshold applies directly to the current working RGB
+      const auto thresholds
+          = visualize && facts.raw () ? g : sensor_levels{ 1, 1, 1, 1 };
       return invoke_image (
           chain, area, format, grid, kernels::highlights_clip, input,
           sensor.filters, a, b, c, clip * thresholds[0], clip * thresholds[1],

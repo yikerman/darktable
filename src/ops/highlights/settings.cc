@@ -48,12 +48,23 @@ _initial (const input_facts &facts)
       .clip = std::min (s{}.clip, facts.linear_response_limit) } };
 }
 
+// the clipping indicator compares each site to the selected method's
+// threshold without running its reconstruction
+static highlight_method
+_support (const s &p, const operation_frame &frame)
+{
+  if (frame.view
+      && frame.view->as<highlights_view> ().mask == highlight_mask::clipped)
+    return clip;
+  return p.method (frame.facts->kind ());
+}
+
 static input_area
 _needs (const s &p, const operation_frame &frame, output_area window)
 {
   if (frame.raster)
     window = grown (window, 4, tag<space::output> (pixel_rect (frame.bounds)));
-  switch (p.method (frame.facts->kind ()))
+  switch (_support (p, frame))
     {
     case clip:
       return next (window);
@@ -67,7 +78,8 @@ _needs (const s &p, const operation_frame &frame, output_area window)
 static operation_memory
 _memory (const s &p, const operation_frame &frame)
 {
-  switch (p.method (frame.facts->kind ()))
+  const auto method = _support (p, frame);
+  switch (method)
     {
     case clip:
     case lch:
@@ -84,7 +96,7 @@ _memory (const s &p, const operation_frame &frame)
       {
         const auto width = std::size_t (frame.bounds.width);
         const auto columns = 7 * sizeof (float) * width;
-        if (p.method (frame.facts->kind ()) == opposed)
+        if (method == opposed)
           {
             // even a narrow crop needs a whole mask cell and a whole stripe
             const auto height = std::size_t (frame.bounds.height);
@@ -230,6 +242,7 @@ extern const operation_spec highlights_spec = operation_definition<s>{
           .label = N_ ("show mask"),
           .choices = { N_ ("off"), N_ ("combine"), N_ ("candidating"),
                        N_ ("strength"), N_ ("clipped") } } }),
+  .view_kind = view_result::tiled_picture,
   .single_instance = true
 };
 }

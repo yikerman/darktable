@@ -1,0 +1,5 @@
+dt_test(SENSOR_VIEW views.cc dt_tiles dt_cache dt_operations dt_input_image TIFF::TIFF)
+dt_device_tests(SENSOR_VIEW)
+if((DT_RAWSPEED OR DT_LIBRAW) AND EXISTS "${DT_RAW_FIXTURES}/xtransIV.raf")
+  add_test(NAME SENSOR_VIEW_camera COMMAND test_SENSOR_VIEW camera "${DT_RAW_FIXTURES}/xtransIV.raf")
+endif()

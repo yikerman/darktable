@@ -42,6 +42,11 @@ enum class highlight_mask
 struct highlights_view
 {
   highlight_mask mask = highlight_mask::off;
+  bool
+  monitor_codes () const
+  {
+    return mask != highlight_mask::off;
+  }
 };
 
 struct highlights_settings

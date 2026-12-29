@@ -10,6 +10,7 @@
 #include "kernels/capture_result.h"
 #include "kernels/capture_step.h"
 #include "kernels/demosaic_amaze.h"
+#include "kernels/demosaic_box.h"
 #include "kernels/demosaic_fdc.h"
 #include "kernels/demosaic_green_local.h"
 #include "kernels/demosaic_green_scale.h"
@@ -267,7 +268,7 @@ demosaic_resolve (const image_buffer &complete, const demosaic_settings &input,
                   const operation_context &context)
 {
   auto p = input;
-  if (!p.measures (context.frame.facts->kind ()))
+  if (!p.measures (context.frame.facts->kind (), context.frame.monitor_codes))
     return p;
   auto &found = p.measured.emplace (p.radius, p.sensitivity);
   if (p.automatic_radius ())
@@ -276,7 +277,7 @@ demosaic_resolve (const image_buffer &complete, const demosaic_settings &input,
       device_chain chain (stats, memory_budget (SIZE_MAX), {});
       found = _measure_capture (chain, complete, context);
     }
-  if (p.full_greens ())
+  if (!context.frame.monitor_codes && p.full_greens ())
     found.green_ratio = _measure_greens (complete, context);
   return p;
 }
@@ -320,18 +321,26 @@ demosaic (device_chain &chain, const image_buffer &mosaic,
   if (mosaic.format ().role == channel_role::coverage)
     return _orient (chain, mosaic, context);
   const mosaic_pattern sites (facts);
-  pre (!p.measures (facts.kind ()));
+  const bool diagnostic = context.frame.monitor_codes;
+  pre (!p.measures (facts.kind (), diagnostic));
   if (context.view
       && !p.supports (context.view->as<demosaic_view> ().mask, facts.kind ()))
     throw std::invalid_argument ("unavailable demosaic mask");
-  const auto raw = context.view || p.passthrough ()
+  const auto raw = diagnostic || context.view || p.passthrough ()
                        ? mosaic
                        : _green (chain, mosaic, p, context);
-  auto rgb = _interpolate (chain, raw, sites, p, context.saturation,
-                           facts.iso > p.fdc_iso, context.rgb,
-                           combined_colors (facts.kind ())
-                               ? camera_to_working (context)
-                               : camera_rgb);
+  // site codes use the 3x3 box before capture sharpening and gain maps
+  // (demosaic.c:1061-1119)
+  const auto [a, b, c] = sites.words;
+  auto rgb
+      = diagnostic
+            ? invoke_image (chain, raw.bounds (), context.rgb, raw.grid (),
+                            kernels::demosaic_box, raw, sites.filters, a, b, c)
+            : _interpolate (chain, raw, sites, p, context.saturation,
+                            facts.iso > p.fdc_iso, context.rgb,
+                            combined_colors (facts.kind ())
+                                ? camera_to_working (context)
+                                : camera_rgb);
   if (context.view
       && context.view->as<demosaic_view> ().mask == demosaic_mask::dual)
     *context.raster
@@ -340,7 +349,7 @@ demosaic (device_chain &chain, const image_buffer &mosaic,
     {
       if (p.supports_capture (facts.kind ()) && p.sharpen)
         rgb = _sharpen (chain, rgb, raw, sites, p, context);
-      if (!context.view && p.dual () && p.dual_threshold > 0)
+      if (!diagnostic && !context.view && p.dual () && p.dual_threshold > 0)
         rgb = _dual (chain, rgb, raw, sites,
                      _dual_weights (chain, rgb, context.sensor_gains,
                                     p.dual_threshold));
@@ -361,7 +370,7 @@ demosaic (device_chain &chain, const image_buffer &mosaic,
     }
   if (context.view)
     *context.raster = _orient (chain, **context.raster, context);
-  else if (!p.passthrough () && !p.dual ())
+  else if (!diagnostic && !p.passthrough () && !p.dual ())
     rgb = _smooth (chain, rgb, p.smooth);
 
   return _orient (chain, rgb, context);

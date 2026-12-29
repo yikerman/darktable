@@ -79,6 +79,7 @@ struct cache_key::inputs
   std::optional<target_key> delivery, proof, monitor;
   bool paper = false;
   std::optional<render_purpose> purpose{};
+  std::optional<instance_id> first_effect{};
   bool output = false;
   std::optional<gamut_warning> gamut{};
   std::optional<raw_warning> raw{};
@@ -184,10 +185,16 @@ make_cache_key (const render_request &request, const decoded_image &original,
             {
               key->purpose = o.purpose;
               key->depth = o.depth;
-              if (i >= first)
+              if (i >= first && !key->first_effect)
                 {
-                  key->output = true;
-                  key->delivery = _target (request.delivery);
+                  // a skipped edit can still move the resize boundary
+                  // between two retained effects in a diagnostic
+                  key->output = !(o.view && o.view->monitor_codes);
+                  if (key->output
+                      || o.grid != sample_grid{ key->decoded_grid.scale })
+                    key->first_effect = item.id;
+                  if (key->output)
+                    key->delivery = _target (request.delivery);
                 }
             }
           if (candidate)

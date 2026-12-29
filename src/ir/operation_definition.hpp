@@ -262,7 +262,7 @@ template <operation_settings T> struct operation_definition
   std::vector<preset> presets{};
   std::vector<operation_upgrade> upgrades{};
   std::optional<parameter_spec> view{};
-  bool mask_view = false;
+  view_result view_kind = view_result::whole_picture;
   bool single_instance = false;
   bool unsafe_copy = false;
   bool scene_default = false;
@@ -333,8 +333,10 @@ template <operation_settings T> struct operation_definition
     spec.uses_variables = uses_variables;
     spec.upgrades = upgrades;
     spec.view = view;
-    pre (!mask_view || (view && !writes_raster && spec.gives == picture::rgb));
-    spec.mask_view = mask_view;
+    pre (view || view_kind == view_result::whole_picture);
+    pre (view_kind != view_result::mask
+         || (!writes_raster && spec.gives == picture::rgb));
+    spec.view_kind = view_kind;
     if (purpose_variant)
       spec.purpose_variant = [f = purpose_variant] (const typed_settings &x,
                                                     render_purpose purpose)

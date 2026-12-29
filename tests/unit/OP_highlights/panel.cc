@@ -125,6 +125,21 @@ main ()
             && gtk_widget_get_visible (field ("strength")));
     const auto toggle = [&] (const char *name)
       { return GTK_TOGGLE_BUTTON (gtk_widget_get_last_child (field (name))); };
+    const auto check_view = [&] (const char *name)
+      {
+        const auto saved = current ();
+        auto *button = toggle (name);
+        for (bool active : { true, false })
+          {
+            gtk_toggle_button_set_active (button, active);
+            wait ();
+            const auto &frame = *room.view ()->accepted ()->frame;
+            _check (current () == saved && frame.mask_displayed == active
+                    && frame.monitor_codes.has_value () == active);
+          }
+      };
+    for (const auto *name : { "clip", "combine", "candidating", "strength" })
+      check_view (name);
     auto *clip = toggle ("clip"), *strength = toggle ("strength");
     const auto before = current ();
     gtk_toggle_button_set_active (clip, true);
@@ -135,7 +150,8 @@ main ()
     _check (*current () == *before);
     gtk_drop_down_set_selected (recovery, 0);
     wait ();
-    _check (!gtk_toggle_button_get_active (strength));
+    _check (!gtk_toggle_button_get_active (strength)
+            && !room.view ()->accepted ()->frame->mask_displayed);
 
     const highlights_settings kept{ .mode = highlight_method::laplacian,
                                     .clip = .625f,
@@ -148,9 +164,12 @@ main ()
     wait ();
     _check (settings ()
             == highlights_settings{ .mode = highlight_method::opposed });
+    gtk_toggle_button_set_active (clip, true);
     room.history (false);
     wait ();
     _check (settings () == kept && room.save ());
+    _check (!gtk_toggle_button_get_active (clip)
+            && !room.view ()->accepted ()->frame->mask_displayed);
     auto old = gtk::hold (mode ());
     auto old_clip = gtk::hold (clip);
     open (1, std::span (bayer).first (4), 0);
@@ -160,9 +179,12 @@ main ()
     gtk_drop_down_set_selected (mode (), 3);
     wait ();
     _check (settings ().mode == highlight_method::segments && room.save ());
+    check_view ("clip");
     open (2, only_clip, 0);
+    check_view ("clip");
     _check (settings ().mode == highlight_method::clip);
     open (4, only_clip, 0);
+    check_view ("clip");
     _check (settings ().mode == highlight_method::clip);
     open (3, linear_raw, 0);
     _check (settings ().mode == highlight_method::opposed

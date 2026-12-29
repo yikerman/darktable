@@ -109,8 +109,10 @@ struct demosaic_reach
 };
 
 static demosaic_reach
-_reach (const demosaic_settings &p, const operation_frame &frame)
+_interpolation (const demosaic_settings &p, const operation_frame &frame)
 {
+  if (frame.monitor_codes)
+    return { 1, 0 };
   int radius = 0;
   std::size_t floats = 8;
   using enum reconstruction;
@@ -167,18 +169,25 @@ _reach (const demosaic_settings &p, const operation_frame &frame)
       radius += 6;
       floats += 18;
     }
-  if (p.sharpen)
-    {
-      const int passes = demosaic_passes (p);
-      radius += 8 * (1 + passes);
-      floats += 9 + 2 * passes;
-    }
   if (!p.dual () && !p.passthrough ())
     {
       radius += p.smooth;
       floats += 4 * p.smooth;
     }
   return { radius, floats * 2 * sizeof (float) };
+}
+
+static demosaic_reach
+_reach (const demosaic_settings &p, const operation_frame &frame)
+{
+  auto reach = _interpolation (p, frame);
+  if (p.sharpen && p.supports_capture (frame.facts->kind ()))
+    {
+      const int passes = demosaic_passes (p);
+      reach.radius += 8 * (1 + passes);
+      reach.bytes_per_pixel += (9 + 2 * passes) * 2 * sizeof (float);
+    }
+  return reach;
 }
 
 // the picture follows the orientation that the camera recorded
@@ -193,7 +202,7 @@ _needs (const demosaic_settings &p, const operation_frame &frame,
         output_area window)
 {
   const auto kind = frame.facts->kind ();
-  if (p.measures (kind))
+  if (p.measures (kind, frame.monitor_codes))
     return frame.bounds;
   const auto reach = _reach (p, frame);
   if (frame.facts->fuji_rotation_pos)
@@ -297,7 +306,7 @@ extern const operation_spec demosaic_spec = operation_definition<s>{
           .label = N_ ("show mask"),
           .choices = { N_ ("dual threshold"), N_ ("contrast sensitivity"),
                        N_ ("overall radius") } } }),
-  .mask_view = true,
+  .view_kind = view_result::mask,
   .single_instance = true,
   .preferred = [] (const preset_context &context)
     { return default_demosaic (context.kind); }

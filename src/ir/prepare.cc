@@ -69,7 +69,8 @@ monochrome_sensor (const valid_edit &image)
 // the steps up to the requested stage, in their frames and formats
 static void
 _steps (prepared_stage &stage, const stage_inputs &needed,
-        const render_options &options, sample_format rgb)
+        const render_options &options, sample_format rgb,
+        const typed_settings *view = nullptr)
 {
   const auto &stack = stage.image->stack;
   stage.frame.monochrome = monochrome_sensor (stage.image);
@@ -124,6 +125,11 @@ _steps (prepared_stage &stage, const stage_inputs &needed,
                                .saturation = saturation,
                                .input = format (formats.reads),
                                .output = format (formats.gives) });
+      if (candidate && view && options.view->id == item.id)
+        {
+          stage.steps.back ().frame.view = view;
+          stage.frame.monitor_codes = options.view->monitor_codes;
+        }
       stage.frame.bounds = to;
       saturation = levels;
       if (item.id == stage.key.through)
@@ -193,8 +199,7 @@ _dependencies (prepared_stage &stage, const stage_inputs &needed,
       step.publish_mask = root && options.all_masks && step.apply
                           && (step.frame.raster
                               || (item.blend_enabled && item.has_blend ()));
-      if (step.apply && item.blend_enabled && id
-          && !(root && options.view && options.view->id == item.id))
+      if (step.apply && item.blend_enabled && id && !step.frame.view)
         last.at (*id) = std::max (last.at (*id), step.index);
     }
   for (auto [id, i] : last)
@@ -242,7 +247,7 @@ _output (prepared_stage &stage, const render_options &options)
                  && (step.candidate || !step.produce.empty ()
                      || (probe && probe->id == image.stack[step.index].id));
         });
-  if (effect != stage.steps.end ())
+  if (effect != stage.steps.end () && !effect->frame.monitor_codes)
     stage.output = effect - stage.steps.begin ();
   const auto from = options.resize_early
                         ? std::ranges::lower_bound (
@@ -312,7 +317,8 @@ prepare_render (request_ptr request,
       stage.detail = root && options.detail;
       if (root)
         stage.frame.render = &options;
-      _steps (stage, needed, options, rgb);
+      _steps (stage, needed, options, rgb,
+              root && plan.request->view ? &*plan.request->view : nullptr);
       const auto last
           = stage.steps.empty ()
                 ? (image.input.kind == input_kind::rgb ? rgb : sample_format{})
@@ -333,8 +339,6 @@ prepare_render (request_ptr request,
               && options.quality == render_quality::full
               && options.readings.contains (item.id))
             step.reading = step.op.spec->reading;
-          if (root && options.view && options.view->id == item.id)
-            plan.view = step.op.spec->view->parse (options.view->fields);
           if (auto it = needed.layers.find (item.id);
               it != needed.layers.end ())
             {

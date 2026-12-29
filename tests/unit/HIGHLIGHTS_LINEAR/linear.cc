@@ -226,7 +226,7 @@ _views (const pinned_source &source)
       { .region = options.region, .purpose = render_purpose::export_file });
   options.view = view_of<highlights_settings> (
       high, highlights_view{ highlight_mask::clipped });
-  options.view->monitor_codes = true;
+  _check (options.view->monitor_codes);
   const auto diagnostic = request ();
   _check (make_cache_key (*diagnostic, original)
           != make_cache_key (*proof, original));
@@ -324,7 +324,7 @@ _reconstruct (const pinned_source &source, const decoded_image &original,
   _close ((*part.plane) (76, 82), (*result.plane) (76, 82));
   auto view = view_of<highlights_settings> (
       high, highlights_view{ highlight_mask::clipped });
-  view.monitor_codes = true;
+  _check (view.monitor_codes);
   const auto diagnostic
       = render ({ .region = area, .view = view, .readings = { high } });
   _check (diagnostic.readings.empty () && !diagnostic.plane);

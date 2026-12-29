@@ -20,9 +20,6 @@ context_of (const prepared_render &plan, const prepared_stage &stage,
             const prepared_step &step, pixel_rect window)
 {
   const auto &request = *plan.request;
-  const bool viewed
-      = plan.view && &stage == &plan.stages.back ()
-        && stage.image->stack[step.index].id == request.options.view->id;
   return { .frame = step.frame,
            .window = tag<space::output> (window),
            .working = stage.image->working,
@@ -33,7 +30,7 @@ context_of (const prepared_render &plan, const prepared_stage &stage,
            .delivery = &request.delivery,
            .assets = &request.closure.resources.assets,
            .histogram = stage.histogram.get (),
-           .view = viewed ? &*plan.view : nullptr,
+           .view = step.frame.view,
            .source = stage.image->source,
            .purpose = request.options.purpose,
            .filters = request.options.filters,
@@ -218,9 +215,12 @@ struct stage_run
                                current.grid (), kernels::scharr, current,
                                1 / g[0], 1 / g[1], 1 / g[2]);
       }
-    camera = context;
-    if (step.index + 1 == working_start)
-      enter_working ();
+    if (!step.frame.monitor_codes)
+      {
+        camera = context;
+        if (step.index + 1 == working_start)
+          enter_working ();
+      }
   }
 
   void
@@ -259,7 +259,7 @@ struct stage_run
       return run (current, step, context);
     const auto lab = rgb_to_lab (chain, current, image.working);
     auto result = run (lab, step, context);
-    if (context.view && step.op.spec->mask_view)
+    if (context.view && step.op.spec->view_kind == view_result::mask)
       return current;
     return lab_to_rgb (chain, result, image.working);
   }
@@ -365,7 +365,7 @@ struct stage_run
     if (step.reading != reading_domain::none)
       context.reading = &reading;
     std::optional<image_buffer> result, raster;
-    if (context.view && step.op.spec->mask_view)
+    if (context.view && step.op.spec->view_kind == view_result::mask)
       context.raster = &selection;
     else if (step.frame.raster)
       context.raster = &raster;

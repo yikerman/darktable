@@ -73,6 +73,8 @@ struct footprint
         const auto &step = stage.steps[i];
         const pixel_rect frame = step.change.bounds;
         planes += step.produce.size () + step.publish_mask;
+        whole |= step.frame.view
+                 && step.op.spec->view_kind == view_result::whole_picture;
         whole |= step.candidate && !step.op.spec->analysis
                  && step.needs_everything ();
         reframed += step.moves ();
@@ -575,7 +577,6 @@ _render (prepared_photo &photo, const decoded_image &original,
     };
   const bool whole
       = options.serial || support.whole || photo.plan.stages.size () != 1
-        || (settings.view && !settings.mask_view ())
         || (!settings.measurements.empty ()
             && (stage.output
                 || !std::ranges::all_of (settings.measurements, local)));

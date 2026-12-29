@@ -214,7 +214,7 @@ _run (const trial &t, const bound_operation &op, const image_buffer &input,
       return std::move (raster).value ();
     };
   const auto result
-      = t.view && t.spec.mask_view
+      = t.view && t.spec.view_kind == view_result::mask
             ? run_device (device, budget, {}, mask)
             : run_operation (input, op, t.context (window), device, budget);
   if (result.stats.target != device)
@@ -310,7 +310,7 @@ _frame (const trial &t, record &)
     return "the output has other bounds than the geometry says";
   if (out.grid ().scale != t.scale)
     return "the output has another grid";
-  if (t.view && t.spec.mask_view)
+  if (t.view && t.spec.view_kind == view_result::mask)
     {
       if (out.format () != plane)
         return "the diagnostic mask is not a coverage plane";

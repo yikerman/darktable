@@ -120,10 +120,10 @@ struct demosaic_settings
 
   // whether something is still to be measured in the complete sensor
   bool
-  measures (input_kind kind) const
+  measures (input_kind kind, bool monitor_codes = false) const
   {
     return supports_capture (kind) && !measured
-           && (full_greens () || automatic_radius ());
+           && ((!monitor_codes && full_greens ()) || automatic_radius ());
   }
 
   bool valid (input_kind input) const;

@@ -141,7 +141,7 @@ extern const operation_spec colorzones_spec = definition{
                                            .value = &colorzones_view::axis,
                                            .label = N_ ("channel"),
                                            .choices = axes } }),
-  .mask_view = true,
+  .view_kind = view_result::mask,
   .couple =
       [] (operation_values &values, const operation_fields &changes)
     {

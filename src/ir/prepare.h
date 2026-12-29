@@ -103,7 +103,6 @@ struct prepared_render
 {
   request_ptr request;
   std::vector<prepared_stage> stages{}; // in closure order, root last
-  std::optional<typed_settings> view{}; // of render_options::view
   backend device = backend::cpu;
   std::stop_token stop{};
   // for input analysis, the final operation is a consumer of the prefix

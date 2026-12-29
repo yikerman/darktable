@@ -182,6 +182,7 @@ capture_request (const valid_edit &root, const revision_resources &available,
           || !operation (item->params.name).reframes ())
         throw std::invalid_argument ("invalid crop preview");
     }
+  std::optional<typed_settings> view;
   if (options.view)
     {
       const auto item = std::ranges::find (stack.begin (), end,
@@ -189,9 +190,11 @@ capture_request (const valid_edit &root, const revision_resources &available,
       const auto *spec = item == end || !item->enabled
                              ? nullptr
                              : &operation (item->params.name);
-      if (!spec || !spec->view || spec->mask_view != options.show_mask
-          || (spec->mask_view && options.view->monitor_codes)
-          || !spec->view->parse (options.view->fields))
+      if (spec && spec->view
+          && (spec->view_kind == view_result::mask) == options.show_mask
+          && !(options.show_mask && options.view->monitor_codes))
+        view = spec->view->parse (options.view->fields);
+      if (!view)
         throw std::invalid_argument ("missing or invalid operation view");
     }
   for (const auto &m : options.measurements)
@@ -236,6 +239,7 @@ capture_request (const valid_edit &root, const revision_resources &available,
     profile = closure.resources.assets.at (*image.output_profile);
   auto target = bind_delivery (image.output, std::move (profile), replacement);
   return std::make_shared<const render_request> (
-      std::move (closure), std::move (target), std::move (options));
+      std::move (closure), std::move (target), std::move (options),
+      std::move (view));
 }
 }

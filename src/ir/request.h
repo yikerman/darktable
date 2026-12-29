@@ -224,6 +224,7 @@ struct render_request
   revision_closure closure;
   bound_target delivery;
   render_options options;
+  std::optional<typed_settings> view{}; // validated settings of options.view
 
   const pinned_source &original () const;
   bool
