@@ -244,6 +244,7 @@ template <operation_settings T> struct operation_definition
   std::optional<initial_settings<T>> (*initial) (const input_facts &)
       = nullptr;
   const char *(*lacks) (const T &, const input_traits &) = nullptr;
+  T (*adapt_mosaic) (T, std::optional<input_kind>, input_kind) = nullptr;
   bool (*unique) (const T &) = nullptr;
   sensor_readout (*readout) (const T &, const input_facts &) = nullptr;
   bool (*monochrome) (const T &) = nullptr;
@@ -374,6 +375,16 @@ template <operation_settings T> struct operation_definition
       spec.lacks
           = [f = lacks] (const typed_settings &x, const input_traits &original)
         { return f (x.as<T> (), original); };
+    if (adapt_mosaic)
+      {
+        pre (single_instance && spec.reads == picture::mosaic
+             && spec.gives == picture::rgb);
+        spec.adapt_mosaic
+            = [f = adapt_mosaic] (const operation_values &values,
+                                  std::optional<input_kind> from,
+                                  input_kind to) -> operation_values
+          { return f (values.as<T> (), from, to); };
+      }
     if (unique)
       spec.unique
           = [f = unique] (const typed_settings &x) { return f (x.as<T> ()); };

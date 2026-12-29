@@ -163,11 +163,18 @@ _initial ()
           _check (*present (remove_instance (**next, instance_id{ 99 }))
                   == *image);
         }
-      // another original takes over what follows the sensor
       const auto rest = present (detach (image));
+      _check (std::ranges::count_if (
+                  rest->stack, [] (const instance &item)
+                    { return item.params.is<demosaic_settings> (); })
+              == original.facts.mosaic ());
       _check (std::ranges::all_of (
-          rest->stack, [] (const instance &item)
-            { return operation (item.params.name).reads == picture::rgb; }));
+          rest->stack,
+          [] (const instance &item)
+            {
+              return item.params.is<demosaic_settings> ()
+                     || operation (item.params.name).reads == picture::rgb;
+            }));
     }
 }
 

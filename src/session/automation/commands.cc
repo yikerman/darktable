@@ -767,7 +767,6 @@ save_style (context &c, const record &a)
   if (!version.head)
     reject ("the image has no saved edit");
   const auto document = load_owned_revision (c.store, *version.head);
-  // the steps before rgb belong to the original
   const auto fragment = detach (document.root);
   if (!fragment)
     reject ("the edit refers to the steps before rgb");

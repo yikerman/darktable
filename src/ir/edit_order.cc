@@ -212,7 +212,8 @@ struct checker
         if (spec.single_instance && !singles.insert (&spec).second)
           return at (edit_problem::duplicate_instance, item);
         const auto formats = spec.formats (source);
-        if (formats.reads != now && (original || !spec.sensor_blend))
+        if (formats.reads != now
+            && (original || (!spec.sensor_blend && !spec.adapt_mosaic)))
           return at (edit_problem::wrong_picture, item);
         if (original)
           if (const auto *fact = op->lacks (*original))
@@ -559,7 +560,7 @@ validate_fragment (edit_fragment parts, fragment_choices options)
       if (!spec)
         return std::unexpected (
             edit_error{ edit_problem::unknown_operation, {}, {}, name });
-      if ((!spec->sensor_blend
+      if ((!spec->sensor_blend && !spec->adapt_mosaic
            && spec->formats (input_kind::rgb).reads != picture::rgb)
           || !_plain (label, 4096))
         return std::unexpected (
@@ -576,6 +577,17 @@ validate_fragment (edit_fragment parts, fragment_choices options)
     if (!check.position.contains (id))
       return std::unexpected (
           edit_error{ edit_problem::missing_instance, id });
+  if (options.source_mosaic)
+    {
+      const auto op = std::ranges::find_if (
+          check.operations,
+          [] (const auto &item) { return bool (item.spec->adapt_mosaic); });
+      if (op == check.operations.end ()
+          || op->lacks ({ *options.source_mosaic })
+          || options.reset.contains (
+              parts.stack[op - check.operations.begin ()].id))
+        return std::unexpected (edit_error{ edit_problem::settings });
+    }
   return valid_fragment (std::move (parts), std::move (options));
 }
 
@@ -583,17 +595,23 @@ std::expected<valid_fragment, edit_error>
 detach (const valid_edit &image)
 {
   edit_fragment parts{ {}, image->masks };
+  fragment_choices choices;
   std::set<instance_id> producers;
   for (const auto &[id, part] : parts.masks)
     producers.insert (part.producer);
   for (const auto &[item, op] :
        std::views::zip (image->stack, image.operations ()))
-    if (op.spec->formats (image->input.kind).reads == picture::rgb
-        || (op.spec->writes_raster && producers.contains (item.id))
-        || (op.spec->sensor_blend
-            && (!op.spec->accepts_rgb || item.has_blend ())))
+    if (op.spec->adapt_mosaic)
+      {
+        choices.source_mosaic = image->input.kind;
+        parts.stack.push_back (item);
+      }
+    else if (op.spec->formats (image->input.kind).reads == picture::rgb
+             || (op.spec->writes_raster && producers.contains (item.id))
+             || (op.spec->sensor_blend
+                 && (!op.spec->accepts_rgb || item.has_blend ())))
       parts.stack.push_back (item);
-  return validate_fragment (std::move (parts));
+  return validate_fragment (std::move (parts), std::move (choices));
 }
 
 std::set<mask_id>
@@ -741,7 +759,7 @@ _copy (edit image, const std::vector<instance> &copies,
        const std::map<mask_id, mask> &source, std::size_t position,
        instance_id first_new, mask_id first_new_mask,
        const std::map<instance_id, instance_id> &taken = {},
-       const module_order &order = {})
+       const fragment_choices &choices = {})
 {
   std::vector<instance_id> authors;
   for (const auto &item : copies)
@@ -764,9 +782,17 @@ _copy (edit image, const std::vector<instance> &copies,
     {
       const bool replaces = taken.contains (original.id);
       item.mask_locked = false;
+      const auto *spec = find_operation (item.params.name);
+      if (spec && spec->adapt_mosaic)
+        {
+          if (image.input.kind == input_kind::rgb
+              || image.input.kind == input_kind::linear_raw)
+            continue;
+          item.params = spec->adapt_mosaic (item.params, choices.source_mosaic,
+                                            image.input.kind);
+        }
       // the style prefix through its transfer belongs before the profile.
       // do not move an existing transfer or precede an earlier matched item
-      const auto *spec = find_operation (item.params.name);
       const bool transfer = spec && spec->input_transfer;
       const bool sensor
           = !replaces && spec && position == image.stack.size ()
@@ -821,8 +847,25 @@ _copy (edit image, const std::vector<instance> &copies,
     }
   image.stack.insert (image.stack.begin () + position, added.begin (),
                       added.end ());
-  _arrange (image.stack, order, image.input.kind);
+  _arrange (image.stack, choices.order, image.input.kind);
   return validate_order (std::move (image));
+}
+
+void
+partial_settings::apply (operation_values &target,
+                         input_kind destination) const
+{
+  const auto patch = [&] (const operation_values &source)
+    {
+      operation_fields changes;
+      for (const auto &key : keys)
+        changes.emplace (key, source.fields.at (key));
+      target.patch (changes);
+    };
+  if (const auto &adapt = operation (values.name).adapt_mosaic)
+    patch (adapt (values, source_mosaic, destination));
+  else
+    patch (values);
 }
 
 edit_change
@@ -833,10 +876,7 @@ apply_preset (edit image, instance_id target, const partial_settings &preset,
   if (item == image.stack.end () || item->params.name != preset.values.name)
     return std::unexpected (edit_error{
         edit_problem::missing_instance, target, {}, preset.values.name });
-  operation_fields changes;
-  for (const auto &key : preset.keys)
-    changes.emplace (key, preset.values.fields.at (key));
-  item->params.patch (changes);
+  preset.apply (item->params, image.input.kind);
   item->enabled = preset.enabled;
   if (!preset.blend)
     return validate_order (std::move (image));
@@ -954,6 +994,8 @@ update_fragment (const valid_fragment &style, const part_selection &keep,
         added.stack.push_back (item);
         if (update.reset.contains (item.id))
           options.reset.insert (id);
+        else if (operation (item.params.name).adapt_mosaic)
+          options.source_mosaic = history.choices ().source_mosaic;
         if (item.coverage)
           roots.push_back (*item.coverage);
         if (const auto *layer = layer_of (item.params);
@@ -989,6 +1031,9 @@ update_fragment (const valid_fragment &style, const part_selection &keep,
     else if (keep.include.contains (item.id))
       {
         result.stack.push_back (item);
+        if (operation (item.params.name).adapt_mosaic
+            && !keep.reset.contains (item.id))
+          options.source_mosaic = style.choices ().source_mosaic;
         if (item.coverage)
           kept.push_back (*item.coverage);
       }
@@ -1085,7 +1130,7 @@ _merge (edit image, const valid_fragment &added, bool replace,
     {
       return _copy (std::move (image), added->stack, forms, position,
                     instance_id{ last + 1 }, mask_id{ last_mask + 1 }, taken,
-                    added.choices ().order);
+                    added.choices ());
     };
   if (!omit)
     return copy (added->masks);

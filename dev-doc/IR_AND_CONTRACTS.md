@@ -65,7 +65,8 @@ gives rgb. That alone puts raw black and white point before demosaic, and a new 
 A step that changes the picture type cannot be disabled or blended. Operations with `sensor_blend` can blend
 single samples before demosaic (568e41788a src/develop/blends/blendif_raw.c:71-390). Their masks can use shapes,
 groups, raster planes and blur. A color channel, guided feathering and the detail plane need RGB. A style can
-carry the sensor blend and its masks. The destination still supplies its normalization and demosaic.
+carry the sensor blend and its masks. The destination supplies its own normalization and the position
+and identity of its demosaic step. A style can set that step's parameters on a mosaic photograph.
 
 An edit fragment has no input dimensions. `check_frame()` binds the enabled geometry of a structurally valid
 edit to the original before it enters history. This includes the effects of sensor borders, orientation and
@@ -83,6 +84,10 @@ Other fields for operations that follow the sensor include
 
 - `lacks` names the fact that the settings need and this original does not have. The defaults of a settings struct need
   none, so that a user can add the operation to any photograph.
+- `adapt_mosaic` maps a preset or style to the destination's single mosaic-to-RGB step before validation.
+  A partial preset takes only its selected fields from the adapted settings. Direct edits must fit the
+  original. The recipe stores the source mosaic because Bayer and X-Trans share passthrough choices in
+  an edit. Older presets without this information keep a compatible passthrough choice.
 - `unique` says whether the settings do what an edit should do once, such as adapting the light of the scene. When a
   style is added, they take the place of those in the edit. Everything else adds up. A user can still have several.
 - `saturation` says how the operation moves the levels where the colors of the sensor clip. A later operation reads the

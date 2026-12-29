@@ -13,6 +13,16 @@
 
 namespace dt::ops
 {
+std::optional<ca_grid>
+ca_grid::for_frame (const operation_frame &frame)
+{
+  const ca_grid grid (frame.bounds);
+  if (frame.monochrome || frame.facts->kind () != input_kind::bayer
+      || grid.width < 2 || grid.height < 2 || grid.size () < 10)
+    return {};
+  return grid;
+}
+
 using s = cacorrect_settings;
 extern const operation_spec cacorrect_spec = operation_definition<s>{
   .label = N_ ("raw chromatic aberrations"),
@@ -29,21 +39,17 @@ extern const operation_spec cacorrect_spec = operation_definition<s>{
                 .tooltip = N_ (
                     "activate colorshift correction for blue & red channels"),
                 .hidden = true } },
-  .needs =
-      [] (const s &, const operation_frame &frame, output_area window)
-    {
-      return frame.facts->kind () == input_kind::bayer ? frame.bounds
-                                                       : next (window);
-    },
+  .needs = [] (const s &, const operation_frame &frame, output_area window)
+    { return ca_grid::for_frame (frame) ? frame.bounds : next (window); },
   .memory = [] (const s &p, const operation_frame &frame) -> operation_memory
     {
-      const ca_grid grid (frame.bounds);
-      if (frame.facts->kind () != input_kind::bayer || !grid.can_fit ())
+      const auto grid = ca_grid::for_frame (frame);
+      if (!grid)
         return {};
       // mirrored raw samples and column reductions, or two Gaussian scans.
       // reserve the padded residual and one intermediate sensor separately
       return { .bytes_per_pixel = (p.avoidshift ? 3u : 2u) * sizeof (float),
-               .fixed_bytes = 16 * grid.size () * sizeof (float),
+               .fixed_bytes = 16 * grid->size () * sizeof (float),
                .managed_bytes_per_pixel
                = (p.avoidshift || p.iterations != s::passes::once ? 3u : 2u)
                  * sizeof (float) };

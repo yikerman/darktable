@@ -10,8 +10,13 @@
 #include "core/coords.hpp"
 #include <array>
 #include <mdspan>
+#include <optional>
 
-namespace dt::ops
+namespace dt
+{
+struct operation_frame;
+
+namespace ops
 {
 struct ca_grid
 {
@@ -25,11 +30,7 @@ struct ca_grid
   {
     return std::size_t (width) * height;
   }
-  bool
-  can_fit () const
-  {
-    return width >= 2 && height >= 2 && size () >= 10;
-  }
+  static std::optional<ca_grid> for_frame (const operation_frame &frame);
 };
 
 // the estimates are vertical and horizontal for red, then blue.
@@ -47,4 +48,5 @@ struct ca_fit
 
   bool fit (const ca_grid &grid, statistics stats, field shifts);
 };
+}
 }

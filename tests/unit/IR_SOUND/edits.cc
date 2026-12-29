@@ -591,7 +591,8 @@ _fragments ()
 
   // a fragment can follow a fact that only some originals have
   const auto measured = present (detach (raw));
-  _check (measured->stack.size () == 1
+  _check (measured->stack.size () == 2
+          && measured->stack.front ().params.is<demosaic_settings> ()
           && append_fragment (*raw, measured).has_value ()
           && append_fragment (*picture, measured).error ().what
                  == edit_problem::missing_fact);

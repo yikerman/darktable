@@ -17,7 +17,7 @@ namespace dt::ops
 bool
 demosaic_settings::valid (input_kind input) const
 {
-  if (input == input_kind::rgb || input == input_kind::linear_raw)
+  if (input < input_kind::bayer || input > input_kind::monochrome)
     return false;
   if (input == input_kind::monochrome && method != reconstruction::monochrome)
     return false;
@@ -40,6 +40,35 @@ default_demosaic (input_kind input)
   if (input == input_kind::monochrome)
     return { reconstruction::monochrome };
   return { reconstruction::rcd };
+}
+
+static demosaic_settings
+_adapt (demosaic_settings p, std::optional<input_kind> from, input_kind to)
+{
+  using enum reconstruction;
+  if (to != input_kind::bayer)
+    p.greens = green_match::none;
+  if (to == input_kind::four_color)
+    {
+      p.sharpen = false;
+      p.smooth = 0;
+    }
+  // 568e41788a src/iop/demosaic.c:66-77 distinguishes the two passthrough
+  // families. Older presets only carry the shared method
+  const bool other_family
+      = p.passthrough () && from
+        && ((*from == input_kind::xtrans) != (to == input_kind::xtrans)
+            || (*from == input_kind::monochrome
+                && to == input_kind::four_color));
+  if (!other_family && p.valid (to))
+    return p;
+  if (p.dual () && to == input_kind::bayer)
+    p.method = rcd_dual;
+  else if (p.dual () && to == input_kind::xtrans)
+    p.method = markesteijn_dual;
+  else
+    p.method = default_demosaic (to).method;
+  return p;
 }
 
 float
@@ -259,6 +288,7 @@ extern const operation_spec demosaic_spec = operation_definition<s>{
       return p.valid (original.kind) ? nullptr
                                      : N_ ("a sensor of another kind");
     },
+  .adapt_mosaic = _adapt,
   .monochrome
   = [] (const s &p) { return p.method == reconstruction::monochrome; },
   .view = parameters<demosaic_view> (
@@ -267,6 +297,9 @@ extern const operation_spec demosaic_spec = operation_definition<s>{
           .label = N_ ("show mask"),
           .choices = { N_ ("dual threshold"), N_ ("contrast sensitivity"),
                        N_ ("overall radius") } } }),
-  .mask_view = true
+  .mask_view = true,
+  .single_instance = true,
+  .preferred = [] (const preset_context &context)
+    { return default_demosaic (context.kind); }
 };
 }

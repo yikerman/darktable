@@ -99,10 +99,11 @@ void
 _vary (dice &d, instance &item)
 {
   auto &[id, params, enabled, coverage, opacity, mode, name, blend_ev,
-         blend_enabled, locked] = item;
+         blend_enabled, locked, name_edited] = item;
   blend_enabled = d.one_in (2);
   // any_edit() chose the others already
   name = _name (d);
+  name_edited = !name.empty () && d.one_in (2);
 }
 
 void
@@ -255,14 +256,23 @@ _fragments (const trial &t, const valid_edit &image)
       return;
     }
   const auto saved = encode_fragment (*parts);
-  t.check (*decode_fragment (saved) == **parts);
+  const auto decoded = decode_fragment (saved);
+  t.check (*decoded == **parts && decoded.choices () == parts->choices ());
 
-  edit empty{};
-  const auto alone = append_fragment (empty, *parts);
+  // an RGB original has no demosaic stage. a mask or layer that needs its
+  // output must still have a producer
+  auto rgb = **parts;
+  std::erase_if (rgb.stack, [] (const instance &item)
+                   { return item.params.name == "demosaic"; });
+  const auto expected = validate_fragment (std::move (rgb));
+  const auto alone = append_fragment ({}, *parts);
   if (alone)
-    t.check (_renamed (*present (detach (*alone))) == _renamed (**parts));
+    t.check (expected
+             && _renamed (*present (detach (*alone)))
+                    == _renamed (**expected));
   else
-    t.check (alone.error ().what == edit_problem::missing_fact);
+    t.check (alone.error ().what == edit_problem::missing_fact
+             || (!expected && alone.error ().what == expected.error ().what));
 
   // behind the edit itself, everything has a new identity or takes the place
   // of what an edit does once

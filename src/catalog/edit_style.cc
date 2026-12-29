@@ -296,7 +296,7 @@ resolve_style (catalog_store &store, version_id version,
   const auto from_initial = [&] (const operation_spec &spec)
     {
       return spec.initial
-             && (!spec.preferred
+             && (!spec.preferred || spec.adapt_mosaic
                  || (spec.scene_default
                      && !facts.contains ("baseline_exposure")
                      && workflow (store) < pixel_workflow::display));
@@ -344,15 +344,13 @@ resolve_style (catalog_store &store, version_id version,
           }
       if (const auto preset = automatic_preset (store, spec.name, facts))
         {
-          operation_fields patch;
-          for (const auto &key : preset->settings.keys)
-            patch.emplace (key, preset->settings.values.fields.at (key));
-          item.params.patch (patch);
+          preset->settings.apply (item.params, root->input.kind);
           _include (available, preset->resources);
         }
     }
-  const auto resolved
-      = validate_fragment (std::move (parts), { .order = choices.order });
+  const auto resolved = validate_fragment (
+      std::move (parts),
+      { .order = choices.order, .source_mosaic = choices.source_mosaic });
   if (!resolved)
     return std::unexpected (resolved.error ());
   return edit_style{ *resolved, resolve_fragment (*resolved, available) };

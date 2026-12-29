@@ -31,6 +31,15 @@ module_defaults (const panel_context &c, std::string_view name,
   if (name == ops::colormapping_settings::name)
     return ops::colormapping_defaults (c, resetting.value_or (instance_id{}));
 
+  if (name == ops::demosaic_settings::name)
+    {
+      auto p = ops::default_demosaic (monochrome_sensor (root)
+                                          ? input_kind::monochrome
+                                          : root->input.kind);
+      if (c.original)
+        p.sensitivity = ops::capture_sensitivity (c.original->facts);
+      return p;
+    }
   const auto &spec = operation (name);
   if (spec.preferred)
     {
@@ -54,15 +63,6 @@ module_defaults (const panel_context &c, std::string_view name,
       return preferred_settings (spec, fields, secondary, kind, c.workflow,
                                  c.preferences
                                      && c.preferences->get (per_camera));
-    }
-  if (name == ops::demosaic_settings::name)
-    {
-      auto p = ops::default_demosaic (monochrome_sensor (root)
-                                          ? input_kind::monochrome
-                                          : root->input.kind);
-      if (c.original)
-        p.sensitivity = ops::capture_sensitivity (c.original->facts);
-      return p;
     }
   if (name == ops::ashift_settings::name)
     {

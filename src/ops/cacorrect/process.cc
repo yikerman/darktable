@@ -20,10 +20,10 @@ cacorrect (device_chain &chain, const image_buffer &input,
            const cacorrect_settings &p, const operation_context &context)
 {
   const auto &facts = *context.frame.facts;
-  const ca_grid grid (context.frame.bounds);
-  if (facts.kind () != input_kind::bayer || !grid.can_fit ())
+  const auto grid = ca_grid::for_frame (context.frame);
+  if (!grid)
     return input;
-  const auto area = grid.sensor;
+  const auto area = grid->sensor;
   pre (input.bounds () == area);
   const auto filters = facts.cfa.filters ();
   const auto &g = context.saturation;
@@ -32,7 +32,7 @@ cacorrect (device_chain &chain, const image_buffer &input,
                            area.height + 8 };
   const auto residual
       = chain.allocate (padded, input.format (), input.grid ());
-  const auto stats = chain.array<float> ({ 12, grid.width, grid.height });
+  const auto stats = chain.array<float> ({ 12, grid->width, grid->height });
   std::array<std::optional<image_buffer>, 2> buffers;
   const auto destination = [&] (int pass)
     {
@@ -57,11 +57,11 @@ cacorrect (device_chain &chain, const image_buffer &input,
                        1.f / scale, residual, stats);
       chain.read_host (stats);
       auto shifts = std::make_shared<Halide::Runtime::Buffer<float>> (
-          4, grid.width, grid.height);
+          4, grid->width, grid->height);
       if (!fit.fit (
-              grid,
-              ca_fit::statistics (stats->data (), grid.height, grid.width),
-              ca_fit::field (shifts->data (), grid.height, grid.width)))
+              *grid,
+              ca_fit::statistics (stats->data (), grid->height, grid->width),
+              ca_fit::field (shifts->data (), grid->height, grid->width)))
         return current;
       auto next = destination (i);
       chain.submit (kernels::cacorrect_apply, current, residual, shifts,

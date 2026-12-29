@@ -546,6 +546,27 @@ _edit (IO &io, auto &image)
   _parts (io, image);
 }
 
+// recipe metadata only. A live edit always has its own original
+template <typename IO>
+void
+_mosaic (IO &io, auto &kind)
+{
+  if constexpr (std::is_same_v<IO, reader>)
+    {
+      if (!io.tag ("darktable-mosaic-1"))
+        return;
+      kind.emplace ();
+    }
+  else
+    {
+      if (!kind)
+        return;
+      io.tag ("darktable-mosaic-1");
+    }
+  _enum (io, *kind, std::uint32_t (input_kind::monochrome));
+  _require (*kind >= input_kind::bayer && *kind <= input_kind::monochrome);
+}
+
 bool
 _valid (const partial_settings &preset)
 {
@@ -560,18 +581,24 @@ _valid (const partial_settings &preset)
       if (!validate_fragment ({ { item }, b.masks }))
         return false;
     }
+  const auto op = bind_operation (preset.values);
+  if (!op
+      || (preset.source_mosaic
+          && (!op->spec->adapt_mosaic
+              || op->lacks ({ *preset.source_mosaic }))))
+    return false;
   const std::set<std::string> keys (preset.keys.begin (), preset.keys.end ());
   return !keys.empty () && keys.size () == preset.keys.size ()
          && std::ranges::all_of (
              keys, [&] (const std::string &key)
-               { return preset.values.fields.contains (key); })
-         && valid_operation (preset.values);
+               { return preset.values.fields.contains (key); });
 }
 
 template <typename IO>
 void
 _preset (IO &io, auto &preset)
 {
+  _mosaic (io, preset.source_mosaic);
   const bool extended = io.tag ("darktable-preset");
   _require (extended || io.tag ("darktable-settings"));
   _version (io);
@@ -631,6 +658,7 @@ encode_fragment (const valid_fragment &parts)
 {
   writer out;
   const auto &options = parts.choices ();
+  _mosaic (out, options.source_mosaic);
   if (!options.order.empty () || !options.reset.empty ())
     {
       out.tag ("darktable-style-1");
@@ -656,6 +684,7 @@ decode_fragment (std::span<const std::uint8_t> bytes)
 {
   reader in{ bytes };
   fragment_choices options;
+  _mosaic (in, options.source_mosaic);
   if (in.tag ("darktable-style-1"))
     {
       options.order.resize (_count (in, 0));

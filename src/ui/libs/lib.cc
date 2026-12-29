@@ -753,10 +753,11 @@ struct panel_stack::state : std::enable_shared_from_this<state>
             store, spec.name,
             read_metadata (store, context.editor.current ()->source)))
       {
-        const auto &choice = selected->settings;
+        auto &choice = selected->settings;
         if (!std::ranges::contains (choice.keys, key))
           return false;
-        settings.patch ({ { key, choice.values.fields.at (key) } });
+        choice.keys = { key };
+        choice.apply (settings, context.editor.current ()->input.kind);
       }
     else
       {

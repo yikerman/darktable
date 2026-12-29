@@ -288,8 +288,12 @@ edit_style_dialog (desk &d, GtkWidget *receiver, edit_style source,
     .order = name.empty () || !source.fragment.choices ().order.empty ()
   };
   for (const auto &item : source.fragment->stack)
-    if (!name.empty () || !operation (item.params.name).unsafe_copy)
-      initial.include.insert (item.id);
+    {
+      const auto &spec = operation (item.params.name);
+      if (!name.empty ()
+          || (!spec.unsafe_copy && !(d.editor () && spec.adapt_mosaic)))
+        initial.include.insert (item.id);
+    }
   auto entries = _list (box, source, initial,
                         name.empty () ? list_mode::create : list_mode::edit,
                         history ? &*history : nullptr);

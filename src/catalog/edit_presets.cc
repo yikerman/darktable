@@ -207,6 +207,8 @@ capture_preset (const valid_edit &root, instance_id target,
   if (!item)
     throw std::invalid_argument ("missing preset instance");
   partial_settings result{ item->params, std::move (keys), item->enabled };
+  if (operation (item->params.name).adapt_mosaic)
+    result.source_mosaic = root->input.kind;
   if (item->name_edited)
     result.edited_name = item->name;
   if (blend)
@@ -407,8 +409,9 @@ catalog_detail::apply_defaults (catalog_store &store, const valid_edit &basic,
       if (!spec)
         throw std::invalid_argument ("unknown image operation: " + name);
       const auto kind = basic->input.kind;
-      if (kind == input_kind::linear_raw
-          && spec->formats (kind).reads == picture::mosaic)
+      if ((!sensor && spec->adapt_mosaic)
+          || (kind == input_kind::linear_raw
+              && spec->formats (kind).reads == picture::mosaic))
         continue;
       auto selected = automatic_preset (store, name, facts);
       if (!selected && !(sensor && spec->workflow == chosen))

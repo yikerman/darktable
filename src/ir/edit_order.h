@@ -127,6 +127,7 @@ struct fragment_choices
 {
   module_order order{};
   std::set<instance_id> reset{};
+  std::optional<input_kind> source_mosaic{};
   bool operator== (const fragment_choices &) const = default;
 };
 
@@ -175,8 +176,8 @@ validate_order (edit image);
 [[nodiscard]] std::expected<valid_fragment, edit_error>
 validate_fragment (edit_fragment parts, fragment_choices options = {});
 
-// a style may include sensor blends and their masks, but the receiving
-// photograph keeps its own normalization and demosaic
+// a style can carry settings for the destination's reconstruction step.
+// the receiving photograph keeps its own sensor normalization
 [[nodiscard]] std::expected<valid_fragment, edit_error>
 detach (const valid_edit &image);
 
@@ -233,6 +234,9 @@ struct partial_settings
   bool enabled = true;
   std::optional<preset_blend> blend{};
   std::string edited_name{};
+  std::optional<input_kind> source_mosaic{};
+
+  void apply (operation_values &target, input_kind destination) const;
 };
 
 [[nodiscard]] edit_change apply_preset (edit image, instance_id target,

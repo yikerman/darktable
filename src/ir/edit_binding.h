@@ -416,6 +416,11 @@ struct operation_spec : parameter_spec
   // edit with such settings is invalid
   std::function<const char *(const typed_settings &, const input_traits &)>
       lacks{};
+  // settings for the destination's mosaic-to-RGB step. Only presets and
+  // copied history adapt. Direct changes still have to fit the original
+  std::function<operation_values (const operation_values &,
+                                  std::optional<input_kind>, input_kind)>
+      adapt_mosaic{};
   // whether the settings do what an edit should do once, such as adapting the
   // light of the scene. those of a style then take the place of those of the
   // photograph. an edit can still hold several

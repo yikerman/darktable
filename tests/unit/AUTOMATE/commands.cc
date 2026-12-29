@@ -534,7 +534,6 @@ refusals (workspace &w, std::int64_t a)
   done (reader.run ("get_history", { { "image", a } }));
 }
 
-// the sensor stages stay with their original in every edit command
 void
 raw (workspace &w)
 {
@@ -578,6 +577,7 @@ raw (workspace &w)
   const auto reconstruction
       = std::ranges::find_if (imported, [] (const instance &i)
                                 { return i.params.is<demosaic_settings> (); });
+  check (reconstruction != imported.end ());
   const record misplaced{ { "instance", reconstruction->id.value },
                           { "remove", true } };
   check (w.run ("change_edit",
@@ -587,13 +587,15 @@ raw (workspace &w)
 
   done (w.run ("save_style", { { "name", "raw look" }, { "image", id } }));
   const auto style = load_style (w.store, "raw look");
-  const auto rgb_start = reconstruction - imported.begin () + 1;
+  const auto start = reconstruction - imported.begin ();
+  check (style.fragment.choices ().source_mosaic == input_kind::bayer);
   check (std::ranges::equal (style.fragment->stack,
-                             std::span (edited).subspan (rgb_start)));
+                             std::span (edited).subspan (start)));
   check (std::ranges::equal (
       style.fragment->stack,
-      std::array{ "exposure", "channelmixerrgb", "sigmoid", "velvia" }, {},
-      [] (const instance &i) { return i.params.name; }));
+      std::array{ "demosaic", "exposure", "channelmixerrgb", "sigmoid",
+                  "velvia" },
+      {}, [] (const instance &i) { return i.params.name; }));
   // the one that lacks the histogram stays as it is, the others go on
   const auto rgb_head = w.head (1), raw_head = w.head (id);
   for (const bool overwrite : { false, true })
@@ -618,9 +620,9 @@ raw (workspace &w)
   done (w.run ("apply_style", { { "name", "raw look" },
                                 { "images", list{ id } },
                                 { "overwrite", true } }));
-  // the style holds all that the new edit has after the sensor, and velvia
-  check (load_revision (w.store, w.head (id)).root->stack.size ()
-         == imported.size () + 1);
+  const auto applied = load_revision (w.store, w.head (id)).root->stack;
+  check (applied.size () == imported.size () + 1);
+  check (applied[start] == *reconstruction);
   done (w.run ("render", { { "photo", id } }));
 }
 
