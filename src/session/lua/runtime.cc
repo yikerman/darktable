@@ -10,15 +10,20 @@
 #include "lua_prelude.inc"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
+#include <future>
 #include <glib.h>
 #include <libintl.h>
 #include <list>
 #include <lua.hpp>
+#include <mutex>
 #include <poll.h>
 #include <spawn.h>
 #include <sys/wait.h>
+#include <thread>
 
 extern char **environ;
 
@@ -49,15 +54,23 @@ struct reference
   }
 };
 
+struct store_permit
+{
+  std::stop_token revoked, canceled;
+};
+
 struct script
 {
   std::unique_ptr<reference> anchor;
   lua_State *thread;
   int arguments;
-  lua_runtime::receiver done{};
+  std::uint64_t receiver = 0;
+  std::move_only_function<void (lua_State *, bool)> storage{};
+  std::optional<store_permit> before_store{};
   std::optional<std::weak_ptr<void>> owner{};
   // pushes results and returns their count once the awaited work is complete
   std::function<std::optional<int> (lua_State *)> wait{};
+  steady::time_point until = steady::time_point::max ();
 };
 
 value
@@ -174,7 +187,7 @@ check_text (lua_State *L, int index)
 }
 
 static int
-_call_binding (lua_State *L)
+_call_binding (lua_State *L) noexcept
 {
   // Lua unwinds with longjmp, which must not cross a live C++ object
   int count = 0;
@@ -193,6 +206,11 @@ _call_binding (lua_State *L)
         lua_pushstring (L, e.what ());
         failed = true;
       }
+    catch (...)
+      {
+        lua_pushliteral (L, "unexpected script error");
+        failed = true;
+      }
   }
   if (failed)
     return luaL_error (L, "%s", lua_tostring (L, -1));
@@ -200,37 +218,216 @@ _call_binding (lua_State *L)
 }
 
 void
-push_binding (lua_State *L, lua_runtime &runtime, lua_binding function)
+push_binding (lua_State *L, lua_runtime &runtime, lua_binding function,
+              int anchor)
 {
   lua_pushlightuserdata (L, &runtime);
   lua_pushlightuserdata (L, reinterpret_cast<void *> (function));
-  lua_pushcclosure (L, _call_binding, 2);
+  if (anchor)
+    lua_pushvalue (L, anchor);
+  lua_pushcclosure (L, _call_binding, anchor ? 3 : 2);
 }
 
-struct lua_runtime::core
+namespace
+{
+// a non-yieldable frame can require a nested export, including new scripts
+// dispatched by its callbacks. defer unrelated turns until the frame returns
+struct deferred_turns
+{
+  std::list<script> &active;
+  std::list<script> held;
+  explicit deferred_turns (std::list<script> &turns) : active (turns)
+  {
+    held.splice (held.end (), active);
+  }
+  ~deferred_turns () { active.splice (active.begin (), held); }
+};
+
+struct inbox
+{
+  using turn = command_service::turn;
+  std::mutex mutex;
+  std::condition_variable changed;
+  std::deque<turn> incoming, callbacks;
+  std::uint64_t state = 0;
+  std::atomic<bool> closing = false;
+
+  void
+  put (turn next = {}, bool storage = false)
+  {
+    {
+      std::lock_guard lock (mutex);
+      if (next)
+        (storage ? callbacks : incoming).push_back (std::move (next));
+      ++state;
+    }
+    changed.notify_one ();
+  }
+
+  std::uint64_t
+  stamp ()
+  {
+    std::lock_guard lock (mutex);
+    return state;
+  }
+
+  turn
+  take (std::uint64_t before, steady::time_point until, bool nested)
+  {
+    std::unique_lock lock (mutex);
+    changed.wait_until (lock, until,
+                        [&]
+                          {
+                            return state != before || closing
+                                   || !callbacks.empty ()
+                                   || (!nested && !incoming.empty ());
+                          });
+    auto &source = callbacks.empty () && !nested ? incoming : callbacks;
+    if (source.empty ())
+      return {};
+    auto next = std::move (source.front ());
+    source.pop_front ();
+    return next;
+  }
+};
+
+constexpr auto closing_message = "the application is closing";
+using functions = std::array<std::unique_ptr<reference>, 4>;
+}
+
+struct lua_runtime::core : std::enable_shared_from_this<core>
 {
   lua_runtime &self;
   command_service &service;
   lua_options options;
-  std::unique_ptr<lua_State, decltype (&lua_close)> L{ luaL_newstate (),
-                                                       lua_close };
-  std::deque<script> ready;
-  std::list<script> waiting;
-  script *current = nullptr;
-  std::map<std::string, std::shared_ptr<void>, std::less<>> storages;
-  std::unique_ptr<reference> dispatch;
+  const command_service::sender post;
+  const std::function<void ()> signal;
+  const std::shared_ptr<inbox> queue = std::make_shared<inbox> ();
+
+  // command owner
   edit_events::subscription listener;
-  bool ending = false;
+  std::map<std::string, std::weak_ptr<const registration>, std::less<>>
+      registrations;
+  std::map<std::uint64_t, receiver> replies;
+  std::uint64_t issued = 0, idle = 0, next_batch = 0;
+  bool stopped = false, exited = false;
+
+  // interpreter
+  std::unique_ptr<lua_State, decltype (&lua_close)> L{ nullptr, lua_close };
+  std::list<script> ready, waiting;
+  script *current = nullptr;
+  std::map<std::string, functions, std::less<>> storages;
+  std::map<std::uint64_t, std::unique_ptr<reference>> extras;
+  std::unique_ptr<reference> dispatch;
+  std::uint64_t progress = 0, reported = 0;
+
+  std::jthread interpreter;
 
   core (lua_runtime &self, command_service &service, lua_options settings)
-      : self (self), service (service), options (std::move (settings))
+      : self (self), service (service), options (std::move (settings)),
+        post (service.remote ()), signal (service.signal ())
   {
-    if (!L)
-      throw std::bad_alloc ();
     if (options.config_dir.empty ())
       options.config_dir = fs::path (g_get_user_config_dir ()) / "darktable";
     if (options.data_dir.empty ())
       options.data_dir = fs::path (g_get_user_data_dir ()) / "darktable";
+  }
+
+  void
+  stop ()
+  {
+    if (std::exchange (stopped, true))
+      return;
+    queue->closing = true;
+    listener.reset ();
+    service.observe ({});
+    for (const auto &[name, item] : std::exchange (registrations, {}))
+      service.remove_storage (item);
+    queue->put ();
+  }
+
+  void initialize ();
+  void turn (std::uint64_t before, steady::time_point until, bool nested);
+  void run ();
+  storage_batch open (const std::string &id, std::stop_token revoked,
+                      std::stop_token canceled, bool supports, bool begin);
+
+  // post at the end of the owner turn. a queued widget signal may still be
+  // invalidated by its sender before returning to the main loop
+  void
+  submit (std::function<void (lua_State *, std::uint64_t)> run,
+          receiver done = {})
+  {
+    if (queue->closing)
+      {
+        if (done)
+          done (false, closing_message);
+        return;
+      }
+    const auto id = ++issued;
+    if (done)
+      replies.emplace (id, std::move (done));
+    post (
+        [weak = weak_from_this (), id, run = std::move (run)]
+          {
+            if (auto owner = weak.lock (); owner && !owner->queue->closing)
+              owner->queue->put (
+                  [vm = owner.get (), id, run]
+                    {
+                      vm->progress = id;
+                      run (vm->L.get (), id);
+                    });
+          });
+  }
+
+  void
+  reply_to (std::uint64_t id, bool ok, std::string message)
+  {
+    post (
+        [weak = weak_from_this (), id, ok, message = std::move (message)]
+          {
+            auto owner = weak.lock ();
+            if (!owner)
+              return;
+            if (auto answer = owner->replies.extract (id); answer)
+              answer.mapped () (ok, message);
+            else if (!ok)
+              owner->report (message_kind::error, message);
+          });
+  }
+
+  void report (message_kind kind, const std::string &text) const;
+
+  // only the interpreter waits for short owner transactions. commands use
+  // await instead because they can require further interpreter work
+  template <typename F>
+  auto
+  on_owner (F action)
+  {
+    if (queue->closing)
+      throw job_canceled{};
+    std::packaged_task<std::invoke_result_t<F> ()> job (std::move (action));
+    auto result = job.get_future ();
+    post (
+        [queue = queue, job = std::move (job)] () mutable
+          {
+            if (!queue->closing)
+              job ();
+            queue->put ();
+          });
+    std::unique_lock lock (queue->mutex);
+    queue->changed.wait (lock,
+                         [&]
+                           {
+                             return queue->closing
+                                    || result.wait_for (
+                                           std::chrono::seconds (0))
+                                           == std::future_status::ready;
+                           });
+    if (queue->closing)
+      throw job_canceled{};
+    lock.unlock ();
+    return result.get ();
   }
 
   fs::path
@@ -253,8 +450,6 @@ struct lua_runtime::core
   enqueue (script s)
   {
     ready.push_back (std::move (s));
-    if (options.wake)
-      options.wake ();
   }
 
   // the top value as text. a failed __tostring must not escape into the host.
@@ -280,13 +475,16 @@ struct lua_runtime::core
   {
     if (succeeded && lua_gettop (s.thread) == 0)
       lua_pushnil (s.thread);
-    const auto text = succeeded && lua_isnil (s.thread, -1)
-                          ? std::string{}
-                          : printed (s.thread);
-    if (!succeeded && !s.done)
+    if (s.storage)
+      return s.storage (s.before_store ? nullptr : s.thread, succeeded);
+    if (!s.receiver && succeeded)
+      return;
+    auto text = succeeded && lua_isnil (s.thread, -1) ? std::string{}
+                                                      : printed (s.thread);
+    if (s.receiver)
+      reply_to (s.receiver, succeeded, std::move (text));
+    else
       self.report (message_kind::error, text);
-    if (s.done)
-      s.done (succeeded, text);
   }
 
   void
@@ -298,11 +496,11 @@ struct lua_runtime::core
     s.owner.reset ();
     auto *before = std::exchange (current, &s);
     int results = 0;
-    const int status = lua_resume (s.thread, L.get (), s.arguments, &results);
+    const int status = lua_resume (
+        s.thread, before ? before->thread : L.get (), s.arguments, &results);
     current = before;
     if (status == LUA_YIELD)
       {
-        // a bare coroutine.yield gives the other scripts a turn
         lua_pop (s.thread, results);
         s.arguments = 0;
         if (s.wait)
@@ -318,54 +516,65 @@ struct lua_runtime::core
     conclude (s, status == LUA_OK);
   }
 
-  // suspend the calling script until ready answers, or block if Lua cannot
-  // suspend it
   int
-  await (lua_State *T, std::function<std::optional<int> (lua_State *)> answer)
+  await (lua_State *T, std::function<std::optional<int> (lua_State *)> answer,
+         steady::time_point until = steady::time_point::max ())
   {
-    if (const auto now = answer (T))
-      return *now;
+    auto before = queue->stamp ();
+    if (auto count = answer (T))
+      return *count;
     if (current && current->thread == T && lua_isyieldable (T))
       {
         current->wait = std::move (answer);
+        current->until = until;
         return suspended;
       }
-    for (;;)
+    deferred_turns queued (ready), sleepers (waiting);
+    while (!queue->closing)
       {
-        std::this_thread::sleep_for (std::chrono::milliseconds (1));
-        service.poll ();
-        if (const auto now = answer (T))
-          return *now;
+        turn (before, until, true);
+        before = queue->stamp ();
+        if (auto count = answer (T))
+          return *count;
+        if (until <= steady::now ())
+          until = steady::now () + std::chrono::milliseconds (5);
       }
+    throw job_canceled{};
   }
 
-  // for receivers that need an answer in the same turn
-  value
-  call (const reference &function, const list &arguments)
+  script
+  storage_call (const reference &function, const list &arguments,
+                std::uint64_t batch, bool last)
   {
     auto *main = L.get ();
     auto *thread = lua_newthread (main);
-    const reference anchor (main);
+    script next{ std::make_unique<reference> (main), thread,
+                 int (arguments.size ()) + bool (batch) };
     function.push (thread);
     for (const auto &v : arguments)
       push_value (thread, v);
-    auto *before = std::exchange (current, nullptr);
-    const int status = lua_pcall (thread, arguments.size (), 1, 0);
-    current = before;
-    if (status == LUA_OK)
-      return read_value (thread, -1);
-    const auto error = printed (thread);
-    self.report (message_kind::error, error);
-    throw std::runtime_error (error);
+    if (batch)
+      {
+        auto &extra = extras[batch];
+        if (!extra)
+          {
+            lua_newtable (main);
+            extra = std::make_unique<reference> (main);
+          }
+        extra->push (thread);
+        if (last)
+          extras.erase (batch);
+      }
+    return next;
   }
 };
 
 void
-lua_runtime::report (message_kind kind, const std::string &text) const
+lua_runtime::core::report (message_kind kind, const std::string &text) const
 {
-  if (data->options.message)
+  if (options.message)
     {
-      data->options.message (kind, text);
+      options.message (kind, text);
       return;
     }
   const bool plain = kind == message_kind::text || kind == message_kind::toast
@@ -374,10 +583,34 @@ lua_runtime::report (message_kind kind, const std::string &text) const
                 kind == message_kind::error ? "lua: " : "", text.c_str ());
 }
 
-lua_State *
-lua_runtime::state () const
+void
+lua_runtime::report (message_kind kind, const std::string &text) const
 {
-  return data->L.get ();
+  data->post (
+      [weak = data->weak_from_this (), kind, text]
+        {
+          if (auto owner = weak.lock ())
+            owner->report (kind, text);
+        });
+}
+
+void
+lua_runtime::enqueue (std::function<void (lua_State *)> run)
+{
+  data->submit ([run = std::move (run)] (lua_State *L, std::uint64_t)
+                  { run (L); });
+}
+
+value
+lua_runtime::on_owner (std::function<value ()> action)
+{
+  return data->on_owner (std::move (action));
+}
+
+void
+lua_runtime::release (command_service::turn cleanup)
+{
+  data->post (std::move (cleanup));
 }
 
 void
@@ -489,15 +722,32 @@ struct lua_bindings
     const auto *named = given.as<record> ();
     if (!named && given != value (list{}))
       throw std::invalid_argument ("command arguments are named");
-    auto slot = std::make_shared<std::optional<reply>> ();
-    core.service.submit (name, named ? *named : record{},
-                         [slot] (const reply &r) { *slot = r; });
+    if (core.queue->closing)
+      {
+        push_reply (L, { outcome::canceled, {}, closing_message });
+        return 1;
+      }
+    auto slot = std::make_shared<std::promise<reply>> ();
+    auto result = slot->get_future ().share ();
+    core.post (
+        [service = &core.service, queue = core.queue, slot, name,
+         arguments = named ? *named : record{}] () mutable
+          {
+            if (!queue->closing)
+              service->submit (name, std::move (arguments),
+                               [slot, queue] (const reply &r)
+                                 {
+                                   slot->set_value (r);
+                                   queue->put ();
+                                 });
+          });
     return core.await (L,
-                       [slot] (lua_State *T) -> std::optional<int>
+                       [result] (lua_State *T) -> std::optional<int>
                          {
-                           if (!*slot)
+                           if (result.wait_for (std::chrono::seconds (0))
+                               != std::future_status::ready)
                              return {};
-                           push_reply (T, **slot);
+                           push_reply (T, result.get ());
                            return 1;
                          });
   }
@@ -505,21 +755,25 @@ struct lua_bindings
   static int
   sleep (lua_State *L, lua_runtime &runtime)
   {
+    if (runtime.data->queue->closing)
+      throw job_canceled{};
     const auto until = steady::now ()
                        + std::chrono::milliseconds (
                            std::max<lua_Integer> (0, lua_tointeger (L, 1)));
-    return runtime.data->await (L,
-                                [until] (lua_State *)
-                                  {
-                                    return steady::now () >= until
-                                               ? std::optional (0)
-                                               : std::nullopt;
-                                  });
+    return runtime.data->await (
+        L,
+        [until] (lua_State *)
+          {
+            return steady::now () >= until ? std::optional (0) : std::nullopt;
+          },
+        until);
   }
 
   static int
   execute (lua_State *L, lua_runtime &runtime)
   {
+    if (runtime.data->queue->closing)
+      throw job_canceled{};
     auto text = check_text (L, 1);
     char shell[] = "sh", option[] = "-c";
     char *arguments[]{ shell, option, text.data (), nullptr };
@@ -527,20 +781,24 @@ struct lua_bindings
     if (const int error = posix_spawn (&child, "/bin/sh", nullptr, nullptr,
                                        arguments, environ))
       throw std::system_error (error, std::generic_category ());
-    return runtime.data->await (L,
-                                [child] (lua_State *T) -> std::optional<int>
-                                  {
-                                    int status = -1;
-                                    if (waitpid (child, &status, WNOHANG) == 0)
-                                      return {};
-                                    lua_pushinteger (T, status);
-                                    return 1;
-                                  });
+    return runtime.data->await (
+        L,
+        [child] (lua_State *T) -> std::optional<int>
+          {
+            int status = -1;
+            if (waitpid (child, &status, WNOHANG) == 0)
+              return {};
+            lua_pushinteger (T, status);
+            return 1;
+          },
+        steady::now () + std::chrono::milliseconds (5));
   }
 
   static int
   read (lua_State *L, lua_runtime &runtime)
   {
+    if (runtime.data->queue->closing)
+      throw job_canceled{};
     auto *stream
         = static_cast<luaL_Stream *> (luaL_testudata (L, 1, LUA_FILEHANDLE));
     if (!stream || !stream->closef)
@@ -551,12 +809,15 @@ struct lua_bindings
           {
             pollfd entry{ fd, POLLIN, 0 };
             return ::poll (&entry, 1, 0) ? std::optional (0) : std::nullopt;
-          });
+          },
+        steady::now () + std::chrono::milliseconds (5));
   }
 
   static int
   dispatch (lua_State *L, lua_runtime &runtime)
   {
+    if (runtime.data->queue->closing)
+      throw job_canceled{};
     if (!lua_isfunction (L, 1))
       throw std::invalid_argument ("dispatch needs a function");
     auto &core = *runtime.data;
@@ -567,7 +828,7 @@ struct lua_bindings
   static int
   ending (lua_State *L, lua_runtime &runtime)
   {
-    lua_pushboolean (L, runtime.data->ending);
+    lua_pushboolean (L, runtime.data->queue->closing.load ());
     return 1;
   }
 
@@ -651,90 +912,216 @@ struct lua_bindings
     return 1;
   }
 
-  // the prelude passes supports, begin, store and finish in this order
+  static int
+  enter_store (lua_State *L, lua_runtime &runtime)
+  {
+    auto &core = *runtime.data;
+    auto &permit = core.current->before_store;
+    const bool enter = !core.queue->closing
+                       && !permit->revoked.stop_requested ()
+                       && !permit->canceled.stop_requested ();
+    if (enter)
+      permit.reset ();
+    lua_pushboolean (L, enter);
+    return 1;
+  }
+
   static int
   add_destination (lua_State *L, lua_runtime &runtime)
   {
     auto &core = *runtime.data;
     const auto id = check_text (L, 1);
-    struct callbacks
-    {
-      std::unique_ptr<reference> functions[4];
-    };
-    auto owned = std::make_shared<callbacks> ();
-    for (int i = 0; i < 4; ++i)
+    if (core.storages.contains (id))
+      throw std::invalid_argument ("destination already registered");
+    functions callbacks;
+    for (std::size_t i = 0; i < callbacks.size (); ++i)
+      if (lua_isfunction (L, i + 2))
+        {
+          lua_pushvalue (L, i + 2);
+          lua_xmove (L, core.L.get (), 1);
+          callbacks[i] = std::make_unique<reference> (core.L.get ());
+        }
+    const bool supports = bool (callbacks[0]), begin = bool (callbacks[1]);
+    core.storages.emplace (id, std::move (callbacks));
+    try
       {
-        if (!lua_isfunction (L, i + 2))
-          continue;
-        lua_pushvalue (L, i + 2);
-        lua_xmove (L, core.L.get (), 1);
-        owned->functions[i] = std::make_unique<reference> (core.L.get ());
+        core.on_owner (
+            [&core, id, supports, begin]
+              {
+                auto target = core.service.add_storage (
+                    id,
+                    [&core, id, supports, begin] (std::stop_token revoked,
+                                                  std::stop_token canceled)
+                      {
+                        return core.open (id, revoked, canceled, supports,
+                                          begin);
+                      });
+                core.registrations.emplace (id, target);
+              });
       }
-    // the export commands outlive neither the runtime nor its registration
-    const std::weak_ptr<callbacks> weak = owned;
-    const auto call = [weak, &core] (int index, const list &arguments) -> value
+    catch (...)
       {
-        const auto functions = weak.lock ();
-        if (!functions)
-          throw std::runtime_error ("the script has ended");
-        return core.call (*functions->functions[index], arguments);
-      };
-    destination d{ id };
-    if (owned->functions[0])
-      d.supports = [=] (export_format f)
-        { return call (0, { format_name (f) }) == value (true); };
-    if (owned->functions[1])
-      d.begin = [=] (const std::string &batch, export_format f,
-                     const std::vector<version_id> &images)
-        {
-          list ids;
-          for (const auto image : images)
-            ids.push_back (image.value);
-          return versions (
-              call (1, { batch, format_name (f), std::move (ids) }));
-        };
-    d.store = [=] (const delivered_file &file)
-      {
-        const auto answer = call (
-            2, { file.batch, file.version.value, file.output.path.string (),
-                 format_name (file.output.format), file.index, file.total });
-        // only an explicit false certifies that nothing was sent
-        return answer == value (false) ? handoff_status::undelivered
-                                       : handoff_status::delivered;
-      };
-    if (owned->functions[3])
-      d.end = [=] (const std::string &batch,
-                   const std::vector<batch_outcome> &items)
-        {
-          list files;
-          for (const auto &item : items)
-            if (item.handoff == handoff_status::delivered && item.file)
-              files.push_back (record{ { "image", item.version.value },
-                                       { "path", item.path.string () } });
-          call (3, { batch, std::move (files) });
-        };
-    core.service.add_destination (std::move (d));
-    core.storages.emplace (id, std::move (owned));
+        core.storages.erase (id);
+        throw;
+      }
     return 0;
   }
 
   static int
   remove_destination (lua_State *L, lua_runtime &runtime)
   {
-    const auto it = runtime.data->storages.find (check_text (L, 1));
-    if (it == runtime.data->storages.end ())
+    auto &core = *runtime.data;
+    const auto id = check_text (L, 1);
+    const auto it = core.storages.find (id);
+    if (it == core.storages.end ())
       throw std::invalid_argument ("no such storage");
-    runtime.data->service.remove_destination (it->first);
-    runtime.data->storages.erase (it);
+    core.on_owner (
+        [&core, id]
+          {
+            core.service.remove_storage (
+                core.registrations.extract (id).mapped ());
+          });
+    core.storages.erase (it);
     return 0;
   }
 };
 
-lua_runtime::lua_runtime (command_service &service, edit_events &events,
-                          lua_options options)
-    : data (std::make_unique<core> (*this, service, std::move (options)))
+namespace
 {
-  auto *L = data->L.get ();
+enum class phase
+{
+  supports,
+  begin,
+  store,
+  end
+};
+
+// a failed finalizer cannot release a table keyed by a reusable batch name
+// the table belongs to this invocation alone
+struct invocation
+{
+  lua_runtime::core &owner;
+  const std::string id;
+  const std::stop_token revoked, canceled;
+  const std::uint64_t key;
+
+  const std::shared_ptr<inbox> queue = owner.queue;
+
+  ~invocation ()
+  {
+    if (!queue->closing)
+      queue->put ([key = key, vm = &owner] { vm->extras.erase (key); }, true);
+  }
+
+  template <typename T, typename Read>
+  std::future<T>
+  submit (phase stage, list args, Read read) const
+  {
+    std::packaged_task<T (lua_State *, bool)> task (
+        [vm = &owner, read] (lua_State *L, bool ok)
+          {
+            if (!L)
+              {
+                // the only point where we can certify a queued send never
+                // started
+                if constexpr (std::is_same_v<T, handoff_status>)
+                  return handoff_status::undelivered;
+                throw job_canceled{};
+              }
+            if (!ok)
+              {
+                auto error = vm->printed (L);
+                vm->self.report (message_kind::error, error);
+                throw std::runtime_error (error);
+              }
+            return read (automation::read_value (L, -1));
+          });
+    auto answer = task.get_future ();
+    auto complete = [task = std::move (task), signal = owner.signal] (
+                        lua_State *L, bool success) mutable
+      {
+        task (L, success);
+        signal ();
+      };
+    queue->put (
+        [this, stage, args = std::move (args),
+         complete = std::move (complete)] () mutable
+          {
+            if (queue->closing || revoked.stop_requested ()
+                || (stage != phase::end && canceled.stop_requested ()))
+              return complete (nullptr, false);
+            const auto &function = owner.storages.at (id)[std::size_t (stage)];
+            auto next = owner.storage_call (*function, args,
+                                            stage == phase::supports ? 0 : key,
+                                            stage == phase::end);
+            if (stage == phase::store)
+              next.before_store = store_permit{ revoked, canceled };
+            next.storage = std::move (complete);
+            owner.resume (std::move (next));
+          },
+        true);
+    return answer;
+  }
+};
+}
+
+storage_batch
+lua_runtime::core::open (const std::string &id, std::stop_token revoked,
+                         std::stop_token canceled, bool supports, bool begin)
+{
+  const auto target = std::make_shared<invocation> (*this, id, revoked,
+                                                    canceled, ++next_batch);
+  storage_batch receiver;
+  if (supports)
+    receiver.supports = [target] (export_format format)
+      {
+        return target->submit<bool> (phase::supports, { format_name (format) },
+                                     [] (const value &v)
+                                       { return v == value (true); });
+      };
+  if (begin)
+    receiver.begin =
+        [target] (export_format format, const std::vector<version_id> &images)
+      {
+        list ids;
+        for (const auto image : images)
+          ids.push_back (image.value);
+        return target->submit<std::vector<version_id>> (
+            phase::begin, { format_name (format), std::move (ids) }, versions);
+      };
+  receiver.store = [target] (const delivered_file &file)
+    {
+      return target->submit<handoff_status> (
+          phase::store,
+          { file.version.value, file.output.path.string (),
+            format_name (file.output.format), file.index, file.total },
+          [] (const value &v)
+            {
+              // only an explicit false certifies that nothing was sent
+              return v == value (false) ? handoff_status::undelivered
+                                        : handoff_status::delivered;
+            });
+    };
+  receiver.end = [target] (const std::vector<batch_outcome> &items)
+    {
+      list files;
+      for (const auto &item : items)
+        if (item.handoff == handoff_status::delivered && item.file)
+          files.push_back (record{ { "image", item.version.value },
+                                   { "path", item.path.string () } });
+      return target->submit<void> (phase::end, { std::move (files) },
+                                   [] (const value &) {});
+    };
+  return receiver;
+}
+
+void
+lua_runtime::core::initialize ()
+{
+  this->L.reset (luaL_newstate ());
+  auto *L = this->L.get ();
+  if (!L)
+    throw std::bad_alloc ();
   luaL_openlibs (L);
   constexpr std::pair<const char *, lua_binding> bindings[]{
     { "command", lua_bindings::command },
@@ -750,6 +1137,7 @@ lua_runtime::lua_runtime (command_service &service, edit_events &events,
     { "translate", lua_bindings::translate },
     { "bind_domain", lua_bindings::bind_domain },
     { "add_destination", lua_bindings::add_destination },
+    { "enter_store", lua_bindings::enter_store },
     { "remove_destination", lua_bindings::remove_destination }
   };
 
@@ -757,8 +1145,8 @@ lua_runtime::lua_runtime (command_service &service, edit_events &events,
   lua_getfield (L, -1, "path");
   std::string path = lua_tostring (L, -1);
   for (const auto &folder :
-       { data->options.config_dir / "lua", data->options.data_dir / "lua",
-         data->options.data_dir / "lua-scripts" })
+       { options.config_dir / "lua", options.data_dir / "lua",
+         options.data_dir / "lua-scripts" })
     path += ";" + (folder / "?.lua").string ();
   lua_pop (L, 1);
   lua_pushstring (L, path.c_str ());
@@ -770,7 +1158,7 @@ lua_runtime::lua_runtime (command_service &service, edit_events &events,
   lua_createtable (L, 0, std::size (bindings));
   for (const auto &[name, function] : bindings)
     {
-      push_binding (L, *this, function);
+      push_binding (L, self, function);
       lua_setfield (L, -2, name);
     }
   record names;
@@ -778,19 +1166,133 @@ lua_runtime::lua_runtime (command_service &service, edit_events &events,
     names.emplace (spec.name, spec.writes);
   push_value (
       L,
-      record{ { "config_dir", data->options.config_dir.string () },
+      record{ { "config_dir", options.config_dir.string () },
               { "cache_dir",
                 (fs::path (g_get_user_cache_dir ()) / "darktable").string () },
-              { "data_dir", data->options.data_dir.string () },
-              { "share_dir", data->options.data_dir.parent_path ().string () },
+              { "data_dir", options.data_dir.string () },
+              { "share_dir", options.data_dir.parent_path ().string () },
               { "tmp_dir", fs::temp_directory_path ().string () },
               { "commands", std::move (names) } });
   lua_setfield (L, -2, "configuration");
   if (lua_pcall (L, 1, 1, 0) != LUA_OK)
     throw std::logic_error (lua_tostring (L, -1));
   // the prelude returns the function that hands an event to its handlers
-  data->dispatch = std::make_unique<reference> (L);
+  dispatch = std::make_unique<reference> (L);
 
+  // newly created Lua threads inherit the main state's hook and extra space
+  *static_cast<std::atomic<bool> **> (lua_getextraspace (L)) = &queue->closing;
+  lua_sethook (
+      L,
+      [] (lua_State *T, lua_Debug *) noexcept
+        {
+          if (**static_cast<std::atomic<bool> **> (lua_getextraspace (T)))
+            luaL_error (T, "the application is closing");
+        },
+      LUA_MASKCOUNT, 10000);
+}
+
+void
+lua_runtime::core::turn (std::uint64_t before, steady::time_point until,
+                         bool nested)
+{
+  for (auto it = waiting.begin (); it != waiting.end ();)
+    {
+      const auto count = it->wait (it->thread);
+      if (!count)
+        {
+          // only descriptor and child process waits need another probe
+          if (it->until <= steady::now ())
+            it->until = steady::now () + std::chrono::milliseconds (5);
+          until = std::min (until, it->until);
+          ++it;
+          continue;
+        }
+      it->arguments = *count;
+      it->wait = {};
+      ready.splice (ready.begin (), waiting, it++);
+    }
+  if (!nested && ready.empty () && waiting.empty () && reported != progress)
+    {
+      reported = progress;
+      post (
+          [weak = weak_from_this (), sequence = reported]
+            {
+              if (auto owner = weak.lock ())
+                owner->idle = sequence;
+            });
+    }
+  if (!ready.empty ())
+    {
+      auto next = std::move (ready.front ());
+      ready.pop_front ();
+      resume (std::move (next));
+      until = steady::now ();
+    }
+  if (auto next = queue->take (before, until, nested))
+    try
+      {
+        next ();
+      }
+    catch (const std::exception &e)
+      {
+        self.report (message_kind::error, e.what ());
+      }
+}
+
+void
+lua_runtime::core::run ()
+{
+  try
+    {
+      initialize ();
+      while (!queue->closing)
+        turn (queue->stamp (), steady::time_point::max (), false);
+    }
+  catch (const std::exception &error)
+    {
+      queue->closing = true;
+      self.report (message_kind::error, error.what ());
+    }
+  while (auto next = queue->take (0, steady::now (), true))
+    next ();
+  if (dispatch)
+    {
+      lua_sethook (L.get (), nullptr, 0, 0);
+      dispatch->push (L.get ());
+      lua_pushliteral (L.get (), "exit");
+      if (lua_pcall (L.get (), 1, 0, 0) != LUA_OK)
+        self.report (message_kind::error, printed (L.get ()));
+    }
+  // an intermediate-export listener may have suspended before store
+  for (auto *scripts : { &ready, &waiting })
+    {
+      for (auto &s : *scripts)
+        if (s.before_store)
+          s.storage (nullptr, false);
+      scripts->clear ();
+    }
+  storages.clear ();
+  extras.clear ();
+  dispatch.reset ();
+  L.reset ();
+  post (
+      [weak = weak_from_this ()]
+        {
+          if (auto owner = weak.lock ())
+            {
+              owner->stop ();
+              owner->exited = true;
+              for (auto &[id, answer] : std::exchange (owner->replies, {}))
+                answer (false, closing_message);
+            }
+        });
+}
+
+lua_runtime::lua_runtime (command_service &service, edit_events &events,
+                          lua_options options)
+    : data (std::make_shared<core> (*this, service, std::move (options)))
+{
+  data->interpreter = std::jthread ([vm = data.get ()] { vm->run (); });
   service.observe (
       [this] (const std::string &name, const reply &r)
         {
@@ -819,60 +1321,46 @@ lua_runtime::lua_runtime (command_service &service, edit_events &events,
 
 lua_runtime::~lua_runtime ()
 {
-  auto &core = *data;
-  core.ending = true;
-  core.listener.reset ();
-  core.service.observe ({});
-  for (const auto &[id, unused] : core.storages)
-    core.service.remove_destination (id);
-  try
-    {
-      core.call (*core.dispatch, { "exit" });
-    }
-  catch (const std::exception &)
-    {
-    } // already reported
-  // suspended scripts end here. their commands still finish in the service.
-  const auto abandon = [] (auto &scripts)
-    {
-      for (auto &s : std::exchange (scripts, {}))
-        if (s.done)
-          s.done (false, "the application is closing");
-    };
-  abandon (core.ready);
-  abandon (core.waiting);
-  core.storages.clear ();
-  core.dispatch.reset ();
+  stop ();
+  finish ();
+}
+
+void
+lua_runtime::stop ()
+{
+  data->stop ();
 }
 
 static void
 _load (lua_State *L, lua_runtime::core &core, int status,
-       const std::vector<std::string> &arguments, lua_runtime::receiver done)
+       const std::vector<std::string> &arguments, std::uint64_t id)
 {
   if (status != LUA_OK)
     {
       const std::string error = lua_tostring (L, -1);
       lua_pop (L, 1);
-      if (done)
-        done (false, error);
-      else
-        core.self.report (message_kind::error, error);
+      core.reply_to (id, false, error);
       return;
     }
   for (const auto &text : arguments)
     lua_pushlstring (L, text.data (), text.size ());
   auto s = core.create (L, arguments.size ());
-  s.done = std::move (done);
+  s.receiver = id;
   core.enqueue (std::move (s));
 }
 
 void
 lua_runtime::run_string (const std::string &code, receiver done)
 {
-  auto *L = data->L.get ();
-  _load (L, *data,
-         luaL_loadbufferx (L, code.data (), code.size (), "=command", "t"), {},
-         std::move (done));
+  data->submit (
+      [this, code] (lua_State *L, auto id)
+        {
+          _load (L, *data,
+                 luaL_loadbufferx (L, code.data (), code.size (), "=command",
+                                   "t"),
+                 {}, id);
+        },
+      std::move (done));
 }
 
 void
@@ -880,57 +1368,46 @@ lua_runtime::run_file (const fs::path &file,
                        const std::vector<std::string> &arguments,
                        receiver done)
 {
-  auto *L = data->L.get ();
-  _load (L, *data, luaL_loadfilex (L, file.c_str (), "t"), arguments,
-         std::move (done));
+  data->submit (
+      [this, file, arguments] (lua_State *L, auto id)
+        {
+          _load (L, *data, luaL_loadfilex (L, file.c_str (), "t"), arguments,
+                 id);
+        },
+      std::move (done));
 }
 
 void
 lua_runtime::notify (const std::string &event, const list &arguments)
 {
-  auto *L = data->L.get ();
-  data->dispatch->push (L);
-  push_value (L, event);
-  for (const auto &v : arguments)
-    push_value (L, v);
-  data->enqueue (data->create (L, arguments.size () + 1));
+  enqueue (
+      [this, event, arguments] (lua_State *L)
+        {
+          data->dispatch->push (L);
+          push_value (L, event);
+          for (const auto &v : arguments)
+            push_value (L, v);
+          data->enqueue (data->create (L, arguments.size () + 1));
+        });
 }
 
 bool
 lua_runtime::poll ()
 {
-  auto &core = *data;
-  if (core.current)
-    return true; // a nested main loop must not re-enter the scheduler
-  core.service.poll ();
-  for (auto it = core.waiting.begin (); it != core.waiting.end ();)
-    {
-      const auto count = it->wait (it->thread);
-      if (!count)
-        {
-          ++it;
-          continue;
-        }
-      it->arguments = *count;
-      it->wait = {};
-      core.ready.push_back (std::move (*it));
-      it = core.waiting.erase (it);
-    }
-  // scripts queued by this turn run in the next one
-  for (auto n = core.ready.size (); n; --n)
-    {
-      auto next = std::move (core.ready.front ());
-      core.ready.pop_front ();
-      core.resume (std::move (next));
-    }
-  return !core.ready.empty () || !core.waiting.empty ();
+  const auto owner = data;
+  owner->service.poll ();
+  return owner->queue->closing ? !owner->exited : owner->idle != owner->issued;
 }
 
 void
 lua_runtime::finish ()
 {
-  while (poll ())
-    if (data->ready.empty ())
-      std::this_thread::sleep_for (std::chrono::milliseconds (1));
+  const auto owner = data;
+  owner->service.run_until (
+      [&]
+        {
+          return owner->queue->closing ? owner->exited
+                                       : owner->idle == owner->issued;
+        });
 }
 }

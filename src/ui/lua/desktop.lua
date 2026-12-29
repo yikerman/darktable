@@ -126,7 +126,7 @@ function dt.register_lib(plugin_name, name, expandable, resetable, containers, w
   dt.gui.libs[plugin_name] = lib
 end
 
-local current = host.view()
+local current = host.view
 function dt.gui.current_view() return dt.gui.views[current] end
 
 -- selection ---------------------------------------------------------------
@@ -166,6 +166,7 @@ return function(target, signal)
     end
     return dt.trigger("view-changed", old, new)
   end
+  if signal == "selection" then return dt.trigger("selection-changed") end
   if signal == "hover" then return dt.trigger("mouse-over-image-changed", internal.image(target)) end
   local widget = widgets[target]
   if not widget then return end

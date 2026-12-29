@@ -15,13 +15,18 @@
 
 namespace dt::automation
 {
-// scheduled callbacks name the session as their owner, so its end drops them
+namespace
+{
+constexpr char metatable[] = "dt.widget";
+constexpr char receiver[] = "dt.widget.signal";
+using view = std::weak_ptr<lua_desktop::session>;
+}
+
 struct lua_desktop::session : std::enable_shared_from_this<session>
 {
   lua_runtime &runtime;
   lua_desktop_host host;
-  std::vector<std::weak_ptr<widget_cell>> widgets{};
-  int receiver = LUA_NOREF;
+  std::map<std::int64_t, std::shared_ptr<widget_cell>> widgets;
 
   session (lua_runtime &runtime, lua_desktop_host host)
       : runtime (runtime), host (std::move (host))
@@ -31,38 +36,94 @@ struct lua_desktop::session : std::enable_shared_from_this<session>
   void
   schedule (const value &target, const char *signal)
   {
-    auto *L = runtime.state ();
-    lua_rawgeti (L, LUA_REGISTRYINDEX, receiver);
-    push_value (L, target);
-    lua_pushstring (L, signal);
-    runtime.schedule (L, 2, weak_from_this ());
+    runtime.enqueue (
+        [weak = weak_from_this (), target, signal,
+         &runtime = runtime] (lua_State *L)
+          {
+            if (weak.expired ())
+              return;
+            lua_getfield (L, LUA_REGISTRYINDEX, receiver);
+            push_value (L, target);
+            lua_pushstring (L, signal);
+            runtime.schedule (L, 2, weak);
+          });
+  }
+
+  browse_session &
+  browse () const
+  {
+    if (!host.browse)
+      throw std::runtime_error (
+          "the selection is unavailable - no collection is open");
+    return *host.browse;
+  }
+
+  widget_cell &
+  cell (std::int64_t id) const
+  {
+    return *widgets.at (id);
   }
 };
 
 namespace
 {
-constexpr char metatable[] = "dt.widget";
-constexpr char session_key[] = "dt.desktop";
-using held = std::shared_ptr<widget_cell>;
-
-lua_desktop::session &
-session_of (lua_State *L)
+// the interpreter holds only a view identity and the widget number in that
+// view. even a finalizer releases the GTK object on its owner
+struct handle
 {
-  lua_getfield (L, LUA_REGISTRYINDEX, session_key);
-  auto *session = static_cast<lua_desktop::session *> (lua_touserdata (L, -1));
-  lua_pop (L, 1);
-  if (!session)
-    throw std::runtime_error ("the view is closed");
-  return *session;
+  lua_runtime &runtime;
+  view owner;
+  std::int64_t id = 0;
+};
+
+void
+push_handle (lua_State *L, lua_runtime &runtime, view owner,
+             std::int64_t id = 0)
+{
+  std::construct_at (
+      static_cast<handle *> (lua_newuserdatauv (L, sizeof (handle), 0)),
+      runtime, std::move (owner), id);
+  luaL_setmetatable (L, metatable);
 }
 
-widget_cell &
-cell (lua_State *L, int index)
+const view &
+attached (lua_State *L)
 {
-  auto *owner = static_cast<held *> (luaL_testudata (L, index, metatable));
-  if (!owner)
+  return static_cast<handle *> (lua_touserdata (L, lua_upvalueindex (3)))
+      ->owner;
+}
+
+std::int64_t
+widget (lua_State *L, int n)
+{
+  auto *item = static_cast<handle *> (luaL_testudata (L, n, metatable));
+  if (!item || !item->id)
     throw std::invalid_argument ("expected a widget");
-  return **owner;
+  const auto &owner = attached (L);
+  if (owner.owner_before (item->owner) || item->owner.owner_before (owner))
+    throw std::runtime_error ("the view is closed");
+  return item->id;
+}
+
+template <typename F>
+value
+in_view (lua_State *L, lua_runtime &runtime, F action)
+{
+  return runtime.on_owner (
+      [weak = attached (L), action = std::move (action)] () mutable -> value
+        {
+          auto session = weak.lock ();
+          if (!session)
+            throw std::runtime_error ("the view is closed");
+          if constexpr (std::is_void_v<
+                            std::invoke_result_t<F, lua_desktop::session &>>)
+            {
+              action (*session);
+              return {};
+            }
+          else
+            return action (*session);
+        });
 }
 
 std::vector<version_id>
@@ -76,102 +137,88 @@ ids (const value &v)
   return result;
 }
 
-int
-push_ids (lua_State *L, const auto &versions)
+list
+numbers (const auto &versions)
 {
   list result;
   for (const auto id : versions)
     result.push_back (id.value);
-  push_value (L, result);
-  return 1;
-}
-
-browse_session &
-browse (lua_State *L)
-{
-  auto *session = session_of (L).host.browse;
-  if (!session)
-    throw std::runtime_error (
-        "the selection is unavailable - no collection is open");
-  return *session;
+  return result;
 }
 
 int
-create (lua_State *L, lua_runtime &)
+create (lua_State *L, lua_runtime &runtime)
 {
-  auto &session = session_of (L);
   const auto name = check_text (L, 1);
   const auto id = std::int64_t (lua_tointeger (L, 2));
-  const auto kind
-      = std::ranges::find (widget_kinds (), name, [] (const widget_kind &k)
-                             { return std::string (k.name); });
-  if (kind == widget_kinds ().end ())
-    throw std::invalid_argument ("unknown widget " + name);
-  auto widget = std::make_shared<widget_cell> (
-      *kind,
-      [weak = session.weak_from_this (), id] (const char *signal)
-        {
-          if (const auto session = weak.lock ())
-            session->schedule (id, signal);
-        });
-  std::erase_if (session.widgets, [] (const auto &w) { return w.expired (); });
-  session.widgets.push_back (widget);
-  new (lua_newuserdatauv (L, sizeof (held), 0)) held (std::move (widget));
-  luaL_setmetatable (L, metatable);
+  in_view (L, runtime,
+           [id, name] (auto &session)
+             {
+               const auto kind = std::ranges::find (
+                   widget_kinds (), name,
+                   [] (const widget_kind &k) { return std::string (k.name); });
+               if (kind == widget_kinds ().end ())
+                 throw std::invalid_argument ("unknown widget " + name);
+               session.widgets.emplace (
+                   id, std::make_shared<widget_cell> (
+                           *kind,
+                           [weak = session.weak_from_this (),
+                            id] (const char *signal)
+                             {
+                               if (const auto session = weak.lock ())
+                                 session->schedule (id, signal);
+                             }));
+             });
+  push_handle (L, runtime, attached (L), id);
   return 1;
 }
 
 int
-get (lua_State *L, lua_runtime &)
+get (lua_State *L, lua_runtime &runtime)
 {
-  push_value (L, cell (L, 1).get (check_text (L, 2)));
+  push_value (
+      L, in_view (L, runtime,
+                  [id = widget (L, 1), key = check_text (L, 2)] (auto &session)
+                    { return session.cell (id).get (key); }));
   return 1;
 }
 
 int
-set (lua_State *L, lua_runtime &)
+set (lua_State *L, lua_runtime &runtime)
 {
-  cell (L, 1).set (check_text (L, 2), read_value (L, 3));
+  in_view (L, runtime,
+           [id = widget (L, 1), key = check_text (L, 2),
+            v = read_value (L, 3)] (auto &session)
+             { session.cell (id).set (key, v); });
   return 0;
 }
 
 int
-set_items (lua_State *L, lua_runtime &)
+set_items (lua_State *L, lua_runtime &runtime)
 {
   std::vector<std::string> names;
   const auto items = read_value (L, 2);
   for (const auto &item : *items.as<list> ())
     names.push_back (*item.as<std::string> ());
-  cell (L, 1).set_items (names);
+  in_view (L, runtime,
+           [id = widget (L, 1), names = std::move (names)] (auto &session)
+             { session.cell (id).set_items (names); });
+  return 0;
+}
+
+template <void (widget_cell::*action) (widget_cell &)>
+int
+child (lua_State *L, lua_runtime &runtime)
+{
+  in_view (L, runtime,
+           [parent = widget (L, 1), child = widget (L, 2)] (auto &session)
+             { (session.cell (parent).*action) (session.cell (child)); });
   return 0;
 }
 
 int
-insert (lua_State *L, lua_runtime &)
+mount (lua_State *L, lua_runtime &runtime)
 {
-  cell (L, 1).insert (cell (L, 2));
-  return 0;
-}
-int
-remove (lua_State *L, lua_runtime &)
-{
-  cell (L, 1).remove (cell (L, 2));
-  return 0;
-}
-int
-show (lua_State *L, lua_runtime &)
-{
-  cell (L, 1).show (cell (L, 2));
-  return 0;
-}
-
-int
-mount (lua_State *L, lua_runtime &)
-{
-  auto &session = session_of (L);
-  if (!session.host.mount)
-    throw std::runtime_error (
-        "register_lib is unavailable - no view shows script panels");
   lua_panel panel{ check_text (L, 1),
                    check_text (L, 2),
                    bool (lua_toboolean (L, 3)),
@@ -195,86 +242,109 @@ mount (lua_State *L, lua_runtime &)
             "a panel place is {container, position} for a view");
       panel.places.push_back ({ *view, *container, int (*position) });
     }
-  auto &widget = cell (L, 6);
-  if (!widget.widget)
-    throw std::runtime_error ("the view is closed");
-  if (gtk_widget_get_parent (widget.widget))
-    throw std::invalid_argument ("the widget already has a parent");
-  panel.widget = widget.widget;
-  if (lua_toboolean (L, 4))
-    panel.reset = [weak = session.weak_from_this (),
-                   id = std::int64_t (lua_tointeger (L, 7))]
-      {
-        if (const auto session = weak.lock ())
-          session->schedule (id, "reset");
-      };
-  session.host.mount (panel);
+  in_view (
+      L, runtime,
+      [panel = std::move (panel), id = widget (L, 6),
+       reset = bool (lua_toboolean (L, 4))] (auto &session) mutable
+        {
+          if (!session.host.mount)
+            throw std::runtime_error (
+                "register_lib is unavailable - no view shows script panels");
+          auto &widget = session.cell (id);
+          if (gtk_widget_get_parent (widget.widget))
+            throw std::invalid_argument ("the widget already has a parent");
+          panel.widget = widget.widget;
+          if (reset)
+            panel.reset = [weak = session.weak_from_this (), id]
+              {
+                if (const auto session = weak.lock ())
+                  session->schedule (id, "reset");
+              };
+          session.host.mount (panel);
+        });
   return 0;
 }
 
 int
-view (lua_State *L, lua_runtime &)
+selection (lua_State *L, lua_runtime &runtime)
 {
-  lua_pushstring (L, session_of (L).host.view.c_str ());
+  push_value (
+      L, in_view (L, runtime, [] (auto &session)
+                    { return numbers (session.browse ().selection ()); }));
   return 1;
 }
 
 int
-selection (lua_State *L, lua_runtime &)
+targets (lua_State *L, lua_runtime &runtime)
 {
-  return push_ids (L, browse (L).selection ());
-}
-int
-targets (lua_State *L, lua_runtime &)
-{
-  return push_ids (L, browse (L).freeze ().versions);
+  push_value (
+      L,
+      in_view (L, runtime, [] (auto &session)
+                 { return numbers (session.browse ().freeze ().versions); }));
+  return 1;
 }
 
 int
-select (lua_State *L, lua_runtime &)
+select (lua_State *L, lua_runtime &runtime)
 {
-  auto &session = browse (L);
-  const auto wanted = ids (read_value (L, 1));
-  for (const auto id : wanted)
-    if (!session.position (id))
-      throw std::invalid_argument ("image " + std::to_string (id.value)
-                                   + " is not in the collection");
-  session.clear_selection ();
-  for (const auto id : wanted)
-    if (!session.selection ().contains (id))
-      session.select ({ session.generation (), id }, selection_mode::toggle);
-  if (const auto &changed = session_of (L).host.selection_changed)
-    changed ();
+  in_view (L, runtime,
+           [wanted = ids (read_value (L, 1))] (auto &view)
+             {
+               auto &session = view.browse ();
+               for (const auto id : wanted)
+                 if (!session.position (id))
+                   throw std::invalid_argument ("image "
+                                                + std::to_string (id.value)
+                                                + " is not in the collection");
+               session.clear_selection ();
+               for (const auto id : wanted)
+                 if (!session.selection ().contains (id))
+                   session.select ({ session.generation (), id },
+                                   selection_mode::toggle);
+               if (const auto &changed = view.host.selection_changed)
+                 changed ();
+             });
   return 0;
 }
 
 int
-hovered (lua_State *L, lua_runtime &)
+hovered (lua_State *L, lua_runtime &runtime)
 {
-  const auto id = browse (L).hovering ();
-  push_value (L, id ? value (id->value) : value (nullptr));
+  push_value (L, in_view (L, runtime,
+                          [] (auto &session)
+                            {
+                              const auto id = session.browse ().hovering ();
+                              return id ? value (id->value) : value (nullptr);
+                            }));
   return 1;
 }
-}
 
-lua_desktop::lua_desktop (lua_runtime &runtime, lua_desktop_host host)
-    : data (std::make_shared<session> (runtime, std::move (host)))
+void
+install (lua_State *L, lua_runtime &runtime, const view &owner,
+         const std::string &initial)
 {
-  auto *L = runtime.state ();
   if (luaL_newmetatable (L, metatable))
     {
-      lua_pushcfunction (
-          L,
-          [] (lua_State *T)
-            {
-              static_cast<held *> (lua_touserdata (T, 1))->~held ();
-              return 0;
-            });
+      lua_pushcfunction (L,
+                         [] (lua_State *T) noexcept
+                           {
+                             auto *item = static_cast<handle *> (
+                                 lua_touserdata (T, 1));
+                             if (item->id && !item->owner.expired ())
+                               item->runtime.release (
+                                   [weak = item->owner, id = item->id]
+                                     {
+                                       if (auto session = weak.lock ())
+                                         session->widgets.erase (id);
+                                     });
+                             std::destroy_at (item);
+                             return 0;
+                           });
       lua_setfield (L, -2, "__gc");
     }
-  lua_pushlightuserdata (L, data.get ());
-  lua_setfield (L, LUA_REGISTRYINDEX, session_key);
-
+  lua_pop (L, 1);
+  push_handle (L, runtime, owner);
+  const auto anchor = lua_gettop (L);
   if (luaL_loadbuffer (L, desktop_prelude, sizeof desktop_prelude - 1,
                        "=darktable")
       != LUA_OK)
@@ -284,22 +354,23 @@ lua_desktop::lua_desktop (lua_runtime &runtime, lua_desktop_host host)
     { "get", get },
     { "set", set },
     { "set_items", set_items },
-    { "insert", insert },
-    { "remove", remove },
-    { "show", show },
+    { "insert", child<&widget_cell::insert> },
+    { "remove", child<&widget_cell::remove> },
+    { "show", child<&widget_cell::show> },
     { "mount", mount },
-    { "view", view },
     { "selection", selection },
     { "targets", targets },
     { "select", select },
-    { "hovered", automation::hovered }
+    { "hovered", hovered }
   };
-  lua_createtable (L, 0, std::size (bindings) + 1);
+  lua_createtable (L, 0, std::size (bindings) + 2);
   for (const auto &[name, function] : bindings)
     {
-      push_binding (L, runtime, function);
+      push_binding (L, runtime, function, anchor);
       lua_setfield (L, -2, name);
     }
+  push_value (L, initial);
+  lua_setfield (L, -2, "view");
   record kinds;
   for (const auto &kind : widget_kinds ())
     {
@@ -312,18 +383,26 @@ lua_desktop::lua_desktop (lua_runtime &runtime, lua_desktop_host host)
   lua_setfield (L, -2, "kinds");
   if (lua_pcall (L, 1, 1, 0) != LUA_OK)
     throw std::logic_error (lua_tostring (L, -1));
-  data->receiver = luaL_ref (L, LUA_REGISTRYINDEX);
+  lua_setfield (L, LUA_REGISTRYINDEX, receiver);
+  lua_pop (L, 1);
+}
+}
+
+lua_desktop::lua_desktop (lua_runtime &runtime, lua_desktop_host host)
+    : data (std::make_shared<session> (runtime, std::move (host)))
+{
+  runtime.enqueue (
+      [&runtime, weak = view (data), initial = data->host.view] (lua_State *L)
+        {
+          if (!weak.expired ())
+            install (L, runtime, weak, initial);
+        });
 }
 
 lua_desktop::~lua_desktop ()
 {
-  auto *L = data->runtime.state ();
-  lua_pushnil (L);
-  lua_setfield (L, LUA_REGISTRYINDEX, session_key);
-  luaL_unref (L, LUA_REGISTRYINDEX, data->receiver);
-  for (const auto &weak : std::exchange (data->widgets, {}))
-    if (const auto widget = weak.lock ())
-      widget->release ();
+  for (const auto &[id, widget] : std::exchange (data->widgets, {}))
+    widget->release ();
 }
 
 void
@@ -336,7 +415,7 @@ lua_desktop::show_view (const std::string &name)
 void
 lua_desktop::selection_changed ()
 {
-  data->runtime.notify ("selection-changed");
+  data->schedule (nullptr, "selection");
 }
 
 void

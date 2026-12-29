@@ -123,8 +123,7 @@ _exercise (const profile &paths, GTestDBus *bus)
   std::optional<automation::lua_runtime> lua;
   lua.emplace (
       service, events,
-      automation::lua_options{ .message = [] (auto, const auto &) {},
-                               .wake = [&] { pump.wake_scripts (); } });
+      automation::lua_options{ .message = [] (auto, const auto &) {} });
   poll = [&]
     {
       if (lua)

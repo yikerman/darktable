@@ -426,26 +426,23 @@ end
 -- certainly sent nothing. an error leaves the delivery unknown, and it is not repeated.
 function dt.register_storage(plugin_name, name, store, finalize, supported, initialize, widget)
   local self = setmetatable({ plugin_name = plugin_name, name = name }, Storage)
-  local extra = {}
-  local function data(batch)
-    extra[batch] = extra[batch] or {}
-    return extra[batch]
-  end
   host.add_destination(plugin_name,
     supported and function(format) return supported(self, dt.new_format(format)) and true or false end,
-    initialize and function(batch, format, ids)
-      local chosen = initialize(self, dt.new_format(format), photographs(ids), true, data(batch))
+    initialize and function(format, ids, extra)
+      local chosen = initialize(self, dt.new_format(format), photographs(ids), true, extra)
       return chosen and photographs(chosen) or ids
     end,
-    function(batch, id, path, format, number, total)
+    function(id, path, format, number, total, extra)
       dt.trigger("intermediate-export-image", image(id), path, dt.new_format(format), self)
-      return store and store(self, image(id), dt.new_format(format), path, number, total, true, data(batch))
+      local photo, target = image(id), dt.new_format(format)
+      -- the event can unregister this storage or suspend past cancellation
+      if not host.enter_store() then return false end
+      return store and store(self, photo, target, path, number, total, true, extra)
     end,
-    function(batch, files)
+    function(files, extra)
       local by_image = {}
       for _, file in ipairs(files) do by_image[image(file.image)] = file.path end
-      if finalize then finalize(self, by_image, data(batch)) end
-      extra[batch] = nil
+      if finalize then finalize(self, by_image, extra) end
     end)
   storages[plugin_name] = { name = name, supported = supported, widget = widget }
 end

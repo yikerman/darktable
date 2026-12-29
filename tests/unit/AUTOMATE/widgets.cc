@@ -43,8 +43,7 @@ struct desktop
     lua.emplace (*service, events,
                  automation::lua_options{
                      .message = [this] (auto, const std::string &text)
-                       { errors.push_back (text); },
-                     .wake = [this] { pump.wake_scripts (); } });
+                       { errors.push_back (text); } });
     poll = [this] { return lua->poll (); };
     view.emplace (*lua,
                   automation::lua_desktop_host{
@@ -229,6 +228,11 @@ ownership (desktop &d)
 void
 closing (desktop &d)
 {
+  d.run ("changes=0 dt.register_event('selection', 'selection-changed', "
+         "function() changes=changes+1 end)");
+  d.view->selection_changed ();
+  d.settle ();
+  check (d.run ("return changes") == "1");
   // the click is queued and a second callback is suspended when the view goes
   d.run ("ran = 0 button.clicked_callback = function() ran = ran + 1 "
          "dt.control.sleep(150) resumed = pcall(function() return "
@@ -241,6 +245,7 @@ closing (desktop &d)
   g_object_add_weak_pointer (G_OBJECT (panel),
                              reinterpret_cast<gpointer *> (&panel));
   g_object_ref (press);
+  d.view->selection_changed ();
   d.view.reset ();
   gtk_window_destroy (d.window);
   check (!panel);
@@ -248,6 +253,7 @@ closing (desktop &d)
   g_object_unref (press);
   d.reset ();
   d.settle ();
+  check (d.run ("return changes") == "1", "late selection signal");
   const auto after = d.run ("return ran .. tostring(resumed)");
   check (after == "1false", after);
   check (d.run ("return select(2, pcall(dt.new_widget, 'label'))")
@@ -255,6 +261,15 @@ closing (desktop &d)
          != std::string::npos);
   // commands do not need the view
   check (d.run ("first.rating = 4 return first.rating") == "4");
+  // the next panel starts with the same numeric IDs. an old handle must not
+  // reach the widget occupying its former slot
+  d.view.emplace (*d.lua, automation::lua_desktop_host{ .browse = &d.browse });
+  check (d.run (R"(
+    local fresh=dt.new_widget("label"){label="new"}
+    assert(not pcall(function() button.label="old" end))
+    return fresh.label
+  )") == "new");
+  d.view.reset ();
   check (d.errors.empty (), d.errors.empty () ? "" : d.errors.front ());
 }
 }

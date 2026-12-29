@@ -20,14 +20,7 @@ class main_pump
   struct turn
   {
     std::function<bool ()> poll;
-    guint timer = 0;
     bool attached = true;
-
-    ~turn ()
-    {
-      if (timer)
-        g_source_remove (timer);
-    }
 
     bool
     run () const noexcept
@@ -89,27 +82,5 @@ public:
       };
   }
 
-  // only the current Lua scheduler needs timed turns for suspended scripts
-  void
-  wake_scripts ()
-  {
-    if (owner->timer)
-      return;
-    using pending = std::weak_ptr<turn>;
-    owner->timer = g_timeout_add_full (
-        G_PRIORITY_DEFAULT, 8,
-        [] (gpointer data) noexcept -> gboolean
-          {
-            if (auto target = static_cast<pending *> (data)->lock ())
-              {
-                if (target->run ())
-                  return G_SOURCE_CONTINUE;
-                target->timer = 0;
-              }
-            return G_SOURCE_REMOVE;
-          },
-        new pending (owner),
-        [] (gpointer data) noexcept { delete static_cast<pending *> (data); });
-  }
 };
 }
