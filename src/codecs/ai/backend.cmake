@@ -27,4 +27,5 @@ target_link_libraries(dt_restore PUBLIC dt_ai dt_grid PRIVATE PkgConfig::GLIB
   dt_hl_ai_pack_cpu dt_hl_ai_unpack_cpu dt_hl_ai_recover_cpu dt_hl_ai_shadows_cpu
   dt_hl_ai_linear_boost_cpu dt_hl_ai_linear_pack_cpu dt_hl_ai_linear_unpack_cpu
   dt_hl_ai_bayer_codes_cpu dt_hl_ai_bayer_pack_cpu dt_hl_ai_bayer_unpack_cpu dt_hl_ai_encode_cpu dt_hl_ai_decode_cpu
-  dt_hl_ai_guide_cpu dt_hl_ai_native_cpu dt_hl_ai_classify_cpu dt_hl_ai_keep_cpu dt_hl_mask_range_cpu)
+  dt_hl_ai_guide_cpu dt_hl_ai_native_cpu dt_hl_ai_classify_cpu dt_hl_ai_keep_cpu
+  dt_hl_ai_vertical_cpu dt_hl_ai_peak_cpu dt_hl_mask_range_cpu)

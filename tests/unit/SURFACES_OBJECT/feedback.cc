@@ -105,6 +105,19 @@ main ()
   _check (std::abs (encoded.select (prompts, { .passes = 3 }) (17, 17) - .7f)
           < 1e-6f);
 
+  // the position graph returns .5 + sum(x + 32*y) / 4096 in local
+  // coordinates. a threshold tie is interior but has no core, so the
+  // first two passes disagree and must append (8,0), then (16,0)
+  ai::segmentation order (install ("segnext", "position.onnx"), image);
+  std::vector<ai::prompt> corner{ { { double (b.x), double (b.y) } } };
+  _check (order.select (corner, { .passes = 3 }) (17, 17)
+          == .5f + 24.f / 4096);
+  // a negative click does not exclude a peak. both masks have a full
+  // core so the third pass must stop after the second (8,0)
+  corner.push_back ({ { double (b.x + 8), double (b.y) }, false });
+  _check (order.select (corner, { .passes = 3 }) (17, 17)
+          == .5f + 16.f / 4096);
+
   auto islands = install ("segnext", "../NEURAL/decoder.onnx");
   for (int y = 0; y < b.height; ++y)
     for (int x = 0; x < b.width; ++x)

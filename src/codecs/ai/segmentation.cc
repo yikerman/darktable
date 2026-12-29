@@ -13,6 +13,8 @@
 #include "dt_hl_ai_guide_cpu.h"
 #include "dt_hl_ai_keep_cpu.h"
 #include "dt_hl_ai_native_cpu.h"
+#include "dt_hl_ai_peak_cpu.h"
+#include "dt_hl_ai_vertical_cpu.h"
 #include "dt_hl_mask_range_cpu.h"
 
 #include <HalideBuffer.h>
@@ -105,73 +107,46 @@ segmentation::matches (const model &network) const
 namespace
 {
 using map = Halide::Runtime::Buffer<std::int32_t, 2>;
+using summary = Halide::Runtime::Buffer<std::int32_t, 1>;
 constexpr int core = 3;
 
 std::optional<pixel_point>
-_peak (const map &cells, std::span<const prompt> points, std::stop_token stop)
+_peak (map &cells, std::span<const prompt> points, std::stop_token stop)
 {
-  // the nearest background site in each column gives one parabola
-  // per column. the lower envelope gives the exact nearest site in a row
   const int w = cells.width (), h = cells.height ();
-  std::vector<int> vertical (w * h);
-  for (int i = 0; i < w * h; ++i)
-    if (cells.data ()[i] >= 2)
-      vertical[i] = i < w ? w + h : vertical[i - w] + 1;
-  for (int i = w * (h - 1) - 1; i >= 0; --i)
-    vertical[i] = std::min (vertical[i], vertical[i + w] + 1);
+  Halide::Runtime::Buffer<double, 2> positive (2, int (points.size ()));
+  int count = 0;
+  for (const auto &p : points)
+    if (p.include)
+      {
+        positive (0, count) = p.point.x;
+        positive (1, count++) = p.point.y;
+      }
+  positive.crop (1, 0, count);
+  Halide::Runtime::Buffer<std::int16_t, 2> vertical (w, h);
+  if (dt_hl_ai_vertical_cpu (cells.raw_buffer (), positive.raw_buffer (),
+                             vertical.raw_buffer ()))
+    throw std::runtime_error (_ ("object mask distance transform failed"));
 
-  auto square = [] (auto x) { return x * x; };
-  std::vector<int> sites (w), starts (w);
-  int best = 16;
-  std::optional<pixel_point> peak;
-  for (int y = 0; y < h; ++y)
+  // independent rows allow cancellation between bands. only a strictly
+  // deeper point can replace an earlier one (develop/masks/object.c:778-783)
+  summary peak (2);
+  peak (0) = 4 * 4;
+  peak (1) = -1;
+  constexpr int rows = 128;
+  for (int y = 0; y < h; y += rows)
     {
       check_canceled (stop);
-      auto cost = [&] (int x)
-        { return square (std::min (vertical[y * w + x], w + h)); };
-      int last = 0;
-      for (int x = 1; x < w; ++x)
-        {
-          int first;
-          for (;;)
-            {
-              const auto k = sites[last];
-              const auto difference
-                  = square (x) + cost (x) - square (k) - cost (k);
-              first
-                  = int (std::floor (double (difference) / (2 * (x - k)))) + 1;
-              if (last == 0 || first > starts[last])
-                break;
-              --last;
-            }
-          sites[++last] = x;
-          starts[last] = first;
-        }
-      int site = 0;
-      for (int x = 0; x < w; ++x)
-        {
-          while (site < last && starts[site + 1] <= x)
-            ++site;
-          int k = sites[site], distance = square (x - k) + cost (k);
-          if (distance <= best)
-            continue;
-          if (std::ranges::any_of (
-                  points,
-                  [&] (const prompt &p)
-                    {
-                      return p.include
-                             && square (x - p.point.x) + square (y - p.point.y)
-                                    < 64;
-                    }))
-            continue;
-          best = distance;
-          peak = pixel_point{ double (x), double (y) };
-        }
+      auto band = vertical.cropped (1, y, std::min (rows, h - y));
+      if (dt_hl_ai_peak_cpu (band.raw_buffer (), peak (0), peak (1),
+                             peak.raw_buffer ()))
+        throw std::runtime_error (_ ("object mask peak search failed"));
     }
-  return peak;
+  check_canceled (stop);
+  if (peak (1) < 0)
+    return {};
+  return pixel_point{ double (peak (1) % w), double (peak (1) / w) };
 }
-
-using summary = Halide::Runtime::Buffer<std::int32_t, 1>;
 
 std::optional<pixel_rect>
 _box (const summary &stats, int w, int h)

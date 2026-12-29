@@ -1,0 +1,1 @@
+dt_test(OBJECT_PEAK peak.cc dt_hl_ai_vertical_cpu dt_hl_ai_peak_cpu)
