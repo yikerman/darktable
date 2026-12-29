@@ -491,12 +491,18 @@ _workflows (const cases::profile &paths)
                   })
             == 1);
         check (selected.root->stack.back ().params.name == spec->name);
+        check (selected.root->stack.back ().name
+               == (*spec->workflow == pixel_workflow::display
+                       ? "display-referred default"
+                       : "scene-referred default"));
         if (*spec->workflow == pixel_workflow::display)
           {
             const auto generic = selected.root->stack.back ().params;
             set_workflow (store, *spec->workflow, true);
             const auto camera = apply_defaults (store, basic, facts);
-            check (generic != camera.root->stack.back ().params);
+            check (generic != camera.root->stack.back ().params
+                   && camera.root->stack.back ().name
+                          == "display-referred default");
             check (preferred_settings (store, *spec, facts, true)
                    == preset (spec->name, spec->presets.front ()));
           }

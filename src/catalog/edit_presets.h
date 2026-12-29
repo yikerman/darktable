@@ -41,6 +41,8 @@ struct owned_preset
 std::optional<owned_preset> automatic_preset (catalog_store &store,
                                               std::string_view operation,
                                               const metadata_fields &facts);
+const char *workflow_preset_label (const operation_spec &spec,
+                                   pixel_workflow choice);
 pixel_workflow workflow (catalog_store &store);
 void set_workflow (catalog_store &store, pixel_workflow choice,
                    bool per_camera = false,

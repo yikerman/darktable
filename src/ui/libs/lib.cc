@@ -6,7 +6,6 @@
 */
 
 #include "ir/prepare.h"
-#include "ops/channelmixerrgb/settings.h"
 #include "runtime/analysis.h"
 #include "ui/dtgtk/paint.hpp"
 #include "ui/gtk_ffi.hpp"
@@ -1635,13 +1634,6 @@ struct panel_stack::state : std::enable_shared_from_this<state>
     if (!item.name.empty () && item.name != "0")
       return title + separator
              + (item.name_edited ? item.name : _ (item.name.c_str ()));
-    if (item.enabled && preference (automatic_name))
-      if (const auto calibration
-          = item.params.find<channelmixerrgb_settings> ();
-          calibration && calibration->illuminant == scene_illuminant::as_shot
-          && item.params
-                 == module_defaults (context, item.params.name, item.id))
-        return title + separator + _ ("scene-referred default");
     return title;
   }
 

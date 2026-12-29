@@ -8,6 +8,7 @@
 #include "catalog/edit_presets.h"
 #include "catalog/activity.h"
 #include "catalog/catalog_schema/sql.h"
+#include "ir/operation_definition.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -288,6 +289,17 @@ automatic_preset (catalog_store &store, std::string_view operation,
   return {};
 }
 
+const char *
+workflow_preset_label (const operation_spec &spec, pixel_workflow choice)
+{
+  if (spec.workflow == choice
+      || (choice < pixel_workflow::display
+          && (spec.scene_default || spec.scene_workflow_preset)))
+    return choice == pixel_workflow::display ? N_ ("display-referred default")
+                                             : N_ ("scene-referred default");
+  return nullptr;
+}
+
 static pixel_workflow
 _workflow (const auto &settings)
 {
@@ -415,17 +427,33 @@ catalog_detail::apply_defaults (catalog_store &store, const valid_edit &basic,
   const bool sensor = basic->input.kind != input_kind::rgb;
   initial_recipe result{ basic, {}, false };
   result.resources.originals.try_emplace (basic->source);
+  const auto name_builtin
+      = [&] (const instance &item, const operation_spec &spec)
+    {
+      if (!naming || !item.enabled || !item.name.empty ())
+        return;
+      if (const auto *label = workflow_preset_label (spec, chosen))
+        result.root
+            = checked (name_preset (result.root, item.id, label, true));
+    };
   std::set<std::string> pending;
   if (sensor)
     {
       for (const auto &item : basic->stack)
-        if (operation (item.params.name).scene_default)
-          {
-            if (scene)
+        {
+          const auto &spec = operation (item.params.name);
+          if (spec.scene_default)
+            {
+              if (!scene)
+                {
+                  result.root
+                      = checked (remove_instance (*result.root, item.id));
+                  continue;
+                }
               result.automatic = true;
-            else
-              result.root = checked (remove_instance (*result.root, item.id));
-          }
+            }
+          name_builtin (item, spec);
+        }
       if (chosen != pixel_workflow::none)
         for (const auto *spec : operations ())
           if (spec->workflow == chosen)
@@ -482,6 +510,8 @@ catalog_detail::apply_defaults (catalog_store &store, const valid_edit &basic,
           result.resources.revisions.merge (selected->resources.revisions);
           result.resources.originals.merge (selected->resources.originals);
         }
+      else
+        name_builtin (present (find_instance (*result.root, target)), *spec);
       result.automatic = true;
     }
   if (requires_frame (result.root))

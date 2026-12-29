@@ -266,6 +266,7 @@ template <operation_settings T> struct operation_definition
   bool single_instance = false;
   bool unsafe_copy = false;
   bool scene_default = false;
+  bool scene_workflow_preset = false;
   bool sensor_denoise = false;
   std::optional<pixel_workflow> workflow{};
   T (*preferred) (const preset_context &) = nullptr;
@@ -293,6 +294,7 @@ template <operation_settings T> struct operation_definition
     spec.couple = couple;
     spec.unsafe_copy = unsafe_copy;
     spec.scene_default = scene_default;
+    spec.scene_workflow_preset = scene_workflow_preset;
     spec.sensor_denoise = sensor_denoise;
     spec.workflow = workflow;
     if (preferred)

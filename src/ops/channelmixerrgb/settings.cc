@@ -384,6 +384,7 @@ extern const operation_spec channelmixerrgb_spec = operation_definition<s>{
   .unique = calibration::adapts,
   .reading = reading_domain::summary,
   .presets = _presets (),
-  .upgrades = { _from_d65 }
+  .upgrades = { _from_d65 },
+  .scene_workflow_preset = true
 };
 }

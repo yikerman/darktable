@@ -7,7 +7,6 @@
 
 #include "ui/gui/presets.hpp"
 #include "catalog/catalog_facts.h"
-#include "ops/channelmixerrgb/settings.h"
 #include "ui/gtk_ffi.hpp"
 #include "ui/gui/desktop/input.h"
 
@@ -56,19 +55,6 @@ const setting<int> workflow_choice{
   {},
   welcome_page::workflow
 };
-
-const char *
-workflow_preset_label (const operation_spec &spec, pixel_workflow choice)
-{
-  if (spec.workflow == choice
-      || (choice < pixel_workflow::display
-          && (spec.scene_default
-              || std::string_view (spec.name)
-                     == channelmixerrgb_settings::name)))
-    return choice == pixel_workflow::display ? N_ ("display-referred default")
-                                             : N_ ("scene-referred default");
-  return nullptr;
-}
 
 template <class Entry>
 static void

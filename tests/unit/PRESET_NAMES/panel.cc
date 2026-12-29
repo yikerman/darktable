@@ -6,14 +6,18 @@
 */
 
 #include "catalog/edit_presets.h"
+#include "ops/channelmixerrgb/settings.h"
 #include "ops/demosaic/settings.h"
 #include "ops/exposure/settings.h"
+#include "ops/sigmoid/settings.h"
 #include "tests/unit/DESK/steps.h"
 #include "tests/unit/OP_demosaic/fixtures.h"
+#include "tests/unit/RECIPES/menu.h"
 #include "tests/unit/support/edits.h"
 #include "tests/unit/support/gtk_x11.h"
 #include "tests/unit/support/profile.h"
 #include "ui/gui/module_header.hpp"
+#include "ui/gui/presets.hpp"
 #include "ui/libs/file_jobs.hpp"
 
 using namespace dt;
@@ -27,6 +31,12 @@ _verify (const valid_edit &root, bool automatic)
   check (settings.method == reconstruction::markesteijn_dual
          && settings.dual_threshold == .61f);
   check (item.name == (automatic ? "cross sensor" : "") && !item.name_edited);
+  const auto name = automatic ? "scene-referred default" : "";
+  const auto &calibration = step<ops::channelmixerrgb_settings> (*root);
+  const auto &tone = step<ops::sigmoid_settings> (*root);
+  check (calibration.enabled && calibration.name == name
+         && !calibration.name_edited);
+  check (tone.enabled && tone.name == name && !tone.name_edited);
   const auto &disabled = step<exposure_settings> (*root);
   check (!disabled.enabled && disabled.name == "sky" && disabled.name_edited
          && disabled.params.get ("ev") == 2);
@@ -71,11 +81,11 @@ main ()
   wait ([&] { return d.editor () && d.editor ()->current () && !d.busy (); });
   auto &room = *d.editor ();
   auto &editor = room.current ()->document.editor;
-  const auto inspect = [&] (bool automatic)
+  const auto prior = editor.accepted ();
+  const auto history_size = editor.revisions ().size ();
+  const auto selected = editor.selected ();
+  const auto inspect_heading = [&] (instance_id target, std::string_view text)
     {
-      wait ([&] { return !d.busy (); });
-      _verify (editor.accepted (), automatic);
-      const auto target = step<demosaic_settings> (*editor.accepted ()).id;
       check (room.panels ()->focus (target));
       auto *heading
           = find (room.page (panel_page::modules),
@@ -90,13 +100,44 @@ main ()
           = find (heading, [] (GtkWidget *w) { return GTK_IS_LABEL (w); });
       check (title
              && std::string_view (gtk_label_get_text (GTK_LABEL (title)))
-                    == (automatic ? "demosaic - cross sensor" : "demosaic"));
+                    == text);
+    };
+  const auto inspect = [&] (bool automatic)
+    {
+      wait ([&] { return !d.busy (); });
+      const auto root = editor.accepted ();
+      _verify (root, automatic);
+      inspect_heading (step<demosaic_settings> (*root).id,
+                       automatic ? "demosaic - cross sensor" : "demosaic");
+      inspect_heading (step<ops::channelmixerrgb_settings> (*root).id,
+                       automatic ? "color calibration - scene-referred default"
+                                 : "color calibration");
+      const auto &tone = step<ops::sigmoid_settings> (*root);
+      inspect_heading (tone.id, automatic ? "sigmoid - scene-referred default"
+                                          : "sigmoid");
+      const auto rows = module_choices (
+          d.store (), { root, tone.id, tone.params, true, false, true }, {},
+          false);
+      const auto choice = std::ranges::find_if (
+          rows.choices, [] (const preset_row &row)
+            { return row.entry.name == "scene-referred default"; });
+      check (choice != rows.choices.end () && choice->entry.builtin
+             && choice->menu.selected == true
+             && choice->menu.label == "scene-referred default (default)");
     };
   inspect (false);
   room.reset_history (editor.id (), editor.accepted ());
   inspect (true);
+  check (editor.revisions ().size () == 1 && editor.selected () == 0);
+  d.change_settings ([] (settings_store &s)
+                       { s.set (automatic_name, false); });
+  inspect (true);
   check (d.run ("undo"));
   inspect (false);
+  check (*editor.accepted () == *prior
+         && editor.revisions ().size () == history_size
+         && editor.selected () == selected);
+  d.change_settings ([] (settings_store &s) { s.set (automatic_name, true); });
   check (d.show ("lighttable"));
   wait ([&] { return !d.editor () && !d.busy (); });
   _verify (read (), false);
@@ -112,6 +153,21 @@ main ()
   _verify (read (), true);
   check (d.run ("catalog/undo"));
   _verify (read (), false);
+  check (d.open (id));
+  wait ([&] { return d.editor () && d.editor ()->current () && !d.busy (); });
+  const auto image = d.editor ()->current ();
+  auto &reopened = image->document.editor;
+  const auto target = step<ops::sigmoid_settings> (*reopened.current ()).id;
+  const auto manual
+      = checked (rename_instance (*reopened.current (), target, "proof"));
+  check (image->actions.send (reopened.id (),
+                              apply_revision{ reopened.current (), manual })
+         == action_result::changed);
+  auto *menu = d.editor ()->panels ()->menu (target);
+  check (activate_preset (menu, "scene-referred default (default)"));
+  wait ([&] { return !d.busy (); });
+  check (reopened.control (target)->name == "proof"
+         && reopened.control (target)->name_edited);
   d.close ();
   wait ([&] { return !d.window (); });
 }
