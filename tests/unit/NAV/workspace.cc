@@ -7,7 +7,7 @@
 
 #include "ops/exposure/settings.h"
 #include "tests/unit/DESK/desktop.h"
-#include "tests/unit/INPUT/fixtures.h"
+#include "tests/unit/RAW_LAYOUT/fixtures.h"
 #include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 #include "ui/gui/desktop/theme.h"
@@ -28,7 +28,8 @@ main ()
     return 2;
   const auto a = paths.home / "a.tif", b = paths.home / "b.dng";
   cases::write_chart (a);
-  cases::write_bayer (b, true);
+  cases::write_sensor (b, { input_kind::bayer }, [] (int x, int y)
+                         { return x > 30 && y > 30 ? 1.f : .015625f; });
   {
     cases::desktop library (app, paths.database);
     const auto rate = [&] (const char *action) { library.run (action); };
