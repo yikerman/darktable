@@ -89,6 +89,9 @@ changes (where available).
 
 ## Other Changes
 
+- Show personal preset names consistently after import and history reset.
+  Keep a custom instance name even when automatic naming is off.
+
 - Prevent a replacement export destination from receiving files
   prepared for a previous registration with the same name.
 
