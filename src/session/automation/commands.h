@@ -117,12 +117,15 @@ struct service_options
   std::function<void ()> wake{};
 };
 
+using destination_registry
+    = std::map<std::string, std::shared_ptr<const destination>, std::less<>>;
+
 struct context
 {
   catalog_store &store;
   edit_events &events;
   const service_options &options;
-  std::map<std::string, destination, std::less<>> &destinations;
+  const destination_registry &destinations;
   std::stop_token stop;
 };
 

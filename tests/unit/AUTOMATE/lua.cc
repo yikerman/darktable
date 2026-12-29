@@ -212,6 +212,33 @@ _storage (session &s)
 }
 
 static void
+_replace_storage (session &s)
+{
+  const auto [ok, text] = s.run (R"(
+    local dt, calls = darktable, {}
+    dt.register_storage("swap", "original", function(_, _, _, path, n, total)
+      assert(n == 1 and total == 2)
+      calls[#calls + 1] = "original"
+      dt.destroy_storage("swap")
+      dt.register_storage("swap", "replacement", function()
+        calls[#calls + 1] = "replacement"
+        return true
+      end, function() calls[#calls + 1] = "end" end)
+      assert(io.open(path)):close()
+      return true
+    end, function() calls[#calls + 1] = "stale" end)
+    local batch = dt.request("export_images", {
+      images = { 1, 2 }, destination = "swap", key = "original", format = "png" })
+    assert(batch.status == "failed" and batch.result.items[1].delivery == "delivered")
+    assert(not batch.result.items[2].delivery and #calls == 1)
+    dt.command("export_images", {
+      images = { 2 }, destination = "swap", key = "replacement", format = "png" })
+    return table.concat(calls, " ")
+  )");
+  check (ok && text == "original replacement end", text);
+}
+
+static void
 _ending (session &s)
 {
   // shutdown answers a suspended script once and runs the exit handler
@@ -250,6 +277,7 @@ main ()
       session s (paths);
       _turns (s);
       _storage (s);
+      _replace_storage (s);
       _ending (s);
     }
   catch (const std::exception &error)

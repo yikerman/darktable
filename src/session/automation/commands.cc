@@ -1186,7 +1186,7 @@ struct command_service::core
   edit_events &events;
   work_queue &workers;
   service_options options;
-  std::map<std::string, destination, std::less<>> destinations;
+  destination_registry destinations;
   std::shared_ptr<const listener> observer;
   std::deque<request> waiting;
   std::vector<running> active;
@@ -1459,8 +1459,8 @@ command_service::add_destination (destination receiver)
 {
   if (receiver.id.empty () || !receiver.store)
     throw std::invalid_argument ("incomplete destination");
-  const auto id = receiver.id;
-  if (!data->destinations.emplace (id, std::move (receiver)).second)
+  auto entry = std::make_shared<const destination> (std::move (receiver));
+  if (!data->destinations.emplace (entry->id, entry).second)
     throw std::invalid_argument ("destination already registered");
 }
 

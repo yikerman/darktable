@@ -557,8 +557,22 @@ struct export_job
   std::vector<export_item> items;
   photo_delivery delivery;
   std::shared_ptr<render_dispatch> engine;
-  std::string destination, key;
+  std::string key;
+  std::weak_ptr<const destination> selected;
   std::shared_ptr<scratch> folder;
+
+  std::shared_ptr<const destination>
+  receiver (const context &c) const
+  {
+    // a nested command can still hold a removed callback alive
+    if (auto held = selected.lock ())
+      {
+        const auto current = c.destinations.find (held->id);
+        if (current != c.destinations.end () && current->second == held)
+          return held;
+      }
+    return {};
+  }
 };
 
 const char *
@@ -609,13 +623,12 @@ hand_off (context &c, const export_job &job, const export_item &item,
 }
 
 reply
-report (context &c, export_job &job, bool started)
+report (context &c, export_job &job)
 {
   reply result;
   list items;
   std::vector<batch_outcome> outcomes;
   std::vector<version_id> exported;
-  const auto found = c.destinations.find (job.destination);
   bool unknown = false, failed = false, canceled = false;
   for (std::size_t i = 0; i < job.items.size (); ++i)
     {
@@ -623,21 +636,16 @@ report (context &c, export_job &job, bool started)
       auto &o = item.outcome;
       record entry{ { "image", item.image } };
       std::string message = o.file ? o.file->message : "";
-      if (item.prior && !started)
-        o.handoff = item.prior->status;
-      else if (!job.destination.empty () && o.file
-               && o.file->status == file_status::delivered && !o.handoff)
+      if (!item.key.empty () && o.file
+          && o.file->status == file_status::delivered && !o.handoff)
         {
           // without a receiver nothing was sent, so there is nothing to record
           if (c.stop.stop_requested ())
             canceled = true;
-          else if (found == c.destinations.end ())
-            message = "the destination was removed";
-          else
+          else if (auto receiver = job.receiver (c))
             try
               {
-                o.handoff
-                    = hand_off (c, job, item, i + 1, found->second, c.stop);
+                o.handoff = hand_off (c, job, item, i + 1, *receiver, c.stop);
               }
             catch (const job_canceled &)
               {
@@ -647,9 +655,14 @@ report (context &c, export_job &job, bool started)
               {
                 message = error.what ();
               }
+          else
+            message = "the destination was removed";
           if (!o.handoff && !canceled)
             failed = true;
         }
+      // an interrupted retry cannot settle an earlier lost acknowledgement
+      if (!o.handoff && item.prior)
+        o.handoff = item.prior->status;
       if (!job.folder && o.file)
         entry.emplace ("path", o.path.string ());
       if (!job.folder && std::holds_alternative<photo> (item.from) && o.file
@@ -662,7 +675,7 @@ report (context &c, export_job &job, bool started)
           failed |= o.file && o.file->status == file_status::failed;
           unknown |= o.file && o.file->status == file_status::unknown;
         }
-      if (!job.destination.empty ())
+      if (!item.key.empty ())
         entry.emplace ("key", item.key);
       if (o.handoff)
         {
@@ -675,10 +688,10 @@ report (context &c, export_job &job, bool started)
       items.push_back (std::move (entry));
       outcomes.push_back (o);
     }
-  if (found != c.destinations.end () && found->second.end)
+  if (auto receiver = job.receiver (c); receiver && receiver->end)
     try
       {
-        found->second.end (job.key, outcomes);
+        receiver->end (job.key, outcomes);
       }
     catch (const std::exception &error)
       {
@@ -735,7 +748,6 @@ export_images (context &c, const record &a)
 
   export_job job;
   job.engine = c.options.execution;
-  job.destination = get<std::string> (a, "destination");
   export_settings settings;
   settings.output.format
       = format     ? export_format (choice (format_names, *format, "format"))
@@ -775,18 +787,28 @@ export_images (context &c, const record &a)
                 + " samples");
     }
 
-  const destination *receiver = nullptr;
-  if (!job.destination.empty ())
+  std::shared_ptr<const destination> receiver;
+  const auto require_receiver = [&]
     {
-      const auto found = c.destinations.find (job.destination);
+      if (receiver && !job.receiver (c))
+        {
+          check_canceled (c.stop);
+          throw rejection (outcome::unavailable,
+                           "the destination was removed");
+        }
+    };
+  if (const auto name = get<std::string> (a, "destination"); !name.empty ())
+    {
+      const auto found = c.destinations.find (name);
       if (found == c.destinations.end ())
-        throw rejection (outcome::unavailable, "no destination "
-                                                   + job.destination
-                                                   + " is registered");
-      receiver = &found->second;
+        throw rejection (outcome::unavailable,
+                         "no destination " + name + " is registered");
+      receiver = found->second;
+      job.selected = receiver;
       if (receiver->supports && !receiver->supports (info.format))
-        reject (job.destination + " does not accept " + info.name);
+        reject (name + " does not accept " + info.name);
       check_canceled (c.stop);
+      require_receiver ();
       job.key = get<std::string> (a, "key");
       if (job.key.empty ())
         {
@@ -805,6 +827,7 @@ export_images (context &c, const record &a)
       if (receiver->begin)
         {
           const auto chosen = receiver->begin (job.key, info.format, ids);
+          require_receiver ();
           list kept;
           for (const auto id : chosen)
             {
@@ -824,12 +847,14 @@ export_images (context &c, const record &a)
     {
       try
         {
-          return pin (c, v, originals, render_purpose::export_file);
+          auto input = pin (c, v, originals, render_purpose::export_file);
+          require_receiver ();
+          return input;
         }
       catch (const job_canceled &)
         {
-          if (receiver && receiver->end)
-            receiver->end (job.key, {});
+          if (auto active = job.receiver (c); active && active->end)
+            active->end (job.key, {});
           throw;
         }
     };
@@ -863,7 +888,7 @@ export_images (context &c, const record &a)
           item.key
               = job.key + "/" + std::to_string (item.outcome.version.value);
           item.prior = find_handoff (c.store, item.key);
-          if (item.prior && item.prior->request.destination != job.destination)
+          if (item.prior && item.prior->request.destination != receiver->id)
             reject ("this key belongs to another destination");
         }
       naming.output.path = job.folder ? job.folder->path
@@ -920,12 +945,12 @@ export_images (context &c, const record &a)
                     = file_result{ file_status::failed, {}, error.what () };
               }
           }
-        return [=] (context &now) { return report (now, *next, true); };
+        return [=] (context &now) { return report (now, *next); };
       },
     [=] (context &now)
       {
         auto next = job;
-        return report (now, next, false);
+        return report (now, next);
       }
   };
 }
