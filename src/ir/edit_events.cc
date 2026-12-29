@@ -21,12 +21,26 @@ edit_events::subscribe (listener receive)
 }
 
 void
+edit_events::wake_after_publication (std::function<void ()> wake)
+{
+  if (publishing ())
+    wakes.push_back (std::move (wake));
+  else
+    wake ();
+}
+
+void
 edit_events::publish (edit_event event)
 {
   pending.push_back (std::move (event));
   if (pending.size () > 1)
     return;
 
+  const auto notify = [&]
+    {
+      for (auto &wake : std::exchange (wakes, {}))
+        wake ();
+    };
   try
     {
       while (!pending.empty ())
@@ -43,7 +57,9 @@ edit_events::publish (edit_event event)
   catch (...)
     {
       pending.clear ();
+      notify ();
       throw;
     }
+  notify ();
 }
 }

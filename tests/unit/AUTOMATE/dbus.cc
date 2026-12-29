@@ -107,9 +107,12 @@ _exercise (const profile &paths, GTestDBus *bus)
   work_queue workers;
   std::function<bool ()> poll;
   automation::main_pump pump ([&] { return poll (); });
-  command_service service (store, events, workers,
-                           { .wake = [&] { pump.wake (); } });
-  poll = [&] { return service.poll (); };
+  command_service service (store, events, workers, { .wake = pump.remote () });
+  poll = [&]
+    {
+      service.poll ();
+      return false;
+    };
   std::vector<version_id> shown;
   bool quit = false;
   dbus_host host{ .data_dir = "/data",
@@ -118,10 +121,17 @@ _exercise (const profile &paths, GTestDBus *bus)
                   .open = [&] (version_id id) { shown.push_back (id); } };
 #ifdef DT_LUA
   std::optional<automation::lua_runtime> lua;
-  lua.emplace (service, events,
-               automation::lua_options{ .message = [] (auto, const auto &) {},
-                                        .wake = [&] { pump.wake (); } });
-  poll = [&] { return (lua && lua->poll ()) || service.poll (); };
+  lua.emplace (
+      service, events,
+      automation::lua_options{ .message = [] (auto, const auto &) {},
+                               .wake = [&] { pump.wake_scripts (); } });
+  poll = [&]
+    {
+      if (lua)
+        return lua->poll ();
+      service.poll ();
+      return false;
+    };
   host.lua = [&] (const std::string &code, auto receive)
     { lua->run_string (code, std::move (receive)); };
 #endif

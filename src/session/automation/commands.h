@@ -112,7 +112,9 @@ struct service_options
       execution{}; // shares a desktop's caches and memory limits
   const browse_session *collection = nullptr; // the filter shown by a desktop
   std::function<std::optional<live_document> (version_id)> live{};
-  std::function<void ()> wake{}; // accepted work now needs poll
+  // schedule a later owner poll without throwing, including from a worker
+  // after shutdown. never capture the service or its clients by reference
+  std::function<void ()> wake{};
 };
 
 struct context
@@ -121,6 +123,7 @@ struct context
   edit_events &events;
   const service_options &options;
   std::map<std::string, destination, std::less<>> &destinations;
+  std::stop_token stop;
 };
 
 // confined to the thread that owns the catalog connection and its events
@@ -134,51 +137,30 @@ public:
   ~command_service ();
   command_service (const command_service &) = delete;
 
-  // exactly one reply per request. a request made while an event is being
-  // published waits for poll, and its targets are checked when it runs.
+  // exactly one reply per request. receivers and observers must not throw
+  // requests made while publishing events wait and check targets when run
   void submit (std::string name, record arguments, receiver receive);
   // for callers that can block. not available to event receivers.
   reply run (std::string name, record arguments);
-  // deliver finished work. returns whether any accepted request is
-  // outstanding.
+  // deliver finished work. true until the last reply and observer return
   bool poll ();
+  // cancel affects already submitted commands. stop also closes admission.
+  // keep polling to finish accounting for published work before teardown
   void cancel ();
+  void stop ();
 
   // one observer hears every reply after its requester, for requests from any
   // client
-  void
-  observe (
-      std::function<void (const std::string &name, const reply &)> receiver)
-  {
-    observer = std::move (receiver);
-  }
+  void observe (
+      std::function<void (const std::string &name, const reply &)> receiver);
 
-  bool
-  read_only () const
-  {
-    return options.read_only;
-  }
+  bool read_only () const;
   void add_destination (destination receiver);
   void remove_destination (std::string_view id);
 
 private:
-  struct request
-  {
-    std::string name;
-    record arguments;
-    receiver receive;
-  };
-  struct running;
-  void start (request call);
-  void settle (running item);
-  void drain ();
-
-  service_options options;
-  std::function<void (const std::string &, const reply &)> observer;
-  std::map<std::string, destination, std::less<>> destinations;
-  context state;
-  work_queue &workers;
-  std::deque<request> waiting;
-  std::vector<running> active;
+  // the requester can close its owner while receiving the last answer
+  struct core;
+  std::shared_ptr<core> data;
 };
 }

@@ -609,7 +609,7 @@ hand_off (context &c, const export_job &job, const export_item &item,
 }
 
 reply
-report (context &c, export_job &job, std::stop_token stop, bool started)
+report (context &c, export_job &job, bool started)
 {
   reply result;
   list items;
@@ -629,13 +629,15 @@ report (context &c, export_job &job, std::stop_token stop, bool started)
                && o.file->status == file_status::delivered && !o.handoff)
         {
           // without a receiver nothing was sent, so there is nothing to record
-          if (found == c.destinations.end ())
+          if (c.stop.stop_requested ())
+            canceled = true;
+          else if (found == c.destinations.end ())
             message = "the destination was removed";
           else
             try
               {
                 o.handoff
-                    = hand_off (c, job, item, i + 1, found->second, stop);
+                    = hand_off (c, job, item, i + 1, found->second, c.stop);
               }
             catch (const job_canceled &)
               {
@@ -650,8 +652,8 @@ report (context &c, export_job &job, std::stop_token stop, bool started)
         }
       if (!job.folder && o.file)
         entry.emplace ("path", o.path.string ());
-      if (job.destination.empty () && std::holds_alternative<photo> (item.from)
-          && o.file && o.file->status == file_status::delivered)
+      if (!job.folder && std::holds_alternative<photo> (item.from) && o.file
+          && o.file->status == file_status::delivered)
         exported.push_back (o.version);
       if (!o.handoff || o.file)
         {
@@ -784,6 +786,7 @@ export_images (context &c, const record &a)
       receiver = &found->second;
       if (receiver->supports && !receiver->supports (info.format))
         reject (job.destination + " does not accept " + info.name);
+      check_canceled (c.stop);
       job.key = get<std::string> (a, "key");
       if (job.key.empty ())
         {
@@ -817,11 +820,23 @@ export_images (context &c, const record &a)
     reject ("a key needs a destination");
 
   original_bindings originals;
+  const auto prepare = [&] (const value &v)
+    {
+      try
+        {
+          return pin (c, v, originals, render_purpose::export_file);
+        }
+      catch (const job_canceled &)
+        {
+          if (receiver && receiver->end)
+            receiver->end (job.key, {});
+          throw;
+        }
+    };
   std::set<fs::path> paths;
   for (const auto &v : requested)
     {
-      export_item item{ v,
-                        pin (c, v, originals, render_purpose::export_file) };
+      export_item item{ v, prepare (v) };
       library_item facts{};
       fs::path file;
       auto naming = settings;
@@ -905,12 +920,12 @@ export_images (context &c, const record &a)
                     = file_result{ file_status::failed, {}, error.what () };
               }
           }
-        return [=] (context &now) { return report (now, *next, stop, true); };
+        return [=] (context &now) { return report (now, *next, true); };
       },
     [=] (context &now)
       {
         auto next = job;
-        return report (now, next, {}, false);
+        return report (now, next, false);
       }
   };
 }

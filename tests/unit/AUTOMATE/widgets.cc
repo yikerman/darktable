@@ -37,16 +37,15 @@ struct desktop
 
   desktop ()
   {
-    service.emplace (
-        store, events, workers,
-        automation::service_options{ .collection = &browse,
-                                     .wake = [this] { pump.wake (); } });
+    service.emplace (store, events, workers,
+                     automation::service_options{ .collection = &browse,
+                                                  .wake = pump.remote () });
     lua.emplace (*service, events,
                  automation::lua_options{
                      .message = [this] (auto, const std::string &text)
                        { errors.push_back (text); },
-                     .wake = [this] { pump.wake (); } });
-    poll = [this] { return lua->poll () || service->poll (); };
+                     .wake = [this] { pump.wake_scripts (); } });
+    poll = [this] { return lua->poll (); };
     view.emplace (*lua,
                   automation::lua_desktop_host{
                       .browse = &browse,
@@ -94,7 +93,7 @@ struct desktop
   void
   settle ()
   {
-    wait ([this] { return !poll (); });
+    wait ([this] { return !poll () && !service->poll (); });
   }
 };
 

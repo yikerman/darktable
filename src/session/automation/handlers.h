@@ -17,7 +17,9 @@ using finish = std::function<reply (context &)>;
 struct work
 {
   std::function<finish (std::stop_token)> run;
-  finish canceled{}; // undoes what the handler prepared if run never starts
+  // a durable action must settle even after cancellation. provide its
+  // alternative settlement when the worker never returned one
+  finish canceled{};
 };
 using step = std::variant<reply, work>;
 using handler = step (*) (context &, const record &);

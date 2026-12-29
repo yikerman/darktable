@@ -45,11 +45,15 @@ class edit_events
   using listener = std::function<void (const edit_event &)>;
   std::vector<std::weak_ptr<const listener>> listeners;
   std::deque<edit_event> pending;
+  std::vector<std::function<void ()>> wakes;
 
 public:
   using subscription = std::shared_ptr<const listener>;
   [[nodiscard]] subscription subscribe (listener receive);
   void publish (edit_event event);
+  // a nested main loop can consume a wake before publication finishes
+  // only schedule a later turn here, without throwing
+  void wake_after_publication (std::function<void ()> wake);
   // a change requested by a receiver must wait until every receiver has seen
   // this one
   bool

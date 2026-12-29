@@ -13,6 +13,7 @@
 #include "session/automation/handlers.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <limits>
 
@@ -119,7 +120,10 @@ _ids (std::span<const version_info> versions)
 static std::optional<live_document>
 _live (context &c, version_id id)
 {
-  return c.options.live ? c.options.live (id) : std::nullopt;
+  check_canceled (c.stop);
+  auto live = c.options.live ? c.options.live (id) : std::nullopt;
+  check_canceled (c.stop);
+  return live;
 }
 
 void
@@ -1161,66 +1165,106 @@ commands ()
   return result;
 }
 
-struct command_service::running
+struct command_service::core
 {
-  job<finish> task;
-  request call;
-  finish canceled;
+  struct request
+  {
+    std::string name;
+    record arguments;
+    receiver receive;
+    std::stop_token stop;
+  };
+  struct running
+  {
+    job<finish> task;
+    request call;
+    finish canceled;
+  };
+
+  using listener = std::function<void (const std::string &, const reply &)>;
+  catalog_store &store;
+  edit_events &events;
+  work_queue &workers;
+  service_options options;
+  std::map<std::string, destination, std::less<>> destinations;
+  std::shared_ptr<const listener> observer;
+  std::deque<request> waiting;
+  std::vector<running> active;
+  std::size_t outstanding = 0;
+  // a worker can be finished while its owner still has a commit to make
+  std::stop_source generation;
+  std::shared_ptr<std::atomic<std::uint64_t>> ready
+      = std::make_shared<std::atomic<std::uint64_t>> ();
+
+  core (catalog_store &store, edit_events &events, work_queue &workers,
+        service_options settings)
+      : store (store), events (events), workers (workers),
+        options (std::move (settings))
+  {
+    if (!options.execution)
+      options.execution = std::make_shared<render_dispatch> ();
+  }
+
+  void
+  answer (request &call, const reply &result)
+  {
+    call.receive (result);
+    if (auto notify = observer)
+      (*notify) (call.name, result);
+    --outstanding;
+  }
+
+  void settle (running item);
+  void start (request call);
+  void drain ();
+  bool poll ();
+
+  void
+  cancel (bool closing)
+  {
+    if (!generation.request_stop ())
+      return;
+    if (!closing)
+      generation = std::stop_source{};
+    for (const auto &item : active)
+      item.task.cancel ();
+  }
 };
 
-command_service::command_service (catalog_store &store, edit_events &events,
-                                  work_queue &queue, service_options settings)
-    : options (std::move (settings)),
-      state{ store, events, options, destinations }, workers (queue)
-{
-  if (!options.execution)
-    options.execution = std::make_shared<render_dispatch> ();
-}
-
-command_service::~command_service ()
-{
-  // accepted work still reports how it ended. nothing new starts.
-  cancel ();
-  for (auto &item : std::exchange (waiting, {}))
-    item.receive ({ outcome::canceled, {}, "canceled" });
-  while (!active.empty ())
-    {
-      auto item = std::move (active.front ());
-      active.erase (active.begin ());
-      settle (std::move (item));
-    }
-}
-
 void
-command_service::settle (running item)
+command_service::core::settle (running item)
 {
+  context now{ store, events, options, destinations, item.call.stop };
   const auto result = guarded (
       [&]
         {
+          finish complete;
           try
             {
-              return item.task.get () (state);
+              complete = item.task.get ();
             }
           catch (const job_canceled &)
             {
               if (!item.canceled)
                 throw;
-              return item.canceled (state);
+              return item.canceled (now);
             }
+          if (!item.canceled)
+            check_canceled (now.stop);
+          return complete (now);
         });
-  item.call.receive (result);
-  if (observer)
-    observer (item.call.name, result);
+  answer (item.call, result);
 }
 
 void
-command_service::start (request call)
+command_service::core::start (request call)
 {
   std::optional<job<finish>> task;
   finish canceled;
   auto result = guarded (
       [&] () -> reply
         {
+          check_canceled (call.stop);
           const auto &entries = table ();
           const auto found = std::ranges::find (
               entries, call.name,
@@ -1252,102 +1296,162 @@ command_service::start (request call)
             if (p.required && !call.arguments.contains (p.name))
               reject (call.name + " requires " + p.name);
 
-          auto next = found->run (state, call.arguments);
+          context now{ store, events, options, destinations, call.stop };
+          auto next = found->run (now, call.arguments);
           if (auto *done = std::get_if<reply> (&next))
             return std::move (*done);
           auto &pending = std::get<work> (next);
-          task = workers.submit (std::move (pending.run));
+          if (!call.stop.stop_requested ())
+            task = workers.submit (std::move (pending.run),
+                                   [ready = ready, wake = options.wake]
+                                     {
+                                       ++*ready;
+                                       ready->notify_all ();
+                                       if (wake)
+                                         wake ();
+                                     });
           if (task)
             canceled = std::move (pending.canceled);
           else if (pending.canceled)
-            return pending.canceled (state);
+            return pending.canceled (now);
           else
-            throw rejection (outcome::canceled, "the application is closing");
+            throw job_canceled{};
           return {};
         });
-  if (!task)
-    {
-      call.receive (result);
-      if (observer)
-        observer (call.name, result);
-      return;
-    }
-  active.push_back (
-      { std::move (*task), std::move (call), std::move (canceled) });
-  if (options.wake)
-    options.wake ();
+  if (task)
+    active.push_back (
+        { std::move (*task), std::move (call), std::move (canceled) });
+  else
+    answer (call, result);
 }
 
 void
-command_service::submit (std::string name, record arguments, receiver receive)
+command_service::core::drain ()
 {
-  request call{ std::move (name), std::move (arguments), std::move (receive) };
-  const bool first = waiting.empty ();
-  waiting.push_back (std::move (call));
-  // requests made by receivers of this one run after it, in order
-  if (first)
-    drain ();
-  else if (options.wake)
-    options.wake ();
-}
-
-void
-command_service::drain ()
-{
-  while (!waiting.empty () && !state.events.publishing ())
+  while (!waiting.empty () && !events.publishing ())
     {
       auto call = std::move (waiting.front ());
       waiting.pop_front ();
       start (std::move (call));
     }
-  if (!waiting.empty () && options.wake)
-    options.wake ();
+  if (waiting.size () == 1 && options.wake)
+    events.wake_after_publication (options.wake);
+}
+
+bool
+command_service::core::poll ()
+{
+  const auto finished = [] (const running &r)
+    {
+      const auto status = r.task.status ();
+      return status != job_status::accepted && status != job_status::running;
+    };
+  if (events.publishing ())
+    {
+      if (options.wake
+          && (!waiting.empty () || std::ranges::any_of (active, finished)))
+        events.wake_after_publication (options.wake);
+      return outstanding != 0;
+    }
+  for (;;)
+    {
+      auto item = std::ranges::find_if (active, finished);
+      if (item == active.end ())
+        break;
+      // an answer can submit, cancel or poll other requests
+      auto done = std::move (*item);
+      active.erase (item);
+      settle (std::move (done));
+    }
+  drain ();
+  return outstanding != 0;
+}
+
+command_service::command_service (catalog_store &store, edit_events &events,
+                                  work_queue &queue, service_options settings)
+    : data (
+          std::make_shared<core> (store, events, queue, std::move (settings)))
+{
+}
+
+command_service::~command_service ()
+{
+  stop ();
+  for (auto &call : std::exchange (data->waiting, {}))
+    data->answer (call, { outcome::canceled, {}, "canceled" });
+  while (!data->active.empty ())
+    {
+      auto item = std::move (data->active.front ());
+      data->active.erase (data->active.begin ());
+      data->settle (std::move (item));
+    }
+  data->observer.reset ();
+}
+
+void
+command_service::submit (std::string name, record arguments, receiver receive)
+{
+  const auto owner = data;
+  core::request call{ std::move (name), std::move (arguments),
+                      std::move (receive), owner->generation.get_token () };
+  ++owner->outstanding;
+  if (call.stop.stop_requested ())
+    return owner->answer (call, { outcome::canceled, {}, "canceled" });
+  owner->waiting.push_back (std::move (call));
+  owner->drain ();
 }
 
 bool
 command_service::poll ()
 {
-  if (state.events.publishing ())
-    return true;
-  for (std::size_t i = 0; i < active.size ();)
-    {
-      const auto status = active[i].task.status ();
-      if (status == job_status::accepted || status == job_status::running)
-        {
-          ++i;
-          continue;
-        }
-      // a receiver can submit more work, so detach this entry first
-      auto item = std::move (active[i]);
-      active.erase (active.begin () + i);
-      settle (std::move (item));
-    }
-  drain ();
-  return !active.empty () || !waiting.empty ();
+  const auto owner = data;
+  return owner->poll ();
 }
 
 reply
 command_service::run (std::string name, record arguments)
 {
-  if (state.events.publishing ())
+  const auto owner = data;
+  if (owner->events.publishing ())
     throw std::logic_error ("an event receiver must submit its request");
   auto result = std::make_shared<std::optional<reply>> ();
   submit (std::move (name), std::move (arguments),
           [=] (const reply &r) { *result = r; });
   while (!*result)
     {
-      poll ();
+      const auto seen = owner->ready->load ();
+      owner->poll ();
       if (!*result)
-        std::this_thread::sleep_for (std::chrono::milliseconds (1));
+        owner->ready->wait (seen);
     }
-  return **result;
+  return std::move (**result);
 }
 
 void
 command_service::cancel ()
 {
-  for (const auto &item : active)
-    item.task.cancel ();
+  data->cancel (false);
+}
+
+void
+command_service::stop ()
+{
+  data->cancel (true);
+}
+
+void
+command_service::observe (core::listener receiver)
+{
+  data->observer
+      = receiver
+            ? std::make_shared<const core::listener> (std::move (receiver))
+            : nullptr;
+}
+
+bool
+command_service::read_only () const
+{
+  return data->options.read_only;
 }
 
 void
@@ -1356,14 +1460,15 @@ command_service::add_destination (destination receiver)
   if (receiver.id.empty () || !receiver.store)
     throw std::invalid_argument ("incomplete destination");
   const auto id = receiver.id;
-  if (!destinations.emplace (id, std::move (receiver)).second)
+  if (!data->destinations.emplace (id, std::move (receiver)).second)
     throw std::invalid_argument ("destination already registered");
 }
 
 void
 command_service::remove_destination (std::string_view id)
 {
-  if (const auto it = destinations.find (id); it != destinations.end ())
-    destinations.erase (it);
+  if (const auto it = data->destinations.find (id);
+      it != data->destinations.end ())
+    data->destinations.erase (it);
 }
 }
