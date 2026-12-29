@@ -108,6 +108,65 @@ public:
   }
 };
 
+struct Distribution
+{
+  Expr mean, variance;
+};
+
+// the variance of a mixture includes the separation of its means.
+// subtracting squared moments loses real variance in near-flat regions
+Distribution
+_mix (Distribution a, Distribution b, Expr t)
+{
+  const Expr delta = b.mean - a.mean;
+  return { strict_float (a.mean + t * delta),
+           strict_float ((1.f - t) * a.variance + t * b.variance
+                         + t * (1.f - t) * delta * delta) };
+}
+
+Func
+_statistics (const Target &target, Func source, Expr extent,
+             const dt::Gaussian &gaussian)
+{
+  Var x, y, c;
+  Func scan, result;
+  RDom seed (-1, 1), r (0, extent);
+  const Expr end = extent - 1;
+  const auto sample = [&] (Expr row) -> Distribution
+    { return { source (x, row, 0), source (x, row, 1) }; };
+  const auto start = sample (select (c == 0, 0, end));
+  scan (x, y, c) = Tuple (undef<float> (), undef<float> (), undef<float> (),
+                          undef<float> ());
+  scan (x, seed, c)
+      = Tuple (start.mean, start.variance, start.mean, start.variance);
+
+  // the Deriche impulse is k (1 + alpha |i|) q^|i|, q = exp(-alpha).
+  // each normalized tail, starting one sample away, is a mixture of
+  // the exponential average E and E applied twice. its first weight
+  // is a2 / tail_mass, which determines the mixture before the last E
+  const Expr k = gaussian.coefficients[0],
+             d = 1.f + .5f * gaussian.coefficients[4];
+  const Expr mix
+      = 1.f - gaussian.coefficients[2] / (d * gaussian.coefficients[7]);
+  const auto previous = scan (x, r - 1, c);
+  const Distribution first{ previous[0], previous[1] },
+      tail{ previous[2], previous[3] };
+  const Expr row = max (r - 1, 0);
+  const auto pixel = sample (select (c == 0, row, end - row));
+  const auto next = _mix (first, pixel, d);
+  const auto sum = _mix (tail, _mix (pixel, first, mix), d);
+  scan (x, r, c) = Tuple (next.mean, next.variance, sum.mean, sum.variance);
+
+  const auto a = scan (x, y, 0), b = scan (x, end - y, 1);
+  const auto sides = _mix ({ a[2], a[3] }, { b[2], b[3] }, .5f);
+  const auto full = _mix (sides, sample (y), k);
+  result (y, x, c) = select (c == 0, full.mean, full.variance);
+  scan.bound (c, 0, 2);
+  dt::Gaussian::schedule_columns (target, result, { scan }, 2, seed, r);
+  dt::Gaussian::store_sum (target, result, 2);
+  return result;
+}
+
 template <bool Quantized> class Eigf : public Generator<Eigf<Quantized>>
 {
 public:
@@ -124,23 +183,32 @@ public:
   {
     Var x, y, c;
     const Target device_target = this->get_target ();
-    constexpr int channels = Quantized ? 4 : 2;
     const Expr value = input (x, y, 0);
     Func guide, moments, statistics;
-    // EIGF quantizes the full image before reducing the guide
-    guide (x, y, c) = _quantize (value, quantization);
     const Func signal = dt::resize_grid (input, input, grid);
     const Expr s = signal (x, y, 0);
-    const Expr g
-        = Quantized ? dt::resize_grid (guide, input, grid) (x, y, 0) : s;
-    moments (x, y, c) = mux (c, { g, g * g, s, s * g });
-    dt::schedule_channels (device_target, moments, x, y, c, channels);
-    const Func mean = gaussian.blur (device_target, grid, moments, channels);
-    const Expr G = mean (x, y, 0), S = mean (x, y, channels - 2);
-    // form the variance on the reduced grid before interpolating it
-    statistics (x, y, c) = mux (c, { G, mean (x, y, 1) - G * G, S,
-                                     mean (x, y, channels - 1) - G * S });
-    dt::schedule_channels (device_target, statistics, x, y, c, channels);
+    if constexpr (Quantized)
+      {
+        // EIGF quantizes the full image before reducing the guide
+        guide (x, y, c) = _quantize (value, quantization);
+        const Expr g = dt::resize_grid (guide, input, grid) (x, y, 0);
+        moments (x, y, c) = mux (c, { g, g * g, s, s * g });
+        dt::schedule_channels (device_target, moments, x, y, c, 4);
+        const Func mean = gaussian.blur (device_target, grid, moments, 4);
+        const Expr G = mean (x, y, 0), S = mean (x, y, 2);
+        statistics (x, y, c) = mux (
+            c, { G, mean (x, y, 1) - G * G, S, mean (x, y, 3) - G * S });
+        dt::schedule_channels (device_target, statistics, x, y, c, 4);
+      }
+    else
+      {
+        moments (x, y, c) = select (c == 0, s, 0.f);
+        dt::schedule_channels (device_target, moments, x, y, c, 2);
+        const Func vertical
+            = _statistics (device_target, moments, grid.height, gaussian);
+        statistics
+            = _statistics (device_target, vertical, grid.width, gaussian);
+      }
     const Func full = dt::resize_grid (statistics, grid, output);
     const Expr avg = full (x, y, 0);
     const Expr norm = max (avg * value, 1e-6f);
@@ -151,9 +219,13 @@ public:
         const Expr other = max (full (x, y, 2) * guide (x, y, 0), 1e-6f);
         covariance = full (x, y, 3) / sqrt (norm * other);
       }
-    const Expr a = covariance / (variance + feathering);
-    output (x, y, c)
-        = _blend (value, a, full (x, y, channels - 2) - a * avg, average);
+    const Expr denominator = variance + feathering;
+    const Expr a = covariance / denominator;
+    // a can round to one in deep shadows while (1 - a) * avg
+    // still contributes as much as the pixel at each pass
+    const Expr b = Quantized ? full (x, y, 2) - a * avg
+                             : (feathering / denominator) * avg;
+    output (x, y, c) = _blend (value, a, b, average);
 
     output.dim (2).set_bounds (0, 1).set_stride (1);
     dt::schedule_channels (device_target, output, x, y, c, 1);

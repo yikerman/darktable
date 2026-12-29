@@ -9,6 +9,8 @@
 
 #include "model_grid.h"
 
+#include <initializer_list>
+
 namespace dt
 {
 struct LabClamp
@@ -76,12 +78,27 @@ struct Gaussian
     result (y, x, c)
         = forward (x, y - origin, c) + backward (x, end - y, c + channels);
 
-    Var xi;
     forward.bound (c, 0, channels);
     backward.bound (c, channels, channels);
+    schedule_columns (target, result, { forward, backward }, channels, seed,
+                      r);
+    if (target.has_gpu_feature ())
+      for (int i : { 0, 1 })
+        backward.update (i).compute_with (forward.update (i), x);
+    return result;
+  }
+
+  static void
+  schedule_columns (const Halide::Target &target, Halide::Func result,
+                    std::initializer_list<Halide::Func> scans, int channels,
+                    Halide::RDom seed, Halide::RDom r)
+  {
+    using namespace Halide;
+    const auto axes = result.args ();
+    Var y = axes[0], x = axes[1], c = axes[2], xi;
     if (target.has_gpu_feature ())
       {
-        for (Func scan : { forward, backward })
+        for (Func scan : scans)
           {
             scan.compute_root ();
             scan.update (0)
@@ -95,8 +112,6 @@ struct Gaussian
                 .gpu_blocks (x, c)
                 .gpu_threads (xi);
           }
-        for (int i : { 0, 1 })
-          backward.update (i).compute_with (forward.update (i), x);
       }
     else
       {
@@ -109,7 +124,7 @@ struct Gaussian
             .reorder (c, y, xi, x)
             .unroll (c)
             .parallel (x);
-        for (Func scan : { forward, backward })
+        for (Func scan : scans)
           {
             scan.compute_at (result, x);
             scan.update (0)
@@ -120,7 +135,6 @@ struct Gaussian
                 x, lanes, TailStrategy::GuardWithIf);
           }
       }
-    return result;
   }
 
   // the CPU scan already stores the sum of both directions. On the GPU

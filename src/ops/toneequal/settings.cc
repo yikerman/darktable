@@ -50,10 +50,12 @@ _memory (const s &p, const operation_frame &frame)
       m.managed_bytes_per_pixel *= 2;
       if (p.guided () && p.iterations > 1)
         m.managed_bytes_per_pixel += sizeof (float);
-      // moments, a transposed pass, and the paired scans plus their seeds
-      const int channels = p.guided () || p.quantization != 0 ? 4 : 2;
-      m.fixed_bytes += sizeof (float) * channels
-                       * (4 * size + 4 * std::max (g.width, g.height));
+      // each scan carries four values. the unquantized EIGF needs one
+      // seed per direction and only two channels between passes
+      const bool paired = !p.guided () && p.quantization == 0;
+      const std::size_t longest = std::max (g.width, g.height);
+      const auto scans = 2 * 4 * (size + (paired ? 1 : 2) * longest);
+      m.fixed_bytes += sizeof (float) * (scans + 2 * (paired ? 2 : 4) * size);
     }
   return m;
 }

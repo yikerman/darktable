@@ -10,6 +10,7 @@
 #include "tests/unit/support/edits.h"
 #include "tests/unit/support/operations.h"
 
+#include <algorithm>
 #include <cmath>
 #include <format>
 #include <numeric>
@@ -101,6 +102,109 @@ _settings ()
 constexpr pixel_rect frame{ -3, 2, 8, 4 };
 constexpr sample_format rgba{ color_model::rgb, channel_role::alpha };
 
+// sum the unit-sigma impulse k (1 + alpha i) exp(-alpha i) beyond
+// the edge, with constant continuation (gaussian.c:40-61)
+double
+_tail (int distance = 1)
+{
+  constexpr double alpha = 1.695;
+  const double e = std::exp (-alpha);
+  const double k = (1 - e) * (1 - e) / (1 + 2 * alpha * e - e * e);
+  return k * std::exp (-alpha * distance) / (1 - e)
+         * (1 + alpha * (distance + e / (1 - e)));
+}
+
+double
+_fit (double x, double mean, double variance, double feathering)
+{
+  const double norm = std::max (x * mean, 1e-6);
+  return x + (mean - x) / (1 + feathering * variance / norm);
+}
+
+image_buffer
+_guide (backend target, const image_buffer &input, const toneequal_settings &p)
+{
+  const auto r = run_device (
+      target, memory_budget (SIZE_MAX), {},
+      [&] (device_chain &chain)
+        {
+          return toneequal_guide (chain, input, p, cases::context_of (input));
+        });
+  _check (r.stats.target == target && r.pixels.grid () == input.grid ());
+  return r.pixels;
+}
+
+void
+_shadow_edge (backend target)
+{
+  const double w = _tail ();
+  toneequal_settings p{ .method = toneequal_method::value,
+                        .iterations = 11,
+                        .feathering = .5f,
+                        .contrast_boost = 12 };
+  p.bands[1] = 2;
+  for (float highlight : { 2.f, 1e9f })
+    {
+      auto input = image_buffer::allocate ({ 0, 0, 2, 1 }, rgba);
+      for (int x : { 0, 1 })
+        {
+          input (x, 0, 0) = x ? highlight : .03125f;
+          input (x, 0, 1) = -.25f;
+          input (x, 0, 2) = 0;
+          input (x, 0, 3) = .75f;
+        }
+      double lo = 0x1p-16, hi = (highlight - .0625) * 4096 + .0625;
+      for (int i = 0; i < p.iterations; ++i)
+        {
+          const double variance = w * (1 - w) * (hi - lo) * (hi - lo);
+          const auto smooth = [&] (double x, double other)
+            {
+              return _fit (x, std::lerp (x, other, w), variance, p.feathering);
+            };
+          const double next = smooth (lo, hi);
+          hi = smooth (hi, lo);
+          lo = next;
+        }
+      const auto guide = _guide (target, input, p);
+      _check (std::abs (guide (0, 0, 0) / lo - 1) < 1e-5);
+      _check (std::abs (guide (1, 0, 0) / hi - 1) < 1e-5);
+      const auto result
+          = cases::apply (p, input, target, memory_budget (SIZE_MAX));
+      const double gain = toneequal_curve (p) (std::log2 (lo));
+      _check (result.stats.target == target);
+      _check (std::abs (result.pixels (0, 0, 1) + .25 * gain) < 1e-5);
+    }
+}
+
+void
+_skipped_shadow (backend target)
+{
+  // the model samples only the first and fifth columns. even a tiny
+  // difference between them changes the fit at the unsampled shadow
+  const toneequal_settings p{ .method = toneequal_method::value,
+                              .blending = 100,
+                              .feathering = 10000 };
+  const double w = _tail ();
+  for (float right : { .13f, .13013f, .13026f, .13039f })
+    {
+      auto input = image_buffer::allocate (frame, rgba);
+      constexpr float left = .13f;
+      for (int y = 2; y < 6; ++y)
+        for (int x = -3; x < 5; ++x)
+          {
+            input (x, y, 0) = x == -2 ? 0 : x < 1 ? left : right;
+            input (x, y, 1) = input (x, y, 2) = 0;
+            input (x, y, 3) = 1;
+          }
+      const double step = right - left;
+      const double mean = left + (.25 + .5 * w) * step;
+      const double variance = w * (1 - w) * step * step;
+      const double expected = _fit (0x1p-16, mean, variance, p.feathering);
+      const auto guide = _guide (target, input, p);
+      _check (std::abs (guide (-2, 2, 0) - expected) < 1e-6);
+    }
+}
+
 void
 _filters (backend target)
 {
@@ -115,13 +219,7 @@ _filters (backend target)
       }
   const auto context = cases::context_of (input);
   const auto guide = [&] (const toneequal_settings &p)
-    {
-      auto r = run_device (
-          target, memory_budget (SIZE_MAX), {}, [&] (device_chain &chain)
-            { return toneequal_guide (chain, input, p, context); });
-      _check (r.stats.target == target && r.pixels.grid () == input.grid ());
-      return r.pixels;
-    };
+    { return _guide (target, input, p); };
   for (int m = 0; m < 5; ++m)
     for (float step : { 0.f, .65f })
       {
@@ -178,6 +276,15 @@ _filters (backend target)
   _check (std::abs (smooth (-3, 2, 0)
                     - (avg + (.03125 - avg) * variance / (variance + 1)))
           < 1e-6);
+  const auto eigf = guide ({ .method = toneequal_method::value });
+  for (int x = -3; x <= 0; ++x)
+    {
+      const double w = _tail (1 - x);
+      constexpr double step = .875 - .03125;
+      const double fit
+          = _fit (.03125, .03125 + w * step, w * (1 - w) * step * step, 1);
+      _check (std::abs (eigf (x, 2, 0) - fit) < 1e-6);
+    }
   auto bright = image_buffer::allocate ({ 0, 0, 20, 20 }, rgba);
   for (int y = 0; y < 20; ++y)
     for (int x = 0; x < 20; ++x)
@@ -290,4 +397,6 @@ main (int argc, char **argv)
   _settings ();
   _estimators (target);
   _filters (target);
+  _shadow_edge (target);
+  _skipped_shadow (target);
 }
