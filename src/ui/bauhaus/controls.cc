@@ -93,6 +93,18 @@ struct control : std::enable_shared_from_this<control>
     return std::clamp (bounds.quantize (std::lerp (lo, hi, v)), lo, hi);
   }
 
+  double
+  track_width () const
+  {
+    return std::max (1., gtk_widget_get_width (track) - 2 * margin);
+  }
+
+  double
+  header_midpoint () const
+  {
+    return gtk_widget_get_height (GTK_WIDGET (title)) / 2.;
+  }
+
   void
   check (const std::vector<double> &v) const
   {
@@ -277,8 +289,7 @@ struct control : std::enable_shared_from_this<control>
     // distinguishes the two edges (dtgtk/gradientslider.c:291-317)
     const bool top = sample.y <= gtk_widget_get_height (track) * .5;
     const bool paired = band ();
-    const auto width
-        = std::max (1., gtk_widget_get_width (track) - 2 * margin);
+    const auto width = track_width ();
     const auto rank = [&] (std::size_t i)
       {
         return std::pair{ paired && upper (i) != top,
@@ -295,18 +306,15 @@ struct control : std::enable_shared_from_this<control>
   void
   drag (drag_phase phase, pointer_sample sample, bool header)
   {
-    const double width
-        = std::max (1., gtk_widget_get_width (track) - 2 * margin);
+    const auto width = track_width ();
     if (phase == drag_phase::begin)
       {
         complete_click ();
         gtk_widget_grab_focus (track);
         start_x = sample.x;
         moved = false;
-        relative = sample.modifiers
-                   || (header
-                       && sample.y < gtk_widget_get_height (GTK_WIDGET (title))
-                                         * .5);
+        relative
+            = sample.modifiers || (header && sample.y < header_midpoint ());
         select (sample);
         begin ();
       }
@@ -452,6 +460,46 @@ struct control : std::enable_shared_from_this<control>
     if (!bounds.suffix.empty ())
       number += _ (bounds.suffix.c_str ());
     return number;
+  }
+
+  bool
+  tooltip (GtkWidget *box, int x, int y, bool keyboard, GtkTooltip *tip) const
+  {
+    graphene_rect_t rect;
+    if (keyboard || !initial.empty ()
+        || !gtk_widget_compute_bounds (track, box, &rect) || x < rect.origin.x
+        || x >= rect.origin.x + rect.size.width)
+      return false;
+
+    const auto position = (x - rect.origin.x - margin) / track_width ();
+    const char *base = gtk_widget_get_tooltip_markup (box);
+    std::string markup = base ? base : "";
+    if (y >= rect.origin.y - header_midpoint ()
+        && y < rect.origin.y + rect.size.height && position >= 0
+        && position <= 1)
+      {
+        g_autofree char *formatted = g_markup_printf_escaped (
+            "<b>%s</b>", format (at (position)).c_str ());
+        if (!markup.empty ())
+          markup += '\n';
+        markup += formatted;
+      }
+    const auto [lo, hi] = track_limits ();
+    if ((position <= .1 || position >= .9)
+        && (lo != bounds.min || hi != bounds.max))
+      {
+        g_autofree char *guidance = g_markup_printf_escaped (
+            _ ("%sright-click to type a specific value between <b>%s</b> and "
+               "<b>%s</b>"
+               "\nor hold ctrl+shift while dragging to ignore soft limits."),
+            markup.empty () ? "" : "\n\n", format (bounds.min).c_str (),
+            format (bounds.max).c_str ());
+        markup += guidance;
+      }
+    if (markup.empty ())
+      return false;
+    gtk_tooltip_set_markup (tip, markup.c_str ());
+    return true;
   }
 
   bool
@@ -1036,6 +1084,11 @@ range (const char *label, limits bounds, std::vector<double> reset,
   gtk_widget_set_hexpand (state->track, true);
   gtk::on (state->track, "state-flags-changed", _state_changed);
   gtk_box_append (GTK_BOX (body), state->track);
+  gtk_widget_set_has_tooltip (box, true);
+  gtk::on (
+      box, "query-tooltip",
+      [state] (GtkWidget *self, int x, int y, bool keyboard, GtkTooltip *tip)
+        { return state->tooltip (self, x, y, keyboard, tip); });
 
   state->popup = GTK_POPOVER (gtk_popover_new ());
   gtk_popover_set_has_arrow (state->popup, false);
