@@ -89,6 +89,9 @@ changes (where available).
 
 ## Other Changes
 
+- Keep earlier removals from the library when closing the desktop during
+  a later question in the same batch.
+
 - Keep the film stock chooser open when refreshing the available choices.
 
 - Keep installed Spektrafilm data with the edit, including when exporting
