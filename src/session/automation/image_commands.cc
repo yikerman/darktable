@@ -50,11 +50,13 @@ using source = std::variant<photo, fs::path>;
 
 source
 pin (context &c, const value &v, original_bindings &originals,
-     const list *changes = nullptr)
+     render_purpose purpose, const list *changes = nullptr)
 {
   if (const auto *path = v.as<std::string> ())
     return fs::path (*path);
-  auto image = capture (c, target (c, v), originals);
+  auto image = capture (c, target (c, v), originals, purpose);
+  if (purpose == render_purpose::export_file)
+    require_revision (v, image.version);
   const auto adding = [] (const value &step)
     {
       const auto *entry = step.as<record> ();
@@ -191,7 +193,8 @@ step
 render (context &c, const record &a)
 {
   original_bindings originals;
-  auto from = pin (c, a.at ("photo"), originals, find<list> (a, "changes"));
+  auto from = pin (c, a.at ("photo"), originals, render_purpose::preview,
+                   find<list> (a, "changes"));
   const auto delivery = preview (a, 1024);
   return work{
     [=, engine = c.options.execution] (std::stop_token stop) -> finish
@@ -228,7 +231,8 @@ step
 image_stats (context &c, const record &a)
 {
   original_bindings originals;
-  auto from = pin (c, a.at ("photo"), originals, find<list> (a, "changes"));
+  auto from = pin (c, a.at ("photo"), originals, render_purpose::preview,
+                   find<list> (a, "changes"));
   const auto delivery = preview (a, 512);
   return work{
     [=, engine = c.options.execution] (std::stop_token stop) -> finish
@@ -525,7 +529,6 @@ struct export_item
 {
   value image;
   source from;
-  std::optional<revision_id> revision{};
   export_output output{};
   std::string key{};
   std::optional<handoff_record> prior{};
@@ -570,9 +573,10 @@ hand_off (context &c, const export_job &job, const export_item &item,
           std::size_t index, const destination &receiver, std::stop_token stop)
 {
   const auto &content = item.outcome.file->content.value ().bytes;
-  const handoff_request request{
-    item.key, receiver.id, { content.begin (), content.end () }, item.revision
-  };
+  const handoff_request request{ item.key,
+                                 receiver.id,
+                                 { content.begin (), content.end () },
+                                 std::get<photo> (item.from).version.head };
   if (item.prior && item.prior->request != request)
     reject ("this key names an earlier edit of the image, use another key");
   const handoff_destination send{
@@ -593,6 +597,7 @@ report (context &c, export_job &job, std::stop_token stop, bool started)
   reply result;
   list items;
   std::vector<batch_outcome> outcomes;
+  std::vector<version_id> exported;
   const auto found = c.destinations.find (job.destination);
   bool unknown = false, failed = false, canceled = false;
   for (std::size_t i = 0; i < job.items.size (); ++i)
@@ -628,6 +633,9 @@ report (context &c, export_job &job, std::stop_token stop, bool started)
         }
       if (!job.folder && o.file)
         entry.emplace ("path", o.path.string ());
+      if (job.destination.empty () && std::holds_alternative<photo> (item.from)
+          && o.file && o.file->status == file_status::delivered)
+        exported.push_back (o.version);
       if (!o.handoff || o.file)
         {
           entry.emplace ("file", status_name (o));
@@ -657,6 +665,19 @@ report (context &c, export_job &job, std::stop_token stop, bool started)
       {
         failed = true;
         result.message = error.what ();
+      }
+
+  // a catalog failure cannot withdraw files already published
+  if (!exported.empty ())
+    try
+      {
+        record_delivery (c.store, c.events, exported, delivery::exported);
+      }
+    catch (const std::exception &error)
+      {
+        failed = true;
+        result.message
+            = std::string ("could not record export - ") + error.what ();
       }
 
   if (unknown)
@@ -782,7 +803,8 @@ export_images (context &c, const record &a)
   std::set<fs::path> paths;
   for (const auto &v : requested)
     {
-      export_item item{ v, pin (c, v, originals) };
+      export_item item{ v,
+                        pin (c, v, originals, render_purpose::export_file) };
       library_item facts{};
       fs::path file;
       auto naming = settings;
@@ -791,10 +813,6 @@ export_images (context &c, const record &a)
           facts = read_item (c.store, p->version.id);
           item.image = p->version.id.value;
           item.outcome.version = p->version.id;
-          const auto live
-              = c.options.live ? c.options.live (p->version.id) : std::nullopt;
-          if (!live || !live->document.dirty ())
-            item.revision = p->version.head;
           file = version_location (c.store, p->version.id)
                      .value_or (fs::path{});
           if (file.empty ())

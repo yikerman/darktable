@@ -56,6 +56,17 @@ get_int (const record &arguments, std::string_view name, int fallback,
   return int (*found);
 }
 
+void
+require_revision (const value &v, const version_info &version)
+{
+  if (const auto *fields = v.as<record> ())
+    if (const auto *revision = find<std::int64_t> (*fields, "revision");
+        revision && version.head != revision_id{ *revision })
+      throw rejection (outcome::conflict,
+                       "image " + std::to_string (version.id.value)
+                           + " has another revision");
+}
+
 version_info
 target (context &c, const value &v)
 {
@@ -67,11 +78,7 @@ target (context &c, const value &v)
   const auto version = find_version (c.store, version_id{ *id });
   if (!version)
     reject ("no image " + std::to_string (*id));
-  if (fields)
-    if (const auto *revision = find<std::int64_t> (*fields, "revision");
-        revision && version->head != revision_id{ *revision })
-      throw rejection (outcome::conflict, "image " + std::to_string (*id)
-                                              + " has another revision");
+  require_revision (v, *version);
   return *version;
 }
 
@@ -124,11 +131,19 @@ require_closed (context &c, std::span<const version_info> versions)
 }
 
 photo
-capture (context &c, const version_info &version, original_bindings &originals)
+capture (context &c, const version_info &version, original_bindings &originals,
+         render_purpose purpose)
 {
   if (const auto live = _live (c, version.id))
-    return { version, live->document.editor.current (),
-             live->document.resources };
+    {
+      const auto &document = live->document;
+      if (purpose == render_purpose::preview)
+        return { version, document.editor.current (), document.resources };
+      auto accepted = document.version ();
+      if (document.unsaved ())
+        accepted.head.reset ();
+      return { accepted, document.editor.accepted (), document.resources };
+    }
   if (!version.head)
     reject ("image " + std::to_string (version.id.value)
             + " has no saved edit");

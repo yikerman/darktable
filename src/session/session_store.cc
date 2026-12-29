@@ -73,8 +73,7 @@ document_session::unsaved () const
 save_snapshot
 document_session::capture_save () const
 {
-  // a transient gesture is previewable and exportable, but has no undo entry
-  // yet
+  // a gesture in progress can still be canceled
   const auto reset = editor.initial_after_reset ();
   return { editor.id (), binding,         editor.accepted (),    resources,
            reset,        opening_initial, reset != durable_reset };

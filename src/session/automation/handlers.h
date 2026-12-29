@@ -67,6 +67,7 @@ int get_int (const record &arguments, std::string_view name, int fallback,
 std::optional<double> number (const value &v);
 
 version_info target (context &c, const value &v);
+void require_revision (const value &v, const version_info &version);
 version_info image (context &c, const record &arguments);
 struct photo
 {
@@ -75,9 +76,9 @@ struct photo
   revision_resources resources;
   std::shared_ptr<const output_variables> variables{};
 };
-// the accepted edit, or the current one of a live session
 photo capture (context &c, const version_info &version,
-               original_bindings &originals);
+               original_bindings &originals,
+               render_purpose purpose = render_purpose::preview);
 value describe (const style_change::refusal &refused);
 // one transaction for all heads. any version changed since it was named
 // rejects the whole group.
