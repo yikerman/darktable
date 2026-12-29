@@ -1,0 +1,8 @@
+dt_test(WORKFLOW automation.cc dt_commands dt_switch dt_retention TIFF::TIFF)
+target_sources(test_WORKFLOW PRIVATE library.cc)
+if(BUILD_DESKTOP)
+  dt_gtk_test(WORKFLOW_DESKTOP desktop.cc dt_retention TIFF::TIFF)
+  target_sources(test_WORKFLOW_DESKTOP PRIVATE library.cc)
+  dt_desktop(test_WORKFLOW_DESKTOP)
+  dt_gtk_run(WORKFLOW_DESKTOP_2X env GDK_SCALE=2 $<TARGET_FILE:test_WORKFLOW_DESKTOP>)
+endif()
