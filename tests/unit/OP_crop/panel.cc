@@ -190,7 +190,7 @@ main ()
             && editor.revisions ().size () == steps + 1);
     g_signal_emit_by_name (ui.turn, "clicked");
     _check (crop ().ratio == proportion{ 2, 5 }
-            && area () == pixel_rect{ 22, 0, 16, 40 }
+            && area () == pixel_rect{ 44, 0, 16, 40 }
             && ui.choice () == "5:2  2.50");
     undone ();
     _check (ui.choice () == "5:2  2.50"
@@ -205,21 +205,6 @@ main ()
     // a ratio follows the orientation of the photograph until it is turned
     _check (crop ().ratio == proportion{ 5, 2 });
     g_signal_emit_by_name (ui.turn, "clicked");
-
-    // margins move one edge and obey the ratio: 16 x 40 with the right edge at
-    // 38
-    auto *left = bauhaus::entry (ui.margin (0));
-    const auto before_margin = editor.revisions ().size ();
-    gtk_spin_button_set_value (left, 50);
-    _check (
-        area () == pixel_rect{ 30, 10, 8, 20 }
-        && editor.revisions ().size () == before_margin + 1
-        && std::abs (gtk_spin_button_get_value (bauhaus::entry (ui.margin (1)))
-                     - 100 * 22 / 60.)
-               < 1e-3);
-    undone ();
-    _check (std::abs (gtk_spin_button_get_value (left) - 100 * 22 / 60.)
-            < 1e-3);
 
     // the tool shows the whole input and drags the crop in it
     const auto at = [&] (double x, double y)
@@ -259,6 +244,28 @@ main ()
         _wait (ready);
         _check (shown () == input);
       };
+    _check (
+        std::abs (gtk_spin_button_get_value (bauhaus::entry (ui.margin (0)))
+                  - 100 * 44 / 60.)
+        < 1e-3);
+    drag ("", { 52, 20 }, { 30, 20 });
+    _check (area () == pixel_rect{ 22, 0, 16, 40 });
+
+    // margins move one edge and obey the ratio: 16 x 40 with the right edge at
+    // 38
+    auto *left = bauhaus::entry (ui.margin (0));
+    const auto before_margin = editor.revisions ().size ();
+    gtk_spin_button_set_value (left, 50);
+    _check (
+        area () == pixel_rect{ 30, 10, 8, 20 }
+        && editor.revisions ().size () == before_margin + 1
+        && std::abs (gtk_spin_button_get_value (bauhaus::entry (ui.margin (1)))
+                     - 100 * 22 / 60.)
+               < 1e-3);
+    undone ();
+    _check (std::abs (gtk_spin_button_get_value (left) - 100 * 22 / 60.)
+            < 1e-3);
+
     drag ("", { 30, 20 }, { 42, 26 });
     _check (area () == pixel_rect{ 34, 0, 16, 40 });
     drag ("keydown ctrl ", { 42, 20 }, { 30, 20 });
@@ -306,7 +313,7 @@ main ()
             && ui.choice () == "freehand");
     undone ();
     g_signal_emit_by_name (ui.turn, "clicked");
-    _check (area () == pixel_rect{ 22, 0, 16, 40 }
+    _check (area () == pixel_rect{ 44, 0, 16, 40 }
             && room.current ()->document.save (store, events));
 
     const auto kept = editor.current ();

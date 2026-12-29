@@ -196,6 +196,8 @@ struct controls : std::enable_shared_from_this<controls>
   std::optional<change> active;
   std::shared_ptr<canvas_claim> claim;
   std::optional<crop_handle> hovered;
+  gtk::source fade;
+  double hint_opacity = 0;
 
   controls (const panel_context &c, instance_id id)
       : context (c), id (id), picture (photo_frame (*c.original)),
@@ -472,19 +474,23 @@ struct controls : std::enable_shared_from_this<controls>
     const auto color
         = preferences ? current_guide_color (*preferences) : overlay_color{};
     const double bx = std::min (30., w / 3), by = std::min (30., h / 3);
+    if (hint_opacity > 0)
+      {
+        cairo_set_line_width (cr, 2);
+        color.set (cr, true, hint_opacity);
+        for (const double at : { x + bx, x + w - bx })
+          {
+            cairo_move_to (cr, at, y);
+            cairo_line_to (cr, at, y + h);
+          }
+        for (const double at : { y + by, y + h - by })
+          {
+            cairo_move_to (cr, x, at);
+            cairo_line_to (cr, x + w, at);
+          }
+        cairo_stroke (cr);
+      }
     cairo_set_line_width (cr, 1);
-    color.set (cr, true, .5);
-    for (const double at : { x + bx, x + w - bx })
-      {
-        cairo_move_to (cr, at, y);
-        cairo_line_to (cr, at, y + h);
-      }
-    for (const double at : { y + by, y + h - by })
-      {
-        cairo_move_to (cr, x, at);
-        cairo_line_to (cr, x + w, at);
-      }
-    cairo_stroke (cr);
     if (preferences && guides_visible (*preferences, crop_settings::name))
       draw_guides (cr, current_guides (*preferences), x, y, w, h, color);
 
@@ -536,6 +542,7 @@ struct controls : std::enable_shared_from_this<controls>
       return;
     if (!wanted)
       {
+        fade = {};
         hovered.reset ();
         claim.reset ();
         return;
@@ -578,6 +585,17 @@ struct controls : std::enable_shared_from_this<controls>
                     }
                 }),
           .ended = call ([] (controls &s) { s.take (false); }) });
+    hint_opacity = 1;
+    fade = gtk::every (32, call (
+                               [start = g_get_monotonic_time ()] (controls &s)
+                                 {
+                                   const auto elapsed
+                                       = g_get_monotonic_time () - start;
+                                   s.hint_opacity
+                                       = 1 - elapsed / (2. * G_USEC_PER_SEC);
+                                   s.claim->redraw ();
+                                   return s.hint_opacity > 0;
+                                 }));
   }
 
   void
@@ -587,8 +605,7 @@ struct controls : std::enable_shared_from_this<controls>
       if (margin)
         bauhaus::set_change (margin, {});
     finish (true);
-    if (claim)
-      claim.reset ();
+    take (false);
     attached = false;
   }
 };

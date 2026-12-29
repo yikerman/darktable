@@ -21,6 +21,7 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <utility>
 
 using namespace dt;
 using namespace dt::cases;
@@ -107,7 +108,16 @@ _line (desk &d, instance_id id, pixel_rect frame, pixel_rect area)
         });
   auto *toggle = _guide (panels, id);
   check (toggle && !gtk_check_button_get_active (toggle));
-  const auto plain = _snapshot (canvas);
+  // let transient tool hints fade before comparing individual guide pixels
+  auto plain = _snapshot (canvas);
+  if (editor.control (id)->params.name == crop_settings::name)
+    wait (
+        [&]
+          {
+            run_for (.08);
+            const auto previous = std::exchange (plain, _snapshot (canvas));
+            return previous == plain;
+          });
   const auto codes = _export (room);
   gtk_check_button_set_active (toggle, true);
   const auto local = _snapshot (canvas);

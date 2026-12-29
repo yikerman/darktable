@@ -218,7 +218,29 @@ choose_aspect (crop_settings crop, crop_aspect aspect, proportion ratio,
 crop_settings
 turn_aspect (crop_settings crop, pixel_rect input, pixel_rect original)
 {
-  return _fitted (_turned (crop), input, original);
+  crop = _turned (crop);
+  const auto ratio = crop_ratio (crop, original);
+  if (!ratio)
+    return crop;
+
+  // expand about the old midline. where the frame clips that span, move
+  // the left or top edge to restore the ratio
+  const bool tall = ratio->height > ratio->width;
+  sides box (input, crop.area (input), {});
+  auto &span = tall ? box.y : box.x;
+  auto &across = tall ? box.x : box.y;
+  const auto [longer, shorter] = tall ? ratio->turned () : *ratio;
+  const double center = span.start + .5 * span.length;
+  const double radius = .5 * across.length * longer / shorter;
+  const double first = std::max<double> (span.from, center - radius);
+  const double last
+      = std::min<double> (span.from + span.extent, center + radius);
+  span.start = int (std::round (first));
+  span.length = int (std::round (last)) - span.start;
+  across.moves = -1;
+  const double width = (last - first) * ratio->width / longer;
+  crop.set_area (input, box.place (width, *ratio));
+  return crop;
 }
 
 std::optional<proportion>

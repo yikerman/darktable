@@ -128,9 +128,10 @@ _aspects ()
   check (crop.ratio == proportion{ 3, 2 } && crop.area (wide) == wide);
   crop = turn_aspect (crop, wide, wide);
   check (crop.ratio == proportion{ 2, 3 }
-         && crop.area (wide) == pixel_rect{ 1667, 0, 2666, 3999 });
+         && crop.area (wide) == pixel_rect{ 3334, 0, 2666, 3999 });
   crop = turn_aspect (crop, wide, wide);
-  check (crop.ratio == proportion{ 3, 2 } && crop.area (wide).width >= 5997);
+  check (crop.ratio == proportion{ 3, 2 }
+         && crop.area (wide) == pixel_rect{ 1668, 1111, 4332, 2888 });
   crop = choose_aspect ({}, crop_aspect::fixed, { 32, 20 }, tall, tall);
   check (crop.ratio == proportion{ 5, 8 }
          && crop.area (tall) == pixel_rect{ 125, 0, 3750, 6000 });
@@ -153,6 +154,45 @@ _aspects ()
   crop = choose_aspect (crop, crop_aspect::free, {}, leaning, original);
   check (crop.area (leaning) == area && !crop_ratio (crop, original)
          && turn_aspect (crop, leaning, original) == crop);
+}
+
+static void
+_transpose ()
+{
+  constexpr pixel_rect wide{ 0, 0, 1536, 768 }, tall{ 0, 0, 768, 1536 };
+  const auto turn = [] (pixel_rect input, pixel_rect box)
+    {
+      crop_settings crop{ .aspect = crop_aspect::fixed,
+                          .ratio = { box.width, box.height } };
+      crop.set_area (input, box);
+      return turn_aspect (crop, input, input).area (input);
+    };
+  // a 288 x 144 box grows to 288 x 576 about the old midline
+  check (turn (wide, { 768, 312, 288, 144 })
+         == pixel_rect{ 768, 96, 288, 576 });
+  check (turn (tall, { 312, 768, 144, 288 })
+         == pixel_rect{ 96, 768, 576, 288 });
+  // at either end only 360 of the 576 samples fit. keep the right or bottom
+  // edge
+  for (const int start : { 0, 624 })
+    {
+      const int edge = start ? 408 : 0;
+      check (turn (wide, { 768, start, 288, 144 })
+             == pixel_rect{ 876, edge, 180, 360 });
+      check (turn (tall, { start, 768, 144, 288 })
+             == pixel_rect{ edge, 876, 360, 180 });
+    }
+  constexpr pixel_rect tiny{ -8, 17, 5, 1 };
+  check (turn (tiny, tiny) == pixel_rect{ -4, 17, 1, 1 });
+  constexpr pixel_rect odd{ -8, 17, 559, 357 };
+  for (const auto ratio :
+       { proportion{ 5, 3 }, { 3, 5 }, { 16, 9 }, { 9, 16 } })
+    {
+      const auto before = fit_crop (odd, odd, ratio);
+      const auto after = turn (odd, before);
+      check (_inside (odd, after)
+             && after.width * ratio.width == after.height * ratio.height);
+    }
 }
 
 static void
@@ -193,6 +233,7 @@ main ()
 {
   _drags ();
   _aspects ();
+  _transpose ();
   _entry ();
   _handles ();
 }
