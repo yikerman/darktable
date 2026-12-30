@@ -5,11 +5,14 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "ops/crop/settings.h"
+#include "ops/flip/settings.h"
 #include "ops/overlay/settings.h"
 #include "session/prepare_import.h"
 #include "tests/unit/DESK/steps.h"
 #include "tests/unit/INPUT/fixtures.h"
 #include "tests/unit/RECIPES/menu.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/gtk_x11.h"
 #include "tests/unit/support/profile.h"
 #include "ui/gui/desktop/transfer.h"
@@ -62,18 +65,148 @@ _instance (darkroom &room, instance_id id, const char *action)
 }
 
 static std::string
-_pointer (GtkWidget *w)
+_pointer (GtkWidget *w, double height = .75)
 {
   auto *host = GTK_WIDGET (gtk_widget_get_root (w));
   graphene_rect_t bounds;
   check (gtk_widget_compute_bounds (w, host, &bounds));
   const auto x = bounds.origin.x + .5 * bounds.size.width;
-  const auto y = bounds.origin.y + .75 * bounds.size.height;
+  const auto y = bounds.origin.y + height * bounds.size.height;
   auto *hit = gtk_widget_pick (host, x, y, GTK_PICK_DEFAULT);
   check (hit && (hit == w || gtk_widget_is_ancestor (hit, w)));
   const auto scale = gtk_widget_get_scale_factor (w);
   return std::format ("mousemove --window %1 {} {} ", int (x * scale),
                       int (y * scale));
+}
+
+static void
+_drag (GtkWidget *source, GtkWidget *destination, bool above)
+{
+  const int scale = gtk_widget_get_scale_factor (source);
+  send ("windowfocus --sync " + _pointer (source, .5) + "mousedown 1");
+  run_for (.1);
+  send (std::format ("mousemove_relative {} 0", 16 * scale));
+  run_for (.2);
+  send (_pointer (destination, above ? .25 : .75));
+  run_for (.2);
+  send (std::format ("mousemove_relative {} 0", 2 * scale));
+  const auto over = [&]
+    {
+      return gtk_widget_get_state_flags (destination)
+             & GTK_STATE_FLAG_DROP_ACTIVE;
+    };
+  wait (over);
+  send ("mouseup 1");
+  wait ([&] { return !over (); });
+}
+
+static void
+_crop_order (desktop &d)
+{
+  auto &room = *d.editor ();
+  auto &panels = *room.panels ();
+  auto &editor = room.current ()->document.editor;
+  const auto original = editor.current ();
+  auto *bar = d.panels ().widget ("modulegroups");
+  auto *search
+      = find (bar, [] (GtkWidget *w) { return GTK_IS_SEARCH_ENTRY (w); });
+  check (search && original->stack.empty ());
+  gtk_editable_set_text (GTK_EDITABLE (search), "crop");
+  const auto crop = panels.prepare ("crop").value ();
+  const auto perspective = panels.prepare ("ashift").value ();
+  const auto blocked = [&] (instance_id id, const char *action)
+    {
+      const auto before = editor.current ();
+      const auto count = editor.revisions ().size ();
+      auto *popup = _instance_menu (room, id);
+      auto *entry
+          = find (GTK_WIDGET (popup),
+                  [action] (GtkWidget *w)
+                    {
+                      return GTK_IS_LABEL (w)
+                             && !g_strcmp0 (gtk_label_get_text (GTK_LABEL (w)),
+                                            action);
+                    });
+      check (entry && !gtk_widget_is_sensitive (entry));
+      activate_preset (popup, action);
+      gtk_popover_popdown (popup);
+      check (editor.current () == before
+             && editor.revisions ().size () == count);
+    };
+  blocked (crop, "move down");
+  auto *source = _heading (room, crop);
+  gtk_test_widget_wait_for_draw (source);
+  const auto count = editor.revisions ().size ();
+  auto *rotate = _heading (room, perspective);
+  _drag (source, rotate, false);
+  check (editor.current () == original
+         && editor.revisions ().size () == count);
+  _drag (rotate, source, false);
+  check (editor.current () == original
+         && editor.revisions ().size () == count);
+  panels.groups ().show (std::size_t{ 0 });
+  auto *tone = _heading (room, panels.prepare ("toneequal").value ());
+  auto *exposure = _heading (room, panels.prepare ("exposure").value ());
+  gtk_test_widget_wait_for_draw (tone);
+  _drag (source, tone, true);
+  check (editor.current () == original
+         && editor.revisions ().size () == count);
+  gtk_test_widget_wait_for_draw (exposure);
+  _drag (exposure, tone, false);
+  gtk_editable_set_text (GTK_EDITABLE (search), "crop");
+  check (editor.current () == original
+         && editor.revisions ().size () == count);
+
+  const instance left{ .id = crop,
+                       .params = crop_settings{ .right = .5f },
+                       .name = "left" };
+  instance turn{ panels.prepare ("flip").value (),
+                 ops::flip_settings{ ops::orientation::right }, false };
+  const instance top{ .id = editor.next_instance ().value (),
+                      .params = crop_settings{ .top = .375f },
+                      .name = "top" };
+  auto image = *original;
+  image.stack = { turn, left, top };
+  check (panels.apply_recipe (valid (image), {}));
+  blocked (crop, "move down");
+  auto *open = _instance_menu (room, top.id);
+  turn.enabled = true;
+  image.stack = { left, turn, top };
+  check (panels.apply_recipe (valid (image), {}));
+  const auto prior = editor.current ();
+  check (activate_preset (open, "move down") && editor.current () == prior);
+  blocked (top.id, "move down");
+  panels.groups ().show (module_view::active);
+  blocked (turn.id, "move up");
+  blocked (top.id, "move down");
+  auto *orientation = _heading (room, turn.id);
+  gtk_test_widget_wait_for_draw (orientation);
+  _drag (orientation, _heading (room, top.id), true);
+  check (editor.current () == prior);
+  _drag (_heading (room, left.id), orientation, true);
+  wait ([&] { return editor.current () != prior; });
+  image.stack = { turn, left, top };
+  check (*editor.current () == image);
+  check (d.run ("undo") && editor.current () == prior);
+  _instance (room, turn.id, "move down");
+  check (*editor.current () == image);
+  blocked (left.id, "move down");
+  _instance (room, top.id, "move down");
+  image.stack = { turn, top, left };
+  check (*editor.current () == image);
+  check (d.run ("undo") && d.run ("undo") && editor.current () == prior);
+  check (d.run ("undo") && d.run ("undo") && editor.current () == original);
+
+  const instance later{ .id = editor.next_instance ().value (),
+                        .params = defaults ("grain"),
+                        .name = "orientation" };
+  image.stack = { turn, later };
+  check (panels.apply_recipe (valid (image), {}));
+  gtk_editable_set_text (GTK_EDITABLE (search), "orientation");
+  _heading (room, later.id);
+  blocked (turn.id, "move up");
+  check (d.run ("undo") && editor.current () == original);
+  panels.groups ().show (module_view::active);
 }
 
 static void
@@ -307,16 +440,7 @@ _names (desktop &d)
   gtk_test_widget_wait_for_draw (source);
   const auto root = editor.current ();
   const auto history = editor.revisions ().size ();
-  const int scale = gtk_widget_get_scale_factor (source);
-  send ("windowfocus --sync " + _pointer (source) + "mousedown 1");
-  run_for (.1);
-  send (std::format ("mousemove_relative 0 {}", 14 * scale));
-  run_for (.2);
-  send (_pointer (destination));
-  run_for (.2);
-  send (std::format ("mousemove_relative {} 0", 2 * scale));
-  run_for (.15);
-  send ("mouseup 1");
+  _drag (source, destination, false);
   wait ([&] { return posted (d, "a mask comes after its reader"); });
   check (editor.current () == root && editor.revisions ().size () == history);
   _instance (room, copy, "delete this instance");
@@ -429,6 +553,7 @@ main ()
   d.panels ().show ("scopes", false);
   _layer (d);
   _menus (d);
+  _crop_order (d);
   _names (d);
   _narrow_caption ();
   d.close ();

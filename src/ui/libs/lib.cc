@@ -240,6 +240,14 @@ struct panel_stack::state : std::enable_shared_from_this<state>
   module_hooks hooks;
   std::optional<history_panel> timeline;
   std::vector<row> rows;
+  struct module_position
+  {
+    double rank;
+    GtkWidget *module;
+    instance_id id{};
+    std::string_view name{};
+  };
+  std::vector<module_position> order;
   slider_profile sliders;
   std::optional<color_document> document;
   std::vector<color_row> colors;
@@ -1402,9 +1410,34 @@ struct panel_stack::state : std::enable_shared_from_this<state>
   }
 
   bool
+  can_move (instance_id id, instance_id target, bool above) const
+  {
+    const auto from = std::ranges::find (order, id, &module_position::id);
+    auto to = std::ranges::find (order, target, &module_position::id);
+    if (from == order.end () || to == order.end ())
+      return false;
+    if (!above)
+      ++to;
+    const auto crossed = from < to ? std::ranges::subrange (from + 1, to)
+                                   : std::ranges::subrange (to, from);
+    // an unchanged visible slot must not create edits for dormant headers
+    if (std::ranges::none_of (
+            crossed, [] (const module_position &p)
+              { return p.module && gtk_widget_get_visible (p.module); }))
+      return false;
+    // the panel reverses processing order. earlier edits can have crops
+    // on either side of orientation, so only forbid a new crossing
+    if (from < to && from->name == "crop")
+      return !std::ranges::contains (crossed, "flip", &module_position::name);
+    if (from > to && from->name == "flip")
+      return !std::ranges::contains (crossed, "crop", &module_position::name);
+    return true;
+  }
+
+  bool
   move (instance_id id, instance_id target, bool above)
   {
-    if (id == target)
+    if (!can_move (id, target, above))
       return false;
     auto root = context.editor.with_instance (id);
     if (!root)
@@ -1454,7 +1487,7 @@ struct panel_stack::state : std::enable_shared_from_this<state>
           other = sibling (other);
         action move_row;
         const auto to = std::ranges::find (rows, other, &row::module);
-        if (to != rows.end ())
+        if (to != rows.end () && can_move (id, to->id, above))
           move_row = run ([id, above, target = to->id] (state &s)
                             { s.move (id, target, above); });
         choices.push_back (
@@ -2000,14 +2033,7 @@ struct panel_stack::state : std::enable_shared_from_this<state>
               || controls.contains (def.name))
             ensure (def);
       }
-    struct position
-    {
-      double order;
-      GtkWidget *module;
-    };
-    std::vector<position> order;
-    const auto place
-        = [&] (GtkWidget *w, double rank) { order.emplace_back (rank, w); };
+    order.clear ();
     for (const auto &item : root->stack)
       {
         auto *r = find (item.id);
@@ -2020,7 +2046,8 @@ struct panel_stack::state : std::enable_shared_from_this<state>
             if (hooks.header)
               hooks.header (header, r->id);
           }
-        place (r->module (), operation (item.params.name).order);
+        const auto &spec = operation (item.params.name);
+        order.emplace_back (spec.order, r->module (), item.id, spec.name);
       }
     if (document)
       {
@@ -2039,12 +2066,14 @@ struct panel_stack::state : std::enable_shared_from_this<state>
                   module });
           }
       }
-    const auto pending = [&] (std::string_view name, GtkWidget *module)
+    const auto pending
+        = [&] (std::string_view name, GtkWidget *module, instance_id id = {})
       {
-        const double rank = operation (name).order;
-        const auto at = std::ranges::find_if (order, [rank] (position p)
-                                                { return p.order > rank; });
-        order.insert (at, { rank, module });
+        const auto &spec = operation (name);
+        const auto at
+            = std::ranges::find_if (order, [&] (const module_position &p)
+                                      { return p.rank > spec.order; });
+        order.insert (at, { spec.order, module, id, spec.name });
       };
     for (const auto &[name, module] : notices)
       {
@@ -2055,7 +2084,7 @@ struct panel_stack::state : std::enable_shared_from_this<state>
       {
         const auto &item = present (context.find (r.id));
         if (!r.live)
-          pending (item.params.name, r.module ());
+          pending (item.params.name, r.module (), r.id);
         if (groups)
           {
             const auto choice = controls.find (item.params.name);
@@ -2072,10 +2101,18 @@ struct panel_stack::state : std::enable_shared_from_this<state>
         gtk_widget_set_visible (r.module (), shown);
       }
     if (groups)
-      std::ranges::reverse (order);
+      {
+        // a search may have left the other header unbuilt
+        for (const auto *name : { "flip", "crop" })
+          if (!std::ranges::contains (order, name, &module_position::name))
+            pending (name, nullptr);
+        std::ranges::reverse (order);
+      }
     GtkWidget *previous = nullptr;
     for (const auto &p : order)
       {
+        if (!p.module)
+          continue;
         if (gtk_widget_get_prev_sibling (p.module) != previous)
           gtk_box_reorder_child_after (modules, p.module, previous);
         previous = p.module;
