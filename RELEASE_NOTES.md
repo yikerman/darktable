@@ -89,6 +89,10 @@ changes (where available).
 
 ## Other Changes
 
+- Keep the darkroom responsive when opening or applying presets
+  during a save. Resetting a panel during a save keeps the matching
+  preset as the target for Update.
+
 - Adjust the source and reference insets in darktable-chart in
   steps of 0.01, from 0.50 to 2.00.
 
