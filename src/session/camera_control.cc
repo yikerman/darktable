@@ -23,6 +23,14 @@ namespace dt::camera
 #ifdef DT_CAMERA
 namespace
 {
+bool
+_lost (int result)
+{
+  return result == GP_ERROR_IO || result == GP_ERROR_IO_READ
+         || result == GP_ERROR_IO_WRITE || result == GP_ERROR_IO_USB_FIND
+         || result == GP_ERROR_UNKNOWN_PORT || result == GP_ERROR_IO_USB_CLAIM;
+}
+
 int
 _check (int result)
 {
@@ -30,9 +38,7 @@ _check (int result)
     return result;
   if (result == GP_ERROR_CANCEL)
     throw job_canceled{};
-  if (result == GP_ERROR_IO || result == GP_ERROR_IO_READ
-      || result == GP_ERROR_IO_WRITE || result == GP_ERROR_IO_USB_FIND
-      || result == GP_ERROR_UNKNOWN_PORT || result == GP_ERROR_IO_USB_CLAIM)
+  if (_lost (result))
     throw disconnected (gp_result_as_string (result));
   throw std::runtime_error (gp_result_as_string (result));
 }
@@ -421,10 +427,30 @@ public:
     return _file (
         [&] (CameraFile *output)
           {
-            return gp_camera_file_get (
-                camera.get (), f.folder.c_str (), f.name.c_str (),
-                thumbnail ? GP_FILE_TYPE_PREVIEW : GP_FILE_TYPE_NORMAL, output,
-                ctx);
+            const auto get = [&] (CameraFileType type)
+              {
+                check_canceled (stop);
+                return gp_camera_file_get (camera.get (), f.folder.c_str (),
+                                           f.name.c_str (), type, output, ctx);
+              };
+            if (thumbnail)
+              {
+                const int result = get (GP_FILE_TYPE_PREVIEW);
+                if (result >= GP_OK || result == GP_ERROR_CANCEL
+                    || _lost (result))
+                  return result;
+                check_canceled (stop);
+                CameraFileInfo info{};
+                _check (gp_camera_file_get_info (camera.get (),
+                                                 f.folder.c_str (),
+                                                 f.name.c_str (), &info, ctx));
+                // match the small-file fallback in 568e41788a
+                // camera_control.c:1649
+                if (!(info.file.fields & GP_FILE_INFO_SIZE) || !info.file.size
+                    || info.file.size >= 512000)
+                  return result;
+              }
+            return get (GP_FILE_TYPE_NORMAL);
           });
   }
 

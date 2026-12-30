@@ -369,8 +369,8 @@ handoff_part (printing::service printers, camera::provider cameras)
         _review (d);
         auto service = std::make_shared<camera_mount> (
             d.opened ().catalog, d.events (), d.workers (), d.output ().device,
-            cameras,
-            [&d] (std::string text) { d.report (text, severity::warning); },
+            cameras, [&d] (std::string text, severity level)
+              { d.report (text, level); },
             [&d] (const std::string &code)
               {
                 d.settings ().set_text ("plugins/session", "jobcode", code);

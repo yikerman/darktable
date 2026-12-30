@@ -29,6 +29,7 @@ inline const object button{ "/DCIM", "photo.ppm" };
 
 struct state
 {
+  capabilities features{ true, true };
   std::atomic_int opened = 0, closed = 0, clicks = 0, frames = 0,
                   downloaded = 0;
   std::atomic_int zoom = 1;
@@ -59,7 +60,7 @@ struct simulation final : device
   capabilities
   supports () const override
   {
-    return { true, true };
+    return s->features;
   }
 
   std::vector<property>

@@ -9,6 +9,7 @@
 
 #include "session/camera.hpp"
 #include "ui/dtgtk/thumbtable.hpp"
+#include "ui/gui/messages.hpp"
 
 namespace dt
 {
@@ -22,7 +23,7 @@ public:
   camera_mount (std::filesystem::path database, edit_events &events,
                 work_queue &workers, bound_target monitor,
                 camera::provider driver,
-                std::function<void (std::string)> report = {},
+                std::function<void (std::string, severity)> report = {},
                 std::function<void (const std::string &)> remember = {});
   bool available () const;
   bool ready () const;
