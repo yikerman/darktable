@@ -89,6 +89,10 @@ changes (where available).
 
 ## Other Changes
 
+- New brush strokes in drawn masks and Retouch fade linearly at
+  the edges. Existing strokes keep their appearance. Older builds
+  of this fork cannot read edits saved in the new format.
+
 - Moving modules in darkroom keeps Orientation before Crop even
   when one of them is hidden by a search. Previously saved orders
   still open as before.
