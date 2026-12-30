@@ -89,6 +89,10 @@ changes (where available).
 
 ## Other Changes
 
+- Dropping photos on the lighttable shows the last successfully
+  imported film roll. A rating no longer goes to a photo left
+  selected in a different roll.
+
 - Long Clone and Heal strokes in Retouch keep their starting
   source offset. Shift-click to choose a relative source or
   Ctrl+Shift-click to keep sampling from the same point.
