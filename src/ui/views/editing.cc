@@ -451,8 +451,6 @@ _profile_options (desk &d)
 const setting<bool> loading_screen{ "darkroom/ui", "loading_screen",
                                     N_ ("show loading screen between images"),
                                     true };
-const setting<bool> last_visible{ "second_window", "last_visible",
-                                  N_ ("second preview window") };
 const setting<bool> assessment{
   "second_window", "color_assessment",
   N_ ("second preview window color assessment")
@@ -476,6 +474,18 @@ _second_options (desk &d)
   links.push_back (
       gtk::connect (check, "unmap", [&links] { links.clear (); }));
   return check;
+}
+
+struct second_preview_session
+{
+  bool visible = false;
+};
+
+second_preview_session &
+_second_preview (desk &d)
+{
+  auto *state = gtk::attached<second_preview_session> (d.window ());
+  return state ? *state : gtk::attach<second_preview_session> (d.window ());
 }
 
 // binds the editor to the current photograph of the desk, in both directions
@@ -518,6 +528,7 @@ struct editing : std::enable_shared_from_this<editing>
     hooks.report = [&d] (const auto &message)
       { d.report (message, severity::warning); };
     hooks.create_style = [&d] { d.run ("history/create style from history"); };
+    auto &second = _second_preview (d);
     room = std::make_unique<darkroom> (
         editor_host{
             .window = d.window (),
@@ -553,12 +564,11 @@ struct editing : std::enable_shared_from_this<editing>
               },
             .modules = std::move (hooks),
             .display_changed =
-                [this, &d]
+                [this, &d, &second]
               {
                 auto *window = room->window (true);
-                d.settings ().set (
-                    last_visible,
-                    window && gtk_widget_get_visible (GTK_WIDGET (window)));
+                second.visible
+                    = window && gtk_widget_get_visible (GTK_WIDGET (window));
                 d.changed ();
               },
             .shortcut = [&d] (guint key, GdkModifierType modifiers)
@@ -583,7 +593,7 @@ struct editing : std::enable_shared_from_this<editing>
     room->set_monitor (d.monitor (), d.second_source ());
     room->set_peaking (d.settings ().get (peaking));
     room->assess_second (d.settings ().get (assessment));
-    if (d.settings ().get (last_visible))
+    if (second.visible)
       room->toggle_second ();
     if (const auto *state = gtk::attached<proof_session> (d.window ());
         state && state->enabled)
