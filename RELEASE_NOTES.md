@@ -89,6 +89,10 @@ changes (where available).
 
 ## Other Changes
 
+- Move a selected location in Map by dragging inside it, even
+  over a photograph. Scroll to resize it. Hold Shift for width or
+  Ctrl for height. New locations can start at the map center.
+
 - Dropping photos on the lighttable shows the last successfully
   imported film roll. A rating no longer goes to a photo left
   selected in a different roll.
