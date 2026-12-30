@@ -10,6 +10,7 @@
 #include "ui/gui/presenter.hpp"
 
 #include <algorithm>
+#include <array>
 #include <glib/gi18n.h>
 #include <map>
 #include <stdexcept>
@@ -23,7 +24,7 @@ struct slideshow::state
   std::size_t index;
   work_queue &queue;
   thumb_table::loader load;
-  std::function<void ()> leave;
+  host callbacks;
   int delay;
   bool playing = false;
   GtkWidget *root;
@@ -46,10 +47,11 @@ struct slideshow::state
   std::map<std::size_t, std::shared_ptr<GdkTexture>> frames;
 
   state (const browse_session &collection, work_queue &queue,
-         thumb_table::loader load, std::function<void ()> leave, int delay)
+         thumb_table::loader load, host callbacks, int delay,
+         std::function<bool (guint, GdkModifierType)> key = {})
       : sequence (collection.page (0, collection.size ())), index (0),
-        queue (queue), load (std::move (load)), leave (std::move (leave)),
-        delay (std::clamp (delay, 1, 60))
+        queue (queue), load (std::move (load)),
+        callbacks (std::move (callbacks)), delay (std::clamp (delay, 1, 60))
   {
     if (sequence.rows.empty ())
       throw std::invalid_argument (
@@ -75,8 +77,13 @@ struct slideshow::state
     message = GTK_LABEL (gtk_label_new (nullptr));
     auto *label = GTK_WIDGET (message);
     gtk_widget_set_halign (label, GTK_ALIGN_CENTER);
-    gtk_widget_set_valign (label, GTK_ALIGN_END);
-    gtk_widget_set_margin_bottom (label, 20);
+    if (this->callbacks.report)
+      gtk_widget_set_valign (label, GTK_ALIGN_CENTER);
+    else
+      {
+        gtk_widget_set_valign (label, GTK_ALIGN_END);
+        gtk_widget_set_margin_bottom (label, 20);
+      }
     gtk_widget_add_css_class (label, "osd");
     gtk_widget_set_can_target (label, false);
     gtk_overlay_add_overlay (GTK_OVERLAY (root), label);
@@ -98,57 +105,24 @@ struct slideshow::state
             reset ();
           }));
     links.push_back (gtk::connect (root, "unmap", [this] { stop (); }));
-    auto *click = gtk_gesture_click_new ();
-    gtk_gesture_single_set_button (GTK_GESTURE_SINGLE (click),
-                                   GDK_BUTTON_PRIMARY);
-    links.push_back (gtk::connect (click, "pressed", [this] { advance (1); }));
-    gtk_widget_add_controller (root, GTK_EVENT_CONTROLLER (click));
-    bind_input (root,
-                { .motion =
-                      [this] (pointer_sample)
-                    {
-                      gtk_widget_set_cursor_from_name (root, "default");
-                      transient ();
-                    },
-                  .secondary = [this] (pointer_sample) { advance (-1); },
-                  .key =
-                      [this] (guint key, GdkModifierType modifiers)
-                    {
-                      if (modifiers
-                          & (GDK_CONTROL_MASK | GDK_ALT_MASK | GDK_SUPER_MASK))
-                        return false;
-                      switch (key)
-                        {
-                        case GDK_KEY_Escape:
+    bind_input (root, { .motion =
+                            [this] (pointer_sample)
                           {
-                            auto exit = this->leave;
-                            stop ();
-                            exit ();
-                            break;
-                          }
-                        case GDK_KEY_space:
-                          play (!playing);
-                          break;
-                        case GDK_KEY_Left:
-                        case GDK_KEY_Right:
-                          play (false);
-                          advance (key == GDK_KEY_Left ? -1 : 1);
-                          break;
-                        case GDK_KEY_Up:
-                        case GDK_KEY_plus:
-                        case GDK_KEY_KP_Add:
-                          adjust (1);
-                          break;
-                        case GDK_KEY_Down:
-                        case GDK_KEY_minus:
-                        case GDK_KEY_KP_Subtract:
-                          adjust (-1);
-                          break;
-                        default:
-                          return false;
-                        }
-                      return true;
-                    } });
+                            gtk_widget_set_cursor_from_name (root, "default");
+                            transient ();
+                          },
+                        .key = std::move (key),
+                        .any_press =
+                            [this] (pointer_sample point, int)
+                          {
+                            if (point.button == GDK_BUTTON_PRIMARY)
+                              advance (1);
+                            else if (point.button == GDK_BUTTON_SECONDARY)
+                              advance (-1);
+                            else
+                              return false;
+                            return true;
+                          } });
   }
 
   ~state ()
@@ -202,6 +176,15 @@ struct slideshow::state
   }
 
   void
+  notify (const char *text)
+  {
+    if (callbacks.report)
+      return callbacks.report (text);
+    gtk_label_set_text (message, text);
+    transient ();
+  }
+
+  void
   adjust (int delta)
   {
     delay = std::clamp (delay + delta, 1, 60);
@@ -209,8 +192,7 @@ struct slideshow::state
         ngettext ("slideshow delay set to %d second",
                   "slideshow delay set to %d seconds", delay),
         delay);
-    gtk_label_set_text (message, text);
-    transient ();
+    notify (text);
     arm ();
   }
 
@@ -235,8 +217,7 @@ struct slideshow::state
     else
       {
         timer = {};
-        gtk_label_set_text (message, _ ("slideshow paused"));
-        transient ();
+        notify (_ ("slideshow paused"));
       }
   }
 
@@ -248,9 +229,9 @@ struct slideshow::state
     const auto next = std::int64_t (index) + delta;
     if (next < 0 || std::size_t (next) >= sequence.rows.size ())
       {
-        play (false);
-        gtk_label_set_text (message, _ ("end of images"));
-        transient ();
+        playing = false;
+        timer = {};
+        notify (_ ("end of images"));
         return false;
       }
     index = next;
@@ -349,13 +330,73 @@ struct slideshow::state
   }
 };
 
+std::span<const slideshow::command>
+slideshow::commands ()
+{
+  static const std::array entries{
+    command{ "slideshow/start_stop",
+             N_ ("start and stop"),
+             [] (slideshow &v) { v.data->play (!v.playing ()); },
+             { { GDK_KEY_space } } },
+    command{ "slideshow/exit",
+             N_ ("exit slideshow"),
+             [] (slideshow &v)
+               {
+                 auto exit = v.data->callbacks.leave;
+                 v.data->stop ();
+                 exit ();
+               },
+             { { GDK_KEY_Escape } } },
+    command{ "slideshow/slow_down",
+             N_ ("slow down"),
+             [] (slideshow &v) { v.data->adjust (1); },
+             { { GDK_KEY_Up }, { GDK_KEY_KP_Add }, { GDK_KEY_plus } } },
+    command{
+        "slideshow/speed_up",
+        N_ ("speed up"),
+        [] (slideshow &v) { v.data->adjust (-1); },
+        { { GDK_KEY_Down }, { GDK_KEY_KP_Subtract }, { GDK_KEY_minus } } },
+    command{ "slideshow/forward",
+             N_ ("step forward"),
+             [] (slideshow &v) { v.step (1); },
+             { { GDK_KEY_Right } } },
+    command{ "slideshow/back",
+             N_ ("step back"),
+             [] (slideshow &v) { v.step (-1); },
+             { { GDK_KEY_Left } } }
+  };
+  return entries;
+}
+
+static bool
+_standalone_key (slideshow &show, accelerator input)
+{
+  for (const auto &entry : slideshow::commands ())
+    if (std::ranges::contains (entry.keys, input))
+      {
+        entry.run (show);
+        return true;
+      }
+  return false;
+}
+
 slideshow::slideshow (const browse_session &collection, work_queue &queue,
                       thumb_table::loader load, std::function<void ()> leave,
                       int delay)
-    : data (std::make_unique<state> (collection, queue, std::move (load),
-                                     std::move (leave), delay))
+    : data (std::make_unique<state> (
+          collection, queue, std::move (load), host{ std::move (leave), {} },
+          delay, [this] (guint key, GdkModifierType mods)
+            { return _standalone_key (*this, { key, mods }); }))
 {
 }
+
+slideshow::slideshow (const browse_session &collection, work_queue &queue,
+                      thumb_table::loader load, host callbacks, int delay)
+    : data (std::make_unique<state> (collection, queue, std::move (load),
+                                     std::move (callbacks), delay))
+{
+}
+
 slideshow::~slideshow () = default;
 GtkWidget *
 slideshow::widget () const

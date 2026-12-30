@@ -160,6 +160,13 @@ show_help (desk &d)
       _row (mouse, 7, _ ("ctrl+left-click"),
             _ ("add image to or remove it from selection"));
     }
+  else if (d.view () == "slideshow")
+    {
+      _row (mouse, 2, _ ("left-click"), _ ("go to next image"));
+      if (!d.actions ().lookup ({ kind::button, GDK_BUTTON_SECONDARY },
+                                d.view ()))
+        _row (mouse, 3, _ ("right-click"), _ ("go to previous image"));
+    }
   else if (d.editor ())
     {
       _row (mouse, 2, _ ("scroll"), _ ("zoom"));

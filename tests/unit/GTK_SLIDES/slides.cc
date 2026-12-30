@@ -263,8 +263,17 @@ main ()
         {
           return show->playing () && show->current () == ids[2] && visible ();
         });
+  _send ("click 3");
+  _wait ([&] { return show->playing () && show->current () == ids[1]; });
+  _send ("click 1");
+  _wait ([&] { return show->playing () && show->current () == ids[2]; });
+  auto leaving = std::make_shared<stall> ();
+  show->set_loader (load (narrow, leaving));
+  _wait ([&] { return leaving->entered.load (); });
   _send ("key Escape");
   _wait ([&] { return !show; });
+  leaving->release.release ();
+  _wait ([&] { return leaving->canceled.load (); });
   _check (collection.anchor () == ids[0]
           && collection.selection () == std::set{ ids[1] });
 

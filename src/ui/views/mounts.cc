@@ -88,6 +88,8 @@ extern const part map{
 };
 }
 
+using mounted_slideshow = std::weak_ptr<slideshow>;
+
 static const setting<int> slideshow_delay{
   "ui", "slideshow_delay", N_ ("slideshow delay (seconds)"), 5, 1, 60
 };
@@ -97,7 +99,11 @@ _slideshow (desk &d)
 {
   auto view = std::make_shared<slideshow> (
       d.browse (), d.workers (), d.thumbnails (),
-      [&d] { d.show ("lighttable"); }, d.settings ().get (slideshow_delay));
+      slideshow::host{ [&d] { d.show ("lighttable"); },
+                       [&d] (const std::string &text) { d.report (text); } },
+      d.settings ().get (slideshow_delay));
+  gtk::attach<mounted_slideshow> (d.window (), view);
+  d.report (_ ("waiting to start slideshow"));
   return { .widget = view->widget (),
            .owner = view,
            .leave =
@@ -112,6 +118,25 @@ _slideshow (desk &d)
            .busy = [v = view.get ()] { return v->busy (); } };
 }
 
+static std::vector<action_spec>
+_slide_actions ()
+{
+  std::vector<action_spec> actions;
+  for (const auto &entry : slideshow::commands ())
+    actions.push_back ({ entry.name,
+                         entry.label,
+                         [run = entry.run] (const action_call &call)
+                           {
+                             const auto &current
+                                 = present (gtk::attached<mounted_slideshow> (
+                                     call.host.window ()));
+                             run (*current.lock ());
+                           },
+                         { "slideshow" },
+                         entry.keys });
+  return actions;
+}
+
 namespace parts
 {
 extern const part slideshow{
@@ -122,6 +147,7 @@ extern const part slideshow{
                { { GDK_KEY_s } },
                true,
                "slideshow/overview/" } },
+  .actions = _slide_actions (),
   .settings = { { "slideshow", N_ ("slideshow"), { &slideshow_delay } } }
 };
 }

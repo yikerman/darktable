@@ -1,0 +1,5 @@
+if(BUILD_DESKTOP)
+  dt_gtk_test(SLIDE_BINDINGS bindings.cc)
+  dt_desktop(test_SLIDE_BINDINGS)
+  dt_gtk_run(SLIDE_BINDINGS_2X env GDK_SCALE=2 $<TARGET_FILE:test_SLIDE_BINDINGS>)
+endif()
