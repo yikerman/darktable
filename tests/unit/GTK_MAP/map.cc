@@ -207,6 +207,8 @@ main ()
     geotagging panel (store, events, browse, workers, history, settings);
     map_view map (store, events, browse, workers, loader, history, panel);
     auto *canvas = map.canvas ();
+    auto *locations = map.locations_panel ();
+    auto *controls = map.settings_panel ();
     gtk_window_set_child (window, map.widget ());
     gtk_window_present (window);
     gtk_test_widget_wait_for_draw (canvas);
@@ -262,7 +264,9 @@ main ()
 
     auto click = [&] (const char *name)
       {
-        auto *control = _button (map.widget (), name);
+        auto *control = _button (controls, name);
+        if (!control)
+          control = _button (locations, name);
         _check (control);
         g_signal_emit_by_name (control, "clicked");
       };
@@ -298,7 +302,7 @@ main ()
     gtk_test_widget_wait_for_draw (canvas);
     _check (!history.can_undo () && geo::read_photos (store) == original);
 
-    auto *mode = GTK_DROP_DOWN (_field (map.widget (), "drag or click"));
+    auto *mode = GTK_DROP_DOWN (_field (locations, "drag or click"));
     gtk_drop_down_set_selected (mode, 1);
     _send (end + " click 1");
     _wait ([&] { return history.can_undo (); });
@@ -326,21 +330,21 @@ main ()
     _check (geo::read_photos (store) == original);
 
     gtk_drop_down_set_selected (mode, 2);
-    gtk_editable_set_text (
-        GTK_EDITABLE (_field (map.widget (), "location name")), "home");
-    _send (move (50, 45) + " mousedown 1 " + move (170, 190)
-           + " key Escape mouseup 1");
+    gtk_editable_set_text (GTK_EDITABLE (_field (locations, "location name")),
+                           "home");
+    const auto corner = move (resized.width / 2 + 20, resized.height / 2 + 20);
+    _send (move (50, 45) + " mousedown 1 " + corner + " key Escape mouseup 1");
     gtk_test_widget_wait_for_draw (canvas);
     click ("create");
     _check (geo::regions (store).empty ());
-    _send (move (50, 45) + " mousedown 1 " + move (170, 190) + " mouseup 1");
+    _send (move (50, 45) + " mousedown 1 " + corner + " mouseup 1");
     gtk_test_widget_wait_for_draw (canvas);
     click ("create");
     _check (geo::regions (store).size () == 1);
     _check (geo::photos_within (store, geo::regions (store).front ().id)
             == std::vector{ ids[0] });
     gtk_drop_down_set_selected (mode, 0);
-    auto *style = GTK_DROP_DOWN (_field (map.widget (), "photo markers"));
+    auto *style = GTK_DROP_DOWN (_field (controls, "photo markers"));
     _wait ([&] { return !map.busy (); });
     markers = 0;
     gtk_drop_down_set_selected (style, 1);

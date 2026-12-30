@@ -6,6 +6,7 @@
 */
 
 #include "ui/gui/desktop/input.h"
+#include "ui/views/map.hpp"
 #include "ui/views/preview.hpp"
 
 #include <algorithm>
@@ -33,7 +34,9 @@ _filmstrip (desk &d)
               d.browse (), d.workers (), d.thumbnails (),
               [&d] (version_id id)
                 {
-                  if (d.view () == "print" || d.view () == "tethering")
+                  if (d.view () == "map")
+                    map_view::current (d).center (id);
+                  else if (d.view () == "print" || d.view () == "tethering")
                     d.browse ().activate ({ d.browse ().generation (), id });
                   else
                     d.open (id);
@@ -91,7 +94,7 @@ _filmstrip (desk &d)
       if (at && active != at)
         {
           const double reach
-              = owner.settings ().get (center_strip)
+              = owner.view () != "map" && owner.settings ().get (center_strip)
                     ? 0.
                     : std::max (0., (double (width) / height - 1) / 2);
           center = active ? std::clamp (center, *at - reach, *at + reach)
@@ -139,6 +142,8 @@ _filmstrip (desk &d)
   gtk_widget_add_css_class (indicator, "filmstrip-marker");
   gtk_overlay_add_overlay (GTK_OVERLAY (widget), indicator);
   d.set_filmstrip (strip);
+  if (d.view () == "map")
+    map_view::current (d).bind_filmstrip (*strip, widget);
   state->links.push_back (
       gtk::connect (area, "resize",
                     [s = state.get ()]

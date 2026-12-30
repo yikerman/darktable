@@ -25,9 +25,16 @@ public:
   ~map_view ();
   map_view (const map_view &) = delete;
 
+  static map_view &current (desk &d);
   GtkWidget *widget () const;
   GtkWidget *canvas () const;
+  GtkWidget *status () const;
   panel_instance location_panel () const;
+  GtkWidget *locations_panel () const;
+  GtkWidget *settings_panel () const;
+  void bind_filmstrip (thumb_table &table, GtkWidget *area);
+  void center (version_id id);
+  void selection_changed ();
   geo::viewport viewport () const;
   void refresh ();
   void set_loader (thumb_table::loader load);

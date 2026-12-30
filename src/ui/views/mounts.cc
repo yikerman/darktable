@@ -29,6 +29,14 @@ _geotagging (desk &d)
   return current;
 }
 
+map_view &
+map_view::current (desk &d)
+{
+  return present (
+             gtk::attached<std::reference_wrapper<map_view>> (d.view_tools ()))
+      .get ();
+}
+
 static view_instance
 _map (desk &d)
 {
@@ -36,16 +44,14 @@ _map (desk &d)
       d.store (), d.events (), d.browse (), d.workers (), d.thumbnails (),
       d.history (), *_geotagging (d),
       [&d] { d.panels ().reveal ("geotagging"); });
-  auto location = view->location_panel ();
-  auto *tools = location.widget;
-  gtk::attach<panel_instance> (tools, std::move (location));
+  gtk::attach<std::reference_wrapper<map_view>> (view->status (), *view);
   return { .widget = view->widget (),
            .owner = view,
-           .update = [s = _geotagging (d)] { s->refresh (); },
+           .update = [v = view.get ()] { v->selection_changed (); },
            .display
            = [&d, v = view.get ()] { v->set_loader (d.thumbnails ()); },
            .busy = [v = view.get ()] { return v->busy (); },
-           .tools = tools };
+           .tools = view->status () };
 }
 
 namespace parts
@@ -71,12 +77,42 @@ extern const part map{
         .label = N_ ("find location"),
         .views = { "map" },
         .side = panel_side::right,
-        .position = 999,
-        .build = [] (desk &d)
-          { return *gtk::attached<panel_instance> (d.view_tools ()); },
+        .position = 5,
+        .build
+        = [] (desk &d) { return map_view::current (d).location_panel (); },
         .expanded = false,
         .resettable = true,
-        .help = "module-reference/utility-modules/map/find-location/" } },
+        .help = "module-reference/utility-modules/map/find-location/" },
+      { .name = "map_locations",
+        .label = N_ ("locations"),
+        .views = { "map" },
+        .side = panel_side::right,
+        .position = 10,
+        .build =
+            [] (desk &d)
+          {
+            return panel_instance{ map_view::current (d).locations_panel () };
+          },
+        .expanded = false },
+      { .name = "map_settings",
+        .label = N_ ("map settings"),
+        .views = { "map" },
+        .side = panel_side::right,
+        .position = 15,
+        .build =
+            [] (desk &d)
+          {
+            return panel_instance{ map_view::current (d).settings_panel () };
+          },
+        .expanded = false,
+        .help = "module-reference/utility-modules/map/map-settings/" },
+      { .name = "map_status",
+        .label = N_ ("map"),
+        .views = { "map" },
+        .side = panel_side::bottom_toolbar,
+        .position = 0,
+        .build = [] (desk &d) { return panel_instance{ d.view_tools () }; },
+        .heading = false } },
   .views = { { "map",
                N_ ("map"),
                20,

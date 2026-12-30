@@ -84,7 +84,10 @@ main ()
   const auto areas = geo::regions (d.store ());
   check (areas.size () == 1 && areas.front ().id == area.id
          && areas.front ().value == area.value);
-  click (GTK_WIDGET (d.window ()), "create");
+  check (d.panels ().reveal ("map_locations"));
+  auto *locations = d.panels ().widget ("map_locations");
+  wait ([&] { return button (locations, "create"); });
+  click (locations, "create");
   const auto with_district = geo::regions (d.store ());
   const auto district
       = std::ranges::find_if (with_district, [] (const auto &saved)
