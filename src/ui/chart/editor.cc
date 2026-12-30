@@ -533,7 +533,7 @@ struct editor
                     } });
     auto *slider
         = bauhaus::slider (index ? _ ("reference inset") : _ ("source inset"),
-                           { 0, 3, .05, 1, 2 }, 1,
+                           { .5, 2, .01, 1, 2 }, 1,
                            [this, &p] (drag_phase phase, double v)
                              {
                                if (!*p.page || task)

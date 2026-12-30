@@ -8,6 +8,7 @@
 #include "ui/chart/editor.h"
 #include "tests/unit/CHART_SOURCE/inputs.h"
 #include "tests/unit/support/profile.h"
+#include "ui/bauhaus/controls.h"
 
 #include <fstream>
 #include <string_view>
@@ -108,6 +109,27 @@ main ()
                                 .starts_with ("calibrated");
                 }))
     return 4;
+
+  for (const auto label : { "source inset", "reference inset" })
+    {
+      auto *slider = _find (
+          root,
+          [label] (GtkWidget *w)
+            {
+              return GTK_IS_LABEL (w)
+                     && !g_strcmp0 (gtk_label_get_text (GTK_LABEL (w)), label);
+            });
+      while (slider && !dt::bauhaus::is_slider (slider))
+        slider = gtk_widget_get_parent (slider);
+      if (!slider)
+        g_error ("chart slider not found: %s", label);
+      const auto bounds = dt::bauhaus::visible_limits (slider);
+      if (bounds.min != .5 || bounds.max != 2 || bounds.step != .01
+          || bounds.reset != 1 || dt::bauhaus::value_text (slider) != "1.00")
+        g_error ("%s: got range %.2f to %.2f, step %.2f, reset %.2f, value %s",
+                 label, bounds.min, bounds.max, bounds.step, bounds.reset,
+                 dt::bauhaus::value_text (slider).c_str ());
+    }
 
   auto *area = _find (root,
                       [] (GtkWidget *w)
