@@ -89,6 +89,9 @@ changes (where available).
 
 ## Other Changes
 
+- The first import opens the Pictures place when available. Select
+  a folder to list its photos.
+
 - In Map, use Shift+S to choose thumbnails, counts or no markers.
   Hover over a count to see its picture. Double-click a thumbnail
   to open that photo in darkroom.
