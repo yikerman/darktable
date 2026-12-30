@@ -89,6 +89,10 @@ changes (where available).
 
 ## Other Changes
 
+- The print view starts with independent margins and the first
+  available paper type. Select "add area" and drag on the page to
+  place a photo over another one.
+
 - The second preview reopens when you return to darkroom in the
   same session. A new session starts with that window closed.
 
