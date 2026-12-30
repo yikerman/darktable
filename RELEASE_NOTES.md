@@ -89,6 +89,9 @@ changes (where available).
 
 ## Other Changes
 
+- Keep Exposure slider labels consistent in the full panel and Quick
+  Access after applying a preset or renaming a module instance.
+
 - Use the existing Crop when adding it again. Photos and styles saved
   with several Crops still open with all of them intact.
 - Leave lens correction out of ordinary history copies. Use Selective
