@@ -89,6 +89,9 @@ changes (where available).
 
 ## Other Changes
 
+- Remove the standalone MCP server. The command line, D-Bus and Lua
+  interfaces remain available.
+
 - Keep desktop automation on the active catalog. Scripted edits now use
   the editor's save queue and wait for the result before replying.
 
