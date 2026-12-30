@@ -89,6 +89,10 @@ changes (where available).
 
 ## Other Changes
 
+- In Map, use Shift+S to choose thumbnails, counts or no markers.
+  Hover over a count to see its picture. Double-click a thumbnail
+  to open that photo in darkroom.
+
 - Use V for live view and W for camera zoom in Tethering. Live
   frames and captured photos share the scopes. Losing the camera
   returns you to lighttable. Space on the canvas no longer takes
