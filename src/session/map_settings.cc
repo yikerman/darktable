@@ -7,6 +7,7 @@
 
 #include "session/map_settings.hpp"
 #include "core/contract.hpp"
+#include "session/location.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -185,6 +186,44 @@ viewport::zoom_at (screen_point anchor, double steps)
   };
 }
 
+static void
+_frame (viewport &view, double bottom, double top, double left, double span,
+        double maximum)
+{
+  view.center
+      = { (bottom + top) * .5, std::remainder (left + span * .5, 360.) };
+  const double x = view.width / std::max (span / 360., 1e-9);
+  const double y
+      = view.height / std::max (_north (top) - _north (bottom), 1e-9);
+  view.zoom = std::clamp (std::floor (std::log2 (std::min (x, y) / 256.)), 1.,
+                          maximum);
+}
+
+void
+viewport::locate (point position, const search_frame &frame)
+{
+  if (const auto &b = frame.bounds)
+    {
+      // an ordered longitude interval may span more than half the world
+      const auto span = b->east - b->west;
+      _frame (*this, b->south, b->north, b->west, span < 0 ? span + 360 : span,
+              19);
+      return;
+    }
+  center = position;
+  // village maps to residential, unknown types keep the zero-initialized
+  // village zoom (libs/location.c:242-259,484,659-674)
+  const auto &type = frame.type;
+  if (type == "village" || type == "residential" || type == "residental")
+    zoom = 18;
+  else if (type == "administrative")
+    zoom = 17;
+  else if (type == "city" || type == "hamlet")
+    zoom = 8;
+  else
+    zoom = 12;
+}
+
 void
 viewport::fit (std::span<const point> positions, bool frame_markers)
 {
@@ -213,10 +252,7 @@ viewport::fit (std::span<const point> positions, bool frame_markers)
   const double span = 360 - gap + 1.2 * margin;
   top = std::min (top + margin, 90.);
   bottom = std::max (bottom - margin * .2, -90.);
-  center = { (bottom + top) * .5, std::remainder (left + span * .5, 360.) };
-  const double x = width / std::max (span / 360., 1e-9);
-  const double y = height / std::max (_north (top) - _north (bottom), 1e-9);
-  zoom = std::clamp (std::floor (std::log2 (std::min (x, y) / 256.)), 1., 16.);
+  _frame (*this, bottom, top, left, span, 16);
 }
 
 std::vector<tile>

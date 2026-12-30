@@ -35,7 +35,7 @@ target_link_libraries(dt_thumbnails PUBLIC dt_focus dt_cpu dt_browse dt_dispatch
 
 find_package(LibXml2 2.6 REQUIRED)
 add_library(dt_geography STATIC geotagging.cc location.cc map_settings.cc)
-target_link_libraries(dt_geography PUBLIC dt_browse PRIVATE LibXml2::LibXml2)
+target_link_libraries(dt_geography PUBLIC dt_browse PRIVATE LibXml2::LibXml2 PkgConfig::GLIB)
 
 add_library(dt_map_tiles STATIC map_tiles.cc)
 target_link_libraries(dt_map_tiles PUBLIC dt_geography PRIVATE dt_queue CURL::libcurl PkgConfig::GLIB)

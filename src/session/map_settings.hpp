@@ -12,6 +12,7 @@
 
 namespace dt::geo
 {
+struct search_frame;
 struct screen_point
 {
   double x, y;
@@ -49,6 +50,7 @@ struct viewport
   void pan (double dx, double dy);
   void zoom_at (screen_point anchor, double steps);
   void fit (std::span<const point> positions, bool frame_markers = false);
+  void locate (point position, const search_frame &frame);
   std::vector<tile> tiles () const;
   std::optional<region> new_region (shape kind) const;
   std::vector<marker> markers (const photographs &photos, const edits &preview,

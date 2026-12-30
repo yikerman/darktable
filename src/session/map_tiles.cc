@@ -114,16 +114,19 @@ load_tile (const tile_layer &source, tile_id id, std::stop_token stop)
 }
 
 std::vector<place>
-search_places (const std::string &name, std::stop_token stop)
+search_places (const std::string &name, std::stop_token stop,
+               std::size_t limit)
 {
   const std::unique_ptr<char, decltype (&g_free)> escaped (
       g_uri_escape_string (name.c_str (), nullptr, false), g_free);
-  return parse_places (_download (
-      std::string (
-          "https://nominatim.openstreetmap.org/search?format=xml&limit=5"
-          "&polygon_text=1&q=")
-          + escaped.get (),
-      stop));
+  return parse_places (
+      _download (
+          std::string (
+              "https://nominatim.openstreetmap.org/search?format=xml&limit=5"
+              "&polygon_text=1&q=")
+              + escaped.get (),
+          stop),
+      limit);
 }
 
 std::vector<segment>

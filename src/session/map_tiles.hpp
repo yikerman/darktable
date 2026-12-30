@@ -22,7 +22,8 @@ using tile_layer
 std::string load_tile (const tile_layer &source, tile_id id,
                        std::stop_token stop);
 std::vector<place> search_places (const std::string &name,
-                                  std::stop_token stop);
+                                  std::stop_token stop,
+                                  std::size_t limit = default_outline_nodes);
 std::vector<segment> read_gpx (const std::filesystem::path &path,
                                std::stop_token stop);
 }

@@ -96,10 +96,12 @@ const setting<int> group_size{
 const setting<int> min_images{
   "plugins/map", "min_images_per_group", N_ ("minimum group"), 1, 1, 10
 };
-const setting<int> outline_nodes{
-  "plugins/map", "max_outline_nodes", N_ ("maximum outline points"), 10000, 3,
-  100000
-};
+const setting<int> outline_nodes{ "plugins/map",
+                                  "max_outline_nodes",
+                                  N_ ("maximum outline points"),
+                                  geo::default_outline_nodes,
+                                  3,
+                                  geo::max_outline_nodes };
 const setting<double> latitude{ "plugins/map", "latitude", N_ ("latitude"), 0,
                                 -90,           90 };
 const setting<double> longitude{
@@ -129,6 +131,26 @@ _draw (GtkSnapshot *snapshot, const texture &image, double x, double y,
   graphene_rect_init (&bounds, x + (side - w * scale) * .5,
                       y + (side - h * scale) * .5, w * scale, h * scale);
   gtk_snapshot_append_texture (snapshot, image.get (), &bounds);
+}
+
+void
+_draw_pin (cairo_t *cr, screen_point p)
+{
+  // bottom-center alignment in the 72-pixel icon (views/map.c:536-565,2592)
+  constexpr double h = 72, arc = .333 * h;
+  const double y = p.y - h + arc;
+  cairo_set_source_rgba (cr, 0, 0, 170. / 255, 170. / 255);
+  cairo_arc (cr, p.x, y, arc - 2, 5 * std::numbers::pi / 6,
+             std::numbers::pi / 6);
+  cairo_line_to (cr, p.x, p.y - 2);
+  cairo_close_path (cr);
+  cairo_fill_preserve (cr);
+  cairo_set_source_rgb (cr, 0, 0, 0);
+  cairo_set_line_width (cr, 1);
+  cairo_stroke (cr);
+  cairo_set_source_rgba (cr, 1, 1, 1, 238. / 255);
+  cairo_arc (cr, p.x, y, .17 * h, 0, 2 * std::numbers::pi);
+  cairo_fill (cr);
 }
 
 bool
@@ -300,6 +322,7 @@ struct map_view::state : std::enable_shared_from_this<state>
   std::optional<geo::region> draft;
   std::optional<point> pin;
   std::optional<geo::place> location;
+  std::vector<point> search_track;
   catalog_history &history;
   geo::tile_layer source;
   pictures<geo::tile_id, std::string> tiles;
@@ -964,12 +987,20 @@ struct map_view::state : std::enable_shared_from_this<state>
     location = entry;
     draft.reset ();
     pin.reset ();
-    if (entry.outline.size () >= 3
-        && entry.outline.size () <= std::size_t (files::read (nodes)))
+    search_track.clear ();
+    const auto limit = std::size_t (files::read (nodes));
+    if (entry.outline.size () <= limit)
       {
-        draft = geo::region{ entry.name, geo::shape::polygon, entry.outline };
-        view.fit (entry.outline);
+        if (entry.marker == geo::place_marker::polygon)
+          draft
+              = geo::region{ entry.name, geo::shape::polygon, entry.outline };
+        else if (entry.marker == geo::place_marker::line)
+          search_track = geo::map_track (entry.outline, limit);
       }
+    if (entry.search)
+      view.locate (entry.center, *entry.search);
+    else if (draft)
+      view.fit (draft->vertices);
     else
       view.fit (std::array{ entry.center });
     gtk_editable_set_text (GTK_EDITABLE (region_name), entry.name.c_str ());
@@ -998,38 +1029,10 @@ struct map_view::state : std::enable_shared_from_this<state>
       select_place (found.front ());
   }
 
-  std::string
-  capture_location () const
-  {
-    if (!location)
-      return {};
-    GVariantBuilder points;
-    g_variant_builder_init (&points, G_VARIANT_TYPE ("as"));
-    for (const auto point : location->outline)
-      g_variant_builder_add (&points, "s", geo::encode (point).c_str ());
-    g_autoptr (GVariant) value = g_variant_ref_sink (
-        g_variant_new ("(ssas)", location->name.c_str (),
-                       geo::encode (location->center).c_str (), &points));
-    g_autofree char *text = g_variant_print (value, false);
-    return text;
-  }
-
   void
   apply_location (const std::string &text)
   {
-    g_autoptr (GVariant) value
-        = g_variant_parse (G_VARIANT_TYPE ("(ssas)"), text.data (),
-                           text.data () + text.size (), nullptr, nullptr);
-    if (!value)
-      throw std::invalid_argument (_ ("invalid location preset"));
-    const char *name, *center;
-    g_autoptr (GVariantIter) points = nullptr;
-    g_variant_get (value, "(&s&sas)", &name, &center, &points);
-    geo::place entry{ name, geo::parse_point (center), {} };
-    const char *point;
-    while (g_variant_iter_next (points, "&s", &point))
-      entry.outline.push_back (geo::parse_point (point));
-
+    const auto entry = geo::decode_place (text);
     clear_search ();
     gtk_editable_set_text (GTK_EDITABLE (query), "");
     show_results (std::span (&entry, 1));
@@ -1059,15 +1062,16 @@ struct map_view::state : std::enable_shared_from_this<state>
           throw std::invalid_argument (
               _ ("wait a second before searching again"));
         next_search = now + G_TIME_SPAN_SECOND;
-        search = workers.submit ([name] (std::stop_token stop)
-                                   { return geo::search_places (name, stop); },
-                                 arrived.remote ());
+        const auto limit = std::size_t (files::read (nodes));
+        search = workers.submit (
+            [name, limit] (std::stop_token stop)
+              { return geo::search_places (name, stop, limit); },
+            arrived.remote ());
         if (!search)
           throw std::runtime_error (_ ("cannot start place search"));
         return;
       }
-    show_results (
-        std::array{ geo::place{ geo::encode (center), center, {} } });
+    show_results (std::array{ geo::place{ geo::encode (center), center } });
     message ({});
   }
 
@@ -1622,6 +1626,27 @@ struct map_view::state : std::enable_shared_from_this<state>
   }
 
   void
+  draw_path (cairo_t *cr, std::span<const point> vertices, bool closed) const
+  {
+    const double world = 256 * std::exp2 (view.zoom);
+    auto a = view.project (vertices.front ());
+    cairo_set_source_rgba (cr, .6, 0, 0, .6);
+    cairo_set_line_width (cr, 4);
+    cairo_set_line_join (cr, CAIRO_LINE_JOIN_ROUND);
+    cairo_set_line_cap (cr, CAIRO_LINE_CAP_ROUND);
+    cairo_move_to (cr, std::round (a.x), std::round (a.y));
+    for (auto vertex : vertices.subspan (1))
+      {
+        const auto p = view.project (vertex);
+        a.x += std::remainder (p.x - a.x, world);
+        cairo_line_to (cr, std::round (a.x), std::round (p.y));
+      }
+    if (closed)
+      cairo_close_path (cr);
+    cairo_stroke (cr);
+  }
+
+  void
   outline (cairo_t *cr, const geo::region &area, int stroke = 0) const
   {
     const auto &v = area.vertices;
@@ -1901,11 +1926,25 @@ struct map_view::state : std::enable_shared_from_this<state>
           outline (cr, areas[i].value, 1);
     cairo_set_line_width (cr, 2);
     cairo_set_source_rgb (cr, .92, .86, .36);
+    const bool show = files::read (outlines);
+    if (location && show)
+      {
+        cairo_save (cr);
+        if (!search_track.empty ())
+          draw_path (cr, search_track, false);
+        else if (!pin && location->marker == geo::place_marker::pin)
+          _draw_pin (cr, view.project (location->outline.front ()));
+        else if (draft && !draft->name.empty () && location->search)
+          draw_path (cr, draft->vertices, true);
+        cairo_restore (cr);
+      }
     if (drag && drag->boundary && !drag->area)
       outline (cr, *drag->boundary);
-    else if (draft && (draft->name.empty () || files::read (outlines)))
+    else if (draft
+             && (draft->name.empty ()
+                 || (show && location && !location->search)))
       outline (cr, *draft);
-    if (pin || location)
+    if (pin || (location && !location->search))
       {
         const auto xy = view.project (pin ? *pin : location->center);
         cairo_arc (cr, xy.x, xy.y, 7, 0, 2 * std::numbers::pi);
@@ -2138,8 +2177,8 @@ map_view::location_panel () const
                         .capture =
                             [weak]
                           {
-                            if (auto s = weak.lock ())
-                              return s->capture_location ();
+                            if (auto s = weak.lock (); s && s->location)
+                              return geo::encode_place (*s->location);
                             return std::string{};
                           },
                         .apply =

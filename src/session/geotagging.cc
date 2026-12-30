@@ -6,30 +6,44 @@
 */
 
 #include "session/geotagging.hpp"
+#include "core/contract.hpp"
+#include "session/location.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <numbers>
+#include <ranges>
 
 namespace dt::geo
 {
 namespace
 {
+constexpr double radians = std::numbers::pi / 180;
+constexpr double antipodal = std::numbers::pi - 1e-9;
+
+auto
+_unit (point p)
+{
+  const double lat = p.latitude * radians, lon = p.longitude * radians;
+  return std::array{ std::cos (lat) * std::cos (lon),
+                     std::cos (lat) * std::sin (lon), std::sin (lat) };
+}
+
+double
+_angle (const std::array<double, 3> &u, const std::array<double, 3> &v)
+{
+  return std::acos (
+      std::clamp (u[0] * v[0] + u[1] * v[1] + u[2] * v[2], -1., 1.));
+}
+
 point
 _between (point a, point b, double t)
 {
   // interpolate on the unit sphere, including across the antimeridian
-  constexpr double radians = std::numbers::pi / 180;
-  const auto unit = [=] (point p)
-    {
-      const double lat = p.latitude * radians, lon = p.longitude * radians;
-      return std::array{ std::cos (lat) * std::cos (lon),
-                         std::cos (lat) * std::sin (lon), std::sin (lat) };
-    };
-  const auto u = unit (a), v = unit (b);
-  const double angle = std::acos (
-      std::clamp (u[0] * v[0] + u[1] * v[1] + u[2] * v[2], -1., 1.));
-  if (angle >= std::numbers::pi - 1e-9)
+  const auto u = _unit (a), v = _unit (b);
+  const double angle = _angle (u, v);
+  if (angle >= antipodal)
     throw std::invalid_argument ("ambiguous antipodal track segment");
   const double s
       = angle < 1e-7 ? 1 - t : std::sin ((1 - t) * angle) / std::sin (angle);
@@ -42,6 +56,34 @@ _between (point a, point b, double t)
     p.elevation = std::lerp (*a.elevation, *b.elevation, t);
   return p;
 }
+}
+
+std::vector<point>
+map_track (std::span<const point> line, std::size_t limit)
+{
+  pre (line.size () >= 2 && limit >= line.size ());
+  // preserve every supplied vertex before spending the remaining budget
+  // on 100 km geodesic segments (views/map.c:2612-2647, common/gpx.h:24-26)
+  std::size_t spare = limit - line.size ();
+  std::vector<point> path;
+  path.reserve (line.size ());
+  for (const auto [a, b] : std::views::pairwise (line))
+    {
+      path.push_back (a);
+      if (!spare
+          || (std::abs (a.latitude - b.latitude) <= 1
+              && std::abs (a.longitude - b.longitude) <= 1))
+        continue;
+      const auto angle = _angle (_unit (a), _unit (b));
+      const int steps = int (std::ceil (angle * 6378100 / 100000));
+      if (angle >= antipodal || steps < 2 || std::size_t (steps - 1) > spare)
+        continue;
+      for (int i = 1; i < steps; ++i)
+        path.push_back (_between (a, b, double (i) / steps));
+      spare -= steps - 1;
+    }
+  path.push_back (line.back ());
+  return path;
 }
 
 std::optional<point>

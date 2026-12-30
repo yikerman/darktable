@@ -1,0 +1,6 @@
+dt_test(MAP_LOOKUP search.cc dt_geography)
+if(BUILD_DESKTOP)
+  dt_gtk_test(MAP_LOOKUP_UI desktop.cc dt_geography)
+  dt_desktop(test_MAP_LOOKUP_UI)
+  dt_gtk_run(MAP_LOOKUP_UI_2X env GDK_SCALE=2 $<TARGET_FILE:test_MAP_LOOKUP_UI>)
+endif()
