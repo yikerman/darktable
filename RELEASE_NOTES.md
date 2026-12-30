@@ -89,6 +89,10 @@ changes (where available).
 
 ## Other Changes
 
+- Keep crops, perspective guides, gradients, vignette centers,
+  color charts and object mask points in place when switching
+  tools during a preview update.
+
 - Expand variables in import metadata using each photo's final name,
   including files renamed to avoid a collision.
 
