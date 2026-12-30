@@ -6,9 +6,8 @@
 */
 
 #include "ui/platform/display.hpp"
-#include "ui/gtk_ffi.hpp"
+#include "ui/platform/task.hpp"
 
-#include <exception>
 #include <stdexcept>
 #include <utility>
 
@@ -25,51 +24,13 @@ void
 lookup::start (std::move_only_function<observation (GCancellable *)> read,
                report publish)
 {
-  struct query
-  {
-    std::move_only_function<observation (GCancellable *)> read;
-    observation result{};
-    std::exception_ptr error{};
-  };
-
-  auto request = std::make_unique<query> (std::move (read));
-  auto *state = request.get ();
   ticket.reset (g_cancellable_new ());
-  gtk::async (
-      [publish = std::move (publish),
-       request = std::move (request)] (GObject *, GAsyncResult *reply)
-        {
-          auto *task = G_TASK (reply);
-          if (!g_task_propagate_boolean (task, nullptr))
-            return;
-          if (request->error)
-            std::rethrow_exception (request->error);
-          publish (std::move (request->result));
-        },
-      [&] (GAsyncReadyCallback callback, gpointer data)
-        {
-          gtk::owned<GTask> task (
-              g_task_new (nullptr, ticket.get (), callback, data));
-          g_task_set_task_data (task.get (), state, nullptr);
-          g_task_run_in_thread (
-              task.get (),
-              [] (GTask *task, gpointer, gpointer state_data,
-                  GCancellable *stop) noexcept
-                {
-                  if (g_task_return_error_if_cancelled (task))
-                    return;
-                  auto &request = *static_cast<query *> (state_data);
-                  try
-                    {
-                      request.result = request.read (stop);
-                    }
-                  catch (...)
-                    {
-                      request.error = std::current_exception ();
-                    }
-                  g_task_return_boolean (task, true);
-                });
-        });
+  run_display_task (nullptr, ticket.get (), std::move (read),
+                    [publish = std::move (publish)] (auto *job)
+                      {
+                        if (job)
+                          publish (job->take ());
+                      });
 }
 
 monitor_icc

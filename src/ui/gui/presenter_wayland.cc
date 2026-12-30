@@ -11,6 +11,7 @@
 #include "dt_hl_print_paper_cpu.h"
 #include "dt_hl_resample_cpu.h"
 #include "ui/gtk_ffi.hpp"
+#include "ui/platform/task.hpp"
 #include "ui/platform/wayland.hpp"
 
 #include <sys/mman.h>
@@ -20,7 +21,6 @@
 #include <array>
 #include <climits>
 #include <cmath>
-#include <exception>
 #include <numeric>
 #include <optional>
 #include <stdexcept>
@@ -176,14 +176,6 @@ struct preparation
   void
   start (GtkWidget *canvas)
   {
-    struct work
-    {
-      const presentation input;
-      std::unique_ptr<backing> result{};
-      std::exception_ptr error{};
-    };
-    auto job = std::make_unique<work> (request);
-    auto *input = job.get ();
     std::shared_ptr<GApplication> keep;
     auto *window = GTK_WINDOW (gtk_widget_get_root (canvas));
     auto *app = G_APPLICATION (gtk_window_get_application (window));
@@ -193,51 +185,26 @@ struct preparation
         g_application_hold (app);
         keep = { app, g_application_release };
       }
-    gtk::async (
-        [widget = gtk::weak (canvas), keep,
-         job = std::move (job)] (GObject *, GAsyncResult *reply)
+    platform::run_display_task (
+        app, running.get (), [input = request] (GCancellable *stop)
+          { return _prepare (input, stop); },
+        [widget = gtk::weak (canvas), keep] (auto *job)
           {
             if (!widget)
               return;
             auto *canvas = widget.get ();
-            if (g_task_propagate_boolean (G_TASK (reply), nullptr))
+            if (job)
               {
                 auto &slot = *gtk::attached<preparation> (canvas);
                 // keep a failed request until it changes. redrawing the
                 // texture must not retry a failed allocation
                 slot.running.reset ();
-                if (job->error)
-                  std::rethrow_exception (job->error);
-                slot.ready = std::move (job->result);
+                slot.ready = job->take ();
               }
             else
               gtk::detach<preparation> (canvas);
             if (gtk_widget_get_mapped (canvas))
               gtk_widget_queue_draw (canvas);
-          },
-        [&] (GAsyncReadyCallback callback, gpointer data)
-          {
-            gtk::owned<GTask> task (
-                g_task_new (app, running.get (), callback, data));
-            g_task_set_task_data (task.get (), input, nullptr);
-            g_task_run_in_thread (
-                task.get (),
-                [] (GTask *task, gpointer, gpointer payload,
-                    GCancellable *stop) noexcept
-                  {
-                    if (g_task_return_error_if_cancelled (task))
-                      return;
-                    auto &job = *static_cast<work *> (payload);
-                    try
-                      {
-                        job.result = _prepare (job.input, stop);
-                      }
-                    catch (...)
-                      {
-                        job.error = std::current_exception ();
-                      }
-                    g_task_return_boolean (task, true);
-                  });
           });
   }
 };
