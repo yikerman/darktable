@@ -89,6 +89,9 @@ changes (where available).
 
 ## Other Changes
 
+- Reduce the memory needed to preview and export RAW photos with
+  error diffusion, including automatic dithering for 8-bit output.
+
 - Update measurements when you change how darktable-chart interprets
   loaded PFM files. The editor starts the chart corners 5% inside the
   image and recognizes .ti3 reference files on the command line.
