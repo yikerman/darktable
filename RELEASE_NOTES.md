@@ -89,6 +89,9 @@ changes (where available).
 
 ## Other Changes
 
+- Choose how pen pressure and smoothing affect brushes in drawn
+  masks and Retouch. Pressure is off by default.
+
 - Map now uses one filmstrip and the shared sidebar. Drag a marker
   back onto the filmstrip to clear its location.
 
