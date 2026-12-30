@@ -20,14 +20,23 @@ enum class retouch_drawing
   brush
 };
 
-// what a new shape gets. all lengths are fractions of the short side
+struct retouch_pick
+{
+  mask_point point;
+  bool fixed;
+};
+
 struct retouch_template
 {
   retouch_drawing kind = retouch_drawing::circle;
-  float radius = .02f, border = .02f;
+  float radius = .02f, border = .02f, path_border = .05f;
   masks::brush tip{};
-  retouch_stroke values{};            // everything but the shape
-  std::optional<mask_point> source{}; // offset chosen for an earlier shape
+  retouch_stroke values{};
+  // default, repeated offset, or a point picked before the target
+  std::variant<std::monostate, mask_point, retouch_pick> source{};
+
+  mask_point offset (mask_point target) const;
+  void add_vertex (stroke &path, mask_point at) const;
 };
 
 enum class retouch_part
@@ -73,6 +82,13 @@ public:
   std::optional<retouch_settings> update (mask_point p, float pressure = 1,
                                           bool release = false);
   std::optional<retouch_settings> adjust_brush (const retouch_template &next);
+  void remember_source (retouch_template &next) const;
+  const stroke &
+  points () const
+  {
+    return line;
+  }
+  std::optional<retouch_settings> close_path (stroke path);
   std::size_t
   index () const
   {

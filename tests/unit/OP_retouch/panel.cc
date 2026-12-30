@@ -5,7 +5,9 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "ops/crop/settings.h"
 #include "ops/exposure/settings.h"
+#include "ops/flip/settings.h"
 #include "ops/retouch/settings.h"
 #include "tests/unit/INPUT/fixtures.h"
 #include "tests/unit/OP_crop/labels.h"
@@ -181,13 +183,27 @@ _first_stroke (const std::filesystem::path &file)
   const canvas_frame shown{ { { 0, 0, width, height }, {}, { 0, 0 }, 4 },
                             frame,
                             original };
+  const auto pick = [&] (GdkModifierType modifiers)
+    {
+      _check (tool.drag (drag_phase::begin, { 200, 40, 1, modifiers }, shown));
+      _check (!editor.dragging () && editor.current () == initial);
+      _check (tool.drag (drag_phase::end, { 200, 40, 0 }, shown));
+      _check (editor.untouched () && editor.revisions ().size () == 1);
+    };
   for (bool cancel : { true, false })
     {
       gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (brush), true);
-      _check (tool.drag (drag_phase::begin, { 80, 80, .25 }, shown));
+      if (cancel)
+        pick (GDK_SHIFT_MASK);
+      const double start = cancel ? 64 : 80;
+      _check (tool.drag (drag_phase::begin, { start, 80, .25 }, shown));
       _check (tool.drag (drag_phase::update, { 90, 90, .5 }, shown));
       _check (tool.drag (drag_phase::update, { 100, 96, .75 }, shown));
       _check (editor.control (id)->enabled);
+      const auto delta
+          = context.find<ops::retouch_settings> (id)->strokes.front ().source;
+      _check (std::abs (delta.x * width * 4 - (200 - start)) < .0001
+              && std::abs (delta.y * height * 4 + 40) < .0001);
       _check (tool.drag (cancel ? drag_phase::cancel : drag_phase::end,
                          { 120, 104, 0 }, shown));
       _check (!gtk_toggle_button_get_active (GTK_TOGGLE_BUTTON (brush)));
@@ -202,6 +218,70 @@ _first_stroke (const std::filesystem::path &file)
           && points.back ().density == .75f && points.front ().radius == .05f
           && points.back ().hardness == .66f);
   _check (editor.undo () && editor.current () == initial);
+  _check (editor.redo ()
+          && *context.find<ops::retouch_settings> (id) == *after);
+
+  // a pick on the previous frame survives the tool revealing the full photo
+  auto rotated = *editor.current ();
+  rotated.stack.push_back (
+      { instance_id{ 2 }, ops::flip_settings{ ops::orientation::right } });
+  rotated.stack.push_back (
+      { instance_id{ 3 }, crop_settings{ .left = .25f, .right = .75f } });
+  _check (editor.apply (cases::valid (rotated)) == edit_result::changed);
+  frame->request = photo.request (rotated);
+  const canvas_frame cropped{ { { 0, 0, 32, 96 }, {}, { 30, -5 }, 3 },
+                              frame,
+                              original };
+  gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (brush), true);
+  const pointer_sample fixed{
+    102, 211, 1, GdkModifierType (GDK_CONTROL_MASK | GDK_SHIFT_MASK)
+  };
+  _check (tool.drag (drag_phase::begin, fixed, cropped)
+          && tool.drag (drag_phase::end, fixed, cropped));
+  render_options options;
+  tool.view (options);
+  _check (options.unframed == std::set{ instance_id{ 2 }, instance_id{ 3 } });
+  frame->request = photo.request (rotated, options);
+  for (const auto start : { 48., 192. })
+    {
+      gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (brush), true);
+      _check (tool.drag (drag_phase::begin, { start, 64, 1 }, shown)
+              && tool.drag (drag_phase::end, { start, 64, 0 }, shown));
+      const auto current = context.find<ops::retouch_settings> (id);
+      const auto &s = current->strokes.back ();
+      const auto anchor = std::get<stroke> (s.shape).knots.front ().point;
+      _check (std::abs (anchor.x + s.source.x - .75f) < 1e-6f
+              && std::abs (anchor.y + s.source.y - .375f) < 1e-6f);
+    }
+  const auto before = editor.current ();
+  const auto count = editor.revisions ().size ();
+  const std::array<pointer_sample, 4> corners{
+    { { 64, 80 }, { 128, 80 }, { 128, 144 }, { 64, 144 } }
+  };
+  for (const int n : { 2, 3, 4 })
+    {
+      gtk_toggle_button_set_active (
+          GTK_TOGGLE_BUTTON (_find (body.get (), "path")), true);
+      for (const auto &corner : std::span (corners).first (n))
+        {
+          _check (tool.drag (drag_phase::begin, corner, shown)
+                  && tool.drag (drag_phase::end, corner, shown));
+          _check (!editor.dragging () && editor.current () == before
+                  && editor.revisions ().size () == count);
+        }
+      if (n == 3)
+        _check (tool.key (tool_key::cancel));
+      else
+        tool.secondary ({ 96, 112 }, shown);
+    }
+  _check (editor.revisions ().size () == count + 1);
+  const auto last = context.find<ops::retouch_settings> (id);
+  const auto &outline = std::get<stroke> (last->strokes.back ().shape);
+  _check (outline.closed && !outline.linear_falloff
+          && outline.knots.size () == corners.size ());
+  for (const auto &k : outline.knots)
+    _check (k.in && k.out && k.radius == .05f);
+  _check (editor.undo () && editor.current () == before);
   panel.unbind ();
 }
 
@@ -377,6 +457,10 @@ main ()
     press ("heal");
     press ("path");
     _check (!pressed ("circle") && !pressed ("clone"));
+    _send ("keydown shift " + at (55, 20) + "click 1 keyup shift");
+    gtk_test_widget_wait_for_draw (canvas);
+    _check (editor.current () == original && !editor.dragging ()
+            && pressed ("path"));
     drag ({ at (24, 20), at (40, 20), at (40, 34), at (24, 34) });
     _check (strokes ().size () == 1
             && editor.revisions ().size () == revisions + 1);
@@ -442,6 +526,7 @@ main ()
     // the source and the shape move on their own terms
     auto first = strokes ()[0];
     const double offset = first.get ("source_x") * width;
+    _check (std::abs (offset - 31) < .5);
     drag ({ at (32 + offset, 27), at (32 + offset + 10, 32) });
     _check (std::abs (strokes ()[0].get ("source_x") * width - offset - 10)
                 < .5

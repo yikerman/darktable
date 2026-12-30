@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <numbers>
+#include <utility>
 
 namespace dt::ops
 {
@@ -17,6 +18,45 @@ bool
 copies (const retouch_stroke &stroke)
 {
   return stroke.algorithm == repair::clone || stroke.algorithm == repair::heal;
+}
+
+static mask_point
+_offset (float x, float y)
+{
+  return { std::clamp (x, -1.f, 1.f), std::clamp (y, -1.f, 1.f) };
+}
+
+static float
+_minor (const retouch_template &t)
+{
+  return t.kind == retouch_drawing::ellipse ? .707f * t.radius : t.radius;
+}
+
+mask_point
+retouch_template::offset (mask_point target) const
+{
+  if (const auto *picked = std::get_if<retouch_pick> (&source))
+    return _offset (picked->point.x - target.x, picked->point.y - target.y);
+  if (const auto *delta = std::get_if<mask_point> (&source))
+    return *delta;
+  switch (kind)
+    {
+    case retouch_drawing::circle:
+    case retouch_drawing::ellipse:
+      return { radius, -_minor (*this) };
+    case retouch_drawing::path:
+      return { .02f, .02f };
+    case retouch_drawing::brush:
+      return { .01f, .01f };
+    }
+  std::unreachable ();
+}
+
+void
+retouch_template::add_vertex (stroke &path, mask_point at) const
+{
+  if (path.knots.empty () || path.knots.back ().point != at)
+    path.knots.push_back ({ at, copies (values) ? path_border : border, 0 });
 }
 
 static float
@@ -88,6 +128,8 @@ retouch_gesture::retouch_gesture (retouch_settings values, pixel_rect domain,
       line{ .knots = {},
             .linear_falloff = next.kind == retouch_drawing::brush }
 {
+  if (copies (next.values))
+    drawing->values.source = next.offset (origin);
 }
 
 retouch_gesture::retouch_gesture (retouch_settings values, pixel_rect domain,
@@ -128,8 +170,7 @@ retouch_gesture::update (mask_point p, float pressure, bool release)
       if (grabbed.part == retouch_part::shape)
         move_shape (s.shape, dx, dy);
       else
-        s.source = { std::clamp (s.source.x + dx, -1.f, 1.f),
-                     std::clamp (s.source.y + dy, -1.f, 1.f) };
+        s.source = _offset (s.source.x + dx, s.source.y + dy);
       return result;
     }
 
@@ -139,9 +180,21 @@ retouch_gesture::update (mask_point p, float pressure, bool release)
               dy = std::abs (p.y - origin.y) * domain.height / side;
   auto s = t.values;
   auto &shape = s.shape;
-  // a click uses the size of the template, a drag draws the size
   const float sample = 1 / side;
-  if (t.kind == retouch_drawing::circle)
+  if (copies (s)
+      && (t.kind == retouch_drawing::circle
+          || t.kind == retouch_drawing::ellipse))
+    {
+      const float angle = t.kind == retouch_drawing::circle
+                              ? 0.f
+                              : std::numbers::pi_v<float> / 2;
+      shape = ellipse{ origin, t.radius, _minor (t), angle, t.border };
+      if (p != origin)
+        grabbed.part = retouch_part::source;
+      if (grabbed.part == retouch_part::source)
+        s.source = _offset (p.x - origin.x, p.y - origin.y);
+    }
+  else if (t.kind == retouch_drawing::circle)
     {
       const float r
           = std::hypot (dx, dy) < sample ? t.radius : std::hypot (dx, dy);
@@ -154,10 +207,9 @@ retouch_gesture::update (mask_point p, float pressure, bool release)
     {
       if (t.kind == retouch_drawing::path)
         {
-          if (line.knots.empty () || line.knots.back ().point != p)
-            line.knots.push_back ({ p, t.border, 0, 1 });
-          line.closed = true;
+          t.add_vertex (line, p);
           shape = line;
+          std::get<stroke> (shape).closed = true;
         }
       else if (release)
         shape = t.tip.finish (line);
@@ -171,24 +223,41 @@ retouch_gesture::update (mask_point p, float pressure, bool release)
         return {};
     }
 
-  if (copies (s))
-    {
-      // beside the shape at first, on the side with more room
-      const auto area = shape_area (shape, domain).value_or (domain);
-      const float beside = 1.5f * area.width / domain.width;
-      const auto offset = t.source.value_or (mask_point{
-          shape_center (shape, domain).x < .5f ? beside : -beside, 0 });
-      s.source = { std::clamp (offset.x, -1.f, 1.f),
-                   std::clamp (offset.y, -1.f, 1.f) };
-    }
   strokes.push_back (std::move (s));
   return result;
+}
+
+void
+retouch_gesture::remember_source (retouch_template &next) const
+{
+  // a source dragged on one shape does not move the reference for the next
+  if (copies (drawing->values))
+    {
+      const auto *pick = std::get_if<retouch_pick> (&drawing->source);
+      if (!pick || !pick->fixed)
+        next.source = drawing->values.source;
+    }
+}
+
+std::optional<retouch_settings>
+retouch_gesture::close_path (stroke path)
+{
+  path.closed = true;
+  for (std::size_t i = 0; i < path.knots.size (); ++i)
+    masks::smooth (path, i);
+  if (!valid_shape (path))
+    return {};
+  auto s = drawing->values;
+  s.shape = std::move (path);
+  base.strokes.push_back (std::move (s));
+  return std::move (base);
 }
 
 std::optional<retouch_settings>
 retouch_gesture::adjust_brush (const retouch_template &next)
 {
-  drawing = next;
+  drawing->tip = next.tip;
+  drawing->values.opacity = next.values.opacity;
   const auto point = line.knots.back ().point;
   line.knots.pop_back ();
   return update (point, last_pressure);

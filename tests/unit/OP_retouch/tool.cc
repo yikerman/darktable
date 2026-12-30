@@ -69,6 +69,7 @@ main ()
   next.kind = retouch_drawing::path;
   next.values.algorithm = repair::heal;
   next.values.layer = 2;
+  next.source = mask_point{ .25f, 0 };
   {
     const auto token = session.begin (id);
     retouch_gesture draw (values (*session.accepted ()), domain, next,
@@ -93,7 +94,7 @@ main ()
   _check (hit_stroke (v, 2, domain, { .25f, .5f })
           == retouch_hit{ 0, retouch_part::shape });
   const float dx = v.strokes[0].source.x;
-  _check (dx > .1f
+  _check (dx == .25f
           && hit_stroke (v, 2, domain, { .25f + dx, .5f })
                  == retouch_hit{ 0, retouch_part::source });
   _check (!hit_stroke (v, 2, domain, { .9f, .9f }));
@@ -117,7 +118,7 @@ main ()
              .update ({ 9, .5f });
   _check (valid_operation (moved));
 
-  // a click takes the size of the template, a drag draws a round circle
+  // a drag changes the source without changing the size
   next = {};
   next.radius = .1f;
   next.source = mask_point{ -.3f, .1f };
@@ -125,9 +126,11 @@ main ()
   auto s = v.strokes[1];
   _check (std::get<ellipse> (s.shape).rx == .1f && s.source.x == -.3f
           && s.source.y == .1f);
-  const auto wide
+  const auto dragged
       = *retouch_gesture (v, domain, next, { .5f, .5f }).update ({ .6f, .5f });
-  _check (_near (std::get<ellipse> (wide.strokes[2].shape).ry, .2f));
+  _check (dragged.strokes[2].shape == s.shape
+          && _near (dragged.strokes[2].source.x, .1f)
+          && dragged.strokes[2].source.y == 0);
   next.kind = retouch_drawing::brush;
   retouch_gesture brush (v, domain, next, { .5f, .5f });
   const auto pressed = brush.update ({ .5f, .5f }, .125f);

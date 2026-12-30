@@ -229,6 +229,8 @@ struct retoucher : std::enable_shared_from_this<retoucher>
   std::shared_ptr<canvas_claim> claim{};
   using interaction = std::variant<retouch_gesture, handle_drag>;
   std::optional<interaction> motion{};
+  std::optional<retouch_pick> picking{};
+  stroke path{};
   masks::path_resize resizing;
   std::optional<gesture> token{};
   bool attached = true, updating = false;
@@ -292,9 +294,37 @@ struct retoucher : std::enable_shared_from_this<retoucher>
   finish (bool cancel)
   {
     resizing.cancel ();
+    picking.reset ();
+    if (cancel)
+      path = {};
     motion.reset ();
     if (const auto ending = std::exchange (token, {}))
       context.actions.send (context.editor.id (), end_drag{ *ending, cancel });
+  }
+
+  void
+  added (const retouch_gesture &drawing)
+  {
+    drawing.remember_source (next);
+    if (!repeat)
+      {
+        set_tool (mode::edit);
+        selected = drawing.index ();
+        sync ();
+      }
+  }
+
+  void
+  close_path (pixel_rect bounds)
+  {
+    if (path.knots.size () < 3)
+      return set_tool (mode::edit);
+    retouch_gesture drawing (values (), bounds, next,
+                             path.knots.front ().point);
+    if (auto v = drawing.close_path (std::exchange (path, {}));
+        v && send (std::move (*v)))
+      added (drawing);
+    claim->redraw ();
   }
 
   // the canvas shows the shapes only while this panel owns it
@@ -474,8 +504,10 @@ struct retoucher : std::enable_shared_from_this<retoucher>
   void
   secondary (const pointer_sample &p, const canvas_frame &f)
   {
-    const auto selected = chosen ();
     const auto shown = project_control (f, context, id);
+    if (tool == mode::draw && copies (next.values) && shown && item ())
+      return close_path (shown->bounds);
+    const auto selected = chosen ();
     if (motion || tool != mode::edit || !selected || !shown)
       return;
     auto v = values ();
@@ -544,12 +576,36 @@ struct retoucher : std::enable_shared_from_this<retoucher>
         return true;
       }
     const auto shown = project_control (f, context, id);
+    if (!path.knots.empty ())
+      {
+        if (shown && item () && phase == drag_phase::begin)
+          {
+            const masks::coordinates view{ *shown, f.map };
+            const auto first = view.project (path.knots.front ().point);
+            if (path.knots.size () >= 3
+                && std::hypot (first.x - p.x, first.y - p.y) < 8)
+              close_path (shown->bounds);
+            else
+              next.add_vertex (path, view.normalize ({ p.x, p.y }));
+            claim->redraw ();
+          }
+        return true;
+      }
     if (phase == drag_phase::begin)
       {
         resizing.cancel ();
         const auto *entry = item ();
         if (!shown || !entry)
           return false;
+        const auto fixed = p.modifiers == (GDK_SHIFT_MASK | GDK_CONTROL_MASK);
+        if (tool == mode::draw && copies (next.values)
+            && (fixed || p.modifiers == GDK_SHIFT_MASK))
+          {
+            picking = retouch_pick{
+              shown->normalize (f.map.reverse ({ p.x, p.y })), fixed
+            };
+            return true;
+          }
         motion = begin (entry->params.as<retouch_settings> (), p,
                         { *shown, f.map });
         if (!motion)
@@ -560,6 +616,16 @@ struct retoucher : std::enable_shared_from_this<retoucher>
             motion.reset ();
             return false;
           }
+      }
+    if (picking)
+      {
+        if (phase == drag_phase::end)
+          {
+            next.source = *picking;
+            picking.reset ();
+            claim->redraw ();
+          }
+        return true;
       }
     if (!motion || !token || context.editor.dragging () != token)
       {
@@ -578,18 +644,16 @@ struct retoucher : std::enable_shared_from_this<retoucher>
     // a listener of the last change can have ended it
     if (phase == drag_phase::end && motion)
       {
-        const auto index
-            = std::visit ([] (auto &drag) { return drag.index (); }, *motion);
+        auto ended = std::move (*motion);
         finish (false);
-        const auto strokes = values ().strokes;
-        if (tool == mode::edit && index < strokes.size ()
-            && copies (strokes[index]))
-          next.source = strokes[index].source;
-        if (tool == mode::draw && index < strokes.size () && !repeat)
+        if (tool == mode::draw && item ())
           {
-            set_tool (mode::edit);
-            selected = index;
-            sync ();
+            const auto &drawing = std::get<retouch_gesture> (ended);
+            if (next.kind == retouch_drawing::path && copies (next.values)
+                && drawing.points ().knots.size () == 1)
+              path = drawing.points ();
+            else if (drawing.index () < values ().strokes.size ())
+              added (drawing);
           }
       }
     claim->redraw ();
@@ -632,6 +696,10 @@ struct retoucher : std::enable_shared_from_this<retoucher>
                 context.preferences->set (brush_hardness, next.tip.hardness);
               }
           }
+        else if (shift && next.kind == retouch_drawing::path
+                 && copies (next.values))
+          next.path_border
+              = std::clamp (next.path_border * factor, .0005f, .5f);
         else if (!shift)
           next.radius = std::clamp (next.radius * factor, .0005f, .5f);
         else
@@ -754,14 +822,42 @@ struct retoucher : std::enable_shared_from_this<retoucher>
       if (const auto index = chosen ())
         masks::paint_handles (cr, strokes[*index].shape, { *shown, f.map },
                               pointer);
+    if (!path.knots.empty ())
+      {
+        const masks::coordinates view{ *shown, f.map };
+        for (const auto &k : path.knots)
+          {
+            auto pt = view.project (k.point);
+            cairo_line_to (cr, pt.x, pt.y);
+          }
+        if (pointer)
+          cairo_line_to (cr, pointer->x, pointer->y);
+        paint_trace (cr);
+        masks::paint_handles (cr, path, view, pointer);
+      }
     if (tool == mode::draw && !motion && pointer)
       {
         const auto at = shown->normalize (f.map.reverse (*pointer));
-        auto cursor = next;
-        cursor.tip.pressure = masks::pressure_mode::off;
-        if (auto preview
-            = retouch_gesture ({}, shown->bounds, cursor, at).update (at))
-          draw (preview->strokes[0], 1, brushing ());
+        if (next.kind == retouch_drawing::path && copies (next.values))
+          {
+            const auto delta = next.offset (
+                path.knots.empty () ? at : path.knots.front ().point);
+            const auto p = f.map.forward (
+                shown->forward (mask_point{ at.x + delta.x, at.y + delta.y }));
+            cairo_move_to (cr, p.x - 3.5, p.y);
+            cairo_line_to (cr, p.x + 3.5, p.y);
+            cairo_move_to (cr, p.x, p.y - 3.5);
+            cairo_line_to (cr, p.x, p.y + 3.5);
+            paint_trace (cr);
+          }
+        else
+          {
+            auto cursor = next;
+            cursor.tip.pressure = masks::pressure_mode::off;
+            if (auto preview
+                = retouch_gesture ({}, shown->bounds, cursor, at).update (at))
+              draw (preview->strokes[0], 1, brushing ());
+          }
       }
     cairo_destroy (cr);
   }
