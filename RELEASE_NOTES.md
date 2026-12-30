@@ -89,6 +89,10 @@ changes (where available).
 
 ## Other Changes
 
+- Show the applied tethering session when returning to the view and
+  mark unapplied changes. Camera detection also works after reopening
+  the application with Import expanded.
+
 - Edit, update and delete personal presets for the input and output
   color profiles. Ctrl+reset applies a matching automatic preset.
 
