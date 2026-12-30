@@ -1,0 +1,6 @@
+if(BUILD_DESKTOP)
+  dt_gtk_test(EXPOSURE_LABELS labels.cc TIFF::TIFF)
+  dt_desktop(test_EXPOSURE_LABELS)
+  dt_gtk_run(EXPOSURE_LABELS_2X env GDK_SCALE=2 $<TARGET_FILE:test_EXPOSURE_LABELS>)
+  set_tests_properties(EXPOSURE_LABELS EXPOSURE_LABELS_2X PROPERTIES TIMEOUT 60)
+endif()

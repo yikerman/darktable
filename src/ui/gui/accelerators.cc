@@ -133,21 +133,7 @@ exposure_control (exposure_target target, edit_session &editor,
   if (defaults)
     bounds.reset
         = display_value (field, exposure_value (*defaults, target.field));
-  const auto root = editor.current ();
-  const auto item
-      = std::ranges::find (root->stack, target.instance, &instance::id);
-  std::string label = _ (field.label);
-  if (item != root->stack.end ())
-    {
-      if (!item->name.empty ())
-        label += " (" + item->name + ")";
-      else if (std::ranges::count_if (
-                   root->stack, [] (const instance &i)
-                     { return i.params.is<exposure_settings> (); })
-               > 1)
-        label += " " + std::to_string (target.instance.value);
-    }
-  auto *widget = bauhaus::slider (label.c_str (), bounds, bounds.reset, {});
+  auto *widget = bauhaus::slider (_ (field.label), bounds, bounds.reset, {});
   gtk::attach<field_address> (widget, target.instance, field.key);
   bind_exposure (widget, editor, actions, events, target.instance,
                  target.field);
