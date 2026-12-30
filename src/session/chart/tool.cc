@@ -10,9 +10,8 @@
 #include "dt_hl_lab_to_rgb_cpu.h"
 #include "runtime/point.h"
 
-#include <algorithm>
 #include <fstream>
-#include <glib.h>
+#include <glib/gi18n.h>
 #include <sstream>
 #include <tuple>
 
@@ -53,12 +52,34 @@ _read (const std::filesystem::path &path, bool lab_pfm,
     }
   return result;
 }
+
+void
+_set_colors (document &doc, const std::filesystem::path &path,
+             std::vector<lab> colors)
+{
+  doc.it8 = std::move (colors);
+  doc.reference.reset ();
+  doc.reference_path = path;
+}
 }
 
 image_buffer
 open_image (const std::filesystem::path &path, bool lab_pfm)
 {
   return _read (path, lab_pfm).rgb;
+}
+
+std::filesystem::path
+document::suggested_csv () const
+{
+  auto path = reference_path.empty () ? layout_path : reference_path;
+  path.replace_extension (".csv");
+  while (path == source_path || path == layout_path || path == reference_path)
+    {
+      path.replace_extension ();
+      path += "-chart.csv";
+    }
+  return path;
 }
 
 bool
@@ -92,7 +113,11 @@ load (document &doc, file slot, const std::filesystem::path &path,
     {
     case file::image:
       doc.source = _read (path, lab_pfm);
-      doc.name = path.stem ().string ();
+      doc.automatic_name = doc.automatic_name
+                           && doc.name == doc.source_path.stem ().string ();
+      if (doc.automatic_name)
+        doc.name = path.stem ().string ();
+      doc.source_path = path;
       break;
     case file::pattern:
       {
@@ -100,20 +125,53 @@ load (document &doc, file slot, const std::filesystem::path &path,
         if (!source)
           throw std::runtime_error ("cannot read chart layout");
         doc.pattern = read_cht (source);
+        doc.layout_path = path;
         doc.it8.clear ();
+        if (!doc.reference)
+          doc.reference_path.clear ();
         break;
       }
     case file::colors:
       if (doc.pattern.cells.empty ())
         throw std::invalid_argument ("open a chart layout before an IT8 file");
-      doc.it8 = read_it8 (path, doc.pattern);
-      doc.reference.reset ();
+      _set_colors (doc, path, read_it8 (path, doc.pattern));
       break;
     case file::reference:
       doc.reference
           = _read (path, lab_pfm, doc.source ? doc.source->corners : unit);
       doc.it8.clear ();
+      doc.reference_path = path;
       break;
+    }
+}
+
+void
+load (document &doc, std::span<const std::filesystem::path> paths)
+{
+  if (!paths.empty ())
+    load (doc, file::image, paths[0], doc.lab_pfm);
+  if (paths.size () > 1)
+    load (doc, file::pattern, paths[1], doc.lab_pfm);
+  if (paths.size () < 3)
+    return;
+  const auto &reference = paths[2];
+  try
+    {
+      if (auto colors = try_read_it8 (reference, doc.pattern))
+        _set_colors (doc, reference, std::move (*colors));
+      else
+        load (doc, file::reference, reference, doc.lab_pfm);
+    }
+  catch (const std::bad_alloc &)
+    {
+      throw;
+    }
+  catch (const std::exception &error)
+    {
+      g_autofree char *name = g_filename_display_basename (reference.c_str ());
+      g_autofree char *message = g_strdup_printf (
+          _ ("invalid chart reference '%s' - %s"), name, error.what ());
+      throw std::invalid_argument (message);
     }
 }
 
@@ -121,21 +179,8 @@ document
 open (std::span<const std::filesystem::path> paths, bool lab_pfm)
 {
   document result;
-  if (!paths.empty ())
-    load (result, file::image, paths[0], lab_pfm);
-  if (paths.size () > 1)
-    load (result, file::pattern, paths[1], lab_pfm);
-  if (paths.size () > 2)
-    {
-      auto suffix = paths[2].extension ().string ();
-      std::ranges::transform (suffix, suffix.begin (),
-                              [] (char c) { return g_ascii_tolower (c); });
-      const bool tabular = suffix == ".it8" || suffix == ".ti3"
-                           || suffix == ".cie" || suffix == ".cgats"
-                           || suffix == ".txt";
-      load (result, tabular ? file::colors : file::reference, paths[2],
-            lab_pfm);
-    }
+  result.lab_pfm = lab_pfm;
+  load (result, paths);
   return result;
 }
 

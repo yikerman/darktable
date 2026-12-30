@@ -35,4 +35,13 @@ chart_layout (const std::filesystem::path &path)
 {
   std::ofstream (path) << "BOXES 1\nY 1 1 A A 20 20 0 0 0 0\n\nBOX_SHRINK 1\n";
 }
+
+inline void
+chart_it8 (const std::filesystem::path &table)
+{
+  std::ofstream (table)
+      << "CGATS.17\nNUMBER_OF_FIELDS 4\nBEGIN_DATA_FORMAT\n"
+         "SAMPLE_ID LAB_L LAB_A LAB_B\nEND_DATA_FORMAT\nNUMBER_OF_SETS "
+         "1\nBEGIN_DATA\nA1 53 -8 12\nEND_DATA\n";
+}
 }

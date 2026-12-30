@@ -28,18 +28,21 @@ main ()
   cases::chart_pfm (target, { 65, -8, 7 });
 
   const auto table = paths.home / "target.it8";
-  std::ofstream (table)
-      << "CGATS.17\nNUMBER_OF_FIELDS 4\nBEGIN_DATA_FORMAT\n"
-         "SAMPLE_ID LAB_L LAB_A LAB_B\nEND_DATA_FORMAT\nNUMBER_OF_SETS "
-         "1\nBEGIN_DATA\nA1 53 -8 12\nEND_DATA\n";
+  cases::chart_it8 (table);
   const auto it8 = measure (open (std::array{ source, layout, table }, true));
   check (it8.patches.front ().reference == lab{ 53, -8, 12 });
-  for (const auto *name : { "a.ti3", "a.Ti3", "a.CGATS", "a.cie", "a.txt" })
+  for (const auto *name : { "a.ti3", "a.Ti3", "a.CGATS", "a.cie", "a.txt",
+                            "a.dat", "a.cgt", "a.cht", "a.pfm", "a" })
     {
       const auto path = paths.home / name;
       std::filesystem::copy_file (table, path);
       check (measure (open (std::array{ source, layout, path }, true)) == it8);
     }
+  const auto csv = paths.home / "target.csv";
+  std::filesystem::copy_file (table, csv);
+  const auto named = open (std::array{ source, layout, csv }, true);
+  check (named.suggested_csv () == paths.home / "target-chart.csv");
+  check (measure (named) == it8);
   const auto malformed = paths.home / "bad.ti3";
   std::ofstream (malformed) << "CGATS.17\n";
   check (cases::refuses (
@@ -98,10 +101,44 @@ main ()
   const auto patch = measure (mixed).patches.front ();
   check (patch.source == unchanged
          && patch.reference == measured.patches.front ().reference);
+  const auto disguised = paths.home / "photo.it8";
+  std::filesystem::copy_file (ordinary, disguised);
+  auto image = open (std::array{ source, layout, disguised }, true);
+  check (image.reference && image.it8.empty ()
+         && measure (image).patches.front ().reference == unchanged);
+  load (image, file::image, ordinary, true);
+  check (image.name == "ordinary");
+  image.name = "source";
+  load (image, file::image, source, true);
+  load (image, file::image, target, true);
+  check (image.name == "source");
   load (doc, file::reference, ordinary, false);
   check (doc.reference->corners == adjusted && doc.it8.empty ());
   doc.set_lab_pfm (true);
   const auto replaced = measure (doc).patches.front ();
   check (replaced.source == converted.patches.front ().source
          && replaced.reference == unchanged);
+  load (doc, file::image, ordinary, true);
+  check (doc.name == "custom" && doc.description == "daylight");
+  load (doc, file::pattern, layout, true);
+  check (doc.reference && doc.reference_path == ordinary
+         && doc.suggested_csv () == paths.home / "ordinary.csv");
+  load (doc, file::colors, table, true);
+  check (cases::refuses ([&] { load (doc, file::colors, malformed, true); }));
+  check (doc.reference_path == table && !doc.reference
+         && doc.suggested_csv () == csv
+         && measure (doc).patches.front ().reference == lab{ 53, -8, 12 });
+  load (doc, file::pattern, layout, true);
+  check (doc.it8.empty () && doc.reference_path.empty ());
+
+  document partial;
+  partial.lab_pfm = true;
+  check (cases::refuses (
+      [&] { load (partial, std::array{ source, layout, malformed }); }));
+  check (partial.source_path == source && partial.layout_path == layout
+         && partial.reference_path.empty ());
+  std::filesystem::remove (source);
+  std::filesystem::remove (layout);
+  load (partial, file::colors, table, true);
+  check (measure (partial) == it8);
 }

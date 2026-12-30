@@ -231,13 +231,15 @@ read_cht (std::istream &source)
   return out;
 }
 
-std::vector<lab>
-read_it8 (const std::filesystem::path &path, const layout &chart)
+std::optional<std::vector<lab>>
+try_read_it8 (const std::filesystem::path &path, const layout &chart)
 {
   std::unique_ptr<void, decltype (&cmsIT8Free)> input (
       cmsIT8LoadFromFile (nullptr, path.c_str ()), cmsIT8Free);
   auto *table = input.get ();
-  _require (table && cmsIT8TableCount (table) == 1
+  if (!table)
+    return {};
+  _require (cmsIT8TableCount (table) == 1
             && cmsIT8FindDataFormat (table, "SAMPLE_ID") >= 0);
   constexpr std::array xyz{ "XYZ_X", "XYZ_Y", "XYZ_Z" },
       cie{ "LAB_L", "LAB_A", "LAB_B" };
@@ -263,6 +265,14 @@ read_it8 (const std::filesystem::path &path, const layout &chart)
       colors.push_back (as_xyz ? _from_xyz (color) : color);
     }
   return colors;
+}
+
+std::vector<lab>
+read_it8 (const std::filesystem::path &path, const layout &chart)
+{
+  auto colors = try_read_it8 (path, chart);
+  _require (colors.has_value ());
+  return std::move (*colors);
 }
 
 quad

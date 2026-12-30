@@ -22,11 +22,13 @@ struct sheet
 struct document
 {
   std::string name, description;
+  std::filesystem::path source_path, layout_path, reference_path;
   std::optional<sheet> source{}, reference{};
   layout pattern;
   std::vector<lab> it8;
-  bool lab_pfm = false;
+  bool lab_pfm = false, automatic_name = true;
 
+  std::filesystem::path suggested_csv () const;
   bool has_pfm () const;
   void set_lab_pfm (bool lab);
 };
@@ -40,6 +42,7 @@ enum class file
 };
 void load (document &doc, file slot, const std::filesystem::path &path,
            bool lab_pfm);
+void load (document &doc, std::span<const std::filesystem::path> paths);
 document open (std::span<const std::filesystem::path> paths, bool lab_pfm);
 calibration measure (const document &doc);
 void save (const calibration &data, const std::filesystem::path &path);

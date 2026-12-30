@@ -176,6 +176,8 @@ main ()
                                && gtk_label_get_text (GTK_LABEL (w)) == text;
                       });
     };
+  if (!has ("photo.pfm") || !has ("chart.cht") || !has ("reference.pfm"))
+    return 13;
   const auto lab = [&]
     { return has ("50.00  4.00  -3.00") && has ("65.00  -8.00  7.00"); };
   if (!toggle || gtk_check_button_get_active (toggle) || lab ())
@@ -203,5 +205,47 @@ main ()
   while (g_main_context_iteration (nullptr, false))
     {
     }
+  const auto invalid = paths.home / "incomplete.dat";
+  std::ofstream (invalid) << "CGATS.17\n";
+  window = dt::chart::open_editor (app, { source, layout, invalid });
+  root = gtk_window_get_child (window);
+  _wait (ready);
+  if (!has ("source.ppm") || !has ("chart.cht") || has ("incomplete.dat"))
+    return 14;
+  gtk_window_destroy (window);
+  window = dt::chart::open_editor (app, { source, invalid });
+  root = gtk_window_get_child (window);
+  _wait (ready);
+  if (!has ("source.ppm") || has ("incomplete.dat"))
+    return 15;
+  gtk_window_destroy (window);
+  pending = dt::chart::open_editor (app, { source, layout, invalid });
+  gtk_window_destroy (pending);
+  const auto table = paths.home / "colors.cgt";
+  dt::cases::chart_it8 (table);
+  window = dt::chart::open_editor (app, { source, layout, table });
+  root = gtk_window_get_child (window);
+  _wait (ready);
+  gtk_test_widget_wait_for_draw (root);
+  if (!has ("colors.cgt") || !has ("53.00  -8.00  12.00"))
+    return 16;
+  _click (root, "save measurements");
+  _wait (
+      []
+        {
+          auto *windows = gtk_window_get_toplevels ();
+          for (guint i = 0; i < g_list_model_get_n_items (windows); ++i)
+            {
+              g_autoptr (GtkWindow) dialog
+                  = GTK_WINDOW (g_list_model_get_item (windows, i));
+              auto *focus = gtk_window_get_focus (dialog);
+              if (GTK_IS_EDITABLE (focus)
+                  && !g_strcmp0 (gtk_editable_get_text (GTK_EDITABLE (focus)),
+                                 "colors.csv"))
+                return true;
+            }
+          return false;
+        });
+  gtk_window_destroy (window);
   g_object_unref (app);
 }

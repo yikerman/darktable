@@ -33,6 +33,8 @@ struct layout
 };
 
 layout read_cht (std::istream &source);
+std::optional<std::vector<lab>>
+try_read_it8 (const std::filesystem::path &path, const layout &chart);
 std::vector<lab> read_it8 (const std::filesystem::path &path,
                            const layout &chart);
 quad project (const quad &corners, const quad &points);

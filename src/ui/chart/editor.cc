@@ -32,15 +32,6 @@ constexpr quad initial{
 };
 constexpr int handle_radius = 6;
 
-void
-_reset_corners (document &doc)
-{
-  if (doc.source)
-    doc.source->corners = initial;
-  if (doc.reference)
-    doc.reference->corners = initial;
-}
-
 struct report
 {
   calibration raw;
@@ -54,6 +45,25 @@ struct result
   std::optional<report> measurements;
   std::string error;
 };
+
+void
+_reset_corners (result &value)
+{
+  if (value.doc.source)
+    value.doc.source->corners = initial;
+  if (value.doc.reference)
+    value.doc.reference->corners = initial;
+}
+
+void
+_show_file (GtkLabel *label, const std::filesystem::path &path)
+{
+  g_autofree char *full = g_filename_display_name (path.c_str ());
+  g_autofree char *name = g_filename_display_name (path.filename ().c_str ());
+  gtk_label_set_text (label, name);
+  gtk_widget_set_tooltip_text (GTK_WIDGET (label),
+                               path.empty () ? nullptr : full);
+}
 
 struct row
 {
@@ -261,7 +271,7 @@ struct editor
 {
   GtkWindow *window;
   GtkWidget *body;
-  GtkLabel *status;
+  GtkLabel *status, *source_file, *layout_file, *colors_file, *reference_file;
   GtkCheckButton *lab_pfm;
   GtkWidget *name, *description;
   GListStore *rows = g_list_store_new (GTK_TYPE_STRING_OBJECT);
@@ -300,6 +310,14 @@ struct editor
         gtk_widget_set_sensitive (sizing[i], bool (s));
         bauhaus::set_value (sizing[i], s ? s->shrink : 1.);
       }
+    const auto &doc = current.doc;
+    _show_file (source_file, doc.source_path);
+    _show_file (layout_file, doc.layout_path);
+    _show_file (doc.reference ? reference_file : colors_file,
+                doc.reference_path);
+    _show_file (doc.reference ? colors_file : reference_file, {});
+    if (current.measurements && doc.reference_path.empty ())
+      gtk_label_set_text (colors_file, _ ("embedded in layout"));
     gtk_editable_set_text (GTK_EDITABLE (name), current.doc.name.c_str ());
     gtk_editable_set_text (GTK_EDITABLE (description),
                            current.doc.description.c_str ());
@@ -343,7 +361,7 @@ struct editor
   }
 
   void
-  update (std::function<void (document &)> change = {}, bool calibrate = false)
+  update (std::function<void (result &)> change = {}, bool calibrate = false)
   {
     if (task)
       return;
@@ -354,8 +372,7 @@ struct editor
   }
 
   void
-  submit (document doc, std::function<void (document &)> change,
-          bool calibrate)
+  submit (document doc, std::function<void (result &)> change, bool calibrate)
   {
     const bool lab = gtk_check_button_get_active (lab_pfm);
     task = workers.submit (
@@ -363,10 +380,12 @@ struct editor
          limit = limit] (std::stop_token stop) mutable
           {
             doc.set_lab_pfm (lab);
-            if (change)
-              change (doc);
-            check_canceled (stop);
             result value{ std::move (doc), {}, {} };
+            if (change)
+              change (value);
+            check_canceled (stop);
+            if (!value.error.empty ())
+              return value;
             try
               {
                 auto raw = measure (value.doc);
@@ -425,8 +444,9 @@ struct editor
                         report_message (reply.error.c_str ());
                       else if (!reply.paths.empty ())
                         update (
-                            [kind, path = reply.paths.front ()] (document &doc)
+                            [kind, path = reply.paths.front ()] (result &value)
                               {
+                                auto &doc = value.doc;
                                 load (doc, kind, path, doc.lab_pfm);
                                 if (kind == file::image)
                                   doc.source->corners = initial;
@@ -452,23 +472,25 @@ struct editor
           _ ("measure the chart and fit a calibration first"));
     data->name = gtk_editable_get_text (GTK_EDITABLE (name));
     data->description = gtk_editable_get_text (GTK_EDITABLE (description));
-    choose_files (body, file_choice::save, _ ("save chart data"),
-                  [this, data = std::move (*data)] (file_reply reply)
-                    {
-                      if (!reply.error.empty ())
-                        return report_message (reply.error.c_str ());
-                      if (reply.paths.empty ())
-                        return;
-                      try
-                        {
-                          save (data, reply.paths.front ());
-                          report_message (_ ("chart data saved"));
-                        }
-                      catch (const std::exception &error)
-                        {
-                          report_message (error.what ());
-                        }
-                    });
+    choose_files (
+        body, file_choice::save, _ ("save chart data"),
+        [this, data = std::move (*data)] (file_reply reply)
+          {
+            if (!reply.error.empty ())
+              return report_message (reply.error.c_str ());
+            if (reply.paths.empty ())
+              return;
+            try
+              {
+                save (data, reply.paths.front ());
+                report_message (_ ("chart data saved"));
+              }
+            catch (const std::exception &error)
+              {
+                report_message (error.what ());
+              }
+          },
+        current.doc.suggested_csv ());
   }
 
   void
@@ -559,15 +581,25 @@ struct editor
     gtk_label_set_ellipsize (status, PANGO_ELLIPSIZE_END);
     gtk_box_append (shell.bottom, GTK_WIDGET (status));
 
+    auto *files = GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6));
+    gtk_box_set_homogeneous (files, true);
+    gtk_box_append (shell.toolbar, GTK_WIDGET (files));
     auto file_button = [&] (const char *text, file slot)
       {
-        _button (shell.toolbar, text,
-                 [this, text, slot] { choose (slot, text); });
+        auto *box = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 2));
+        _button (box, text, [this, text, slot] { choose (slot, text); });
+        auto *label = GTK_LABEL (gtk_label_new (nullptr));
+        gtk_label_set_ellipsize (label, PANGO_ELLIPSIZE_MIDDLE);
+        gtk_label_set_max_width_chars (label, 20);
+        gtk_label_set_width_chars (label, 20);
+        gtk_box_append (box, GTK_WIDGET (label));
+        gtk_box_append (files, GTK_WIDGET (box));
+        return label;
       };
-    file_button (_ ("source image"), file::image);
-    file_button (_ ("chart layout"), file::pattern);
-    file_button (_ ("IT8 reference"), file::colors);
-    file_button (_ ("reference image"), file::reference);
+    source_file = file_button (_ ("source image"), file::image);
+    layout_file = file_button (_ ("chart layout"), file::pattern);
+    colors_file = file_button (_ ("IT8 reference"), file::colors);
+    reference_file = file_button (_ ("reference image"), file::reference);
     lab_pfm = GTK_CHECK_BUTTON (
         gtk_check_button_new_with_label (_ ("open PFM as Lab")));
     gtk_check_button_set_active (lab_pfm, lab);
@@ -634,10 +666,17 @@ open_editor (GtkApplication *app, std::vector<std::filesystem::path> files,
   gtk_window_present (state->window);
   if (!files.empty ())
     state->update (
-        [files = std::move (files)] (document &doc)
+        [files = std::move (files)] (result &value)
           {
-            doc = open (files, doc.lab_pfm);
-            _reset_corners (doc);
+            try
+              {
+                load (value.doc, files);
+              }
+            catch (const std::exception &error)
+              {
+                value.error = error.what ();
+              }
+            _reset_corners (value);
           });
   return state->window;
 }
