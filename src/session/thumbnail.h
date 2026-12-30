@@ -42,6 +42,7 @@ struct thumbnail_result
 {
   thumbnail_ticket ticket;
   render_frame frame;
+  pixel_rect full; // edited bounds before the thumbnail grid rounds outward
   std::vector<focus_region> regions{};
 };
 

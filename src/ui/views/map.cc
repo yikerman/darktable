@@ -17,8 +17,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <format>
 #include <glib/gi18n.h>
+#include <limits>
 #include <numbers>
+#include <ranges>
 #include <utility>
 
 namespace dt
@@ -28,7 +31,81 @@ namespace
 using geo::point;
 using geo::screen_point;
 using texture = gtk::owned<GdkTexture>;
-constexpr int marker_size = 56;
+using geo::marker_size;
+constexpr int border = 2, pointer_height = 13;
+
+struct portrait
+{
+  texture image;
+  // missing file glyph, common/mipmap_cache.c:207-220
+  int width = marker_size * 20 / 27, height = marker_size;
+};
+
+struct marker_box
+{
+  int left, bottom, width, height;
+  bool
+  contains (screen_point p) const
+  {
+    return p.x >= left && p.x <= left + width && p.y <= bottom
+           && p.y >= bottom - height;
+  }
+};
+
+struct badge
+{
+  std::string text;
+  int width, height, bearing;
+};
+
+badge
+_number (std::size_t n)
+{
+  auto text = std::to_string (std::min<std::size_t> (n, 99999));
+  auto *surface
+      = cairo_recording_surface_create (CAIRO_CONTENT_ALPHA, nullptr);
+  auto *cr = cairo_create (surface);
+  cairo_surface_destroy (surface);
+  cairo_set_font_size (cr, 12);
+  cairo_text_extents_t extents;
+  cairo_text_extents (cr, text.c_str (), &extents);
+  cairo_destroy (cr);
+  return { std::move (text), int (extents.width + 4 * extents.x_bearing),
+           int (extents.height + 2), int (extents.x_bearing) };
+}
+
+const setting<int> marker_mode{ "plugins/map",
+                                "images_thumbnail",
+                                N_ ("thumbnail display"),
+                                0,
+                                0,
+                                2,
+                                { { 0, N_ ("thumbnail"), "thumbnail" },
+                                  { 1, N_ ("count"), "count" },
+                                  { 2, N_ ("none"), "none" } } };
+const setting<bool> show_osd{ "plugins/map", "show_map_osd", N_ ("show OSD"),
+                              true };
+const setting<bool> filter_images{ "plugins/map", "filter_images_drawn",
+                                   N_ ("only show current collection") };
+const setting<int> max_images{
+  "plugins/map", "max_images_drawn", N_ ("maximum markers"), 100, 10, 100000
+};
+const setting<int> group_size{
+  "plugins/map", "epsilon_factor", N_ ("group size factor"), 25, 1, 100
+};
+const setting<int> min_images{
+  "plugins/map", "min_images_per_group", N_ ("minimum group"), 1, 1, 10
+};
+const setting<int> outline_nodes{
+  "plugins/map", "max_outline_nodes", N_ ("maximum outline points"), 10000, 3,
+  100000
+};
+const setting<double> latitude{ "plugins/map", "latitude", N_ ("latitude"), 0,
+                                -90,           90 };
+const setting<double> longitude{
+  "plugins/map", "longitude", N_ ("longitude"), 0, -180, 180
+};
+const setting<int> map_zoom{ "plugins/map", "zoom", N_ ("zoom"), 1, 1, 19 };
 
 texture
 _decode (geo::tile_id, const std::string &bytes)
@@ -63,9 +140,10 @@ _ready (const auto &work)
 
 // only the visible keys of the current provider own tickets. discarding a
 // ticket revokes publication even if the worker finishes after cancellation
-template <typename Key, typename Result> struct pictures
+template <typename Key, typename Result, typename Image = texture>
+struct pictures
 {
-  std::map<Key, texture> images;
+  std::map<Key, Image> images;
   std::map<Key, job<Result>> requests;
 
   void
@@ -172,8 +250,8 @@ enum class tool
 };
 enum class display
 {
-  count,
   thumbnail,
+  count,
   none
 };
 
@@ -183,7 +261,6 @@ struct gesture_state
   pointer_sample cursor;
   tool action;
   browse_targets targets;
-  std::vector<version_id> hit;
   std::optional<geo::region> previous{};
   std::optional<screen_point> marker{};
 };
@@ -203,7 +280,13 @@ struct map_view::state : std::enable_shared_from_this<state>
   geo::photographs photos;
   std::vector<geo::saved_region> areas;
   geotagging tagging;
+  settings_store &preferences;
   std::function<void ()> reveal;
+  std::function<void (version_id)> open;
+  std::optional<version_id> hovered;
+  std::optional<screen_point> pointer;
+  gtk::weak<GtkPopover> chooser;
+  std::map<std::size_t, badge> counts;
   std::vector<geo::marker> markers;
   std::optional<gesture_state> drag;
   std::optional<geo::region> draft;
@@ -212,7 +295,7 @@ struct map_view::state : std::enable_shared_from_this<state>
   catalog_history &history;
   geo::tile_layer source;
   pictures<geo::tile_id, std::string> tiles;
-  pictures<version_id, thumbnail_result> thumbs;
+  pictures<version_id, thumbnail_result, portrait> thumbs;
   std::optional<job<std::vector<geo::place>>> search;
   gint64 next_search = 0;
   gtk::wakeup arrived{ [this]
@@ -237,10 +320,12 @@ struct map_view::state : std::enable_shared_from_this<state>
   state (catalog_store &store, edit_events &events, browse_session &browse,
          work_queue &workers, thumb_table::loader load,
          catalog_history &history, geotagging &tagging,
-         std::function<void ()> reveal)
+         settings_store &preferences, std::function<void ()> reveal,
+         std::function<void (version_id)> open)
       : store (store), events (events), browse (browse), workers (workers),
         loader (std::move (load)), tagging (tagging),
-        reveal (std::move (reveal)), history (history)
+        preferences (preferences), reveal (std::move (reveal)),
+        open (std::move (open)), history (history)
   {
   }
 
@@ -291,7 +376,11 @@ struct map_view::state : std::enable_shared_from_this<state>
     if (mapped)
       tagging.map ({});
     mapped = false;
+    hover ({});
+    pointer.reset ();
     cancel_drag ();
+    if (auto *popup = chooser.get ())
+      gtk_popover_popdown (popup);
     cancel_dialog (canvas.get ());
     if (search)
       search->cancel ();
@@ -339,12 +428,20 @@ struct map_view::state : std::enable_shared_from_this<state>
         [&] (version_id id, const thumbnail_result &result)
           {
             const auto &ticket = *result.ticket;
-            if (ticket.cell.id != id || !browse.current (ticket.cell)
+            if (ticket.cell != browse_cell{ browse.generation (), id }
                 || ticket.version.id != id
                 || ticket.kind != thumbnail_kind::edited
                 || ticket.extent < marker_size)
-              return texture{};
-            return texture (frame_texture (result.frame));
+              return portrait{};
+            const auto bounds = result.full;
+            const auto side = [&] (int length)
+              {
+                return std::max (
+                    1, int (double (length) * marker_size
+                            / std::max (bounds.width, bounds.height)));
+              };
+            return portrait{ texture (frame_texture (result.frame)),
+                             side (bounds.width), side (bounds.height) };
           },
         fail);
     request ();
@@ -382,19 +479,32 @@ struct map_view::state : std::enable_shared_from_this<state>
     std::set<version_id> portraits;
     if (display (files::read (style)) == display::thumbnail)
       for (const auto &item : markers)
-        {
-          auto id = item.versions.front ();
-          if (browse.position (id) && portraits.size () < 100)
-            portraits.insert (id);
-        }
+        portraits.insert (item.versions.front ());
+    else if (hovered)
+      portraits.insert (*hovered);
     thumbs.load (portraits, 2,
                  [&] (version_id id)
                    {
-                     auto row = browse.page (*browse.position (id), 1);
+                     browse_page row{ browse.generation (), 0, {} };
+                     if (auto at = browse.position (id))
+                       row = browse.page (*at, 1);
                      return workers.submit (
-                         [row = std::move (row),
-                          load = loader] (std::stop_token stop)
-                           { return load (row, marker_size, stop); },
+                         [id, path = store.file (), row = std::move (row),
+                          load = loader] (std::stop_token stop) mutable
+                           {
+                             if (row.rows.empty ())
+                               {
+                                 auto db = catalog_store::read_only (path);
+                                 const auto version = find_version (db, id);
+                                 if (!version)
+                                   throw std::invalid_argument (
+                                       _ ("unknown photograph"));
+                                 row.rows.push_back ({ id, version->source,
+                                                       version->head, 0,
+                                                       false });
+                               }
+                             return load (row, marker_size, stop);
+                           },
                          arrived.remote ());
                    });
   }
@@ -415,7 +525,10 @@ struct map_view::state : std::enable_shared_from_this<state>
     auto *names = gtk_string_list_new (nullptr);
     for (const auto &area : areas)
       gtk_string_list_append (names, area.value.name.c_str ());
+    // GtkDropDown automatically selects a row in a nonempty model
+    gtk_string_list_append (names, _ ("no location"));
     gtk_drop_down_set_model (regions, G_LIST_MODEL (names));
+    gtk_drop_down_set_selected (regions, areas.size ());
     g_object_unref (names);
     if (selected)
       if (auto it
@@ -451,7 +564,7 @@ struct map_view::state : std::enable_shared_from_this<state>
         positions.empty () && scope == framing::selection && anchor)
       if (auto p = photos.at (*anchor).gps)
         positions.push_back (*p);
-    view.fit (positions);
+    view.fit (positions, true);
     update ();
   }
 
@@ -478,12 +591,24 @@ struct map_view::state : std::enable_shared_from_this<state>
         thumbs.clear ();
       }
     cancel_transfer (canvas.get ());
+    hover ({});
     markers.clear ();
-    if (display (files::read (style)) != display::none)
-      markers = view.markers (photos, tagging.preview (),
-                              files::read (filtered) ? &browse : nullptr,
-                              files::read (spacing), files::read (minimum),
-                              files::read (maximum));
+    counts.clear ();
+    const auto mode = display (files::read (style));
+    if (mode != display::none)
+      {
+        markers
+            = view.markers (photos, tagging.preview (),
+                            files::read (filtered) ? &browse : nullptr,
+                            files::read (spacing), files::read (minimum),
+                            mode == display::thumbnail
+                                ? files::read (maximum)
+                                : std::numeric_limits<std::size_t>::max ());
+        counts.emplace (1, _number (1));
+        for (const auto &marker : markers)
+          if (auto n = marker.versions.size (); !counts.contains (n))
+            counts.emplace (n, _number (n));
+      }
     request ();
     gtk_widget_queue_draw (canvas.get ());
   }
@@ -516,13 +641,6 @@ struct map_view::state : std::enable_shared_from_this<state>
   }
 
   void
-  restore (bool forward)
-  {
-    if (!(forward ? history.redo () : history.undo ()))
-      throw std::invalid_argument (_ ("the photographs changed"));
-  }
-
-  void
   cancel_drag ()
   {
     if (!drag)
@@ -532,19 +650,6 @@ struct map_view::state : std::enable_shared_from_this<state>
       draft = std::move (drag->previous);
     drag.reset ();
     update ();
-  }
-
-  void
-  select (const std::vector<version_id> &ids, GdkModifierType mods)
-  {
-    auto mode = mods & GDK_SHIFT_MASK     ? selection_mode::extend
-                : mods & GDK_CONTROL_MASK ? selection_mode::toggle
-                                          : selection_mode::replace;
-    for (auto id : ids)
-      if (browse.select ({ browse.generation (), id }, mode))
-        mode = selection_mode::toggle;
-    tagging.refresh ();
-    gtk_widget_queue_draw (canvas.get ());
   }
 
   bool
@@ -562,6 +667,85 @@ struct map_view::state : std::enable_shared_from_this<state>
     return hit && (hit == target || gtk_widget_is_ancestor (hit, target));
   }
 
+  const portrait *
+  photograph (const geo::marker &marker) const
+  {
+    const auto photo = thumbs.images.find (marker.versions.front ());
+    return photo != thumbs.images.end () ? &photo->second : nullptr;
+  }
+
+  marker_box
+  box (const geo::marker &marker) const
+  {
+    const auto &count = counts.at (marker.versions.size ());
+    const auto *photo = photograph (marker);
+    return { int (std::round (marker.position.x)),
+             int (std::round (marker.position.y)) - pointer_height,
+             photo ? photo->width : count.width,
+             photo ? photo->height : count.height };
+  }
+
+  geo::marker *
+  hit (screen_point p)
+  {
+    for (auto &marker : std::views::reverse (markers))
+      if (box (marker).contains (p))
+        return &marker;
+    return nullptr;
+  }
+
+  void
+  hover (std::optional<version_id> id)
+  {
+    if (std::exchange (hovered, id) == id)
+      return;
+    if (id && browse.position (*id))
+      browse.hover (browse_cell{ browse.generation (), *id });
+    else
+      browse.hover ({});
+    if (mapped && display (files::read (style)) == display::count)
+      {
+        request ();
+        gtk_widget_queue_draw (canvas.get ());
+      }
+  }
+
+  bool
+  navigate (screen_point p)
+  {
+    if (!files::read (overlays))
+      return false;
+    const auto dx = p.x - 41, dy = p.y - 41;
+    if (std::hypot (dx, dy) <= 30)
+      {
+        if (std::abs (dx) > std::abs (dy))
+          view.pan (dx < 0 ? 5 : -5, 0);
+        else if (dy)
+          view.pan (0, dy < 0 ? 5 : -5);
+        update ();
+      }
+    else if (std::hypot (std::max (0., std::abs (dx) - 15), p.y - 93) <= 15)
+      zoom (dx < 0 ? -1 : 1);
+    else
+      return false;
+    return true;
+  }
+
+  void
+  activate (screen_point p)
+  {
+    if (navigate (p))
+      return;
+    if (const auto *marker = hit (p))
+      {
+        if (open)
+          open (marker->versions.front ());
+        return;
+      }
+    view.center = view.unproject (p);
+    zoom (1);
+  }
+
   void
   gesture (drag_phase phase, pointer_sample cursor)
   {
@@ -569,42 +753,61 @@ struct map_view::state : std::enable_shared_from_this<state>
     if (phase == drag_phase::begin)
       {
         gtk_widget_grab_focus (canvas.get ());
+        if (navigate (p))
+          return;
         drag.emplace (gesture_state{ view,
                                      cursor,
                                      tool (files::read (mode)),
-                                     { browse.generation (), {} },
-                                     {} });
+                                     { browse.generation (), {} } });
         if (drag->action == tool::position)
-          drag->targets = browse.freeze ();
+          drag->targets = browse.freeze (true, false);
         else if (drag->action == tool::rectangle
                  || drag->action == tool::ellipse)
           drag->previous = std::exchange (draft, {});
         else if (drag->action == tool::navigate)
-          for (auto it = markers.rbegin (); it != markers.rend (); ++it)
-            if (std::hypot (it->position.x - p.x, it->position.y - p.y) < 15)
-              {
-                drag->hit = it->versions;
-                if (cursor.modifiers == GDK_SHIFT_MASK)
-                  drag->targets.versions = drag->hit;
-                else
-                  drag->targets.versions = { drag->hit.front () };
-                break;
-              }
+          if (const auto *marker = hit (p))
+            {
+              if (cursor.modifiers == GDK_SHIFT_MASK)
+                drag->targets.versions = marker->versions;
+              else
+                drag->targets.versions = { marker->versions.front () };
+            }
         return;
       }
     if (!drag)
       return;
     const double dx = p.x - drag->cursor.x, dy = p.y - drag->cursor.y;
-    const bool moved = std::hypot (dx, dy) >= 4;
-    const bool pan = drag->action == tool::navigate && drag->hit.empty ();
+    const bool moved = std::abs (dx) + std::abs (dy) > 8;
+    const bool photo
+        = drag->action == tool::navigate && !drag->targets.versions.empty ();
+    const bool pan = drag->action == tool::navigate && !photo;
     const bool outside
         = p.x < 0 || p.y < 0 || p.x >= view.width || p.y >= view.height;
     if (phase == drag_phase::cancel
         || drag->targets.generation != browse.generation ()
         || (phase == drag_phase::end && !pan && outside
-            && (!moved || drag->hit.empty () || !over_strip (p))))
+            && (!moved || !photo || !over_strip (p))))
       {
         cancel_drag ();
+        return;
+      }
+    if (photo)
+      {
+        if (moved || drag->marker)
+          drag->marker = p;
+        if (phase == drag_phase::end)
+          {
+            const auto gesture = std::exchange (drag, {});
+            // ctrl at drop requests a copy or link. the map accepts moves only
+            if (gesture->marker && !(cursor.modifiers & GDK_CONTROL_MASK))
+              place (gesture->targets,
+                     outside ? std::nullopt
+                             : std::optional (view.unproject (p)));
+            if (gesture->marker)
+              hover ({});
+            request ();
+          }
+        gtk_widget_queue_draw (canvas.get ());
         return;
       }
     if (pan)
@@ -627,15 +830,8 @@ struct map_view::state : std::enable_shared_from_this<state>
     if (const auto gesture
         = phase == drag_phase::end ? std::exchange (drag, {}) : std::nullopt)
       {
-        if (gesture->action == tool::navigate && !gesture->hit.empty ()
-            && !moved)
-          select (gesture->hit, cursor.modifiers);
-        // the map accepts moves only. ctrl at drop requests a copy or link
-        else if (gesture->action == tool::position
-                 || (!gesture->hit.empty ()
-                     && !(cursor.modifiers & GDK_CONTROL_MASK)))
-          place (gesture->targets,
-                 outside ? std::nullopt : std::optional (view.unproject (p)));
+        if (gesture->action == tool::position)
+          place (gesture->targets, view.unproject (p));
         else if (gesture->action == tool::polygon)
           {
             if (!draft || draft->kind != geo::shape::polygon)
@@ -869,7 +1065,11 @@ struct map_view::state : std::enable_shared_from_this<state>
                   if (photo.gps && geo::contains (area.value, *photo.gps))
                     ids.push_back (id);
                 s.browse.clear_selection ();
-                s.select (ids, GdkModifierType{});
+                for (auto id : ids)
+                  s.browse.select ({ s.browse.generation (), id },
+                                   selection_mode::toggle);
+                s.tagging.refresh ();
+                gtk_widget_queue_draw (s.canvas.get ());
               });
     button (box, _ ("filter"),
             [] (state &s)
@@ -907,6 +1107,7 @@ struct map_view::state : std::enable_shared_from_this<state>
             [] (state &s)
               {
                 s.draft.reset ();
+                gtk_drop_down_set_selected (s.regions, s.areas.size ());
                 s.pin.reset ();
                 s.location.reset ();
                 s.update ();
@@ -989,20 +1190,33 @@ struct map_view::state : std::enable_shared_from_this<state>
     bar = _row (box);
     button (bar, _ ("clear GPS"),
             [] (state &s) { s.place (s.browse.freeze (), std::nullopt); });
-    button (bar, _ ("undo"), [] (state &s) { s.restore (false); });
+    button (bar, _ ("undo"),
+            [] (state &s)
+              {
+                if (!s.history.undo ())
+                  throw std::invalid_argument (_ ("the photographs changed"));
+              });
     button (box, _ ("place selection at map center"),
             [] (state &s) { s.place (s.browse.freeze (), s.view.center); });
-    overlays = option (_ ("show map coordinates"), true);
-    filtered = option (_ ("only show current collection"), true);
-    all_areas = option (_ ("show all locations"), true);
+    overlays = option (_ (show_osd.label), preferences.get (show_osd));
+    filtered
+        = option (_ (filter_images.label), preferences.get (filter_images));
+    all_areas = option (_ ("show all locations"), false);
     outlines = option (_ ("show search outline"), true);
-    style = files::choice (box, _ ("photo markers"),
-                           { _ ("count"), _ ("thumbnail"), _ ("none") }, 0);
-    spacing = files::number (box, _ ("group size in pixels"), 1, 100, 25);
-    minimum = files::number (box, _ ("minimum group"), 1, 10, 1);
-    maximum = files::number (box, _ ("maximum markers"), 10, 100000, 100);
-    nodes
-        = files::number (box, _ ("maximum outline points"), 3, 100000, 10000);
+    std::vector<const char *> labels;
+    for (const auto &choice : marker_mode.choices)
+      labels.push_back (_ (choice.label));
+    style = files::choice (box, _ (marker_mode.label), labels,
+                           preferences.get (marker_mode));
+    const auto number = [&] (const setting<int> &s)
+      {
+        return files::number (box, _ (s.label), s.minimum, s.maximum,
+                              preferences.get (s));
+      };
+    spacing = number (group_size);
+    minimum = number (min_images);
+    maximum = number (max_images);
+    nodes = number (outline_nodes);
     for (auto *toggle : { network, overlays, filtered, all_areas, outlines })
       links.push_back (gtk::connect (
           toggle, "toggled",
@@ -1040,29 +1254,14 @@ struct map_view::state : std::enable_shared_from_this<state>
   bool
   key (guint key, GdkModifierType mods)
   {
-    if (key == GDK_KEY_z && mods == GDK_CONTROL_MASK)
-      restore (false);
-    else if (key == GDK_KEY_y && mods == GDK_CONTROL_MASK)
-      restore (true);
-    else if (key == GDK_KEY_s && mods == GDK_CONTROL_MASK)
-      gtk_check_button_set_active (filtered, !files::read (filtered));
-    else if (key == GDK_KEY_s && mods == GDK_SHIFT_MASK)
-      gtk_drop_down_set_selected (style, (files::read (style) + 1) % 3);
-    else if (key == GDK_KEY_plus || key == GDK_KEY_KP_Add
-             || key == GDK_KEY_equal)
+    if (mods)
+      return false;
+    if (key == GDK_KEY_plus || key == GDK_KEY_KP_Add || key == GDK_KEY_equal)
       zoom (1);
     else if (key == GDK_KEY_minus || key == GDK_KEY_KP_Subtract)
       zoom (-1);
     else if (key == GDK_KEY_Home)
       fit (framing::all);
-    else if (key == GDK_KEY_Left)
-      view.pan (50, 0);
-    else if (key == GDK_KEY_Right)
-      view.pan (-50, 0);
-    else if (key == GDK_KEY_Up)
-      view.pan (0, 50);
-    else if (key == GDK_KEY_Down)
-      view.pan (0, -50);
     else if (key == GDK_KEY_Escape)
       {
         draft.reset ();
@@ -1084,10 +1283,25 @@ struct map_view::state : std::enable_shared_from_this<state>
         canvas.get (),
         { .drag = [this] (drag_phase phase, pointer_sample point)
             { action ([=] (state &s) { s.gesture (phase, point); }) (); },
+          .motion =
+              [this] (pointer_sample p)
+            {
+              pointer = screen_point{ p.x, p.y };
+              if (const auto *marker = hit (*pointer))
+                hover (marker->versions.front ());
+              else
+                hover ({});
+            },
+          .leave =
+              [this]
+            {
+              pointer.reset ();
+              hover ({});
+            },
           .secondary =
               [this] (pointer_sample p)
             {
-              auto targets = browse.freeze ();
+              auto targets = browse.freeze (true, false);
               auto gps = view.unproject ({ p.x, p.y });
               const GdkRectangle at{ int (p.x), int (p.y), 1, 1 };
               popup_menu (canvas.get (),
@@ -1109,11 +1323,20 @@ struct map_view::state : std::enable_shared_from_this<state>
           .scroll =
               [this] (pointer_sample p, double, double dy)
             {
-              if (drag)
+              if (drag || !dy)
                 return false;
-              view.zoom_at (
-                  { p.x, p.y },
-                  -dy * (p.unit == GDK_SCROLL_UNIT_WHEEL ? .5 : .01));
+              const screen_point at{ p.x, p.y };
+              if (auto *marker = hit (at))
+                {
+                  auto &ids = marker->versions;
+                  std::ranges::rotate (ids, dy > 0 ? ids.begin () + 1
+                                                   : ids.end () - 1);
+                  hover (ids.front ());
+                  request ();
+                  gtk_widget_queue_draw (canvas.get ());
+                  return true;
+                }
+              view.zoom_at (at, -dy);
               update ();
               return true;
             },
@@ -1129,7 +1352,12 @@ struct map_view::state : std::enable_shared_from_this<state>
                   message (error.what ());
                   return true;
                 }
-            } });
+            },
+          .double_click = [this] (pointer_sample p)
+            { action ([p] (state &s) { s.activate ({ p.x, p.y }); }) (); },
+          .discrete = true,
+          .double_click_enabled
+          = [this] { return tool (files::read (mode)) == tool::navigate; } });
     bind_transfer (
         canvas.get (),
         [this] (transfer_payload payload, std::optional<drop_point> p)
@@ -1167,6 +1395,8 @@ struct map_view::state : std::enable_shared_from_this<state>
               self->draw (snapshot, w, h);
           },
         GTK_ACCESSIBLE_ROLE_GROUP));
+    view.center = { preferences.get (latitude), preferences.get (longitude) };
+    view.zoom = preferences.get (map_zoom);
     gtk_widget_set_hexpand (canvas.get (), true);
     gtk_widget_set_vexpand (canvas.get (), true);
     gtk_widget_set_focusable (canvas.get (), true);
@@ -1215,7 +1445,7 @@ struct map_view::state : std::enable_shared_from_this<state>
   }
 
   void
-  outline (cairo_t *cr, const geo::region &area) const
+  outline (cairo_t *cr, const geo::region &area, int stroke = 0) const
   {
     const auto &v = area.vertices;
     if (v.empty ())
@@ -1249,7 +1479,213 @@ struct map_view::state : std::enable_shared_from_this<state>
         cairo_arc (cr, 0, 0, 1, 0, 2 * std::numbers::pi);
         cairo_restore (cr);
       }
+    if (stroke)
+      {
+        if (area.kind != geo::shape::polygon)
+          {
+            const auto x = (a.x + b.x) * .5, y = (a.y + b.y) * .5;
+            cairo_move_to (cr, x - 16, y);
+            cairo_rel_line_to (cr, 32, 0);
+            cairo_move_to (cr, x, y - 16);
+            cairo_rel_line_to (cr, 0, 32);
+          }
+        cairo_set_source_rgb (cr, 0, 0, 0);
+        cairo_set_line_width (cr, 2 * stroke);
+        cairo_stroke_preserve (cr);
+        cairo_set_source_rgb (cr, 1, 1, .8);
+        cairo_set_line_width (cr, stroke);
+      }
     cairo_stroke (cr);
+  }
+
+  void
+  draw_marker (GtkSnapshot *snapshot, const geo::marker &marker,
+               bool moving = false) const
+  {
+    auto [x, bottom, w, h] = box (marker);
+    if (moving)
+      {
+        x += int (drag->marker->x - drag->cursor.x);
+        bottom += int (drag->marker->y - drag->cursor.y);
+      }
+    const auto y = bottom - border - h;
+    const auto *photo = photograph (marker);
+    if (photo && photo->image)
+      {
+        const auto content = GRAPHENE_RECT_INIT (float (x + border), float (y),
+                                                 float (w), float (h));
+        gtk_snapshot_append_texture (snapshot, photo->image.get (), &content);
+      }
+    const auto frame = GRAPHENE_RECT_INIT (
+        float (x), float (y - border), float (w + 2 * border),
+        float (h + 2 * border + pointer_height));
+    auto *cr = gtk_snapshot_append_cairo (snapshot, &frame);
+    if (photo && !photo->image)
+      {
+        cairo_save (cr);
+        cairo_set_source_rgb (cr, 0, 0, 0);
+        cairo_rectangle (cr, x + border, y, w, h);
+        cairo_fill (cr);
+        cairo_translate (cr, x + border, y);
+        cairo_scale (cr, w / 20., h / 27.);
+        cairo_set_source_rgb (cr, 1, 1, 1);
+        cairo_set_line_width (cr, 1);
+        cairo_move_to (cr, 1.5, 1.5);
+        cairo_line_to (cr, 13.5, 1.5);
+        cairo_line_to (cr, 18.5, 6.5);
+        cairo_line_to (cr, 18.5, 25.5);
+        cairo_line_to (cr, 1.5, 25.5);
+        cairo_close_path (cr);
+        cairo_move_to (cr, 13.5, 1.5);
+        cairo_rel_line_to (cr, 0, 5);
+        cairo_rel_line_to (cr, 5, 0);
+        cairo_move_to (cr, 4, 10);
+        cairo_line_to (cr, 16, 22);
+        cairo_move_to (cr, 4, 22);
+        cairo_line_to (cr, 16, 10);
+        cairo_stroke (cr);
+        cairo_restore (cr);
+      }
+    const bool selected = std::ranges::any_of (
+        marker.versions,
+        [&] (auto id) { return browse.selection ().contains (id); });
+    if (moving || selected)
+      cairo_set_source_rgba (cr, 1, 1, 1, 238. / 255);
+    else
+      cairo_set_source_rgba (cr, 0, 0, 0, 170. / 255);
+    cairo_set_line_width (cr, border);
+    cairo_rectangle (cr, x + border * .5, y - border * .5, w + border,
+                     h + border);
+    cairo_stroke (cr);
+    cairo_set_source_rgba (cr, 0, 0, 0, 170. / 255);
+    cairo_move_to (cr, x + .2 * pointer_height, bottom);
+    cairo_line_to (cr, x, bottom + pointer_height);
+    cairo_line_to (cr, x + .7 * pointer_height, bottom);
+    cairo_fill (cr);
+    const auto &count = counts.at (moving ? drag->targets.versions.size ()
+                                          : marker.versions.size ());
+    cairo_rectangle (cr, x + border, bottom - border - count.height,
+                     count.width, count.height);
+    cairo_set_source_rgb (cr, 0, 0, 0);
+    cairo_fill (cr);
+    if (marker.same_location || moving)
+      cairo_set_source_rgb (cr, 1, 1, 1);
+    else
+      cairo_set_source_rgb (cr, 1, .85, 0);
+    cairo_set_font_size (cr, 12);
+    cairo_move_to (cr, x + border + count.bearing, bottom - border - 1);
+    cairo_show_text (cr, count.text.c_str ());
+    cairo_destroy (cr);
+  }
+
+  static void
+  caption (cairo_t *cr, const char *text, double x, double y, double align)
+  {
+    cairo_text_extents_t extents;
+    cairo_text_extents (cr, text, &extents);
+    cairo_move_to (cr, x - extents.width * align, y);
+    cairo_text_path (cr, text);
+    cairo_set_source_rgb (cr, 1, 1, 1);
+    cairo_set_line_width (cr, 2);
+    cairo_stroke_preserve (cr);
+    cairo_set_source_rgb (cr, 0, 0, 0);
+    cairo_fill (cr);
+  }
+
+  void
+  draw_controls (cairo_t *cr) const
+  {
+    constexpr double pi = std::numbers::pi;
+    cairo_save (cr);
+    cairo_set_line_width (cr, 1);
+    for (int shift : { 4, 0 })
+      {
+        cairo_new_sub_path (cr);
+        cairo_arc (cr, 41 + shift, 41 + shift, 30, 0, 2 * pi);
+        cairo_new_sub_path (cr);
+        cairo_arc (cr, 56 + shift, 93 + shift, 15, -pi * .5, pi * .5);
+        cairo_arc (cr, 26 + shift, 93 + shift, 15, pi * .5, pi * 1.5);
+        cairo_close_path (cr);
+        if (shift)
+          {
+            cairo_set_source_rgba (cr, 0, 0, 0, .2);
+            cairo_fill (cr);
+          }
+        else
+          {
+            cairo_set_source_rgb (cr, .8, .8, .8);
+            cairo_fill_preserve (cr);
+            cairo_set_source_rgb (cr, 0, 0, 0);
+            cairo_stroke (cr);
+          }
+      }
+    for (int x : { 26, 56 })
+      {
+        cairo_move_to (cr, x - 10, 93);
+        cairo_rel_line_to (cr, 20, 0);
+      }
+    cairo_move_to (cr, 56, 83);
+    cairo_rel_line_to (cr, 0, 20);
+    cairo_translate (cr, 41, 41);
+    for (int side = 0; side < 4; ++side)
+      {
+        cairo_move_to (cr, -7, -17);
+        cairo_line_to (cr, 0, -24);
+        cairo_line_to (cr, 7, -17);
+        cairo_rotate (cr, pi * .5);
+      }
+    cairo_stroke (cr);
+    cairo_restore (cr);
+
+    cairo_select_font_face (cr, "sans", CAIRO_FONT_SLANT_NORMAL,
+                            CAIRO_FONT_WEIGHT_BOLD);
+    cairo_set_font_size (cr, 12);
+    const auto coordinates
+        = [] (double value, const char *directions, int places)
+      {
+        const auto minutes = std::lround (std::abs (value) * 60000);
+        return std::format ("{} {:0{}}° {:06.3f}'", directions[value < 0],
+                            minutes / 60000, places,
+                            (minutes % 60000) / 1000.);
+      };
+    caption (cr, coordinates (view.center.latitude, "NS", 2).c_str (),
+             view.width - 18, view.height - 30, 1);
+    caption (cr, coordinates (view.center.longitude, "EW", 3).c_str (),
+             view.width - 18, view.height - 16, 1);
+    const double meters = 40075017.
+                          * std::cos (view.center.latitude * pi / 180)
+                          / (256 * std::exp2 (view.zoom));
+    const int y = view.height - 25;
+    const auto scale = [&] (double units, const char *name, int side)
+      {
+        const double magnitude
+            = std::pow (10., std::floor (std::log10 (100 * units)));
+        const auto value = magnitude
+                           * (5 * magnitude <= 100 * units   ? 5
+                              : 2 * magnitude <= 100 * units ? 2
+                                                             : 1);
+        const double length = std::round (value / units);
+        cairo_move_to (cr, 12, y + side * 9);
+        cairo_line_to (cr, 12, y);
+        cairo_rel_line_to (cr, length, 0);
+        cairo_rel_line_to (cr, 0, side * 9);
+        cairo_set_source_rgb (cr, 1, 1, 1);
+        cairo_set_line_width (cr, 4);
+        cairo_stroke_preserve (cr);
+        cairo_set_source_rgb (cr, 0, 0, 0);
+        cairo_set_line_width (cr, 2);
+        cairo_stroke (cr);
+        caption (cr, std::format ("{:g} {}", value, name).c_str (), 16,
+                 y + (side < 0 ? -3 : 13), 0);
+      };
+    if (meters >= 10)
+      scale (meters / 1000., _ ("km"), -1);
+    else
+      scale (meters, _ ("m"), -1);
+    if (meters * 100 >= 1609.344)
+      scale (meters / 1609.344, _ ("mi"), 1);
+    else
+      scale (meters / .9144, _ ("yd"), 1);
   }
 
   void
@@ -1282,11 +1718,14 @@ struct map_view::state : std::enable_shared_from_this<state>
       }
     cairo_destroy (cr);
     cr = gtk_snapshot_append_cairo (snapshot, &area);
+    const auto current = files::read (regions);
+    if (files::read (all_areas))
+      for (std::size_t i = 0; i < areas.size (); ++i)
+        if (i != current)
+          outline (cr, areas[i].value, 1);
+    if (current < areas.size ())
+      outline (cr, areas[current].value, 2);
     cairo_set_line_width (cr, 2);
-    cairo_set_source_rgb (cr, .3, .92, .85);
-    for (std::size_t i = 0; i < areas.size (); ++i)
-      if (files::read (all_areas) || files::read (regions) == i)
-        outline (cr, areas[i].value);
     cairo_set_source_rgb (cr, .92, .86, .36);
     if (draft && (draft->name.empty () || files::read (outlines)))
       outline (cr, *draft);
@@ -1314,44 +1753,22 @@ struct map_view::state : std::enable_shared_from_this<state>
         cairo_stroke (cr);
       }
     cairo_destroy (cr);
-    for (const auto &marker : markers)
-      if (const auto it = thumbs.images.find (marker.versions.front ());
-          it != thumbs.images.end () && it->second)
-        _draw (snapshot, it->second, marker.position.x - marker_size * .5,
-               marker.position.y - marker_size - 8, marker_size);
-    cr = gtk_snapshot_append_cairo (snapshot, &area);
+    const geo::marker *moving = nullptr;
     for (const auto &marker : markers)
       {
-        const auto p = marker.position;
-        const auto selected = std::ranges::any_of (
-            marker.versions,
-            [&] (auto id) { return browse.selection ().contains (id); });
-        if (selected)
-          cairo_set_source_rgb (cr, 1, .66, .20);
-        else
-          cairo_set_source_rgb (cr, .86, .90, .94);
-        cairo_arc (cr, p.x, p.y, 12, 0, 2 * std::numbers::pi);
-        cairo_fill (cr);
-        cairo_set_source_rgb (cr, .08, .10, .13);
-        const auto text = std::to_string (marker.versions.size ());
-        cairo_text_extents_t extents;
-        cairo_text_extents (cr, text.c_str (), &extents);
-        cairo_move_to (cr, p.x - extents.width * .5,
-                       p.y + extents.height * .5);
-        cairo_show_text (cr, text.c_str ());
+        if (drag && drag->action == tool::navigate && drag->marker
+            && drag->targets.versions.front () == marker.versions.front ())
+          {
+            moving = &marker;
+            if (drag->targets.versions.size () == marker.versions.size ())
+              continue;
+          }
+        draw_marker (snapshot, marker);
       }
-    const auto caption = [&] (const char *text, double y)
-      {
-        cairo_text_extents_t extents;
-        cairo_text_extents (cr, text, &extents);
-        cairo_set_source_rgba (cr, 0, 0, 0, .72);
-        cairo_rectangle (cr, 4, y - 15, extents.width + 16, 21);
-        cairo_fill (cr);
-        cairo_set_source_rgb (cr, 1, 1, 1);
-        cairo_move_to (cr, 12, y);
-        cairo_show_text (cr, text);
-      };
-    if (drag && drag->marker)
+    if (moving)
+      draw_marker (snapshot, *moving, true);
+    cr = gtk_snapshot_append_cairo (snapshot, &area);
+    if (drag && drag->marker && drag->action != tool::navigate)
       {
         const auto xy = *drag->marker;
         cairo_set_source_rgba (cr, 1, .66, .2, .8);
@@ -1359,21 +1776,9 @@ struct map_view::state : std::enable_shared_from_this<state>
         cairo_fill (cr);
       }
     if (files::read (overlays))
-      {
-        cairo_set_source_rgba (cr, 1, 1, 1, .85);
-        cairo_set_line_width (cr, 1.);
-        cairo_move_to (cr, view.width * .5 - 7, view.height * .5);
-        cairo_rel_line_to (cr, 14, 0);
-        cairo_move_to (cr, view.width * .5, view.height * .5 - 7);
-        cairo_rel_line_to (cr, 0, 14);
-        cairo_stroke (cr);
-        g_autofree char *coords
-            = g_strdup_printf ("%.5f, %.5f   %.1f×", view.center.latitude,
-                               view.center.longitude, view.zoom);
-        caption (coords, 21);
-      }
+      draw_controls (cr);
     if (std::holds_alternative<geo::openstreetmap> (source))
-      caption ("© OpenStreetMap contributors", h - 10);
+      caption (cr, "© OpenStreetMap contributors", w * .5, h - 10, .5);
     cairo_destroy (cr);
   }
 };
@@ -1381,10 +1786,12 @@ struct map_view::state : std::enable_shared_from_this<state>
 map_view::map_view (catalog_store &store, edit_events &events,
                     browse_session &browse, work_queue &workers,
                     thumb_table::loader load, catalog_history &history,
-                    geotagging &tagging, std::function<void ()> reveal)
-    : data (std::make_shared<state> (store, events, browse, workers,
-                                     std::move (load), history, tagging,
-                                     std::move (reveal)))
+                    geotagging &tagging, settings_store &preferences,
+                    std::function<void ()> reveal,
+                    std::function<void (version_id)> open)
+    : data (std::make_shared<state> (
+          store, events, browse, workers, std::move (load), history, tagging,
+          preferences, std::move (reveal), std::move (open)))
 {
   data->attach ();
 }
@@ -1426,6 +1833,101 @@ void
 map_view::center (version_id id)
 {
   data->center (id);
+}
+void
+map_view::pan (int dx, int dy)
+{
+  data->view.pan (dx, dy);
+  data->update ();
+}
+void
+map_view::choose_markers ()
+{
+  if (data->chooser)
+    return;
+  // the sidebar control can be unmounted, even while its shortcut is active
+  auto *popup = GTK_POPOVER (gtk_popover_new ());
+  data->chooser = popup;
+  gtk_widget_set_parent (GTK_WIDGET (popup), canvas ());
+  gtk_popover_set_has_arrow (popup, false);
+  gtk_widget_add_css_class (GTK_WIDGET (popup), "map-marker-choices");
+  auto *body = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 16);
+  gtk_popover_set_child (popup, body);
+  auto *title = gtk_label_new (_ (marker_mode.label));
+  gtk_widget_set_valign (title, GTK_ALIGN_START);
+  gtk_box_append (GTK_BOX (body), title);
+  auto *list = GTK_LIST_BOX (gtk_list_box_new ());
+  gtk_box_append (GTK_BOX (body), GTK_WIDGET (list));
+  for (const auto &choice : marker_mode.choices)
+    {
+      auto *label = GTK_LABEL (gtk_label_new (_ (choice.label)));
+      gtk_label_set_xalign (label, 1);
+      gtk_label_set_width_chars (label, 12);
+      gtk_list_box_append (list, GTK_WIDGET (label));
+    }
+  auto *active
+      = gtk_list_box_get_row_at_index (list, files::read (data->style));
+  gtk_list_box_select_row (list, active);
+  gtk::on (
+      list, "row-activated",
+      [weak = std::weak_ptr (data), popup] (GtkListBox *, GtkListBoxRow *row)
+        {
+          if (auto s = weak.lock ())
+            gtk_drop_down_set_selected (s->style,
+                                        gtk_list_box_row_get_index (row));
+          gtk_popover_popdown (popup);
+        });
+  gtk::on (popup, "closed",
+           [] (GtkPopover *menu)
+             {
+               auto *widget = GTK_WIDGET (menu);
+               auto *parent = gtk_widget_get_parent (widget);
+               if (gtk_widget_get_mapped (parent))
+                 gtk_widget_grab_focus (parent);
+               gtk_widget_unparent (widget);
+             });
+  const auto at = data->pointer.value_or (
+      screen_point{ data->view.width * .5, data->view.height * .5 });
+  const GdkRectangle anchor{ int (at.x), int (at.y), 1, 1 };
+  gtk_popover_set_pointing_to (popup, &anchor);
+  gtk_popover_popup (popup);
+  gtk_widget_grab_focus (GTK_WIDGET (active));
+}
+void
+map_view::toggle_filter ()
+{
+  gtk_check_button_set_active (data->filtered, !files::read (data->filtered));
+}
+void
+map_view::reset_settings ()
+{
+  gtk_check_button_set_active (data->overlays, show_osd.initial);
+  gtk_check_button_set_active (data->filtered, filter_images.initial);
+  gtk_check_button_set_active (data->all_areas, false);
+  gtk_check_button_set_active (data->outlines, true);
+  gtk_drop_down_set_selected (data->style, marker_mode.initial);
+  gtk_spin_button_set_value (data->spacing, group_size.initial);
+  gtk_spin_button_set_value (data->minimum, min_images.initial);
+  gtk_spin_button_set_value (data->maximum, max_images.initial);
+  gtk_spin_button_set_value (data->nodes, outline_nodes.initial);
+}
+void
+map_view::save_settings () const
+{
+  auto &prefs = data->preferences;
+  prefs.set (show_osd, files::read (data->overlays));
+  prefs.set (filter_images, files::read (data->filtered));
+  prefs.set (marker_mode, int (files::read (data->style)));
+  prefs.set (group_size, files::read (data->spacing));
+  prefs.set (min_images, files::read (data->minimum));
+  prefs.set (max_images, files::read (data->maximum));
+  prefs.set (outline_nodes, files::read (data->nodes));
+  if (display (files::read (data->style)) != display::none)
+    {
+      prefs.set (latitude, data->view.center.latitude);
+      prefs.set (longitude, data->view.center.longitude);
+      prefs.set (map_zoom, int (data->view.zoom));
+    }
 }
 void
 map_view::selection_changed ()

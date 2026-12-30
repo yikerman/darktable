@@ -1,0 +1,7 @@
+if(BUILD_DESKTOP)
+  dt_gtk_test(MAP_MARKERS markers.cc)
+  dt_desktop(test_MAP_MARKERS)
+  dt_gtk_run(MAP_MARKERS_2X env GDK_SCALE=2 $<TARGET_FILE:test_MAP_MARKERS>)
+  set_tests_properties(MAP_MARKERS PROPERTIES ENVIRONMENT "DT_TEST_SCREEN=1440x960")
+  set_tests_properties(MAP_MARKERS_2X PROPERTIES ENVIRONMENT "DT_TEST_SCREEN=2880x1920")
+endif()

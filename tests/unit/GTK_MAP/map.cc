@@ -67,15 +67,22 @@ _button (GtkWidget *parent, std::string_view name)
 }
 
 static GtkCheckButton *
-_segments (GtkWidget *parent)
+_option (GtkWidget *parent, std::string_view name)
 {
-  if (GTK_IS_CHECK_BUTTON (parent)
-      && !g_strcmp0 (gtk_widget_get_tooltip_text (parent),
-                     "select all track segments"))
-    return GTK_CHECK_BUTTON (parent);
+  if (GTK_IS_CHECK_BUTTON (parent))
+    {
+      auto *toggle = GTK_CHECK_BUTTON (parent);
+      auto *label = gtk_check_button_get_child (toggle);
+      if (GTK_IS_LABEL (label)
+          && gtk_label_get_text (GTK_LABEL (label)) == name)
+        return toggle;
+      if (const auto *tip = gtk_widget_get_tooltip_text (parent);
+          tip && tip == name)
+        return toggle;
+    }
   for (auto *w = gtk_widget_get_first_child (parent); w;
        w = gtk_widget_get_next_sibling (w))
-    if (auto *child = _segments (w))
+    if (auto *child = _option (w, name))
       return child;
   return nullptr;
 }
@@ -131,7 +138,7 @@ _green (GtkWidget *canvas)
   cairo_destroy (cr);
   cairo_surface_flush (image);
   const auto *row = cairo_image_surface_get_data (image)
-                    + 48 * cairo_image_surface_get_stride (image);
+                    + 140 * cairo_image_surface_get_stride (image);
   _check (reinterpret_cast<const std::uint32_t *> (row)[48] == 0xff00ff00);
   cairo_surface_destroy (image);
   gsk_render_node_unref (node);
@@ -153,7 +160,7 @@ _marker (GtkWidget *canvas)
         {
           graphene_rect_t bounds;
           gsk_render_node_get_bounds (child, &bounds);
-          _check (bounds.size.width == 56);
+          _check (bounds.size.width == 128 && bounds.size.height == 76);
           return true;
         }
     }
@@ -182,7 +189,7 @@ main ()
   std::atomic<int> markers = 0;
   auto loader = [&] (const browse_page &row, int size, std::stop_token stop)
     {
-      if (size == 56 && row.cell (0).id == ids[0])
+      if (size == 128 && row.cell (0).id == ids[0])
         ++markers;
       auto reader = catalog_store::read_only (home.database);
       auto ticket
@@ -205,7 +212,8 @@ main ()
     catalog_history history (store, events);
     settings_store settings (home.home / "settings.ini");
     geotagging panel (store, events, browse, workers, history, settings);
-    map_view map (store, events, browse, workers, loader, history, panel);
+    map_view map (store, events, browse, workers, loader, history, panel,
+                  settings);
     auto *canvas = map.canvas ();
     auto *locations = map.locations_panel ();
     auto *controls = map.settings_panel ();
@@ -218,6 +226,13 @@ main ()
             return !map.busy ()
                    && map.viewport ().width == gtk_widget_get_width (canvas);
           });
+    for (const auto *name :
+         { "only show current collection", "show all locations",
+           "allow online maps and place searches" })
+      {
+        auto *toggle = _option (controls, name);
+        _check (toggle && !gtk_check_button_get_active (toggle));
+      }
     const int scale = gtk_widget_get_scale_factor (canvas);
     auto move = [&] (int x, int y)
       {
@@ -231,18 +246,24 @@ main ()
     const auto original = geo::read_photos (store);
     const auto before = map.viewport ();
     auto pixel = before.project (*original.at (ids[0]).gps);
-    _send (move (int (pixel.x), int (pixel.y)) + " click 1");
-    _wait ([&] { return browse.selection ().contains (ids[0]); });
-    _check (!history.can_undo ());
-    _send (move (34, 55) + " mousedown 1 " + move (63, 66) + " mouseup 1");
+    _check (_marker (canvas));
+    browse.select ({ browse.generation (), ids[1] });
+    _send (move (int (pixel.x) + 8, int (pixel.y) - 49) + " click 1");
+    gtk_test_widget_wait_for_draw (canvas);
+    _check (!history.can_undo () && browse.selection () == std::set{ ids[1] });
+    browse.select ({ browse.generation (), ids[0] });
+    _send (move (int (pixel.x) + 2, int (pixel.y) - 5) + " mousedown 1 "
+           + move (int (pixel.x) + 31, int (pixel.y) + 6) + " mouseup 1");
     _wait ([&] { return map.viewport ().center != before.center; });
     const auto after = map.viewport ();
     _check (
         std::abs (after.project (*original.at (ids[0]).gps).x - pixel.x - 29)
         < 1e-6);
-    _send (move (64, 49) + " click 4");
-    _wait ([&] { return map.viewport ().zoom > before.zoom; });
+    _send (move (137, 49) + " click 4");
+    _wait ([&] { return map.viewport ().zoom == before.zoom + 1; });
     const auto zoomed = map.viewport ();
+    const auto fixed = zoomed.project (after.unproject ({ 137, 49 }));
+    _check (std::abs (fixed.x - 137) < 1e-6 && std::abs (fixed.y - 49) < 1e-6);
     const auto centered = zoomed.project (zoomed.center);
     gtk_window_set_default_size (window, 630, 450);
     _wait (
@@ -271,22 +292,28 @@ main ()
         g_signal_emit_by_name (control, "clicked");
       };
     click ("fit selection");
+    _wait ([&] { return !map.busy (); });
     pixel = map.viewport ().project (*original.at (ids[0]).gps);
-    const auto start = move (int (pixel.x) + 8, int (pixel.y) + 5);
-    const auto end = move (55, 64);
+    const auto start = move (int (pixel.x) + 8, int (pixel.y) - 51);
+    const auto end = move (155, 164);
     browse.select ({ browse.generation (), ids[1] });
-    _send (start + " keydown shift click 1 keyup shift");
-    _wait ([&] { return browse.selection ().size () == 2; });
+    _send (move (int (pixel.x) + 39, int (pixel.y) - 33)
+           + " keydown shift click 1 keyup shift");
+    gtk_test_widget_wait_for_draw (canvas);
+    _check (browse.selection () == std::set{ ids[1] });
+    browse.select (selection_set::all);
     _send (start + " mousedown 1 " + end + " key Escape mouseup 1");
     gtk_test_widget_wait_for_draw (canvas);
-    _send (start + " mousedown 1 " + end);
+    _send (move (int (pixel.x) + 48, int (pixel.y) - 33) + " mousedown 1 "
+           + end);
     gtk_test_widget_wait_for_draw (canvas);
     browse.refresh (store);
     _send ("mouseup 1");
     gtk_test_widget_wait_for_draw (canvas);
     _check (!history.can_undo () && geo::read_photos (store) == original);
 
-    const auto where = map.viewport ().unproject ({ 55, 64 });
+    _wait ([&] { return !map.busy (); });
+    const auto where = map.viewport ().unproject ({ 155, 164 });
     _send (start + " mousedown 1 " + end + " mouseup 1");
     _wait ([&] { return history.can_undo (); });
     const auto placed = geo::read_photos (store);
@@ -297,6 +324,7 @@ main ()
     _check (geo::read_photos (store) == original);
     _check (history.redo () && geo::read_photos (store) == placed);
     click ("undo");
+    _wait ([&] { return !map.busy (); });
     _send (start + " mousedown 1 " + end
            + " keydown ctrl mouseup 1 keyup ctrl");
     gtk_test_widget_wait_for_draw (canvas);
@@ -312,7 +340,8 @@ main ()
     gtk_drop_down_set_selected (mode, 0);
     auto drag_group = [&] (const std::string &press, bool both)
       {
-        _send (end + " " + press + " " + start + " mouseup 1");
+        _wait ([&] { return !map.busy (); });
+        _send (move (175, 136) + " " + press + " " + start + " mouseup 1");
         gtk_test_widget_wait_for_draw (canvas);
         const auto moved = geo::read_photos (store);
         _check (moved.at (ids[0]).gps != where);
@@ -332,22 +361,31 @@ main ()
     gtk_drop_down_set_selected (mode, 2);
     gtk_editable_set_text (GTK_EDITABLE (_field (locations, "location name")),
                            "home");
-    const auto corner = move (resized.width / 2 + 20, resized.height / 2 + 20);
-    _send (move (50, 45) + " mousedown 1 " + corner + " key Escape mouseup 1");
+    const auto corner = move (resized.width - 30, resized.height - 30);
+    _send (move (98, 57) + " mousedown 1 " + corner + " key Escape mouseup 1");
     gtk_test_widget_wait_for_draw (canvas);
     click ("create");
     _check (geo::regions (store).empty ());
-    _send (move (50, 45) + " mousedown 1 " + corner + " mouseup 1");
+    _send (move (98, 57) + " mousedown 1 " + corner + " mouseup 1");
     gtk_test_widget_wait_for_draw (canvas);
     click ("create");
     _check (geo::regions (store).size () == 1);
     _check (geo::photos_within (store, geo::regions (store).front ().id)
             == std::vector{ ids[0] });
+    auto *regions = GTK_DROP_DOWN (_field (locations, "saved locations"));
+    _check (gtk_drop_down_get_selected (regions) == 0);
+    click ("clear drawing");
+    _check (gtk_drop_down_get_selected (regions) == 1);
+    map.refresh ();
+    _check (gtk_drop_down_get_selected (regions) == 1);
     gtk_drop_down_set_selected (mode, 0);
-    auto *style = GTK_DROP_DOWN (_field (controls, "photo markers"));
+    auto *style = GTK_DROP_DOWN (_field (controls, "thumbnail display"));
     _wait ([&] { return !map.busy (); });
+    _check (gtk_drop_down_get_selected (style) == 0);
+    gtk_drop_down_set_selected (style, 2);
+    _check (!_marker (canvas));
     markers = 0;
-    gtk_drop_down_set_selected (style, 1);
+    gtk_drop_down_set_selected (style, 0);
     _wait ([&] { return !map.busy (); });
     _check (markers == 1 && _marker (canvas));
     // a different photograph can still be current in the same collection
@@ -359,7 +397,33 @@ main ()
     map.set_loader (loader);
     _wait ([&] { return !map.busy (); });
     _check (markers == 2 && _marker (canvas));
-    gtk_drop_down_set_selected (style, 0);
+
+    // a completed frame from the preceding monitor cannot repopulate a hidden
+    // marker
+    std::promise<void> ready, publish;
+    auto rendered = ready.get_future ();
+    auto hold = publish.get_future ().share ();
+    map.set_loader (
+        [&] (const browse_page &row, int size, std::stop_token)
+          {
+            auto photo = loader (row, size, {});
+            ready.set_value ();
+            hold.wait ();
+            return photo;
+          });
+    _wait (
+        [&]
+          {
+            return rendered.wait_for (std::chrono::seconds (0))
+                   == std::future_status::ready;
+          });
+    gtk_drop_down_set_selected (style, 2);
+    map.set_loader (loader);
+    publish.set_value ();
+    auto fence = workers.submit ([] (std::stop_token) {});
+    fence->get ();
+    gtk_test_widget_wait_for_draw (canvas);
+    _check (!map.busy () && !_marker (canvas));
 
     const auto red = home.home / "red", green = home.home / "green";
     _tiles (red, map.viewport (), true);
@@ -375,10 +439,12 @@ main ()
     _wait ([&] { return !map.busy (); });
     _green (canvas);
     click ("offline grid");
+    _check (browse.selection () == std::set{ ids[0] });
+    panel.refresh ();
     map.load_track (gpx);
     _wait ([&] { return !map.busy (); });
     _check (panel.preview ().empty ());
-    auto *all = _segments (panel.widget ());
+    auto *all = _option (panel.widget (), "select all track segments");
     _check (all);
     gtk_check_button_set_active (all, true);
     _check (panel.preview ().contains (ids[0]));
@@ -401,6 +467,9 @@ main ()
     auto signal = resume.get_future ().share ();
     auto queued
         = workers.submit ([signal] (std::stop_token) { signal.wait (); });
+    click ("fit selection");
+    gtk_drop_down_set_selected (style, 0);
+    _check (map.busy ());
     map.load_track (gpx);
     _check (map.busy ());
     gtk_window_set_child (window, nullptr);

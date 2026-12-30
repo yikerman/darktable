@@ -134,6 +134,60 @@ main ()
       _check (tile.id.y >= 0 && tile.id.y < (1 << tile.id.zoom));
     }
   _check (first && last);
+  {
+    const version_id a{ 11 }, b{ 15 }, c{ 20 };
+    const point south{ 51.50, -.16 }, north{ 51.54, -.08 };
+    photographs photos{ { a, { south } }, { b, { north } }, { c, { north } } };
+    viewport v{ 854, 684 };
+    v.fit (std::array{ south }, true);
+    _check (v.zoom == 15 && std::abs (v.center.latitude - 51.504) < 1e-8
+            && std::abs (v.center.longitude + .156) < 1e-8);
+    v.fit (std::array{ south, north }, true);
+    const auto both = v.markers (photos, {}, nullptr, 25, 1, 100);
+    _check (v.zoom == 13 && both.size () == 2
+            && both.back ().versions == std::vector{ b, c }
+            && both.back ().same_location);
+    photos.erase (c);
+    v.zoom = 6;
+    _check (v.markers (photos, {}, nullptr, 25, 1, 100).size () == 2);
+    v.zoom = 5;
+    for (int move : { 0, 13, -33 })
+      {
+        v.pan (move, 7);
+        const auto group = v.markers (photos, {}, nullptr, 25, 1, 100);
+        _check (group.size () == 1 && !group.front ().same_location
+                && group.front ().versions == std::vector{ b, a });
+        const auto center = v.unproject (group.front ().position);
+        _check (std::abs (center.latitude - 51.52) < 1e-8
+                && std::abs (center.longitude + .12) < 1e-8);
+      }
+  }
+  {
+    // adjacent zoom-15 bins from the paired Shift-drag runs,
+    // views/map.c:3523-3558
+    const version_id a{ 1 }, b{ 2 }, c{ 3 };
+    const viewport v{ 854, 684, { 51.504, -.155556 }, 15 };
+    photographs nearby{ { a, { point{ 51.5, -.15996392 } } },
+                        { b, { point{ 51.5, -.15914801 } } } };
+    auto groups = [&] (int minimum)
+      { return v.markers (nearby, {}, nullptr, 25, minimum, 100); };
+    const auto separate = groups (2);
+    _check (separate.size () == 2
+            && separate.front ().versions == std::vector{ a }
+            && separate.back ().versions == std::vector{ b });
+    const auto pair = groups (3);
+    _check (pair.size () == 1 && pair.front ().versions == std::vector{ b, a }
+            && !pair.front ().same_location);
+    _check (groups (4).size () == 2);
+    nearby[c].gps = point{ 51.5, -.15824144 };
+    for (int minimum : { 3, 4 })
+      {
+        const auto chain = groups (minimum);
+        _check (chain.size () == 1
+                && chain.front ().versions == std::vector{ c, b, a });
+      }
+    _check (groups (5).size () == 3);
+  }
   const region box{ "pacific|south",
                     shape::rectangle,
                     { { -36, 179 }, { -34, -179 } } };
@@ -215,7 +269,7 @@ main ()
   map.fit (std::array{ original });
   _check (map.markers (photos, {}, nullptr, 30, 2, 3).front ().versions
           == std::vector{ a, b });
-  _check (map.markers (photos, {}, nullptr, 30, 3, 3).size () == 2);
+  _check (map.markers (photos, {}, nullptr, 30, 3, 3).size () == 1);
   _check (map.markers (photos, {}, nullptr, 30, 3, 1).size () == 1);
   browse_session browse;
   browse.refresh (store, { .group_sources = true });

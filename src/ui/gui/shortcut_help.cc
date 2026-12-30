@@ -160,6 +160,13 @@ show_help (desk &d)
       _row (mouse, 7, _ ("ctrl+left-click"),
             _ ("add image to or remove it from selection"));
     }
+  else if (d.view () == "map")
+    {
+      _row (mouse, 2, _ ("left double-click"),
+            _ ("[on image] open in darkroom"));
+      _row (mouse, 3, _ ("left double-click"), _ ("[on map] zoom map"));
+      _row (mouse, 4, _ ("drag and drop"), _ ("move image location"));
+    }
   else if (d.view () == "slideshow")
     {
       _row (mouse, 2, _ ("left-click"), _ ("go to next image"));

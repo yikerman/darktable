@@ -5,6 +5,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "catalog/catalog_source.h"
 #include "ui/gtk_ffi.hpp"
 #include "ui/gui/view_router.hpp"
 #include "ui/libs/geotagging.hpp"
@@ -42,16 +43,46 @@ _map (desk &d)
 {
   auto view = std::make_shared<map_view> (
       d.store (), d.events (), d.browse (), d.workers (), d.thumbnails (),
-      d.history (), *_geotagging (d),
-      [&d] { d.panels ().reveal ("geotagging"); });
+      d.history (), *_geotagging (d), d.settings (),
+      [&d] { d.panels ().reveal ("geotagging"); },
+      [&d] (version_id id)
+        {
+          if (d.browse ().position (id))
+            {
+              d.open (id);
+              return;
+            }
+          const auto path = version_location (d.store (), id);
+          d.browse ().focus_edit (id, path ? path->filename ().string ()
+                                           : std::string{});
+          if (!d.show ("darkroom"))
+            d.browse ().leave_editor ();
+        });
   gtk::attach<std::reference_wrapper<map_view>> (view->status (), *view);
   return { .widget = view->widget (),
            .owner = view,
+           .leave =
+               [v = view.get ()]
+             {
+               v->save_settings ();
+               return std::string ();
+             },
            .update = [v = view.get ()] { v->selection_changed (); },
            .display
            = [&d, v = view.get ()] { v->set_loader (d.thumbnails ()); },
            .busy = [v = view.get ()] { return v->busy (); },
            .tools = view->status () };
+}
+
+static action_spec
+_pan (const char *name, const char *label, accelerator key, int dx, int dy)
+{
+  return { name,
+           label,
+           [dx, dy] (const action_call &c)
+             { map_view::current (c.host).pan (dx, dy); },
+           { "map" },
+           { key } };
 }
 
 namespace parts
@@ -102,9 +133,13 @@ extern const part map{
         .build =
             [] (desk &d)
           {
-            return panel_instance{ map_view::current (d).settings_panel () };
+            return panel_instance{
+              .widget = map_view::current (d).settings_panel (),
+              .reset = [&d] { map_view::current (d).reset_settings (); }
+            };
           },
         .expanded = false,
+        .resettable = true,
         .help = "module-reference/utility-modules/map/map-settings/" },
       { .name = "map_status",
         .label = N_ ("map"),
@@ -120,6 +155,31 @@ extern const part map{
                { { GDK_KEY_m } },
                false,
                "map/overview/" } },
+  .actions
+  = { { "map/markers",
+        N_ ("thumbnail display"),
+        [] (const action_call &c)
+          { map_view::current (c.host).choose_markers (); },
+        { "map" },
+        { { GDK_KEY_s, GDK_SHIFT_MASK } } },
+      { "map/filter",
+        N_ ("filtered images"),
+        [] (const action_call &c)
+          { map_view::current (c.host).toggle_filter (); },
+        { "map" },
+        { { GDK_KEY_s, GDK_CONTROL_MASK } } },
+      _pan ("map/right", N_ ("scroll right"), { GDK_KEY_Right }, -10, 0),
+      _pan ("map/left", N_ ("scroll left"), { GDK_KEY_Left }, 10, 0),
+      _pan ("map/up", N_ ("scroll up"), { GDK_KEY_Up }, 0, 10),
+      _pan ("map/down", N_ ("scroll down"), { GDK_KEY_Down }, 0, -10),
+      _pan ("map/right-wide", N_ ("scroll right wide"),
+            { GDK_KEY_Right, GDK_CONTROL_MASK }, -100, 0),
+      _pan ("map/left-wide", N_ ("scroll left wide"),
+            { GDK_KEY_Left, GDK_CONTROL_MASK }, 100, 0),
+      _pan ("map/up-wide", N_ ("scroll up wide"),
+            { GDK_KEY_Up, GDK_CONTROL_MASK }, 0, 100),
+      _pan ("map/down-wide", N_ ("scroll down wide"),
+            { GDK_KEY_Down, GDK_CONTROL_MASK }, 0, -100) },
   .start = _geotagging
 };
 }

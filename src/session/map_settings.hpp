@@ -29,10 +29,13 @@ struct tile
   double side;
 };
 
+inline constexpr int marker_size = 128;
+
 struct marker
 {
   screen_point position;
-  std::vector<version_id> versions;
+  std::vector<version_id> versions; // displayed member first, then wheel order
+  bool same_location = true;
 };
 
 struct viewport
@@ -45,10 +48,10 @@ struct viewport
   point unproject (screen_point p) const;
   void pan (double dx, double dy);
   void zoom_at (screen_point anchor, double steps);
-  void fit (std::span<const point> positions);
+  void fit (std::span<const point> positions, bool frame_markers = false);
   std::vector<tile> tiles () const;
   std::vector<marker> markers (const photographs &photos, const edits &preview,
-                               const browse_session *filter, int spacing,
+                               const browse_session *filter, int factor,
                                std::size_t minimum, std::size_t limit) const;
 };
 }

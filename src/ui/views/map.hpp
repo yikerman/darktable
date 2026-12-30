@@ -21,7 +21,8 @@ public:
   map_view (catalog_store &store, edit_events &events, browse_session &browse,
             work_queue &workers, thumb_table::loader load,
             catalog_history &history, geotagging &tagging,
-            std::function<void ()> reveal = {});
+            settings_store &preferences, std::function<void ()> reveal = {},
+            std::function<void (version_id)> open = {});
   ~map_view ();
   map_view (const map_view &) = delete;
 
@@ -34,6 +35,11 @@ public:
   GtkWidget *settings_panel () const;
   void bind_filmstrip (thumb_table &table, GtkWidget *area);
   void center (version_id id);
+  void pan (int dx, int dy);
+  void choose_markers ();
+  void toggle_filter ();
+  void reset_settings ();
+  void save_settings () const;
   void selection_changed ();
   geo::viewport viewport () const;
   void refresh ();

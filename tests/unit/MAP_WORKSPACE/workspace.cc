@@ -144,7 +144,8 @@ main ()
     // only the ordinary click on B centers the map. C shares its position
     auto drag = [&] (const std::string &press, const std::string &release)
       {
-        send (_move (canvas) + press);
+        wait ([&] { return !d.busy (); });
+        send (_move (canvas, 27, -38) + press);
         run_for (.06);
         send (_move (strip));
         run_for (.06);
@@ -153,7 +154,7 @@ main ()
       };
     drag ("mousedown 1", "key Escape mouseup 1");
     drag ("mousedown 1", "keydown Ctrl mouseup 1 keyup Ctrl");
-    send (_move (canvas) + "mousedown 1 " + _move (strip));
+    send (_move (canvas, 27, -38) + "mousedown 1 " + _move (strip));
     gtk_test_widget_wait_for_draw (canvas);
     d.filter ({});
     send ("mouseup 1");

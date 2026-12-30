@@ -151,7 +151,7 @@ render_thumbnail (thumbnail_ticket ticket, std::stop_token stop,
       regions = _regions (decoded, source, *root, options);
       check_canceled (stop);
     }
-  return { std::move (ticket), std::move (frame), std::move (regions) };
+  return { std::move (ticket), std::move (frame), full, std::move (regions) };
 }
 
 bool
