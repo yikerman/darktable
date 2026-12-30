@@ -89,6 +89,10 @@ changes (where available).
 
 ## Other Changes
 
+- On color-managed Wayland displays, darktable can respond to
+  input while preparing a new view of the photo. The preview
+  may briefly change tone as the compositor takes over.
+
 - The print view starts with independent margins and the first
   available paper type. Select "add area" and drag on the page to
   place a photo over another one.
