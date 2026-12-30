@@ -89,6 +89,9 @@ changes (where available).
 
 ## Other Changes
 
+- Map now uses one filmstrip and the shared sidebar. Drag a marker
+  back onto the filmstrip to clear its location.
+
 - Show the applied tethering session when returning to the view and
   mark unapplied changes. Camera detection also works after reopening
   the application with Import expanded.
