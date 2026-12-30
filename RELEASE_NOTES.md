@@ -89,6 +89,9 @@ changes (where available).
 
 ## Other Changes
 
+- Adjust the source and reference insets in darktable-chart in
+  steps of 0.01, from 0.50 to 2.00.
+
 - Frame a place using its search result and keep the marker,
   route or area when you recall a saved location.
 
