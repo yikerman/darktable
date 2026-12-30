@@ -89,6 +89,11 @@ changes (where available).
 
 ## Other Changes
 
+- Use V for live view and W for camera zoom in Tethering. Live
+  frames and captured photos share the scopes. Losing the camera
+  returns you to lighttable. Space on the canvas no longer takes
+  a photo by default.
+
 - The black, gray and white point pickers in RGB Levels stay active
   so you can try several spots without clicking the button again.
 
