@@ -89,6 +89,9 @@ changes (where available).
 
 ## Other Changes
 
+- Toggle tooltips with Shift+T. Turning them off also prevents an empty
+  popup from covering controls.
+
 - Fit the Watermark and Composite placement controls into less vertical
   space and keep long watermark names from widening the panel.
 
