@@ -155,7 +155,15 @@ upload_over_http (const cases::profile &paths)
 {
   const std::string secret = "s3cret & =%+ word";
   std::mutex mutex;
-  std::vector<std::string> methods, images;
+  struct
+  {
+    std::vector<std::string> methods, images;
+  } observations;
+  const auto observed = [&]
+    {
+      std::lock_guard lock (mutex);
+      return observations;
+    };
   std::string verdict;
   std::atomic<bool> reached = false, released = false;
   loopback server (
@@ -165,7 +173,7 @@ upload_over_http (const cases::profile &paths)
               r.head.starts_with ("POST /family/ws.php?format=json HTTP/1.1")
               && r.head.find (secret) == r.head.npos);
           const auto method = r.field ("method");
-          with (mutex, [&] { methods.push_back (method); });
+          with (mutex, [&] { observations.methods.push_back (method); });
           if (method == "pwg.session.login")
             {
               check (r.field ("username") == "test"
@@ -189,7 +197,7 @@ upload_over_http (const cases::profile &paths)
           with (mutex,
                 [&]
                   {
-                    images.push_back (r.field ("image"));
+                    observations.images.push_back (r.field ("image"));
                     reply = verdict;
                   });
           if (reply == "hold")
@@ -212,8 +220,8 @@ upload_over_http (const cases::profile &paths)
             [&]
               {
                 verdict = std::move (reply);
-                images.clear ();
-                methods.clear ();
+                observations.images.clear ();
+                observations.methods.clear ();
               });
       catalog_store store (paths.database);
       return publish (store, cases::pictures (paths, folder), { options },
@@ -222,6 +230,7 @@ upload_over_http (const cases::profile &paths)
 
   const auto accepted
       = send ("accepted", http (R"({"stat":"ok","result":{"image_id":3}})"));
+  const auto [methods, images] = observed ();
   check (accepted.messages.empty () && accepted.receipts.size () == 3
          && images.size () == 2);
   for (int i = 0; i < 2; ++i)
@@ -234,22 +243,24 @@ upload_over_http (const cases::profile &paths)
   const auto refused
       = send ("refused", http (R"({"stat":"fail","err":403,"message":"no"})",
                                "403 Forbidden"));
-  check (images.size () == 2 && refused.photos[0].handoff == undelivered
+  check (observed ().images.size () == 2
+         && refused.photos[0].handoff == undelivered
          && refused.photos[1].handoff == undelivered);
   const auto gateway
       = send ("gateway", http ("<html>bad gateway</html>", "502 Bad Gateway"));
-  check (images.size () == 1 && gateway.photos[0].handoff == unknown
+  check (observed ().images.size () == 1
+         && gateway.photos[0].handoff == unknown
          && !gateway.photos[1].handoff);
 
   // the photo arrived but the connection closed. one submission must stay one
   // submission
   const auto lost = send ("lost", "");
-  check (images.size () == 1 && lost.receipts.size () == 1
+  check (observed ().images.size () == 1 && lost.receipts.size () == 1
          && lost.photos[0].handoff == unknown);
   {
     catalog_store reopened (paths.database);
     check (find_handoff (reopened, lost.receipts[0].key)->status == unknown
-           && images.size () == 1);
+           && observed ().images.size () == 1);
   }
 
   std::stop_source cancel;
@@ -264,7 +275,7 @@ upload_over_http (const cases::profile &paths)
   released = true;
   check (canceled.canceled && canceled.photos[0].handoff == unknown
          && !canceled.photos[1].handoff);
-  check (images.size () == 1 && !cases::leaked (paths.home, secret)
+  check (observed ().images.size () == 1 && !cases::leaked (paths.home, secret)
          && !cases::leaked (paths.home, "fixture-token"));
 }
 
