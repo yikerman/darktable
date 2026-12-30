@@ -89,6 +89,9 @@ changes (where available).
 
 ## Other Changes
 
+- Keep keyboard shortcuts working after detecting or mounting a camera,
+  including T for tethering and Ctrl+Q to quit.
+
 - Reduce the memory needed to preview and export RAW photos with
   error diffusion, including automatic dithering for 8-bit output.
 
