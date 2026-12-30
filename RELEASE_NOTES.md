@@ -89,6 +89,9 @@ changes (where available).
 
 ## Other Changes
 
+- The black, gray and white point pickers in RGB Levels stay active
+  so you can try several spots without clicking the button again.
+
 - Imports now wait for a running catalog backup to finish. A slow
   backup could previously cause an import to fail on startup or
   when using Add to Library.
