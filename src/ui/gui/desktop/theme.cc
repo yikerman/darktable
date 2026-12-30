@@ -10,6 +10,7 @@
 
 #include <cmath>
 #include <mutex>
+#include <unordered_map>
 
 extern "C" void dt_theme_register_resource ();
 
@@ -101,6 +102,90 @@ apply_theme (GdkDisplay *display, const theme_settings &settings)
       GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
   gtk::attach<installed> (display, std::move (provider));
   return {};
+}
+
+namespace
+{
+// opacity leaves a mapped black popup on X11. decline the query instead,
+// without changing has-tooltip, which text and markup setters also write
+struct hidden_tooltips
+{
+  std::unordered_map<GtkWidget *, gtk::connection> handlers;
+  gtk::widget_hook mapped, unmapped;
+
+  void
+  block (GtkWidget *widget)
+  {
+    const auto decline = [] (GtkWidget *self)
+      {
+        g_signal_stop_emission_by_name (self, "query-tooltip");
+        return false;
+      };
+    handlers.emplace (widget, gtk::connect (widget, "query-tooltip", decline));
+  }
+
+  void
+  existing (GtkWidget *widget)
+  {
+    if (!gtk_widget_get_mapped (widget))
+      return;
+    block (widget);
+    for (auto *child = gtk_widget_get_first_child (widget); child;
+         child = gtk_widget_get_next_sibling (child))
+      existing (child);
+  }
+
+  explicit hidden_tooltips (GdkDisplay *display)
+      : mapped ("map",
+                [this, display] (GtkWidget *widget)
+                  {
+                    if (gtk_widget_get_display (widget) == display)
+                      block (widget);
+                  }),
+        unmapped ("unmap",
+                  [this] (GtkWidget *widget) { handlers.erase (widget); })
+  {
+  }
+};
+}
+
+bool
+tooltips_enabled (GtkWidget *widget)
+{
+  return !gtk::attached<hidden_tooltips> (gtk_widget_get_display (widget));
+}
+
+void
+set_tooltips_enabled (GtkWidget *widget, bool enabled)
+{
+  if (tooltips_enabled (widget) == enabled)
+    return;
+  auto *display = gtk_widget_get_display (widget);
+  hidden_tooltips *filter = nullptr;
+  if (enabled)
+    gtk::detach<hidden_tooltips> (display);
+  else
+    filter = &gtk::attach<hidden_tooltips> (display, display);
+
+  // GTK 4.24 only refreshes the queried window and can discard a query
+  // made during a key press. let the event finish first
+  struct refresh
+  {
+    gtk::source pending;
+  };
+  g_autoptr (GList) windows = gtk_window_list_toplevels ();
+  for (auto *item = windows; item; item = item->next)
+    {
+      auto *window = GTK_WIDGET (item->data);
+      if (gtk_widget_get_display (window) != display
+          || !gtk_widget_get_mapped (window))
+        continue;
+      if (filter)
+        filter->existing (window);
+      gtk::attach<refresh> (
+          window,
+          gtk::idle ([window] { gtk_widget_trigger_tooltip_query (window); }));
+    }
 }
 
 const char *

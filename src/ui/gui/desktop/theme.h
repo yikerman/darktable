@@ -44,6 +44,9 @@ struct theme_settings
 // on a CSS diagnostic, keep the previous theme and return the diagnostic
 [[nodiscard]] std::string apply_theme (GdkDisplay *display,
                                        const theme_settings &settings = {});
+// custom query handlers can run before the display's default tooltip filter
+bool tooltips_enabled (GtkWidget *widget);
+void set_tooltips_enabled (GtkWidget *widget, bool enabled);
 const char *seasonal_logo_resource ();
 GtkWidget *module_icon (const char *operation);
 }

@@ -1,0 +1,5 @@
+if(BUILD_DESKTOP)
+  dt_gtk_test(TOOLTIP_VISIBILITY tooltip.cc)
+  dt_desktop(test_TOOLTIP_VISIBILITY)
+  dt_gtk_run(TOOLTIP_VISIBILITY_2X env GDK_SCALE=2 $<TARGET_FILE:test_TOOLTIP_VISIBILITY>)
+endif()

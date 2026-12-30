@@ -606,6 +606,37 @@ on (auto *emitter, const char *signal, F run,
   g_closure_unref (detail::connect (emitter, signal, std::move (run), at));
 }
 
+// observe a signal on all widgets while this object lives
+class widget_hook
+{
+  const guint signal;
+  gulong id;
+
+public:
+  widget_hook (const char *name, auto run,
+               std::source_location at = std::source_location::current ())
+      : signal (g_signal_lookup (name, GTK_TYPE_WIDGET))
+  {
+    if (!signal)
+      broken_contract (std::format ("GtkWidget has no signal {}", name), at);
+    using task = detail::task<decltype (run)>;
+    id = g_signal_add_emission_hook (
+        signal, 0,
+        [] (GSignalInvocationHint *, guint, const GValue *args,
+            gpointer data) noexcept -> gboolean
+          {
+            auto &t = *static_cast<task *> (data);
+            detail::guarded (
+                t.from,
+                [&] { t.run (GTK_WIDGET (g_value_get_object (args))); });
+            return true;
+          },
+        new task{ std::move (run), { name, at } }, detail::destroy<task>);
+  }
+  widget_hook (const widget_hook &) = delete;
+  ~widget_hook () { g_signal_remove_emission_hook (signal, id); }
+};
+
 // C++ state that ends with an object. one for each type
 
 namespace detail

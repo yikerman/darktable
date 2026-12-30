@@ -9,6 +9,7 @@
 #include "ui/bauhaus/calculator.h"
 #include "ui/dtgtk/paint.hpp"
 #include "ui/gtk_ffi.hpp"
+#include "ui/gui/desktop/theme.h"
 
 #include <algorithm>
 #include <array>
@@ -1094,7 +1095,10 @@ range (const char *label, limits bounds, std::vector<double> reset,
   gtk::on (
       box, "query-tooltip",
       [state] (GtkWidget *self, int x, int y, bool keyboard, GtkTooltip *tip)
-        { return state->tooltip (self, x, y, keyboard, tip); });
+        {
+          return tooltips_enabled (self)
+                 && state->tooltip (self, x, y, keyboard, tip);
+        });
 
   state->popup = GTK_POPOVER (gtk_popover_new ());
   gtk_popover_set_has_arrow (state->popup, false);

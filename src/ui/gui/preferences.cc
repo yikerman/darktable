@@ -192,27 +192,25 @@ void
 _apply_interface (desk &d)
 {
   const auto &s = d.settings ();
-  auto *display = gtk_widget_get_display (GTK_WIDGET (d.window ()));
+  auto *window = GTK_WIDGET (d.window ());
   const auto error = apply_theme (
-      display,
+      gtk_widget_get_display (window),
       { palette (s.get (colors)), s.get (icons), s.get (compact),
         s.get (rounded), accent (s.get (highlight)), accent (s.get (focused)),
         accent (s.get (expanded)), s.get (stylesheet) });
   if (!error.empty ())
     throw std::invalid_argument (error);
-  // GTK 4 has no switch for them
-  static GtkCssProvider *hide = []
-    {
-      auto *css = gtk_css_provider_new ();
-      gtk_css_provider_load_from_string (css, "tooltip { opacity: 0; }");
-      return css;
-    }();
-  gtk_style_context_remove_provider_for_display (display,
-                                                 GTK_STYLE_PROVIDER (hide));
-  if (!s.get (tooltips))
-    gtk_style_context_add_provider_for_display (
-        display, GTK_STYLE_PROVIDER (hide),
-        GTK_STYLE_PROVIDER_PRIORITY_USER + 1);
+  set_tooltips_enabled (window, s.get (tooltips));
+}
+
+void
+_toggle_tooltips (const action_call &c)
+{
+  auto &s = c.host.settings ();
+  const bool enabled = !s.get (tooltips);
+  s.set (tooltips, enabled);
+  set_tooltips_enabled (GTK_WIDGET (c.host.window ()), enabled);
+  c.host.toast (enabled ? _ ("tooltips on") : _ ("tooltips off"));
 }
 }
 
@@ -367,7 +365,12 @@ extern const part preferences{
                      cairo_new_sub_path (cr);
                      cairo_arc (cr, 0, 0, .145, 0, 2 * G_PI);
                      cairo_stroke (cr);
-                   } } },
+                   } },
+               { "tooltips",
+                 N_ ("toggle tooltip visibility"),
+                 _toggle_tooltips,
+                 {},
+                 { { GDK_KEY_t, GDK_SHIFT_MASK } } } },
   .settings
   = { { "import",
         N_ ("defaults for new photographs"),

@@ -6,6 +6,7 @@
 */
 
 #include "ui/gui/desktop/input.h"
+#include "ui/gui/desktop/theme.h"
 #include "ui/gui/preferences_dialogs.hpp"
 #include "ui/gui/presets.hpp"
 #include "ui/gui/view_router.hpp"
@@ -242,8 +243,10 @@ struct style_panel
         gtk_widget_set_has_tooltip (GTK_WIDGET (row), true);
         rows.push_back (gtk::connect (
             row, "query-tooltip",
-            [this, name] (GtkWidget *, int, int, bool, GtkTooltip *tooltip)
+            [this, name] (GtkWidget *self, int, int, bool, GtkTooltip *tooltip)
               {
+                if (!tooltips_enabled (self))
+                  return false;
                 if (hovered != name || !tip
                     || !gtk_widget_get_mapped (tip.get ()))
                   tooltip_for (name);

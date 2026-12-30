@@ -8,6 +8,7 @@
 #include "session/jobs/derived_images.hpp"
 #include "ui/bauhaus/controls.h"
 #include "ui/gui/desktop/curve.h"
+#include "ui/gui/desktop/theme.h"
 #include "ui/gui/metadata_tags.hpp"
 #include "ui/gui/preferences_ai.hpp"
 #include "ui/gui/preferences_dialogs.hpp"
@@ -642,8 +643,8 @@ struct restore_panel : std::enable_shared_from_this<restore_panel>
     gtk_widget_set_has_tooltip (canvas, true);
     links.push_back (
         gtk::connect (canvas, "query-tooltip",
-                      [this] (GtkWidget *, int, int, bool, GtkTooltip *tip)
-                        { return tooltip (tip); }));
+                      [this] (GtkWidget *self, int, int, bool, GtkTooltip *tip)
+                        { return tooltips_enabled (self) && tooltip (tip); }));
     bind_graph (
         canvas,
         { store.get (preview_height), preview_height.minimum,

@@ -24,3 +24,4 @@ add_custom_command(OUTPUT theme-resources.c
   VERBATIM)
 add_library(dt_theme STATIC gui/desktop/theme.cc theme-resources.c)
 target_link_libraries(dt_theme PUBLIC PkgConfig::GTK4)
+target_link_libraries(dt_bauhaus PRIVATE dt_theme)
