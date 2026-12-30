@@ -145,6 +145,118 @@ _move (GtkWidget *canvas, double x, double y)
 }
 
 void
+_retained (const cases::labels &photo, const panel_context &context,
+           instance_id id, const panel_content &panel, const canvas_tool &tool)
+{
+  auto &editor = context.editor;
+  constexpr instance_id flip{ 2 };
+  auto recipe = photo.photo (
+      { { flip, ops::flip_settings{ ops::orientation::horizontal } },
+        { id, ops::retouch_settings{} } });
+  const auto apply = [&]
+    {
+      _check (editor.apply (cases::valid (recipe)) == edit_result::changed);
+      panel.refresh (*editor.control (id));
+    };
+  const auto frame = [&] (render_options options = {})
+    {
+      return canvas_frame{ { { 0, 0, width, height }, {}, {}, 1 },
+                           cases::preview_view (
+                               photo.request (recipe, options),
+                               *context.original),
+                           context.original };
+    };
+  const auto choose = [&] (const char *name)
+    {
+      gtk_toggle_button_set_active (
+          GTK_TOGGLE_BUTTON (_find (panel.widget, name)), true);
+    };
+  const auto click = [&] (pointer_sample p, const canvas_frame &shown)
+    {
+      _check (tool.drag (drag_phase::begin, p, shown)
+              && tool.drag (drag_phase::end, p, shown));
+    };
+
+  apply ();
+  const auto valid = frame ();
+  const auto hidden = frame ({ .region = {}, .unframed = { flip } });
+  const auto prior = editor.accepted ();
+  const auto rows = editor.revisions ().size ();
+  const pointer_sample start{ 24, 16, .25 }, end{ 72, 32, .75 };
+  choose ("clone");
+  choose ("brush");
+  click ({ 48, 8, 1, GDK_SHIFT_MASK }, valid);
+  for (const auto &lost :
+       { hidden, frame ({ .region = {}, .through = flip }) })
+    {
+      _check (!tool.drag (drag_phase::begin, start, lost));
+      const pointer_sample pick{ 64, 8, 1, GDK_SHIFT_MASK };
+      _check (!tool.drag (drag_phase::begin, pick, lost));
+      _check (tool.drag (drag_phase::begin, pick, valid)
+              && tool.drag (drag_phase::end, pick, lost));
+      for (const auto phase : { drag_phase::update, drag_phase::end })
+        {
+          _check (tool.drag (drag_phase::begin, start, valid)
+                  && editor.dragging () && editor.current () != prior);
+          _check (tool.drag (phase, end, lost));
+          _check (!editor.dragging () && editor.current () == prior);
+          if (phase == drag_phase::update)
+            tool.drag (drag_phase::end, end, valid);
+          _check (editor.current () == prior
+                  && editor.revisions ().size () == rows);
+        }
+    }
+  click (start, valid);
+  const auto mark = context.find<ops::retouch_settings> (id);
+  _check (mark->strokes.size () == 1
+          && mark->strokes.front ().source == mask_point{ .25f, -.125f });
+  const auto saved = editor.current ();
+  _check (!tool.scroll (start, 0, -1, hidden));
+  tool.secondary (start, hidden);
+  _check (editor.current () == saved
+          && editor.revisions ().size () == rows + 1);
+  const auto draft = [&]
+    {
+      choose ("path");
+      for (const auto &p : { start, end, pointer_sample{ 72, 16 } })
+        click (p, valid);
+    };
+  draft ();
+  tool.secondary (start, hidden);
+  tool.secondary (start, valid);
+  _check (editor.current () == saved);
+
+  draft ();
+  std::ranges::reverse (recipe.stack);
+  apply ();
+  const auto mirrored = frame ();
+  const auto revealed = frame ({ .region = {}, .unframed = { flip } });
+  const auto reordered = editor.current ();
+  tool.secondary (start, mirrored);
+  _check (editor.current () == reordered);
+
+  // an earlier exposure leaves the source intact, while a later mirror
+  // moves the same native column from 72 to 24
+  choose ("brush");
+  click ({ 36, 8, 1, GDK_SHIFT_MASK }, mirrored);
+  recipe.stack.insert (recipe.stack.begin (),
+                       { { 3 }, exposure_settings{ 1 } });
+  apply ();
+  _check (tool.drag (drag_phase::begin, { 72, 16, .25 }, mirrored));
+  _check (tool.drag (drag_phase::update, { 24, 32, .75 }, revealed));
+  _check (tool.drag (drag_phase::end, { 24, 32, 0 }, revealed));
+  const auto result = context.find<ops::retouch_settings> (id);
+  const auto &s = result->strokes.front ();
+  const auto &line = std::get<stroke> (s.shape);
+  _check (s.source == mask_point{ .375f, -.125f } && line.linear_falloff
+          && line.knots.size () == 2
+          && line.knots.front ().point == mask_point{ .25f, .25f }
+          && line.knots.back ().point == mask_point{ .25f, .5f }
+          && line.knots.front ().density == .25f
+          && line.knots.back ().density == .75f);
+}
+
+void
 _first_stroke (const std::filesystem::path &file)
 {
   const cases::labels photo (width, height);
@@ -283,6 +395,7 @@ _first_stroke (const std::filesystem::path &file)
   for (const auto &k : outline.knots)
     _check (k.in && k.out && k.radius == .05f);
   _check (editor.undo () && editor.current () == before);
+  _retained (photo, context, id, panel, tool);
   panel.unbind ();
 }
 

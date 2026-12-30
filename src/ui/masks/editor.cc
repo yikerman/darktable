@@ -768,6 +768,11 @@ mask_editor::refresh ()
       gtk_widget_set_sensitive (h.edit, editable);
       gtk_widget_set_sensitive (h.solo, editable);
     }
+  if (!path.knots.empty () && !same_control_input (*binding, doc, *item ()))
+    {
+      path = {};
+      sharp.clear ();
+    }
   binding = std::make_shared<const valid_edit> (doc);
   dragged.reset ();
   controls.clear ();
@@ -1536,13 +1541,7 @@ mask_editor::drawing_view (const canvas_frame &frame,
 {
   auto stage = mode == tool::edit ? frame.project (producer)
                                   : project_control (frame, editor, producer);
-  if (!stage)
-    return {};
-  const auto &request = *frame.image->request;
-  const auto *op = editor.control (producer);
-  if (!op
-      || !same_control_input (request.closure.root, editor.accepted (), *op,
-                              request.options))
+  if (!stage || !same_control_input (frame, editor, producer))
     return {};
   return masks::coordinates{ std::move (*stage), frame.map };
 }
@@ -1592,14 +1591,13 @@ mask_editor::drag (drag_phase phase, pointer_sample p,
       resizing.cancel ();
       if (mode == tool::path)
         {
-          const auto stage = project_control (frame, editor, *target);
-          if (!stage)
+          const auto space = drawing_view (frame, *target);
+          if (!space)
             return false;
-          const masks::coordinates space{ *stage, frame.map };
-          const auto origin = space.normalize (pos);
+          const auto origin = space->normalize (pos);
           if (path.knots.size () >= 3)
             {
-              const auto first = space.project (path.knots.front ().point);
+              const auto first = space->project (path.knots.front ().point);
               if (std::hypot (first.x - p.x, first.y - p.y) < 8)
                 {
                   close_path ();
@@ -1749,10 +1747,10 @@ mask_editor::secondary (pointer_sample p, const canvas_frame &frame)
     }
   const auto &part = editor.current ()->masks.at (focus->id);
   auto shape = dt::drawing (part);
-  const auto where = frame.project (part.producer);
+  const auto where = drawing_view (frame, part.producer);
   if (!where || !shape)
     return;
-  const auto hit = masks::locate (*shape, { *where, frame.map }, { p.x, p.y });
+  const auto hit = masks::locate (*shape, *where, { p.x, p.y });
   if (hit)
     {
       if (auto *s = std::get_if<stroke> (&*shape);
@@ -2027,14 +2025,13 @@ mask_editor::scroll (pointer_sample p, double dy, const canvas_frame &frame)
     return false;
   const auto &part = editor.current ()->masks.at (focus->id);
   auto shape = dt::drawing (part);
-  const auto stage = frame.project (part.producer);
-  if (!stage || !shape
-      || !masks::locate (*shape, { *stage, frame.map }, { p.x, p.y }))
+  const auto view = drawing_view (frame, part.producer);
+  if (!view || !shape || !masks::locate (*shape, *view, { p.x, p.y }))
     return false;
   const auto *s = std::get_if<stroke> (&*shape);
   if (s && s->closed && !(p.modifiers & (GDK_CONTROL_MASK | GDK_SHIFT_MASK)))
     {
-      resize (*s, stage->bounds,
+      resize (*s, view->stage.bounds,
               dy < 0 ? resize_options.step : -resize_options.step, true);
       return true;
     }
@@ -2057,7 +2054,7 @@ mask_editor::scroll (pointer_sample p, double dy, const canvas_frame &frame)
               else if (s && s->closed)
                 masks::scale_path (std::get<stroke> (*shape), factor);
               else
-                scale_shape (*shape, stage->bounds, factor);
+                scale_shape (*shape, view->stage.bounds, factor);
               _assign (t.write (focus->id), *shape);
             }
         });

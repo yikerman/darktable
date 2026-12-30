@@ -215,6 +215,7 @@ struct retoucher : std::enable_shared_from_this<retoucher>
   };
   panel_context context;
   instance_id id;
+  valid_edit input = context.editor.accepted ();
   mode tool = mode::off;
   bool repeat = false, isolate = false, coverage = false, suppress = false,
        automatic = true;
@@ -491,6 +492,39 @@ struct retoucher : std::enable_shared_from_this<retoucher>
       options.through = id;
   }
 
+  // picks and clicked paths span more than one editor gesture
+  void
+  sync_input (const instance &entry)
+  {
+    const auto live = context.editor.accepted ();
+    if (input == live)
+      return;
+    if (!same_control_input (input, live, entry))
+      {
+        path = {};
+        picking.reset ();
+        next.source = {};
+      }
+    input = live;
+  }
+
+  std::optional<masks::coordinates>
+  editable (const canvas_frame &f)
+  {
+    auto shown = project_control (f, context, id);
+    if (shown && same_control_input (f, context.editor, id))
+      {
+        sync_input (*item ());
+        return masks::coordinates{ std::move (*shown), f.map };
+      }
+    if (motion || picking || !path.knots.empty ())
+      {
+        finish (true);
+        claim->redraw ();
+      }
+    return {};
+  }
+
   std::optional<retouch_hit>
   hit (const pointer_sample &p, const canvas_frame &f) const
   {
@@ -504,15 +538,17 @@ struct retoucher : std::enable_shared_from_this<retoucher>
   void
   secondary (const pointer_sample &p, const canvas_frame &f)
   {
-    const auto shown = project_control (f, context, id);
-    if (tool == mode::draw && copies (next.values) && shown && item ())
-      return close_path (shown->bounds);
+    const auto view = editable (f);
+    if (!view)
+      return;
+    if (tool == mode::draw && copies (next.values))
+      return close_path (view->stage.bounds);
     const auto selected = chosen ();
-    if (motion || tool != mode::edit || !selected || !shown)
+    if (motion || tool != mode::edit || !selected)
       return;
     auto v = values ();
     auto &shape = v.strokes[*selected].shape;
-    const auto hit = masks::locate (shape, { *shown, f.map }, { p.x, p.y });
+    const auto hit = masks::locate (shape, *view, { p.x, p.y });
     if (!hit)
       return;
     resizing.cancel ();
@@ -575,18 +611,19 @@ struct retoucher : std::enable_shared_from_this<retoucher>
           finish (true);
         return true;
       }
-    const auto shown = project_control (f, context, id);
+    const auto view = editable (f);
+    if (!view)
+      return phase != drag_phase::begin;
     if (!path.knots.empty ())
       {
-        if (shown && item () && phase == drag_phase::begin)
+        if (phase == drag_phase::begin)
           {
-            const masks::coordinates view{ *shown, f.map };
-            const auto first = view.project (path.knots.front ().point);
+            const auto first = view->project (path.knots.front ().point);
             if (path.knots.size () >= 3
                 && std::hypot (first.x - p.x, first.y - p.y) < 8)
-              close_path (shown->bounds);
+              close_path (view->stage.bounds);
             else
-              next.add_vertex (path, view.normalize ({ p.x, p.y }));
+              next.add_vertex (path, view->normalize ({ p.x, p.y }));
             claim->redraw ();
           }
         return true;
@@ -594,20 +631,14 @@ struct retoucher : std::enable_shared_from_this<retoucher>
     if (phase == drag_phase::begin)
       {
         resizing.cancel ();
-        const auto *entry = item ();
-        if (!shown || !entry)
-          return false;
         const auto fixed = p.modifiers == (GDK_SHIFT_MASK | GDK_CONTROL_MASK);
         if (tool == mode::draw && copies (next.values)
             && (fixed || p.modifiers == GDK_SHIFT_MASK))
           {
-            picking = retouch_pick{
-              shown->normalize (f.map.reverse ({ p.x, p.y })), fixed
-            };
+            picking = retouch_pick{ view->normalize ({ p.x, p.y }), fixed };
             return true;
           }
-        motion = begin (entry->params.as<retouch_settings> (), p,
-                        { *shown, f.map });
+        motion = begin (values (), p, *view);
         if (!motion)
           return false;
         token = context.actions.begin (context.editor.id (), id);
@@ -633,9 +664,9 @@ struct retoucher : std::enable_shared_from_this<retoucher>
         return true;
       }
     const bool release = phase == drag_phase::end;
-    if (shown && (!release || brushing () || p.pressure > 0))
+    if (!release || brushing () || p.pressure > 0)
       {
-        const auto end = shown->normalize (f.map.reverse ({ p.x, p.y }));
+        const auto end = view->normalize ({ p.x, p.y });
         if (auto v = std::visit (
                 [&] (auto &drag)
                   { return drag.update (end, p.pressure, release); }, *motion))
@@ -682,6 +713,8 @@ struct retoucher : std::enable_shared_from_this<retoucher>
                shift = p.modifiers & GDK_SHIFT_MASK;
     if (tool == mode::draw)
       {
+        if (motion && !editable (f))
+          return true;
         if (control)
           {
             auto &v = next.values.opacity;
@@ -711,13 +744,16 @@ struct retoucher : std::enable_shared_from_this<retoucher>
         sync ();
         return true;
       }
-    const auto found = hit (p, f);
-    const auto shown = project_control (f, context, id);
-    if (!found || !shown)
+    const auto view = editable (f);
+    if (!view)
       return false;
     auto v = values ();
+    const auto domain = view->stage.bounds;
+    const auto found
+        = hit_stroke (v, layer, domain, view->normalize ({ p.x, p.y }));
+    if (!found)
+      return false;
     auto &s = v.strokes[found->index];
-    const auto domain = shown->bounds;
     selected = found->index;
     auto *path = std::get_if<stroke> (&s.shape);
     if (path && path->closed && !control && !shift)
@@ -772,8 +808,16 @@ struct retoucher : std::enable_shared_from_this<retoucher>
         gtk_widget_queue_draw (bar);
       }
     const auto shown = project_control (f, context, id);
-    if (!shown || !item ())
+    const auto *entry = item ();
+    if (!shown || !entry)
       return;
+    const bool compatible = same_control_input (f, context.editor, id);
+    if (motion && !compatible)
+      {
+        entry = find_instance (*context.editor.accepted (), id);
+        if (!entry)
+          return;
+      }
     const auto top
         = f.map.forward ({ f.map.bounds.x - .5, f.map.bounds.y - .5 });
     const auto end
@@ -811,18 +855,18 @@ struct retoucher : std::enable_shared_from_this<retoucher>
         paint_trace (cr, strength / 2);
         cairo_set_dash (cr, nullptr, 0, 0);
       };
-    const auto strokes = values ().strokes;
+    const auto strokes = entry->params.as<retouch_settings> ().strokes;
     for (std::size_t i = 0; i < strokes.size (); ++i)
       if (strokes[i].layer == layer)
         draw (strokes[i],
               i == selected || i == hovered || tool == mode::draw ? 1 : .5,
-              brushing () && motion
+              compatible && brushing () && motion
                   && i == std::get<retouch_gesture> (*motion).index ());
     if (tool == mode::edit)
       if (const auto index = chosen ())
         masks::paint_handles (cr, strokes[*index].shape, { *shown, f.map },
                               pointer);
-    if (!path.knots.empty ())
+    if (compatible && !path.knots.empty ())
       {
         const masks::coordinates view{ *shown, f.map };
         for (const auto &k : path.knots)
@@ -835,7 +879,7 @@ struct retoucher : std::enable_shared_from_this<retoucher>
         paint_trace (cr);
         masks::paint_handles (cr, path, view, pointer);
       }
-    if (tool == mode::draw && !motion && pointer)
+    if (compatible && tool == mode::draw && !motion && pointer)
       {
         const auto at = shown->normalize (f.map.reverse (*pointer));
         if (next.kind == retouch_drawing::path && copies (next.values))
@@ -1089,6 +1133,7 @@ struct retoucher : std::enable_shared_from_this<retoucher>
     const auto *entry = item ();
     if (!attached || !entry)
       return;
+    sync_input (*entry);
     updating = true;
     const auto strokes = values ().strokes;
     selected = chosen ();

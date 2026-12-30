@@ -40,6 +40,18 @@ project_control (const canvas_frame &frame, const panel_context &context,
   return project_control (frame, context.editor, id);
 }
 
+bool
+same_control_input (const canvas_frame &frame, const edit_session &editor,
+                    instance_id id)
+{
+  const auto *op = editor.control (id);
+  if (!op || !frame.original)
+    return false;
+  const auto &request = *frame.image->request;
+  return same_control_input (request.closure.root, editor.accepted (), *op,
+                             request.options);
+}
+
 namespace
 {
 struct fields;

@@ -16,6 +16,7 @@
 #include "tests/unit/support/render.h"
 #include "ui/masks/editor.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <print>
 
@@ -241,6 +242,44 @@ main ()
                    && editor.revisions ().size () == rows);
           }
       }
+
+    const auto vertex = [&] (double x, double y)
+      {
+        _sample (canvas, "down", at (x, y));
+        _sample (canvas, "up", at (x, y));
+      };
+    const auto close = [&]
+      {
+        check (canvas_key (canvas, GDK_KEY_Return, {}));
+        settle ();
+      };
+    click ("mask-path");
+    show ({ .region = {}, .unframed = { flip } });
+    vertex (32.5, 32.5);
+    show ();
+    vertex (95.5, 64.5);
+    vertex (79.5, 64.5);
+    vertex (79.5, 32.5);
+    close ();
+    const auto &path
+        = std::get<stroke> (_last (*editor.current (), target).value);
+    check (path.closed && path.knots.size () == 3
+           && path.knots.front ().point
+                  == mask_point{ 95.5f / 128, 64.5f / 96 }
+           && editor.revisions ().size () == rows + 1);
+    send (undo{});
+    click ("mask-path");
+    show ();
+    vertex (95.5, 64.5);
+    vertex (79.5, 64.5);
+    vertex (79.5, 32.5);
+    std::ranges::reverse (image.stack);
+    const auto reordered = cases::valid (image);
+    send (apply_revision{ base, reordered });
+    show ();
+    close ();
+    check (editor.current () == reordered);
+    send (undo{});
 
     // a shared drawing belongs to the input before the mirror
     constexpr mask_id group{ 10 }, child{ 11 };
