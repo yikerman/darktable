@@ -89,6 +89,9 @@ changes (where available).
 
 ## Other Changes
 
+- Update Orientation's automatic name after a turn, reset or preset
+  change. Names you enter yourself stay in place.
+
 - Toggle tooltips with Shift+T. Turning them off also prevents an empty
   popup from covering controls.
 
