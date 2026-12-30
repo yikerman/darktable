@@ -12,6 +12,7 @@
 #include "session/jobs/film_jobs.hpp"
 
 #include <chrono>
+#include <memory>
 #include <set>
 
 namespace dt::camera
@@ -19,9 +20,10 @@ namespace dt::camera
 struct destination
 {
   std::filesystem::path directory;
-  std::string jobcode = "session";
+  std::string jobcode = "capture job";
   std::string pattern = "{jobcode}_{sequence}";
-  import_options defaults{};
+  import_options defaults{ .subdirectory = "$(JOBCODE)" };
+  std::filesystem::path subfolder () const;
   void validate () const;
 };
 
@@ -62,7 +64,19 @@ public:
   }
   std::vector<property> settings (std::stop_token stop);
   void set (const std::string &key, const value &next, std::stop_token stop);
-  void start (destination settings);
+  void start (destination settings, std::stop_token stop = {});
+  std::shared_ptr<const destination>
+  target () const
+  {
+    return active;
+  }
+  void
+  restart_sequence ()
+  {
+    counter = 0;
+    last_stem.clear ();
+    extensions.clear ();
+  }
 
   std::vector<object>
   files (std::stop_token stop)
@@ -90,9 +104,11 @@ public:
                 const notification &report, std::stop_token stop);
 
 private:
+  void ensure_folder ();
+
   address id;
   std::unique_ptr<device> camera;
-  destination output;
+  std::shared_ptr<const destination> active;
   std::filesystem::path folder;
   std::optional<property> viewfinder;
   bool streaming = false;

@@ -271,5 +271,5 @@ main ()
   tether_view recovered (paths.database, events, browse, workers, load,
                          monitor, {}, simulated (source));
   auto *code = GTK_EDITABLE (_field (recovered.widget (), "jobcode"));
-  _require (std::string (gtk_editable_get_text (code)) == "session");
+  _require (std::string (gtk_editable_get_text (code)) == "capture job");
 }

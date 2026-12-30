@@ -6,7 +6,9 @@
 */
 
 #include "ui/libs/camera.hpp"
+#include "ui/gui/import_metadata.hpp"
 #include "ui/gui/preferences.hpp"
+#include "ui/libs/collect.hpp"
 #include "ui/views/darkroom.hpp"
 #include "ui/views/print.hpp"
 #include "ui/views/tethering.hpp"
@@ -114,6 +116,17 @@ _cameras (desk &d)
   return service ? service->lock () : nullptr;
 }
 
+import_options
+_capture_defaults (desk &d)
+{
+  auto options = import_defaults (d.settings ());
+  options.base_pattern = d.settings ().get (ingest::base);
+  options.subdirectory = d.settings ().get (ingest::folder);
+  options.filename = d.settings ().get (ingest::filename);
+  options.jobcode = d.settings ().text ("plugins/session", "jobcode");
+  return options;
+}
+
 bool
 _tether (desk &owner, view_spec::enter enter)
 {
@@ -132,7 +145,16 @@ _tether (desk &owner, view_spec::enter enter)
             throw std::invalid_argument (_ ("camera disconnected"));
           auto view = std::make_shared<tether_view> (
               d.opened ().catalog, d.browse (), d.workers (), d.thumbnails (),
-              d.output ().device, import_defaults (d.settings ()), *service);
+              d.output ().device, _capture_defaults (d), *service,
+              [&d] (const camera::arrival &file)
+                {
+                  auto collection = collections::session (d);
+                  auto next = collection->current ();
+                  next.rules = { { collection_test{
+                      collection_property::film_roll, comparison::equal,
+                      file.path.parent_path ().string () } } };
+                  collection->apply (std::move (next), file.version);
+                });
           return view_instance{
             .widget = view->widget (),
             .owner = view,
@@ -190,7 +212,7 @@ attach_cameras (desk &d, GtkBox *panel)
 {
   if (auto service = _cameras (d); service && service->available ())
     service->import_panel (
-        panel, [&d] { return import_defaults (d.settings ()); },
+        panel, [&d] { return _capture_defaults (d); },
         [&d] { d.run ("view/tethering"); });
 }
 
@@ -239,7 +261,11 @@ handoff_part (printing::service printers, camera::provider cameras)
         auto service = std::make_shared<camera_mount> (
             d.opened ().catalog, d.events (), d.workers (), d.output ().device,
             cameras,
-            [&d] (std::string text) { d.report (text, severity::warning); });
+            [&d] (std::string text) { d.report (text, severity::warning); },
+            [&d] (const std::string &code)
+              {
+                d.settings ().set_text ("plugins/session", "jobcode", code);
+              });
         gtk::attach<camera_link> (d.window (), service);
         if (auto *panel = d.panels ().widget ("import"))
           attach_cameras (d, GTK_BOX (panel));

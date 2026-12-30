@@ -16,6 +16,7 @@ struct report
 {
   std::optional<std::vector<address>> devices{};
   std::optional<capabilities> opened{};
+  std::shared_ptr<const destination> target{};
   std::optional<std::vector<property>> properties{};
   std::optional<std::vector<object>> files{};
   std::optional<render_frame> image{};
@@ -48,6 +49,7 @@ public:
   void disconnect ();
   void cancel ();
   void start (destination settings);
+  void restart_sequence ();
   void change (std::string key, value setting);
   void read_settings ();
   void capture (sequence settings);

@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cctype>
 #include <format>
+#include <glib/gi18n.h>
 
 namespace dt::camera
 {
@@ -26,9 +27,23 @@ _component (const std::string &name)
 }
 
 static std::string
-_filename (const destination &settings, const fs::path &file, unsigned number)
+_filename (const destination &settings, const fs::path &file, unsigned number,
+           unsigned conflict = 0)
 {
   const auto &pattern = settings.pattern;
+  if (pattern.contains ("$("))
+    {
+      auto name = expand_filename (
+          pattern, { .path = file,
+                     .jobcode = settings.jobcode,
+                     .sequence = number,
+                     .conflict = conflict,
+                     .environment = settings.defaults.environment });
+      name.erase (name.find_last_not_of (" \t\n\r\v\f") + 1);
+      _component (name);
+      return name;
+    }
+  // earlier camera preferences use brace fields and omit the extension
   std::string name;
   for (std::size_t i = 0; i < pattern.size ();)
     {
@@ -52,14 +67,7 @@ _filename (const destination &settings, const fs::path &file, unsigned number)
       i = end + 1;
     }
   _component (name);
-  return name;
-}
-
-session::session (address id, std::unique_ptr<device> camera,
-                  destination settings)
-    : id (std::move (id)), camera (std::move (camera))
-{
-  start (std::move (settings));
+  return name + file.extension ().string ();
 }
 
 session::~session ()
@@ -78,23 +86,92 @@ destination::validate () const
 {
   _component (jobcode);
   _filename (*this, "test.raw", 1);
-  if (directory.empty ())
+  subfolder ();
+  if (directory.empty () || directory.native ().contains ('\0'))
     throw std::invalid_argument ("select a session folder");
 }
 
-void
-session::start (destination next)
+fs::path
+destination::subfolder () const
 {
+  const fs::path path = expand_filename (
+      defaults.subdirectory,
+      { .jobcode = jobcode, .environment = defaults.environment });
+  if (path.is_absolute () || path.native ().contains ('\0')
+      || std::ranges::contains (path, fs::path ("..")))
+    throw std::invalid_argument (_ ("invalid session folder"));
+  return path;
+}
+
+static std::shared_ptr<const destination>
+_bind (destination next)
+{
+  if (next.defaults.base_pattern)
+    {
+      next.directory
+          = expand_filename (*next.defaults.base_pattern,
+                             { .jobcode = next.jobcode,
+                               .environment = next.defaults.environment });
+      if (!next.directory.is_absolute ()
+          || std::ranges::contains (next.directory, fs::path ("..")))
+        throw std::invalid_argument (
+            _ ("expected an absolute base directory"));
+    }
   next.validate ();
-  const auto path = fs::absolute (next.directory) / next.jobcode;
+  next.directory = fs::weakly_canonical (fs::absolute (next.directory));
+  return std::make_shared<const destination> (std::move (next));
+}
+
+session::session (address id, std::unique_ptr<device> camera,
+                  destination settings)
+    : id (std::move (id)), camera (std::move (camera)),
+      active (_bind (std::move (settings)))
+{
+}
+
+static fs::path
+_open_folder (const destination &target)
+{
+  auto path = target.directory;
+  if (fs::weakly_canonical (path) != path)
+    throw std::invalid_argument (_ ("invalid session folder"));
   fs::create_directories (path);
-  if (!fs::is_directory (fs::symlink_status (path)))
-    throw std::invalid_argument ("invalid session folder");
-  folder = fs::canonical (path);
-  output = std::move (next);
-  counter = 0;
-  last_stem.clear ();
-  extensions.clear ();
+  for (const auto &part : target.subfolder ())
+    {
+      if (part.empty () || part == ".")
+        continue;
+      path /= part;
+      fs::create_directory (path);
+      if (!fs::is_directory (fs::symlink_status (path)))
+        throw std::invalid_argument (_ ("invalid session folder"));
+    }
+  return path;
+}
+
+void
+session::ensure_folder ()
+{
+  // mounting alone must not create a film roll
+  if (folder.empty ())
+    folder = _open_folder (*active);
+}
+
+void
+session::start (destination next, std::stop_token stop)
+{
+  check_canceled (stop);
+  auto target = _bind (std::move (next));
+  auto path = _open_folder (*target);
+  check_canceled (stop);
+  // a job change within one visit keeps the sequence
+  if (path != folder || target->pattern != active->pattern
+      || target->jobcode != active->jobcode)
+    {
+      last_stem.clear ();
+      extensions.clear ();
+    }
+  folder = std::move (path);
+  active = std::move (target);
 }
 
 std::vector<property>
@@ -165,6 +242,7 @@ arrival
 session::receive (catalog_store &store, const object &file,
                   std::stop_token stop)
 {
+  const auto &output = *active;
   _component (file.name);
   const fs::path name (file.name);
   auto extension = name.extension ().string ();
@@ -175,6 +253,7 @@ session::receive (catalog_store &store, const object &file,
       || (output.defaults.raw_only && !raw_extension (extension)))
     return { file, {}, {} };
   check_canceled (stop);
+  ensure_folder ();
   const auto original = camera->download (file, false, stop);
   // cameras can report both the direct capture reply and a file-added
   // event. a path on camera can also be reused for the very next shot
@@ -188,18 +267,16 @@ session::receive (catalog_store &store, const object &file,
   if (stem != last_stem || extensions.contains (extension))
     ++number;
   fs::path path;
-  const bool numbered
-      = output.pattern.find ("{sequence}") != std::string::npos;
-  for (unsigned collision = 0;; ++collision)
+  const fs::path first = _filename (output, name, number);
+  std::set<fs::path> tried{ first };
+  auto next = first;
+  for (unsigned collision = 1;; ++collision)
     {
-      auto basename = _filename (output, name, number);
-      if (collision && !numbered)
-        basename += "-" + std::to_string (collision);
-      path = folder / (basename + name.extension ().string ());
+      path = folder / next;
       // skip occupied names before staging a large file. copy_original
       // still publishes exclusively if a second writer wins this race
       const auto entry = fs::symlink_status (path);
-      if (!fs::exists (entry))
+      if (!fs::exists (entry) && can_import_at (store, path, original.id ()))
         {
           try
             {
@@ -218,11 +295,14 @@ session::receive (catalog_store &store, const object &file,
       // entry
       else if (fs::is_regular_file (entry)
                && fs::file_size (path) == original.bytes ().size ()
+               && can_import_at (store, path, original.id ())
                && std::holds_alternative<resolved_source> (
                    resolve_source (original.id (), path)))
         break;
-      if (numbered)
-        ++number;
+      next = _filename (output, name, ++number, collision);
+      if (!tried.insert (next).second)
+        next = std::format ("{}-{}{}", first.stem ().string (), collision,
+                            first.extension ().string ());
     }
   if (number != counter)
     extensions.clear ();
@@ -237,7 +317,7 @@ session::receive (catalog_store &store, const object &file,
                                          output.defaults, {}, &assets);
       if (photo.defaults->source != original.id ())
         throw std::runtime_error ("transferred file changed");
-      photo.initial.metadata.emplace ("jobcode", output.jobcode);
+      photo.initial.metadata["jobcode"] = output.jobcode;
       edit_events events;
       const auto version
           = import_photos (store, events, std::span{ &photo, 1 }).front ();
@@ -329,9 +409,10 @@ session::capture (catalog_store &store, const sequence &shots,
   for (int i = 0; i < shots.total (); ++i)
     {
       _delay (*camera, shots.delay, stop);
+      ensure_folder ();
       const bool bracket = shots.brackets != 0;
       const auto speed = bracket ? speeds[i % speeds.size ()] : std::string{};
-      const auto payload = (folder / output.pattern).string () + "\n" + speed;
+      const auto payload = (folder / active->pattern).string () + "\n" + speed;
       const handoff_request request{ prefix + std::to_string (i),
                                      receiver,
                                      { payload.begin (), payload.end () } };

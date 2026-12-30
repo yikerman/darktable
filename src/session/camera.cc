@@ -81,7 +81,7 @@ struct controller::state
   std::shared_ptr<link> channel{};
   std::optional<job<report>> pending{};
   command next{};
-  bool foreground = false, online = false, live = false;
+  bool foreground = false, online = false, live = false, restart = false;
   clock::time_point due{};
   std::chrono::milliseconds period{ 67 };
   std::uint64_t generation = 0, requested = 0;
@@ -90,6 +90,9 @@ struct controller::state
   void
   submit (command op, bool user)
   {
+    // a transfer from the previous visit can still be in flight on entry
+    if (std::exchange (restart, false))
+      channel->active->restart_sequence ();
     foreground = user;
     requested = generation;
     pending = workers.submit (
@@ -168,7 +171,7 @@ controller::disconnect ()
   s.next = {};
   if (s.pending)
     s.pending->cancel ();
-  s.online = s.live = false;
+  s.online = s.live = s.restart = false;
   s.due = s.next_frame = {};
   s.pending.reset ();
   // idle devices also need an off-UI-thread close. an in-flight task
@@ -216,12 +219,14 @@ controller::connect (address id, destination settings)
   impl->channel->news = impl->news;
   impl->submit (
       [id = std::move (id), settings = std::move (settings),
-       open = impl->driver.connect] (link &w, report &r, std::stop_token stop)
+       open = impl->driver.connect] (link &w, report &r,
+                                     std::stop_token stop) mutable
         {
-          auto active
-              = std::make_unique<session> (id, open (id, stop), settings);
+          auto active = std::make_unique<session> (id, open (id, stop),
+                                                   std::move (settings));
           r.properties = active->settings (stop);
           r.opened = active->supports ();
+          r.target = active->target ();
           w.active = std::move (active);
         },
       true);
@@ -231,12 +236,18 @@ void
 controller::start (destination settings)
 {
   impl->enqueue (
-      [settings = std::move (settings)] (link &w, report &,
-                                         std::stop_token stop)
+      [settings = std::move (settings)] (link &w, report &r,
+                                         std::stop_token stop) mutable
         {
-          check_canceled (stop);
-          w.active->start (settings);
+          w.active->start (std::move (settings), stop);
+          r.target = w.active->target ();
         });
+}
+
+void
+controller::restart_sequence ()
+{
+  impl->restart = true;
 }
 
 void

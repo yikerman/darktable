@@ -25,7 +25,7 @@ namespace
 {
 struct preferences
 {
-  std::string code = "session", pattern = "{jobcode}_{sequence}";
+  std::string code, pattern;
   int fps = 15;
   std::map<std::string, std::string> labels{ { "iso", "ISO" },
                                              { "aperture", _ ("aperture") },
@@ -77,6 +77,32 @@ struct preferences
       result.labels.emplace (keys[i], keys[i + 1]);
     result.validate ();
     return result;
+  }
+
+  camera::destination
+  initial (import_options options) const
+  {
+    camera::destination target{ .directory = options.copy_to,
+                                .pattern = pattern.empty ()
+                                               ? options.filename.value_or (
+                                                     ingest::filename.initial)
+                                               : pattern,
+                                .defaults = std::move (options) };
+    if (!code.empty ())
+      target.jobcode = code;
+    auto &defaults = target.defaults;
+    if (defaults.base_pattern)
+      {
+        if (!defaults.jobcode.empty ())
+          target.jobcode = defaults.jobcode;
+      }
+    else
+      {
+        if (target.directory.empty ())
+          target.directory = defaults.environment.pictures;
+        defaults.subdirectory = "$(JOBCODE)";
+      }
+    return target;
   }
 
   void
@@ -197,6 +223,8 @@ struct camera_mount::state : std::enable_shared_from_this<state>
 {
   edit_events &events;
   std::function<void (std::string)> report;
+  std::function<void (const std::string &)> remember;
+  std::shared_ptr<const camera::destination> target;
   gtk::wakeup news{ [this] { poll (); } };
   camera::controller control;
   gtk::source again;
@@ -229,6 +257,7 @@ struct camera_mount::state : std::enable_shared_from_this<state>
     if (control.connected ())
       {
         state.opened = caps;
+        state.target = target;
         state.properties = properties;
       }
     (*callback) (std::move (state));
@@ -252,6 +281,12 @@ struct camera_mount::state : std::enable_shared_from_this<state>
       }
     if (r.opened)
       caps = *r.opened;
+    if (r.target)
+      {
+        target = r.target;
+        if (!r.opened && remember)
+          remember (target->jobcode);
+      }
     if (r.properties)
       properties = *r.properties;
     const auto current = visitor;
@@ -277,11 +312,13 @@ struct camera_mount::state : std::enable_shared_from_this<state>
 camera_mount::camera_mount (std::filesystem::path database,
                             edit_events &events, work_queue &workers,
                             bound_target monitor, camera::provider driver,
-                            std::function<void (std::string)> report)
+                            std::function<void (std::string)> report,
+                            std::function<void (const std::string &)> remember)
     : data (std::make_shared<state> (std::move (database), events, workers,
                                      std::move (monitor), std::move (driver),
                                      std::move (report)))
 {
+  data->remember = std::move (remember);
 }
 
 bool
@@ -359,7 +396,7 @@ camera_mount::import_panel (GtkBox *parent,
       update (s);
     }
   };
-  auto *box = _box (parent, GTK_ORIENTATION_VERTICAL);
+  auto *box = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 5));
   files::compact (box);
   auto &ui = gtk::attach<pick> (box);
   const auto weak = std::weak_ptr (data);
@@ -388,19 +425,9 @@ camera_mount::import_panel (GtkBox *parent,
       bind (
           [options] (state &s, pick &p)
             {
-              auto settings = options ();
-              auto folder = settings.copy_to;
-              if (folder.empty ())
-                {
-                  const auto *pictures
-                      = g_get_user_special_dir (G_USER_DIRECTORY_PICTURES);
-                  folder = pictures ? pictures : g_get_home_dir ();
-                }
-              const auto saved = preferences::load ();
               s.selected = files::read (p.devices);
-              s.control.connect (
-                  s.cameras.at (s.selected),
-                  { folder, saved.code, saved.pattern, std::move (settings) });
+              s.control.connect (s.cameras.at (s.selected),
+                                 preferences::load ().initial (options ()));
             }));
   ui.list
       = files::button (box, _ ("import from camera"),
@@ -435,6 +462,8 @@ camera_mount::import_panel (GtkBox *parent,
                      false);
              });
   gtk::on (box, "unmap", [&ui] { ui.visitor.reset (); });
+  // a restored import panel can already be mapped
+  gtk_box_append (parent, GTK_WIDGET (box));
 }
 
 struct tether_view::state : std::enable_shared_from_this<state>
@@ -451,7 +480,9 @@ struct tether_view::state : std::enable_shared_from_this<state>
   camera::live_view display;
   std::unique_ptr<thumb_table> strip;
   std::optional<job<render_frame>> still;
-  std::optional<version_id> anchor;
+  std::optional<version_id> anchor, outside;
+  std::optional<camera::arrival> latest;
+  std::function<void (const camera::arrival &)> open_roll;
   std::vector<camera::address> cameras;
   std::vector<camera::property> properties;
   std::vector<camera::object> objects;
@@ -461,16 +492,17 @@ struct tether_view::state : std::enable_shared_from_this<state>
   gtk::owned<GtkBox> side
       = gtk::hold (GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 8)));
   GtkBox *root, *settings, *edit, *focus;
-  GtkWidget *canvas, *scope, *scan, *open, *close, *cancel, *shoot, *stream;
+  GtkWidget *canvas, *scope, *scan, *open, *close, *cancel, *shoot, *stream,
+      *create;
   GtkDropDown *device, *property, *overlay;
   GtkEntry *folder, *jobcode, *pattern, *label, *overlay_id;
   GtkSpinButton *delay, *count, *brackets, *step, *opacity, *fps;
   GtkCheckButton *skip, *split;
-  GtkLabel *status, *info;
+  GtkLabel *status, *info, *pending;
   GtkSelectionModel *card;
   std::function<camera::value ()> read;
   bool attached = true, live = false;
-  bool mapped = false;
+  bool mapped = false, creating = false;
   gtk::connections links{};
   int progress = 0, expected = 0;
 
@@ -519,10 +551,46 @@ struct tether_view::state : std::enable_shared_from_this<state>
   camera::destination
   destination () const
   {
-    auto options = defaults;
+    auto options = control.connected () ? mounted->target->defaults : defaults;
+    const auto directory = files::read (folder);
+    if (control.connected () && directory != mounted->target->directory)
+      options.base_pattern.reset ();
     options.ignore_jpeg = files::read (skip);
-    return { files::read (folder), files::read (jobcode),
-             files::read (pattern), std::move (options) };
+    return { directory, files::read (jobcode), files::read (pattern),
+             std::move (options) };
+  }
+
+  void
+  draft ()
+  {
+    if (!control.connected ())
+      return;
+    const auto &current = *mounted->target;
+    const bool changed = files::read (folder) != current.directory
+                         || files::read (jobcode) != current.jobcode
+                         || files::read (pattern) != current.pattern
+                         || files::read (skip) != current.defaults.ignore_jpeg;
+    gtk_widget_set_visible (GTK_WIDGET (pending), changed);
+  }
+
+  std::string
+  show_target ()
+  {
+    creating = false;
+    const auto &current = *mounted->target;
+    gtk_editable_set_text (GTK_EDITABLE (folder), current.directory.c_str ());
+    gtk_editable_set_text (GTK_EDITABLE (jobcode), current.jobcode.c_str ());
+    gtk_editable_set_text (GTK_EDITABLE (pattern), current.pattern.c_str ());
+    gtk_check_button_set_active (skip, current.defaults.ignore_jpeg);
+    const auto path = current.directory / current.subfolder ();
+    gtk_widget_set_tooltip_text (GTK_WIDGET (folder), path.c_str ());
+    const auto hint
+        = _utf8 (std::string (_ ("unapplied changes - capturing to")) + " "
+                 + (path / current.pattern).string ());
+    gtk_label_set_text (pending, hint.c_str ());
+    gtk_widget_set_tooltip_text (GTK_WIDGET (pending), hint.c_str ());
+    draft ();
+    return path.string ();
   }
 
   void
@@ -537,6 +605,10 @@ struct tether_view::state : std::enable_shared_from_this<state>
     gtk_widget_set_sensitive (
         open, ready && !connected && files::read (device) < cameras.size ());
     gtk_widget_set_sensitive (close, connected || !ready);
+    if (connected && creating && ready)
+      show_target ();
+    gtk_widget_set_sensitive (create, connected && ready);
+    gtk_widget_set_sensitive (gtk_widget_get_parent (create), ready);
     gtk_widget_set_sensitive (cancel, !ready);
     gtk_widget_set_sensitive (GTK_WIDGET (device), !connected && ready);
     gtk_widget_set_sensitive (GTK_WIDGET (settings), connected && ready);
@@ -588,6 +660,14 @@ struct tether_view::state : std::enable_shared_from_this<state>
       still->cancel ();
     still.reset ();
     display.reference.reset ();
+    if (outside && browse.position (*outside))
+      {
+        const auto id = *outside;
+        outside.reset ();
+        browse.select ({ browse.generation (), id });
+      }
+    else if (anchor != browse.anchor ())
+      outside.reset ();
     anchor = browse.anchor ();
     if (!live)
       {
@@ -601,7 +681,7 @@ struct tether_view::state : std::enable_shared_from_this<state>
     if (live && !kind)
       return;
 
-    auto id = anchor;
+    auto id = outside ? outside : anchor;
     if (live && kind == 2)
       {
         const auto text = files::read (overlay_id);
@@ -653,6 +733,10 @@ struct tether_view::state : std::enable_shared_from_this<state>
   reset_camera ()
   {
     control.disconnect ();
+    creating = false;
+    latest.reset ();
+    outside.reset ();
+    gtk_widget_set_visible (GTK_WIDGET (pending), false);
     live = false;
     caps = {};
     properties.clear ();
@@ -922,9 +1006,14 @@ struct tether_view::state : std::enable_shared_from_this<state>
                                   : _ ("select a camera to connect"));
       }
     if (r.opened)
+      caps = *r.opened;
+    if (r.target)
       {
-        caps = *r.opened;
-        message (_ ("camera connected"));
+        const auto label
+            = r.opened ? _ ("camera connected") : _ ("new session initiated");
+        message (std::string (label) + "   " + show_target ());
+        if (!r.opened && latest && open_roll)
+          open_roll (*latest);
       }
     if (r.streaming)
       {
@@ -951,11 +1040,14 @@ struct tether_view::state : std::enable_shared_from_this<state>
       }
     if (anchor != browse.anchor ())
       reference ();
-    std::optional<version_id> latest;
+    bool received = false;
     for (auto &file : r.arrivals)
       {
         if (file.version)
-          latest = file.version;
+          {
+            latest = file;
+            received = true;
+          }
         if (expected)
           {
             const auto prefix = std::string (_ ("captured")) + " "
@@ -976,9 +1068,9 @@ struct tether_view::state : std::enable_shared_from_this<state>
     else if (r.canceled)
       message (_ ("camera job canceled"));
     sensitivity ();
-    if (latest && browse.position (*latest))
+    if (received && latest)
       {
-        browse.select ({ browse.generation (), *latest });
+        outside = latest->version;
         refresh ();
       }
   }
@@ -1001,6 +1093,8 @@ struct tether_view::state : std::enable_shared_from_this<state>
     gtk_widget_set_hexpand (canvas, true);
     gtk_widget_set_focusable (canvas, true);
     gtk_box_append (picture, canvas);
+    pending = _label (picture);
+    gtk_widget_set_visible (GTK_WIDGET (pending), false);
     status = _label (picture);
     auto *panel = side.get ();
     if (hosted)
@@ -1044,11 +1138,6 @@ struct tether_view::state : std::enable_shared_from_this<state>
                                    s.message (_ ("camera disconnected"));
                                  }));
     auto *session = files::group (panel, _ ("session"), true);
-    const auto *pictures = g_get_user_special_dir (G_USER_DIRECTORY_PICTURES);
-    auto path = defaults.copy_to;
-    if (path.empty ())
-      path = pictures ? pictures : g_get_home_dir ();
-    folder = files::path (session, _ ("directory"), file_choice::folder, path);
     preferences saved;
     try
       {
@@ -1059,16 +1148,28 @@ struct tether_view::state : std::enable_shared_from_this<state>
         message (e.what ());
       }
     pinned = std::move (saved.labels);
-    jobcode = files::text (session, _ ("jobcode"), saved.code);
-    pattern = files::text (session, _ ("filename"), saved.pattern);
+    auto initial = control.connected () ? *mounted->target
+                                        : saved.initial (std::move (defaults));
+    defaults = std::move (initial.defaults);
+    folder = files::path (session, _ ("directory"), file_choice::folder,
+                          initial.directory);
+    jobcode = files::text (session, _ ("jobcode"), initial.jobcode);
+    pattern = files::text (session, _ ("filename"), initial.pattern);
     gtk_widget_set_tooltip_text (
         GTK_WIDGET (pattern),
-        _ ("use {jobcode}, {sequence} or {file} without the extension"));
+        _ ("use $(JOBCODE), $(SEQUENCE), $(FILE_NAME) and $(FILE_EXTENSION)"));
     skip
         = files::toggle (session, _ ("skip JPEG files"), defaults.ignore_jpeg);
-    files::button (
-        session, _ ("create session"),
-        run ([] (state &s) { s.control.start (s.destination ()); }));
+    for (auto *entry : { folder, jobcode, pattern })
+      links.push_back (gtk::connect (entry, "changed", [this] { draft (); }));
+    links.push_back (gtk::connect (skip, "toggled", [this] { draft (); }));
+    create = files::button (session, _ ("create session"),
+                            run (
+                                [] (state &s)
+                                  {
+                                    s.creating = true;
+                                    s.control.start (s.destination ());
+                                  }));
     fps = files::number (session, _ ("live view fps"), 1, 60, saved.fps);
     control.frame_rate (saved.fps);
     files::button (session, _ ("apply camera preferences"),
@@ -1079,6 +1180,8 @@ struct tether_view::state : std::enable_shared_from_this<state>
                                         files::read (s.pattern),
                                         files::read (s.fps), s.pinned }
                                .save ();
+                           if (s.mounted->remember)
+                             s.mounted->remember (files::read (s.jobcode));
                            s.control.frame_rate (files::read (s.fps));
                            s.message (_ ("camera preferences saved"));
                          }));
@@ -1093,7 +1196,10 @@ struct tether_view::state : std::enable_shared_from_this<state>
                                 [] (state &s)
                                   {
                                     s.control.cancel ();
-                                    s.message (_ ("canceling camera job"));
+                                    s.message (
+                                        s.control.busy ()
+                                            ? _ ("canceling camera job")
+                                            : _ ("camera job canceled"));
                                   }));
     auto *sequence = files::group (panel, _ ("sequence"));
     delay = files::number (sequence, _ ("delay (s)"), 0, 60, 0);
@@ -1345,14 +1451,17 @@ tether_view::tether_view (std::filesystem::path database, edit_events &events,
   data->build (false);
 }
 
-tether_view::tether_view (std::filesystem::path database,
-                          browse_session &browse, work_queue &workers,
-                          thumb_table::loader load, bound_target monitor,
-                          import_options defaults, const camera_mount &mounted)
+tether_view::tether_view (
+    std::filesystem::path database, browse_session &browse,
+    work_queue &workers, thumb_table::loader load, bound_target monitor,
+    import_options defaults, const camera_mount &mounted,
+    std::function<void (const camera::arrival &)> open_roll)
     : data (std::make_shared<state> (
           std::move (database), mounted.data, browse, workers,
           std::move (load), std::move (monitor), std::move (defaults)))
 {
+  data->control.restart_sequence ();
+  data->open_roll = std::move (open_roll);
   data->build (true);
 }
 

@@ -102,12 +102,72 @@ _frames (const cases::profile &paths)
   _require (data->closed == 2);
 }
 
+static void
+_destinations (const cases::profile &paths)
+{
+  catalog_store store (paths.home / "shoots.db");
+  auto source = std::make_shared<state> ();
+  destination target{ paths.output, "studio",
+                      "$(YEAR)$(MONTH)$(DAY)_$(SEQUENCE).$(FILE_EXTENSION)" };
+  target.defaults.base_pattern = (paths.output / "$(JOBCODE)").string ();
+  target.defaults.environment.time = "2026-01-02T03:04:05Z";
+  target.defaults.subdirectory = "work/$(YEAR)$(MONTH)$(DAY)_$(JOBCODE)";
+  target.defaults.metadata["jobcode"] = "stale";
+  session shots (where, simulated (source).connect (where, {}), target);
+  const auto studio = paths.output / "studio/work/20260102_studio";
+  _require (!std::filesystem::exists (studio));
+  std::filesystem::create_directories (studio);
+  std::ofstream (studio / "20260102_0001.ppm") << "occupied";
+  const auto first = shots.receive (store, { "/DCIM", "other.ppm" }, {});
+  _require (first.path == studio / "20260102_0002.ppm");
+  _require (first.version
+            && read_facts (store, *first.version).metadata.at ("jobcode")
+                   == "studio");
+  std::filesystem::rename (studio / "20260102_0001.ppm",
+                           paths.home / "occupied");
+  shots.start (target);
+  target.jobcode = "field";
+  std::stop_source stop;
+  stop.request_stop ();
+  _require (_rejects<job_canceled> (
+      [&] { shots.start (target, stop.get_token ()); }));
+  auto unsafe = target;
+  unsafe.defaults.base_pattern = "relative";
+  _require (_rejects<std::invalid_argument> ([&] { shots.start (unsafe); }));
+  unsafe = target;
+  unsafe.defaults.subdirectory = "../$(JOBCODE)";
+  _require (_rejects<std::invalid_argument> ([&] { shots.start (unsafe); }));
+  const auto next = shots.receive (store, { "/DCIM", "external.ppm" }, {});
+  _require (next.path == studio / "20260102_0003.ppm");
+  shots.start (target);
+  const auto switched = shots.receive (store, button, {});
+  _require (switched.path
+            == paths.output / "field/work/20260102_field/20260102_0004.ppm");
+  _require (switched.version
+            && read_facts (store, *switched.version).metadata.at ("jobcode")
+                   == "field");
+
+  // an offline original still reserves its location in the catalog
+  shots.restart_sequence ();
+  arrival fresh;
+  const auto note = [&] (arrival file) { fresh = std::move (file); };
+  shots.capture (store, { "fresh" }, note, {});
+  const auto path = switched.path.parent_path () / "20260102_0001.ppm";
+  _require (fresh.path == path);
+  std::filesystem::rename (path, paths.home / "offline.ppm");
+  shots.restart_sequence ();
+  shots.capture (store, { "resume" }, note, {});
+  _require (fresh.path == switched.path.parent_path () / "20260102_0002.ppm"
+            && !std::filesystem::exists (path));
+}
+
 int
 main ()
 {
   cases::profile paths;
   catalog_store store (paths.database);
   _frames (paths);
+  _destinations (paths);
   auto data = std::make_shared<state> ();
   const auto provider = simulated (data);
   _require (bool (gphoto ().detect) == bool (DT_TEST_CAMERA));
@@ -144,6 +204,7 @@ main ()
 
     const auto dir = paths.output / "winter";
     const auto original = dir / "winter_0001.ppm";
+    std::filesystem::create_directories (dir);
     std::ofstream (original) << "untouched";
     data->before_shutter = [&]
       {

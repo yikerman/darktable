@@ -1,0 +1,6 @@
+if(BUILD_DESKTOP)
+  add_executable(test_TETHER_SESSION session.cc)
+  dt_desktop(test_TETHER_SESSION)
+  dt_gtk_run(TETHER_SESSION $<TARGET_FILE:test_TETHER_SESSION>)
+  dt_gtk_run(TETHER_SESSION_2X env GDK_SCALE=2 $<TARGET_FILE:test_TETHER_SESSION>)
+endif()

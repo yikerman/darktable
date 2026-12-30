@@ -2,7 +2,7 @@ pkg_check_modules(DT_GPHOTO QUIET IMPORTED_TARGET GLOBAL libgphoto2>=2.5)
 option(USE_CAMERA "Enable capture and live view with libgphoto2" ${DT_GPHOTO_FOUND})
 
 add_library(dt_camera STATIC camera_control.cc camera_session.cc camera.cc)
-target_link_libraries(dt_camera PUBLIC dt_import dt_batch)
+target_link_libraries(dt_camera PUBLIC dt_import dt_batch PRIVATE PkgConfig::GLIB)
 if(USE_CAMERA)
   if(NOT DT_GPHOTO_FOUND)
     message(FATAL_ERROR "USE_CAMERA requires libgphoto2 >= 2.5")

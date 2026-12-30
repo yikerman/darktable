@@ -20,7 +20,8 @@ public:
   camera_mount (std::filesystem::path database, edit_events &events,
                 work_queue &workers, bound_target monitor,
                 camera::provider driver,
-                std::function<void (std::string)> report = {});
+                std::function<void (std::string)> report = {},
+                std::function<void (const std::string &)> remember = {});
   bool available () const;
   bool ready () const;
   void import_panel (GtkBox *parent, std::function<import_options ()> options,
@@ -43,7 +44,8 @@ public:
   tether_view (std::filesystem::path database, browse_session &browse,
                work_queue &workers, thumb_table::loader load,
                bound_target monitor, import_options defaults,
-               const camera_mount &mounted);
+               const camera_mount &mounted,
+               std::function<void (const camera::arrival &)> open_roll = {});
   ~tether_view ();
   tether_view (const tether_view &) = delete;
 
