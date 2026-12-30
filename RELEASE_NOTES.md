@@ -89,6 +89,9 @@ changes (where available).
 
 ## Other Changes
 
+- Keep the darkroom responsive when saving, updating or deleting
+  a personal preset during an automatic photo save.
+
 - Keep Retouch strokes, clone sources and mask paths aligned with
   the photo when switching tools while a preview is loading.
 
