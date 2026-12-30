@@ -343,7 +343,7 @@ contrastntexture_panel (const panel_context &context, instance_id id)
                                  preferences->text (group, key) == "true");
       owner->links.push_back (gtk::connect (
           expander, "notify::expanded",
-          [preferences, group, key] (GtkExpander *e)
+          [preferences] (GtkExpander *e)
             {
               preferences->set_text (group, key,
                                      gtk_expander_get_expanded (e) ? "true"
