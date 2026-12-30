@@ -89,6 +89,11 @@ changes (where available).
 
 ## Other Changes
 
+- Preview files before importing them from a camera, including cameras
+  without remote shutter control. Press Escape to cancel or Return to
+  import the selection. You can enter tethering again once the transfer
+  finishes.
+
 - Keep a mask aligned with the photo when a new preview arrives
   during a stroke or a drag.
 
