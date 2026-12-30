@@ -89,6 +89,10 @@ changes (where available).
 
 ## Other Changes
 
+- Long Clone and Heal strokes in Retouch keep their starting
+  source offset. Shift-click to choose a relative source or
+  Ctrl+Shift-click to keep sampling from the same point.
+
 - The first import opens the Pictures place when available. Select
   a folder to list its photos.
 
