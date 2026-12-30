@@ -89,6 +89,10 @@ changes (where available).
 
 ## Other Changes
 
+- Choose the destination, job name and filename pattern when importing
+  from a camera card. Keep RAW and JPEG companions together when a
+  filename is taken. Tethered captures keep their own numbering.
+
 - Keep a cleared import job name empty when expanding folder
   and filename patterns.
 
