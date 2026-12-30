@@ -547,6 +547,51 @@ window > box:not(.workspace) > box:last-child {
   padding: .04em 0;
 }
 
+.processing-modules .asset-placement > .bauhaus-slider {
+  padding: .14em 0;
+}
+
+.asset-placement > label {
+  padding: .14em 0;
+  margin: .21em 0;
+  font-weight: 500;
+  color: var(--dt-text);
+  border-bottom: var(--dt-edge) solid currentColor;
+}
+
+.alignment-grid > button.image-button {
+  min-width: 1em;
+  min-height: 1em;
+  padding: .2em;
+  box-shadow: none;
+}
+
+.alignment-grid > button:checked {
+  color: var(--dt-accent);
+}
+
+.watermark-source > button, .watermark-source > entry,
+.watermark-source > colorbutton > button {
+  min-height: 1.45em;
+  padding-top: 0;
+  padding-bottom: 0;
+}
+
+.watermark-source > colorbutton > button {
+  padding: 0;
+}
+
+.watermark-source > entry:not(:disabled),
+.watermark-source > button:not(.image-button):not(:disabled):not(:hover) {
+  color: var(--dt-accent);
+  background: color-mix(in srgb, var(--dt-field) 50%, var(--dt-selected));
+  border-color: var(--dt-hover);
+}
+
+.watermark-source > .bauhaus-chooser > button {
+  min-height: 1.7em;
+}
+
 .workspace .processing-modules .bauhaus-chooser > button {
   color: var(--dt-accent);
 }

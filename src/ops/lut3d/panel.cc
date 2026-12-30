@@ -407,21 +407,7 @@ struct panel
         GTK_WIDGET (files),
         _ ("the relative path and LUT data are saved with the image"));
     gtk_widget_add_css_class (GTK_WIDGET (files), "bauhaus-chooser");
-    gtk::owned<GtkListItemFactory> labels (
-        gtk_signal_list_item_factory_new ());
-    gtk::on (labels.get (), "bind",
-             [] (GtkListItemFactory *, GtkListItem *item)
-               {
-                 const auto *text = gtk_string_object_get_string (
-                     GTK_STRING_OBJECT (gtk_list_item_get_item (item)));
-                 auto *label = gtk_label_new (text);
-                 gtk_label_set_ellipsize (GTK_LABEL (label),
-                                          PANGO_ELLIPSIZE_MIDDLE);
-                 gtk_label_set_xalign (GTK_LABEL (label), 1);
-                 gtk_widget_set_hexpand (label, true);
-                 gtk_list_item_set_child (item, label);
-               });
-    gtk_drop_down_set_factory (files, labels.get ());
+    set_filename_labels (files);
     gtk_drop_down_set_enable_search (files, true);
     gtk_drop_down_set_search_match_mode (
         files, GTK_STRING_FILTER_MATCH_MODE_SUBSTRING);

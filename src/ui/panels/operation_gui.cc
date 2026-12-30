@@ -225,6 +225,25 @@ _choose (GtkColorDialogButton *button, tint_picker *p)
 }
 }
 
+void
+set_filename_labels (GtkDropDown *files)
+{
+  gtk::owned<GtkListItemFactory> labels (gtk_signal_list_item_factory_new ());
+  gtk::on (labels.get (), "bind",
+           [] (GtkListItemFactory *, GtkListItem *item)
+             {
+               const auto *text = gtk_string_object_get_string (
+                   GTK_STRING_OBJECT (gtk_list_item_get_item (item)));
+               auto *label = gtk_label_new (text);
+               gtk_label_set_ellipsize (GTK_LABEL (label),
+                                        PANGO_ELLIPSIZE_MIDDLE);
+               gtk_label_set_xalign (GTK_LABEL (label), 1);
+               gtk_widget_set_hexpand (label, true);
+               gtk_list_item_set_child (item, label);
+             });
+  gtk_drop_down_set_factory (files, labels.get ());
+}
+
 GtkWidget *
 field_control (const panel_content &panel, const char *key)
 {

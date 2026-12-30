@@ -307,14 +307,21 @@ struct controls : std::enable_shared_from_this<controls>
             if (auto self = weak.lock ())
               self->finish ();
           });
-    gtk_grid_set_row_spacing (grid, 3);
+    gtk_widget_add_css_class (GTK_WIDGET (grid), "watermark-source");
     gtk_grid_set_column_spacing (grid, 10);
     gtk_widget_add_css_class (marker, "bauhaus-chooser");
-    gtk_drop_down_set_enable_search (GTK_DROP_DOWN (marker), true);
+    auto *files = GTK_DROP_DOWN (marker);
+    gtk_drop_down_set_list_factory (files, gtk_drop_down_get_factory (files));
+    set_filename_labels (files);
+    gtk_drop_down_set_enable_search (files, true);
     g_autofree char *tip = g_strdup_printf (_ ("SVG and PNG watermarks in %s"),
                                             directory.c_str ());
     gtk_widget_set_tooltip_text (marker, tip);
+    gtk_widget_add_css_class (reload, "flat");
     gtk_widget_set_tooltip_text (reload, _ ("refresh watermarks"));
+    gtk_accessible_update_property (GTK_ACCESSIBLE (reload),
+                                    GTK_ACCESSIBLE_PROPERTY_LABEL,
+                                    gtk_widget_get_tooltip_text (reload), -1);
     gtk_widget_set_sensitive (reload, context.workers && context.own_asset);
     complete_variables (GTK_ENTRY (text));
     gtk_editable_set_width_chars (GTK_EDITABLE (text), 5);
@@ -409,19 +416,14 @@ watermark_panel (const panel_context &context, instance_id id)
   auto panel = field_panel (context, id);
   auto state = std::make_shared<controls> (context, id);
   state->build ();
-  auto *box = GTK_BOX (panel.widget);
-  gtk_box_prepend (box, GTK_WIDGET (state->grid));
-  gtk_box_insert_child_after (box, gtk_label_new (_ ("placement")),
-                              field_control (panel, "opacity"));
   auto *image = field_control (panel, "scale_img"),
        *marker = field_control (panel, "scale_svg");
-  auto *alignment = state->alignment.build (
-      [s = state.get ()] (int i)
-        {
-          s->alignment.select (i);
-          s->change (&watermark_settings::alignment, i);
-        });
-  gtk_box_insert_child_after (box, alignment, marker);
+  state->alignment.build (panel, GTK_WIDGET (state->grid),
+                          [s = state.get ()] (int i)
+                            {
+                              s->alignment.select (i);
+                              s->change (&watermark_settings::alignment, i);
+                            });
   panel.refresh
       = [state, image, marker, refresh = panel.refresh] (const instance &item)
     {

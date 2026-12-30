@@ -9,6 +9,7 @@
 
 #include "ui/gtk_ffi.hpp"
 #include "ui/gui/desktop/input.h"
+#include "ui/panels/operation_gui.hpp"
 
 #include <glib/gi18n.h>
 
@@ -33,10 +34,23 @@ struct alignment_grid
     gtk_toggle_button_set_active (buttons[anchor], true);
   }
 
-  GtkWidget *
-  build (const std::function<void (int)> &align)
+  void
+  build (const panel_content &panel, GtkWidget *source,
+         const std::function<void (int)> &align)
   {
+    auto *box = GTK_BOX (panel.widget);
+    gtk_box_set_spacing (box, 0);
+    gtk_widget_add_css_class (panel.widget, "asset-placement");
+    auto *section = gtk_label_new (C_ ("section", "placement"));
     auto *grid = GTK_GRID (gtk_grid_new ());
+    for (auto *row : { source, section, GTK_WIDGET (grid) })
+      gtk_widget_set_margin_start (row, 7);
+    gtk_box_prepend (box, source);
+    gtk_box_insert_child_after (box, section,
+                                field_control (panel, "opacity"));
+    gtk_box_insert_child_after (box, GTK_WIDGET (grid),
+                                field_control (panel, "scale_svg"));
+    gtk_widget_add_css_class (GTK_WIDGET (grid), "alignment-grid");
     gtk_grid_set_row_spacing (grid, 3);
     gtk_grid_set_column_spacing (grid, 3);
     gtk_widget_set_hexpand (label, true);
@@ -89,7 +103,6 @@ struct alignment_grid
         links.push_back (
             gtk::connect (button, "clicked", [align, i] { align (i); }));
       }
-    return GTK_WIDGET (grid);
   }
 };
 }

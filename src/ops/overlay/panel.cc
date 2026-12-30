@@ -256,17 +256,10 @@ overlay_panel (const panel_context &context, instance_id id)
   auto panel = field_panel (context, id);
   const auto state = std::make_shared<controls> (context, id);
   state->build (state);
-  auto *box = GTK_BOX (panel.widget);
-  gtk_box_prepend (box, state->target);
-  auto *placement = gtk_label_new (_ ("placement"));
-  gtk_box_insert_child_after (box, placement,
-                              field_control (panel, "opacity"));
   const auto image = field_control (panel, "scale_img");
   const auto marker = field_control (panel, "scale_svg");
-  gtk_box_insert_child_after (
-      box,
-      state->alignment.build ([s = state.get ()] (int i) { s->align (i); }),
-      marker);
+  state->alignment.build (panel, state->target,
+                          [s = state.get ()] (int i) { s->align (i); });
   panel.refresh
       = [state, image, marker, refresh = panel.refresh] (const instance &item)
     {
