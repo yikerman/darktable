@@ -56,9 +56,15 @@ enum class history_part
 struct controller
 {
   desk &owner;
-  std::optional<job<std::vector<browse_row>>> loading{};
+  std::optional<job<std::vector<std::vector<browse_row>>>> loading{};
   std::uint64_t revision = 0;
-  browse_query requested{};
+  std::uint64_t navigation_revision = 0;
+  struct visits
+  {
+    std::vector<browse_query> queries;
+    std::vector<std::size_t> order;
+  };
+  visits requested{};
   std::optional<version_id> target{};
   std::vector<browse_session::visit> forward{}, prior_filters{}, prior_sorts{};
   std::string catalog_key;
@@ -67,6 +73,8 @@ struct controller
   const browse_query &current () const;
   void apply (browse_query next, std::optional<version_id> anchor = {},
               bool navigating = false);
+  void follow_rolls (std::span<const std::filesystem::path> rolls,
+                     GtkWidget *surface, bool deselect);
   void toggle (bool browse_query::*field);
   void publish ();
   void go (std::size_t index, bool next = false);
@@ -76,6 +84,15 @@ struct controller
   void remember (const browse_query &before);
   void keep_history ();
   bool refresh (bool saved);
+
+private:
+  struct drop_visit
+  {
+    gtk::weak<GtkWidget> surface;
+    bool deselect;
+  };
+  std::optional<drop_visit> following_drop{};
+  void request (visits next, std::optional<version_id> anchor);
 };
 
 std::shared_ptr<controller> session (desk &d);

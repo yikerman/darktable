@@ -243,8 +243,9 @@ const browse_query &
 controller::current () const
 {
   const auto &browse = owner.browse ();
-  return loading && revision == browse.query_revision () ? requested
-                                                         : browse.filter ();
+  return loading && revision == browse.query_revision ()
+             ? requested.queries[requested.order.back ()]
+             : browse.filter ();
 }
 
 void
@@ -262,19 +263,89 @@ void
 controller::apply (browse_query next, std::optional<version_id> anchor,
                    bool navigating)
 {
-  if (loading)
-    loading->cancel ();
   if (!navigating)
     forward.clear ();
+  if (next.rules != current ().rules)
+    ++navigation_revision;
+  following_drop.reset ();
+  visits route{ .queries = {}, .order = { 0 } };
+  route.queries.push_back (std::move (next));
+  request (std::move (route), anchor);
+}
+
+void
+controller::follow_rolls (std::span<const std::filesystem::path> rolls,
+                          GtkWidget *surface, bool deselect)
+{
+  auto next = current ();
+  const auto rule = [] (const std::filesystem::path &roll)
+    {
+      return std::vector<collection_rule>{ { collection_test{
+          property::film_roll, comparison::equal, roll.string () } } };
+    };
+  const auto first = std::ranges::find_if (
+      rolls, [&] (const auto &roll) { return next.rules != rule (roll); });
+  if (first == rolls.end ())
+    {
+      if (deselect)
+        owner.browse ().clear_selection ();
+      return;
+    }
+
+  visits route;
+  std::map<std::filesystem::path, std::size_t> index;
+  const auto add = [&] (const std::filesystem::path &roll)
+    {
+      const auto [entry, inserted]
+          = index.try_emplace (roll, route.queries.size ());
+      if (inserted)
+        {
+          next.rules = rule (roll);
+          route.queries.push_back (next);
+        }
+      route.order.push_back (entry->second);
+    };
+  add (*first);
+  const auto second = std::find_if (first, rolls.end (), [&] (const auto &roll)
+                                      { return roll != *first; });
+  if (second != rolls.end ())
+    {
+      // two exact rolls erase initial selection and focus. recent retains
+      // only the last visit to each roll after that
+      add (*second);
+      std::set<std::filesystem::path> seen;
+      for (const auto &roll :
+           std::span (second + 1, rolls.end ()) | std::views::reverse)
+        if (seen.insert (roll).second)
+          add (roll);
+      std::reverse (route.order.begin () + 2, route.order.end ());
+    }
+  ++navigation_revision;
+  following_drop.emplace (surface, deselect);
+  request (std::move (route), {});
+}
+
+void
+controller::request (visits next, std::optional<version_id> anchor)
+{
+  if (loading)
+    loading->cancel ();
   requested = std::move (next);
   target = anchor;
   revision = owner.browse ().query_revision ();
   loading = owner.workers ().submit (
-      [file = owner.store ().file (), q = requested] (std::stop_token stop)
+      [file = owner.store ().file (),
+       queries = requested.queries] (std::stop_token stop)
         {
-          check_canceled (stop);
           auto db = catalog_store::read_only (file);
-          return collect (db, q, decode_edit);
+          std::vector<std::vector<browse_row>> rows;
+          rows.reserve (queries.size ());
+          for (const auto &query : queries)
+            {
+              check_canceled (stop);
+              rows.push_back (collect (db, query, decode_edit));
+            }
+          return rows;
         },
       ready.remote ());
 }
@@ -285,13 +356,38 @@ controller::publish ()
   auto done = take_finished (loading);
   if (!done)
     return;
+  const auto drop = std::exchange (following_drop, {});
   auto rows = done->get ();
   if (revision != owner.browse ().query_revision ())
     return;
-  const auto before = owner.browse ().filter ();
-  owner.filter (requested, std::move (rows), target);
-  if (before != requested)
-    remember (before);
+  if (drop)
+    {
+      if (!drop->surface || !gtk_widget_get_mapped (drop->surface.get ()))
+        {
+          request ({ { owner.browse ().filter () }, { 0 } }, {});
+          return;
+        }
+      forward.clear ();
+      if (drop->deselect)
+        owner.browse ().clear_selection ();
+    }
+  std::vector<std::size_t> remaining (rows.size ());
+  for (const auto i : requested.order)
+    ++remaining[i];
+  for (auto step = requested.order.begin (); step != requested.order.end ();
+       ++step)
+    {
+      const auto i = *step;
+      const auto before = owner.browse ().filter ();
+      const auto &next = requested.queries[i];
+      auto projected = --remaining[i] ? rows[i] : std::move (rows[i]);
+      if (std::next (step) == requested.order.end ())
+        owner.filter (next, std::move (projected), target);
+      else
+        owner.browse ().accept (next, std::move (projected));
+      if (before != next)
+        remember (before);
+    }
 }
 
 static bool
@@ -314,7 +410,7 @@ bool
 controller::refresh (bool saved)
 {
   if (loading && revision == owner.browse ().query_revision ())
-    apply (requested, target, true);
+    request (requested, target);
   else
     {
       if (!saved || owner.editor ())

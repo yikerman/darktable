@@ -1,0 +1,5 @@
+if(BUILD_DESKTOP)
+  dt_gtk_test(DROP_ROLL desktop.cc)
+  dt_desktop(test_DROP_ROLL)
+  dt_gtk_run(DROP_ROLL_2X env GDK_SCALE=2 $<TARGET_FILE:test_DROP_ROLL>)
+endif()

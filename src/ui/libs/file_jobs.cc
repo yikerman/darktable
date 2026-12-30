@@ -22,9 +22,19 @@
 
 namespace dt
 {
+namespace
+{
+struct dropped_files
+{
+  gtk::weak<GtkWidget> surface;
+  std::uint64_t revision;
+  std::vector<collection_rule> rules;
+};
+
 void
-import_files (desk &owner, std::vector<std::filesystem::path> files,
-              const import_options &settings, bool edit_single)
+_import_files (desk &owner, std::vector<std::filesystem::path> files,
+               const import_options &settings, bool edit_single,
+               std::optional<dropped_files> drop = {})
 {
   if (files.empty ())
     return;
@@ -55,8 +65,9 @@ import_files (desk &owner, std::vector<std::filesystem::path> files,
           result.ids = import_photos (catalog, events, result.batch.photos);
           return result;
         },
-      [&owner, open, launch, browser = !settings.selected.empty ()] (
-          std::optional<imported> result, bool canceled) -> job_report
+      [&owner, open, launch, browser = !settings.selected.empty (),
+       drop = std::move (drop)] (std::optional<imported> result,
+                                 bool canceled) -> job_report
         {
           if (!owner.window ())
             return {};
@@ -82,6 +93,16 @@ import_files (desk &owner, std::vector<std::filesystem::path> files,
           auto *batch = &result->batch;
           if (result->notice)
             owner.events ().publish (std::move (*result->notice));
+          if (drop && !canceled && !ids.empty () && drop->surface
+              && gtk_widget_get_mapped (drop->surface.get ()))
+            {
+              auto collection = collections::session (owner);
+              if (collection->navigation_revision == drop->revision
+                  && collection->current ().rules == drop->rules)
+                collection->follow_rolls (batch->input_rolls,
+                                          drop->surface.get (),
+                                          batch->imported_directory);
+            }
           if (browser && !ids.empty () && !canceled && owner.window ())
             {
               auto q = owner.browse ().filter ();
@@ -139,6 +160,25 @@ import_files (desk &owner, std::vector<std::filesystem::path> files,
           return report;
         },
       launch ? job_scope::catalog : job_scope::window, job_kind::import);
+}
+}
+
+void
+import_files (desk &owner, std::vector<std::filesystem::path> files,
+              const import_options &settings, bool edit_single)
+{
+  _import_files (owner, std::move (files), settings, edit_single);
+}
+
+void
+import_drop (desk &owner, std::vector<std::filesystem::path> files,
+             GtkWidget *surface)
+{
+  const auto collection = collections::session (owner);
+  _import_files (owner, std::move (files), import_defaults (owner.settings ()),
+                 false,
+                 dropped_files{ surface, ++collection->navigation_revision,
+                                collection->current ().rules });
 }
 
 void

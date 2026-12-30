@@ -68,7 +68,7 @@ struct lighttable
     gtk_box_append (center, surface);
     bind_transfer (
         GTK_WIDGET (center),
-        [&d] (transfer_payload payload, std::optional<drop_point> point)
+        [this, &d] (transfer_payload payload, std::optional<drop_point> point)
           {
             if (auto *order = std::get_if<version_transfer> (&payload))
               {
@@ -95,7 +95,9 @@ struct lighttable
                 return true;
               }
             auto *files = std::get_if<local_files> (&payload);
-            if (files)
+            if (files && point)
+              import_drop (d, std::move (*files), GTK_WIDGET (center));
+            else if (files)
               import_files (d, std::move (*files));
             return files != nullptr;
           });

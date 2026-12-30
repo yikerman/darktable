@@ -71,6 +71,9 @@ struct import_result
 {
   std::vector<photo_import> photos;
   std::vector<std::string> failures;
+  std::vector<std::filesystem::path>
+      input_rolls; // ordered successful in-place inputs
+  bool imported_directory = false;
 };
 
 // pass the worker's own catalog connection for new_only and reserved paths

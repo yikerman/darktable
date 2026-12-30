@@ -16,6 +16,7 @@
 #include <cctype>
 #include <format>
 #include <glib/gi18n.h>
+#include <tuple>
 #include <utility>
 
 namespace dt
@@ -35,7 +36,7 @@ raw_extension (std::string_view suffix)
   return std::ranges::contains (raw, suffix);
 }
 
-static void
+static bool
 _scan (local_files &candidates, const fs::path &root,
        const import_options &settings, std::stop_token stop,
        bool browsing = false)
@@ -43,7 +44,7 @@ _scan (local_files &candidates, const fs::path &root,
   if (!fs::is_directory (root))
     {
       candidates.push_back (root);
-      return;
+      return false;
     }
   const auto start = candidates.size ();
   for (fs::recursive_directory_iterator it (root), end; it != end; ++it)
@@ -81,6 +82,7 @@ _scan (local_files &candidates, const fs::path &root,
       candidates.push_back (path);
     }
   std::sort (candidates.begin () + start, candidates.end ());
+  return true;
 }
 
 import_listing
@@ -351,25 +353,60 @@ prepare_imports (
       throw std::invalid_argument (_ ("invalid import tag"));
 
   import_result result;
+  struct directory_input
+  {
+    std::size_t start, end;
+  };
+  const bool copy = settings.base_pattern || !settings.copy_to.empty ();
   local_files candidates;
+  std::vector<directory_input> directories;
   for (const auto &path : files)
     {
       check_canceled (stop);
+      const auto start = candidates.size ();
+      bool directory = false;
       try
         {
-          _scan (candidates, path, settings, stop);
+          directory = _scan (candidates, path, settings, stop);
         }
       catch (const fs::filesystem_error &error)
         {
           result.failures.push_back (error.what ());
+          directory = true;
         }
+      if (!copy && directory && start < candidates.size ())
+        directories.emplace_back (start, candidates.size ());
     }
-  const bool copy = settings.base_pattern || !settings.copy_to.empty ();
   const auto total = candidates.size () * (copy ? 2 : 1);
   std::set<source_id> seen;
   import_assets assets{ catalog };
+  auto directory = directories.begin ();
+  struct admitted_roll
+  {
+    glong length;
+    fs::path filename, folder;
+  };
+  std::optional<admitted_roll> nearest;
+  auto add_roll = [&] (fs::path roll)
+    {
+      if (result.input_rolls.empty () || result.input_rolls.back () != roll)
+        result.input_rolls.push_back (std::move (roll));
+    };
+  auto finish_directory = [&]
+    {
+      if (nearest)
+        {
+          add_roll (std::move (nearest->folder));
+          nearest.reset ();
+        }
+    };
   for (std::size_t i = 0; i < candidates.size (); ++i)
     {
+      if (directory != directories.end () && directory->end == i)
+        {
+          finish_directory ();
+          ++directory;
+        }
       const auto &path = candidates[i];
       if (progress)
         progress (i, total);
@@ -399,8 +436,29 @@ prepare_imports (
       catch (const std::exception &error)
         {
           result.failures.push_back (path.string () + " - " + error.what ());
+          continue;
+        }
+      if (!copy)
+        {
+          const auto &location = result.photos.back ().location;
+          auto folder = location.parent_path ();
+          if (directory != directories.end () && directory->start <= i)
+            {
+              // the supplied roll is shortest when it has admitted originals
+              const auto length = g_utf8_strlen (folder.c_str (), -1);
+              auto filename = location.filename ();
+              if (!nearest
+                  || std::tie (length, filename, folder) < std::tie (
+                         nearest->length, nearest->filename, nearest->folder))
+                nearest.emplace (length, std::move (filename),
+                                 std::move (folder));
+              result.imported_directory = true;
+            }
+          else
+            add_roll (std::move (folder));
         }
     }
+  finish_directory ();
   if (!copy)
     return result;
 
