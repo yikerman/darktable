@@ -53,9 +53,8 @@ struct schedule
     timer = gtk::after (3600 * 1000, [this] { check (); });
     const std::chrono::days days (owner.settings ().get (interval));
     if (days.count ()
-        && !std::ranges::any_of (
-            owner.jobs ().entries (), [] (const auto &j)
-              { return j.label == _ ("back up the catalog"); })
+        && !std::ranges::contains (owner.jobs ().entries (), job_kind::backup,
+                                   &job_entry::kind)
         && backup_due (owner.opened ().catalog, days))
       start (owner, days);
   }
@@ -78,7 +77,8 @@ struct schedule
                   "the catalog has a recent backup") }; // of another window
             return { std::string (_ ("catalog backed up")) + " - "
                      + (*result)->string () };
-          });
+          },
+        job_scope::window, job_kind::backup);
   }
 };
 }

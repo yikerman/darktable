@@ -8,6 +8,7 @@
 #include "ui/libs/backgroundjobs.hpp"
 
 #include <algorithm>
+#include <exception>
 #include <glib/gi18n.h>
 #include <system_error>
 
@@ -20,8 +21,8 @@ job_board::stop ()
 {
   if (std::exchange (stopping, true))
     return;
-  for (const auto &job : running)
-    job.stop ();
+  for (auto &job : running)
+    job.cancel ();
   // the display can outlive the board
   if (auto clear = std::exchange (changed, {}))
     clear ();
@@ -63,14 +64,53 @@ job_board::wait ()
     poll ();
 }
 
+bool
+job_board::item::terminal () const
+{
+  if (!task)
+    return canceled;
+  const auto status = task->status ();
+  return status != job_status::accepted && status != job_status::running;
+}
+
+void
+job_board::item::cancel ()
+{
+  canceled = true;
+  if (task)
+    task->cancel ();
+}
+
+void
+job_board::submit (item &job)
+{
+  job.task = workers.submit (std::move (job.work), done.remote ());
+  if (!job.task)
+    throw std::runtime_error ("job queue closed");
+}
+
 std::uint64_t
 job_board::add (item job)
 {
-  job.id = ++serial;
+  const auto id = ++serial;
+  job.id = id;
   running.push_back (std::move (job));
+  // a caller can cancel an import before returning to the main loop
+  if (running.back ().ordered ())
+    done ();
+  else
+    try
+      {
+        submit (running.back ());
+      }
+    catch (...)
+      {
+        running.pop_back ();
+        throw;
+      }
   if (changed)
     changed ();
-  return serial;
+  return id;
 }
 
 void
@@ -79,8 +119,9 @@ job_board::cancel (std::uint64_t id)
   const auto it = std::ranges::find (running, id, &item::id);
   if (it == running.end ())
     return;
-  it->canceled = true;
-  it->stop ();
+  it->cancel ();
+  if (!it->task)
+    done ();
   if (changed)
     changed ();
 }
@@ -92,8 +133,8 @@ job_board::entries () const
   if (stopping)
     return result;
   for (const auto &job : running)
-    result.push_back (
-        { job.id, job.label, job.progress->fraction, job.canceled });
+    result.push_back ({ job.id, job.label, job.progress->fraction,
+                        job.canceled, !job.task, job.kind });
   return result;
 }
 
@@ -102,23 +143,48 @@ job_board::poll ()
 {
   // a finish can submit a job or start closing. while draining, wait for
   // all workers to release their catalog writers before settling any more
-  const auto terminal = [] (const item &job)
-    {
-      const auto status = job.status ();
-      return status != job_status::accepted && status != job_status::running;
-    };
   delivering = true;
   while (!stopping || joined)
     {
-      auto it = std::ranges::find_if (running, terminal);
+      // only the first import or backup can own a worker. canceling a
+      // running job does not imply that it has released its connection
+      auto it = std::ranges::find_if (running, &item::ordered);
+      if (it == running.end () || it->task)
+        it = std::ranges::find_if (running, &item::terminal);
       if (it == running.end ())
         break;
+      std::exception_ptr failed;
+      try
+        {
+          if (!it->task && !it->canceled)
+            {
+              submit (*it);
+              continue;
+            }
+          if (it->task)
+            it->task->get ();
+        }
+      catch (const job_canceled &)
+        {
+          it->canceled = true;
+        }
+      catch (const std::exception &)
+        {
+          failed = std::current_exception ();
+        }
       auto job = std::move (*it);
       running.erase (it);
       job_report report;
       try
         {
-          report = job.finish (job.canceled);
+          if (failed)
+            {
+              if (job.scope == job_scope::catalog)
+                job.finish (true);
+              std::rethrow_exception (failed);
+            }
+          if (!stopping || job.scope == job_scope::catalog)
+            report = job.finish (job.canceled);
         }
       catch (const std::exception &error)
         {
@@ -194,10 +260,13 @@ struct list
     for (const auto &job : entries)
       {
         auto *bar = bars.at (job.id);
-        gtk_progress_bar_set_text (
-            bar,
-            (job.canceling ? job.label + " - " + _ ("canceling") : job.label)
-                .c_str ());
+        auto text = job.label;
+        if (job.canceling || job.queued)
+          {
+            text += " - ";
+            text += job.canceling ? _ ("canceling") : _ ("queued");
+          }
+        gtk_progress_bar_set_text (bar, text.c_str ());
         gtk_widget_set_sensitive (
             gtk_widget_get_next_sibling (GTK_WIDGET (bar)), !job.canceling);
         if (job.fraction < 0)

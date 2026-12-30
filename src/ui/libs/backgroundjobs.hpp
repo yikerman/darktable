@@ -32,12 +32,22 @@ struct job_progress
   }
 };
 
+// imports and snapshots take turns on the same catalog
+enum class job_kind
+{
+  independent,
+  import,
+  backup
+};
+
 struct job_entry
 {
   std::uint64_t id;
   std::string label;
   double fraction; // negative while unknown
   bool canceling;
+  bool queued;
+  job_kind kind;
 };
 
 // only a catalog finish can be called after the window closes. it must
@@ -65,43 +75,20 @@ public:
   template <typename Work, typename Finish>
   std::uint64_t
   start (std::string label, Work work, Finish finish,
-         job_scope scope = job_scope::window)
+         job_scope scope = job_scope::window,
+         job_kind kind = job_kind::independent)
   {
     if (stopping)
       throw std::runtime_error ("job queue closed");
     using T = std::invoke_result_t<Work &, std::stop_token, job_progress &>;
     auto progress = std::make_shared<job_progress> ();
-    auto task = workers.submit (
-        [work = std::move (work), progress] (std::stop_token stop) mutable
-          { return work (stop, *progress); }, done.remote ());
-    if (!task)
-      throw std::runtime_error ("job queue closed");
-    auto shared = std::make_shared<job<T>> (std::move (*task));
-    return add ({ 0, std::move (label), progress,
-                  [shared] { return shared->status (); },
-                  [shared] { shared->cancel (); },
-                  [this, shared, scope,
-                   finish = std::move (finish)] (bool canceled) mutable
-                    {
-                      std::optional<T> result;
-                      try
-                        {
-                          result.emplace (shared->get ());
-                        }
-                      catch (const job_canceled &)
-                        {
-                          canceled = true;
-                        }
-                      catch (const std::exception &)
-                        {
-                          if (scope == job_scope::catalog)
-                            finish (std::move (result), true);
-                          throw;
-                        }
-                      if (stopping && scope == job_scope::window)
-                        return job_report{};
-                      return finish (std::move (result), canceled || stopping);
-                    } });
+    auto result = std::make_shared<std::optional<T>> ();
+    return add ({ 0, std::move (label), kind, scope, progress,
+                  [work = std::move (work), progress,
+                   result] (std::stop_token stop) mutable
+                    { result->emplace (work (stop, *progress)); },
+                  [finish = std::move (finish), result] (bool canceled) mutable
+                    { return finish (std::move (*result), canceled); } });
   }
 
   void cancel (std::uint64_t id);
@@ -124,13 +111,24 @@ private:
   {
     std::uint64_t id;
     std::string label;
+    job_kind kind;
+    job_scope scope;
     std::shared_ptr<job_progress> progress;
-    std::function<job_status ()> status;
-    std::function<void ()> stop;
-    std::function<job_report (bool)> finish;
+    std::move_only_function<void (std::stop_token)> work;
+    std::move_only_function<job_report (bool)> finish;
+    std::optional<job<void>> task{};
     bool canceled = false;
+
+    bool
+    ordered () const
+    {
+      return kind != job_kind::independent;
+    }
+    bool terminal () const;
+    void cancel ();
   };
   std::uint64_t add (item job);
+  void submit (item &job);
   void poll ();
 
   work_queue &workers;

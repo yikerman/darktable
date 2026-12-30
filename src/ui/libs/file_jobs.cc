@@ -138,7 +138,7 @@ import_files (desk &owner, std::vector<std::filesystem::path> files,
             }
           return report;
         },
-      launch ? job_scope::catalog : job_scope::window);
+      launch ? job_scope::catalog : job_scope::window, job_kind::import);
 }
 
 void
