@@ -255,13 +255,20 @@ enum class display
   none
 };
 
+bool
+_inside (const geo::region &area, point gps)
+{
+  return area.kind != geo::shape::polygon && geo::contains (area, gps);
+}
+
 struct gesture_state
 {
   geo::viewport start;
   pointer_sample cursor;
   tool action;
   browse_targets targets;
-  std::optional<geo::region> previous{};
+  std::optional<geo::saved_region> area{};
+  std::optional<geo::region> boundary{};
   std::optional<screen_point> marker{};
 };
 }
@@ -279,6 +286,7 @@ struct map_view::state : std::enable_shared_from_this<state>
   geo::viewport view;
   geo::photographs photos;
   std::vector<geo::saved_region> areas;
+  std::size_t selected = 0;
   geotagging tagging;
   settings_store &preferences;
   std::function<void ()> reveal;
@@ -335,6 +343,7 @@ struct map_view::state : std::enable_shared_from_this<state>
     stop ();
     links.clear ();
     unbind_input (canvas.get ());
+    unbind_input (GTK_WIDGET (region_name));
     unbind_transfer (canvas.get ());
   }
 
@@ -364,10 +373,10 @@ struct map_view::state : std::enable_shared_from_this<state>
       };
   }
 
-  void
+  GtkWidget *
   button (GtkBox *box, const char *title, auto invoke)
   {
-    files::button (box, title, action (invoke));
+    return files::button (box, title, action (invoke));
   }
 
   void
@@ -509,6 +518,21 @@ struct map_view::state : std::enable_shared_from_this<state>
                    });
   }
 
+  const geo::saved_region *
+  current_area () const
+  {
+    return selected < areas.size () ? &areas[selected] : nullptr;
+  }
+
+  void
+  reset_editor ()
+  {
+    draft.reset ();
+    const auto *area = current_area ();
+    gtk_editable_set_text (GTK_EDITABLE (region_name),
+                           area ? area->value.name.c_str () : "");
+  }
+
   void
   refresh ()
   {
@@ -517,24 +541,33 @@ struct map_view::state : std::enable_shared_from_this<state>
     cancel_drag ();
     tagging.refresh ();
     photos = geo::read_photos (store);
-    const auto index = files::read (regions);
-    std::optional<std::int64_t> selected;
-    if (index < areas.size ())
-      selected = areas[index].id;
-    areas = geo::regions (store);
-    auto *names = gtk_string_list_new (nullptr);
-    for (const auto &area : areas)
-      gtk_string_list_append (names, area.value.name.c_str ());
-    // GtkDropDown automatically selects a row in a nonempty model
+    auto next = geo::regions (store);
+    const auto *current = current_area ();
+    const auto found = current ? std::ranges::find (next, current->id,
+                                                    &geo::saved_region::id)
+                               : next.end ();
+    const bool changed
+        = current && (found == next.end () || current->value != found->value);
+    selected = found - next.begin ();
+    areas = std::move (next);
+    g_autoptr (GtkStringList) names = gtk_string_list_new (nullptr);
+    const auto sizes = geo::region_counts (areas, photos);
+    for (std::size_t i = 0; i < areas.size (); ++i)
+      {
+        const auto count = sizes[i];
+        const auto &name = areas[i].value.name;
+        gtk_string_list_append (
+            names, count ? std::format ("{} ({})", name, count).c_str ()
+                         : name.c_str ());
+      }
+    // selecting row zero during model replacement would discard the draft
     gtk_string_list_append (names, _ ("no location"));
+    g_object_freeze_notify (G_OBJECT (regions));
     gtk_drop_down_set_model (regions, G_LIST_MODEL (names));
-    gtk_drop_down_set_selected (regions, areas.size ());
-    g_object_unref (names);
-    if (selected)
-      if (auto it
-          = std::ranges::find (areas, *selected, &geo::saved_region::id);
-          it != areas.end ())
-        gtk_drop_down_set_selected (regions, it - areas.begin ());
+    gtk_drop_down_set_selected (regions, selected);
+    g_object_thaw_notify (G_OBJECT (regions));
+    if (changed)
+      reset_editor ();
     thumbs.clear ();
     if (initial && view.width > 1)
       {
@@ -646,8 +679,6 @@ struct map_view::state : std::enable_shared_from_this<state>
     if (!drag)
       return;
     view = drag->start;
-    if (drag->action == tool::rectangle || drag->action == tool::ellipse)
-      draft = std::move (drag->previous);
     drag.reset ();
     update ();
   }
@@ -731,10 +762,27 @@ struct map_view::state : std::enable_shared_from_this<state>
     return true;
   }
 
-  void
-  activate (screen_point p)
+  std::optional<std::size_t>
+  hit_area (screen_point p, GdkModifierType mods) const
   {
-    if (navigate (p))
+    if (mods == GDK_CONTROL_MASK)
+      return {};
+    const auto gps = view.unproject (p);
+    if (const auto *area = current_area ();
+        area && mods != GDK_SHIFT_MASK && _inside (area->value, gps))
+      return selected;
+    if (files::read (all_areas))
+      for (std::size_t i = 0; i < areas.size (); ++i)
+        if (i != selected && _inside (areas[i].value, gps))
+          return i;
+    return {};
+  }
+
+  void
+  activate (pointer_sample cursor)
+  {
+    const screen_point p{ cursor.x, cursor.y };
+    if (navigate (p) || hit_area (p, cursor.modifiers))
       return;
     if (const auto *marker = hit (p))
       {
@@ -747,31 +795,46 @@ struct map_view::state : std::enable_shared_from_this<state>
   }
 
   void
+  press (pointer_sample cursor)
+  {
+    gtk_widget_grab_focus (canvas.get ());
+    const screen_point p{ cursor.x, cursor.y };
+    if (navigate (p))
+      return;
+    gesture_state start{
+      view, cursor, tool (files::read (mode)), { browse.generation (), {} }
+    };
+    if (start.action == tool::position)
+      start.targets = browse.freeze (true, false);
+    else if (start.action == tool::navigate)
+      {
+        if (auto index = hit_area (p, cursor.modifiers))
+          {
+            if (*index != selected)
+              {
+                gtk_drop_down_set_selected (regions, *index);
+                return;
+              }
+            start.area = areas[*index];
+          }
+        else if (const auto *marker = hit (p))
+          {
+            if (cursor.modifiers == GDK_SHIFT_MASK)
+              start.targets.versions = marker->versions;
+            else
+              start.targets.versions = { marker->versions.front () };
+          }
+      }
+    drag = std::move (start);
+  }
+
+  void
   gesture (drag_phase phase, pointer_sample cursor)
   {
     const screen_point p{ cursor.x, cursor.y };
     if (phase == drag_phase::begin)
       {
-        gtk_widget_grab_focus (canvas.get ());
-        if (navigate (p))
-          return;
-        drag.emplace (gesture_state{ view,
-                                     cursor,
-                                     tool (files::read (mode)),
-                                     { browse.generation (), {} } });
-        if (drag->action == tool::position)
-          drag->targets = browse.freeze (true, false);
-        else if (drag->action == tool::rectangle
-                 || drag->action == tool::ellipse)
-          drag->previous = std::exchange (draft, {});
-        else if (drag->action == tool::navigate)
-          if (const auto *marker = hit (p))
-            {
-              if (cursor.modifiers == GDK_SHIFT_MASK)
-                drag->targets.versions = marker->versions;
-              else
-                drag->targets.versions = { marker->versions.front () };
-            }
+        press (cursor);
         return;
       }
     if (!drag)
@@ -780,7 +843,7 @@ struct map_view::state : std::enable_shared_from_this<state>
     const bool moved = std::abs (dx) + std::abs (dy) > 8;
     const bool photo
         = drag->action == tool::navigate && !drag->targets.versions.empty ();
-    const bool pan = drag->action == tool::navigate && !photo;
+    const bool pan = drag->action == tool::navigate && !photo && !drag->area;
     const bool outside
         = p.x < 0 || p.y < 0 || p.x >= view.width || p.y >= view.height;
     if (phase == drag_phase::cancel
@@ -791,18 +854,29 @@ struct map_view::state : std::enable_shared_from_this<state>
         cancel_drag ();
         return;
       }
-    if (photo)
+    if (photo || drag->area)
       {
         if (moved || drag->marker)
-          drag->marker = p;
+          {
+            drag->marker = p;
+            if (drag->area)
+              drag->boundary = geo::move_region (drag->area->value,
+                                                 drag->start.unproject (p));
+          }
         if (phase == drag_phase::end)
           {
-            const auto gesture = std::exchange (drag, {});
+            auto gesture = std::exchange (drag, {});
             // ctrl at drop requests a copy or link. the map accepts moves only
             if (gesture->marker && !(cursor.modifiers & GDK_CONTROL_MASK))
-              place (gesture->targets,
-                     outside ? std::nullopt
-                             : std::optional (view.unproject (p)));
+              {
+                if (gesture->area)
+                  commit_area (std::move (gesture->boundary),
+                               std::move (gesture->area));
+                else
+                  place (gesture->targets,
+                         outside ? std::nullopt
+                                 : std::optional (view.unproject (p)));
+              }
             if (gesture->marker)
               hover ({});
             request ();
@@ -817,7 +891,7 @@ struct map_view::state : std::enable_shared_from_this<state>
       }
     else if (drag->action == tool::rectangle || drag->action == tool::ellipse)
       {
-        draft = geo::region{
+        drag->boundary = geo::region{
           {},
           drag->action == tool::rectangle ? geo::shape::rectangle
                                           : geo::shape::ellipse,
@@ -830,7 +904,9 @@ struct map_view::state : std::enable_shared_from_this<state>
     if (const auto gesture
         = phase == drag_phase::end ? std::exchange (drag, {}) : std::nullopt)
       {
-        if (gesture->action == tool::position)
+        if (gesture->boundary)
+          draft = gesture->boundary;
+        else if (gesture->action == tool::position)
           place (gesture->targets, view.unproject (p));
         else if (gesture->action == tool::polygon)
           {
@@ -884,6 +960,7 @@ struct map_view::state : std::enable_shared_from_this<state>
   void
   select_place (const geo::place &entry)
   {
+    gtk_drop_down_set_selected (regions, areas.size ());
     location = entry;
     draft.reset ();
     pin.reset ();
@@ -997,10 +1074,33 @@ struct map_view::state : std::enable_shared_from_this<state>
   geo::saved_region
   selected_area () const
   {
-    const auto index = files::read (regions);
-    if (index >= areas.size ())
-      throw std::invalid_argument (_ ("choose a saved location"));
-    return areas[index];
+    if (const auto *area = current_area ())
+      return *area;
+    throw std::invalid_argument (_ ("choose a saved location"));
+  }
+
+  void
+  commit_area (std::optional<geo::region> area,
+               std::optional<geo::saved_region> previous)
+  {
+    if (!area)
+      throw std::invalid_argument (_ ("location exceeds the map limits"));
+    if (previous && previous->value == *area)
+      {
+        reset_editor ();
+        update ();
+        return;
+      }
+    auto saved = geo::save_region (store, events, std::move (*area), previous);
+    history.record (geo::region_change{
+        saved.id, previous ? std::optional (previous->value) : std::nullopt,
+        saved.value });
+    if (!previous)
+      {
+        auto it = std::ranges::find (areas, saved.id, &geo::saved_region::id);
+        gtk_drop_down_set_selected (regions, it - areas.begin ());
+      }
+    message ({});
   }
 
   void
@@ -1011,13 +1111,30 @@ struct map_view::state : std::enable_shared_from_this<state>
       throw std::invalid_argument (_ ("draw a boundary first"));
     auto area = draft ? *draft : previous->value;
     area.name = files::read (region_name);
-    auto saved = geo::save_region (store, events, std::move (area), previous);
-    history.record (geo::region_change{
-        saved.id, previous ? std::optional (previous->value) : std::nullopt,
-        saved.value });
-    draft.reset ();
-    auto it = std::ranges::find (areas, saved.id, &geo::saved_region::id);
-    gtk_drop_down_set_selected (regions, it - areas.begin ());
+    commit_area (std::move (area), std::move (previous));
+  }
+
+  void
+  new_area ()
+  {
+    const auto kind = tool (files::read (mode)) == tool::rectangle
+                          ? geo::shape::rectangle
+                          : geo::shape::ellipse;
+    auto area = view.new_region (kind);
+    if (!area)
+      throw std::invalid_argument (_ ("location exceeds the map limits"));
+    gtk_drop_down_set_selected (regions, areas.size ());
+    gtk_drop_down_set_selected (mode, unsigned (tool::navigate));
+    draft = std::move (area);
+    const auto *base = _ ("new location");
+    std::string name = base;
+    for (unsigned i = 1; std::ranges::any_of (
+             areas, [&] (const auto &a) { return a.value.name == name; });
+         ++i)
+      name = std::format ("{} {}", base, i);
+    gtk_editable_set_text (GTK_EDITABLE (region_name), name.c_str ());
+    gtk_widget_grab_focus (GTK_WIDGET (region_name));
+    gtk_editable_select_region (GTK_EDITABLE (region_name), 0, -1);
     update ();
   }
 
@@ -1045,14 +1162,20 @@ struct map_view::state : std::enable_shared_from_this<state>
                           s->cancel_drag ();
                       });
     regions = files::choice (box, _ ("saved locations"), {}, 0);
+    gtk_widget_set_tooltip_text (
+        GTK_WIDGET (regions),
+        _ ("in navigate mode, drag inside a selected ellipse or rectangle to "
+           "move it\n"
+           "hold ctrl when grabbing a photograph to move it instead, then "
+           "release ctrl before dropping\n"
+           "scroll inside the location to resize it, shift for width or ctrl "
+           "for height"));
     auto *bar = _row (box);
     button (bar, _ ("go to"),
             [] (state &s)
               {
                 const auto area = s.selected_area ();
-                gtk_editable_set_text (GTK_EDITABLE (s.region_name),
-                                       area.value.name.c_str ());
-                s.draft.reset ();
+                s.reset_editor ();
                 s.view.fit (area.value.vertices);
                 s.update ();
               });
@@ -1071,7 +1194,8 @@ struct map_view::state : std::enable_shared_from_this<state>
                 s.tagging.refresh ();
                 gtk_widget_queue_draw (s.canvas.get ());
               });
-    button (box, _ ("filter"),
+    bar = _row (box);
+    button (bar, _ ("filter"),
             [] (state &s)
               {
                 auto query = s.browse.filter ();
@@ -1080,7 +1204,43 @@ struct map_view::state : std::enable_shared_from_this<state>
                 s.browse.refresh (s.store, query);
                 s.refresh ();
               });
+    auto *create
+        = button (bar, _ ("new location"), [] (state &s) { s.new_area (); });
+    gtk_widget_set_tooltip_text (create,
+                                 _ ("start a centered ellipse or rectangle, "
+                                    "enter a name and press return"));
     region_name = files::text (box, _ ("location name"), {});
+    files::changed (regions,
+                    [weak = weak_from_this ()] (unsigned index)
+                      {
+                        if (auto s = weak.lock (); s && s->selected != index)
+                          {
+                            s->cancel_drag ();
+                            s->selected = index;
+                            s->reset_editor ();
+                            s->update ();
+                          }
+                      });
+    links.push_back (
+        gtk::connect (region_name, "activate",
+                      action (
+                          [] (state &s)
+                            {
+                              s.save_area (s.current_area () != nullptr);
+                              gtk_widget_grab_focus (s.canvas.get ());
+                            })));
+    bind_input (GTK_WIDGET (region_name),
+                { .key =
+                      [this] (guint key, GdkModifierType)
+                    {
+                      if (key != GDK_KEY_Escape)
+                        return false;
+                      reset_editor ();
+                      gtk_widget_grab_focus (canvas.get ());
+                      update ();
+                      return true;
+                    },
+                  .capture = true });
     bar = _row (box);
     button (bar, _ ("create"), [] (state &s) { s.save_area (false); });
     button (bar, _ ("update"), [] (state &s) { s.save_area (true); });
@@ -1106,8 +1266,8 @@ struct map_view::state : std::enable_shared_from_this<state>
     button (bar, _ ("clear drawing"),
             [] (state &s)
               {
-                s.draft.reset ();
                 gtk_drop_down_set_selected (s.regions, s.areas.size ());
+                s.reset_editor ();
                 s.pin.reset ();
                 s.location.reset ();
                 s.update ();
@@ -1235,13 +1395,12 @@ struct map_view::state : std::enable_shared_from_this<state>
     for (auto *control : { spacing, minimum, maximum })
       links.push_back (
           gtk::connect (control, "value-changed", [this] { update (); }));
-    for (auto *control : { style, regions })
-      files::changed (control,
-                      [weak = weak_from_this ()] (unsigned)
-                        {
-                          if (auto s = weak.lock ())
-                            s->update ();
-                        });
+    files::changed (style,
+                    [weak = weak_from_this ()] (unsigned)
+                      {
+                        if (auto s = weak.lock ())
+                          s->update ();
+                      });
   }
 
   void
@@ -1264,7 +1423,7 @@ struct map_view::state : std::enable_shared_from_this<state>
       fit (framing::all);
     else if (key == GDK_KEY_Escape)
       {
-        draft.reset ();
+        reset_editor ();
         pin.reset ();
         location.reset ();
         tagging.hide_preview ();
@@ -1301,6 +1460,7 @@ struct map_view::state : std::enable_shared_from_this<state>
           .secondary =
               [this] (pointer_sample p)
             {
+              cancel_drag ();
               auto targets = browse.freeze (true, false);
               auto gps = view.unproject ({ p.x, p.y });
               const GdkRectangle at{ int (p.x), int (p.y), 1, 1 };
@@ -1336,6 +1496,23 @@ struct map_view::state : std::enable_shared_from_this<state>
                   gtk_widget_queue_draw (canvas.get ());
                   return true;
                 }
+              if (const auto *area = current_area ();
+                  area && _inside (area->value, view.unproject (at)))
+                {
+                  const double factor = dy < 0 ? 1.1 : 1 / 1.1;
+                  const auto width
+                      = p.modifiers == GDK_CONTROL_MASK ? 1 : factor;
+                  const auto height
+                      = p.modifiers == GDK_SHIFT_MASK ? 1 : factor;
+                  action (
+                      [&] (state &s)
+                        {
+                          s.commit_area (
+                              geo::resize_region (area->value, width, height),
+                              *area);
+                        }) ();
+                  return true;
+                }
               view.zoom_at (at, -dy);
               update ();
               return true;
@@ -1354,7 +1531,7 @@ struct map_view::state : std::enable_shared_from_this<state>
                 }
             },
           .double_click = [this] (pointer_sample p)
-            { action ([p] (state &s) { s.activate ({ p.x, p.y }); }) (); },
+            { action ([p] (state &s) { s.activate (p); }) (); },
           .discrete = true,
           .double_click_enabled
           = [this] { return tool (files::read (mode)) == tool::navigate; } });
@@ -1718,16 +1895,15 @@ struct map_view::state : std::enable_shared_from_this<state>
       }
     cairo_destroy (cr);
     cr = gtk_snapshot_append_cairo (snapshot, &area);
-    const auto current = files::read (regions);
     if (files::read (all_areas))
       for (std::size_t i = 0; i < areas.size (); ++i)
-        if (i != current)
+        if (i != selected)
           outline (cr, areas[i].value, 1);
-    if (current < areas.size ())
-      outline (cr, areas[current].value, 2);
     cairo_set_line_width (cr, 2);
     cairo_set_source_rgb (cr, .92, .86, .36);
-    if (draft && (draft->name.empty () || files::read (outlines)))
+    if (drag && drag->boundary && !drag->area)
+      outline (cr, *drag->boundary);
+    else if (draft && (draft->name.empty () || files::read (outlines)))
       outline (cr, *draft);
     if (pin || location)
       {
@@ -1756,7 +1932,8 @@ struct map_view::state : std::enable_shared_from_this<state>
     const geo::marker *moving = nullptr;
     for (const auto &marker : markers)
       {
-        if (drag && drag->action == tool::navigate && drag->marker
+        if (drag && drag->action == tool::navigate && !drag->area
+            && drag->marker
             && drag->targets.versions.front () == marker.versions.front ())
           {
             moving = &marker;
@@ -1768,6 +1945,11 @@ struct map_view::state : std::enable_shared_from_this<state>
     if (moving)
       draw_marker (snapshot, *moving, true);
     cr = gtk_snapshot_append_cairo (snapshot, &area);
+    if (const auto *area = current_area ())
+      outline (cr,
+               drag && drag->area && drag->boundary ? *drag->boundary
+                                                    : area->value,
+               2);
     if (drag && drag->marker && drag->action != tool::navigate)
       {
         const auto xy = *drag->marker;
@@ -1845,6 +2027,7 @@ map_view::choose_markers ()
 {
   if (data->chooser)
     return;
+  data->cancel_drag ();
   // the sidebar control can be unmounted, even while its shortcut is active
   auto *popup = GTK_POPOVER (gtk_popover_new ());
   data->chooser = popup;

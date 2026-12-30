@@ -6,6 +6,7 @@
 */
 
 #include "session/map_settings.hpp"
+#include "core/contract.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -18,13 +19,15 @@ namespace
 {
 constexpr double pi = std::numbers::pi;
 
+constexpr double latitude_limit
+    = 85.0511287798066; // atan(sinh(pi)), the square Web Mercator grid
+
 double
 _north (double latitude)
 {
-  constexpr double limit
-      = 85.0511287798066; // atan(sinh(pi)), the square Web Mercator grid
   return std::asinh (
-             std::tan (std::clamp (latitude, -limit, limit) * pi / 180))
+             std::tan (std::clamp (latitude, -latitude_limit, latitude_limit)
+                       * pi / 180))
          / (2 * pi);
 }
 
@@ -40,6 +43,107 @@ _world (double zoom)
 {
   return 256 * std::exp2 (zoom);
 }
+
+// two degrees north and east as in views/map.c:1026, before pixel rounding
+double
+_ratio (double latitude)
+{
+  const double south
+      = std::clamp (latitude, -latitude_limit, latitude_limit - 2);
+  return 180 * (_north (south + 2) - _north (south));
+}
+
+std::optional<region>
+_boundary (region area, point center, double dx, double dy)
+{
+  // a wider interval would be decoded as its complement
+  if (std::abs (dx) > 90 || std::abs (center.latitude) + std::abs (dy) > 90)
+    return {};
+  area.vertices = {
+    { center.latitude - dy, std::remainder (center.longitude - dx, 360.) },
+    { center.latitude + dy, std::remainder (center.longitude + dx, 360.) }
+  };
+  const auto &a = area.vertices.front (), &b = area.vertices.back ();
+  if (a.latitude == b.latitude
+      || std::remainder (b.longitude - a.longitude, 360.) * dx <= 0)
+    return {};
+  return area;
+}
+
+struct bounds
+{
+  point center;
+  double dx, dy;
+};
+
+bounds
+_bounds (const region &area)
+{
+  pre (area.kind != shape::polygon);
+  const auto &a = area.vertices.front (), &b = area.vertices.back ();
+  const double dx = .5 * std::remainder (b.longitude - a.longitude, 360.);
+  return { { (a.latitude + b.latitude) * .5,
+             std::remainder (a.longitude + dx, 360.) },
+           dx,
+           (b.latitude - a.latitude) * .5 };
+}
+}
+
+std::vector<std::size_t>
+region_counts (std::span<const saved_region> areas, const photographs &photos)
+{
+  if (areas.empty ())
+    return {};
+  std::vector<const point *> points;
+  points.reserve (photos.size ());
+  for (const auto &[id, photo] : photos)
+    if (photo.gps)
+      points.push_back (&*photo.gps);
+  // latitude has a single closed interval even across the date line
+  std::ranges::sort (points, {}, &point::latitude);
+  std::vector<std::size_t> counts;
+  counts.reserve (areas.size ());
+  for (const auto &area : areas)
+    {
+      const auto [south, north] = std::ranges::minmax_element (
+          area.value.vertices, {}, &point::latitude);
+      const auto first = std::ranges::lower_bound (points, south->latitude, {},
+                                                   &point::latitude);
+      const auto last = std::ranges::upper_bound (points, north->latitude, {},
+                                                  &point::latitude);
+      counts.push_back (
+          std::ranges::count_if (first, last, [&] (const point *p)
+                                   { return contains (area.value, *p); }));
+    }
+  return counts;
+}
+
+std::optional<region>
+viewport::new_region (shape kind) const
+{
+  pre (kind != shape::polygon);
+  const auto pixel = 360. / _world (zoom);
+  const auto ratio = _ratio (center.latitude);
+  // at minimum zoom a thumbnail can span half the globe or cross a pole
+  const auto radius = std::min ({ marker_size * pixel, 90 - pixel,
+                                  (90 - std::abs (center.latitude)) * ratio });
+  return _boundary ({ {}, kind, {} }, center, radius, radius / ratio);
+}
+
+std::optional<region>
+move_region (region area, point center)
+{
+  const auto [from, dx, dy] = _bounds (area);
+  return _boundary (std::move (area), center, dx,
+                    dy * _ratio (from.latitude) / _ratio (center.latitude));
+}
+
+std::optional<region>
+resize_region (region area, double width, double height)
+{
+  pre (width > 0 && height > 0);
+  const auto [center, dx, dy] = _bounds (area);
+  return _boundary (std::move (area), center, dx * width, dy * height);
 }
 
 screen_point

@@ -13,8 +13,10 @@
 #include "tests/unit/INPUT/fixtures.h"
 #include "tests/unit/support/profile.h"
 
+#include <algorithm>
 #include <cmath>
 #include <exiv2/exiv2.hpp>
+#include <numbers>
 #include <source_location>
 
 using namespace dt;
@@ -98,11 +100,60 @@ _coverage ()
           && earlier.locations.at ({ 6 }).after.gps == point{ 0, 30 });
 }
 
+static void
+_areas ()
+{
+  // verify Mercator scale over the reference interval (views/map.c:1026)
+  const auto scale = [] (double latitude)
+    {
+      const auto rad = std::numbers::pi / 180;
+      const auto y = (45 + latitude / 2) * rad;
+      return std::log (std::tan (y + rad) / std::tan (y)) / (2 * rad);
+    };
+  const auto close
+      = [] (double a, double b) { return std::abs (a - b) < 1e-10; };
+  for (auto kind : { shape::ellipse, shape::rectangle })
+    {
+      const viewport map{ 854, 684, { 51.524, -.116 }, 13 };
+      const auto area = map.new_region (kind);
+      _check (area && area->kind == kind && contains (*area, map.center));
+      const double radius = 128 * 360. / (256 * 8192);
+      _check (close (area->vertices[0].longitude, -.116 - radius)
+              && close (area->vertices[1].latitude,
+                        51.524 + radius / scale (51.524)));
+      for (double latitude : { -85., -30., 0., 50., 85. })
+        {
+          const viewport world{ 854, 684, { latitude, 179 }, 1 };
+          const auto wide = world.new_region (kind);
+          _check (wide && contains (*wide, world.center)
+                  && !contains (*wide, { latitude, -1 }));
+        }
+      const region pacific{ "pacific", kind, { { -36, -179 }, { -34, 179 } } };
+      const auto wider = resize_region (pacific, 1.1, 1);
+      _check (wider && wider->name == "pacific" && wider->kind == kind
+              && close (wider->vertices[0].longitude, -178.9)
+              && close (wider->vertices[1].longitude, 178.9)
+              && wider->vertices[1].latitude == -34);
+      const auto moved = move_region (*wider, { 60, 13 });
+      _check (moved && contains (*moved, { 60, 13 })
+              && close (moved->vertices[0].longitude, 14.1)
+              && close (moved->vertices[1].latitude,
+                        60 + scale (-35) / scale (60)));
+      const auto back = move_region (*moved, { -35, 180 });
+      _check (back && close (back->vertices[1].latitude, -34)
+              && contains (*back, { -35, -179 })
+              && !contains (*back, { -35, 0 }));
+      _check (!resize_region (pacific, 91, 1)
+              && !resize_region (pacific, 1, 56));
+    }
+}
+
 int
 main ()
 {
   cases::profile home;
   _coverage ();
+  _areas ();
   const point original{ -35.5, 179.75, -25.5 };
   _check (parse_point (encode (original)) == original);
   _check (parse_point (" 1 , -2 ") == point{ 1, -2 });
@@ -202,6 +253,31 @@ main ()
             && !contains (area, { -35, 0 }));
   _check (contains (box, { -36, 179 }) && !contains (ellipse, { -36, 179 })
           && contains (polygon, { -36, 179 }));
+
+  {
+    const std::array areas{ saved_region{ 8, box }, saved_region{ 5, ellipse },
+                            saved_region{ 13, polygon } };
+    const photographs points{
+      { { 1 }, { point{ -36, 179 } } },    { { 2 }, { point{ -34, -179 } } },
+      { { 3 }, { point{ -36, 180 } } },    { { 4 }, { point{ -34, -180 } } },
+      { { 5 }, { point{ -35, -179.5 } } }, { { 6 }, { point{ -35, 179.5 } } },
+      { { 7 }, { point{ -35, 0 } } },      { { 8 }, {} }
+    };
+    const auto counts = region_counts (areas, points);
+    _check (counts == std::vector<std::size_t>{ 6, 4, 6 });
+    _check (region_counts ({}, points).empty ()
+            && region_counts (areas, {})
+                   == std::vector<std::size_t>{ 0, 0, 0 });
+    for (std::size_t i = 0; i < areas.size (); ++i)
+      _check (counts[i]
+              == std::size_t (std::ranges::count_if (
+                  points,
+                  [&] (const auto &entry)
+                    {
+                      const auto &gps = entry.second.gps;
+                      return gps && contains (areas[i].value, *gps);
+                    })));
+  }
 
   const auto start = parse_time ("2020-08-09T08:00:00Z");
   _check (parse_time ("2020-08-09T10:00:03.500", "Europe/Berlin")

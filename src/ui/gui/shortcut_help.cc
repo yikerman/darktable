@@ -166,6 +166,13 @@ show_help (desk &d)
             _ ("[on image] open in darkroom"));
       _row (mouse, 3, _ ("left double-click"), _ ("[on map] zoom map"));
       _row (mouse, 4, _ ("drag and drop"), _ ("move image location"));
+      _row (mouse, 5, _ ("drag inside location"),
+            _ ("move selected ellipse or rectangle"));
+      _row (mouse, 6, _ ("ctrl+drag"),
+            _ ("move image inside location, release ctrl before drop"));
+      _row (mouse, 7, _ ("scroll inside location"), _ ("resize location"));
+      _row (mouse, 8, _ ("shift+scroll"), _ ("resize location width"));
+      _row (mouse, 9, _ ("ctrl+scroll"), _ ("resize location height"));
     }
   else if (d.view () == "slideshow")
     {

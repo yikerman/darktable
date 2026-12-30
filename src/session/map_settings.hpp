@@ -50,8 +50,14 @@ struct viewport
   void zoom_at (screen_point anchor, double steps);
   void fit (std::span<const point> positions, bool frame_markers = false);
   std::vector<tile> tiles () const;
+  std::optional<region> new_region (shape kind) const;
   std::vector<marker> markers (const photographs &photos, const edits &preview,
                                const browse_session *filter, int factor,
                                std::size_t minimum, std::size_t limit) const;
 };
+
+std::vector<std::size_t> region_counts (std::span<const saved_region> areas,
+                                        const photographs &photos);
+std::optional<region> move_region (region area, point center);
+std::optional<region> resize_region (region area, double width, double height);
 }
