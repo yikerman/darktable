@@ -89,6 +89,9 @@ changes (where available).
 
 ## Other Changes
 
+- Show photos in Slideshow on high-density displays and request
+  map thumbnails at the correct display scale.
+
 - Update Orientation's automatic name after a turn, reset or preset
   change. Names you enter yourself stay in place.
 
