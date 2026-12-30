@@ -89,6 +89,9 @@ changes (where available).
 
 ## Other Changes
 
+- RGB Levels keeps Auto Region active for successive selections.
+  Drag again to measure a different area of the photo.
+
 - Include custom metadata fields in variable suggestions for
   watermarks, import, export and neural restoration.
 
