@@ -18,7 +18,7 @@ struct report
   std::optional<capabilities> opened{};
   std::shared_ptr<const destination> target{};
   std::optional<std::vector<property>> properties{};
-  std::optional<std::vector<object>> files{};
+  std::optional<std::vector<card_file>> files{};
   std::optional<render_frame> image{};
   std::optional<bool> streaming{};
   std::vector<arrival> arrivals{};
@@ -28,6 +28,12 @@ struct report
   std::optional<std::chrono::milliseconds> wait{};
   bool lost = false, canceled = false, completed = false;
 };
+
+// the desktop orders imports with catalog backups. completion and cancellation
+// run on the owner thread, including cancellation before dispatch
+using card_work = std::move_only_function<report (std::stop_token)>;
+using card_submit = std::function<std::function<void ()> (
+    card_work, std::function<void (report)>)>;
 
 // poll on the owner thread. at most one operation holds the camera and
 // each new connection replaces the entire previous set of pending replies.
@@ -46,6 +52,7 @@ public:
   bool busy () const;
   void detect ();
   void connect (address id, destination settings);
+  void mount (address id, std::function<destination ()> capture);
   void disconnect ();
   void cancel ();
   // drain the old visit even if another starts before the next poll
@@ -55,8 +62,10 @@ public:
   void change (std::string key, value setting);
   void read_settings ();
   void capture (sequence settings);
-  void list ();
-  void download (std::vector<object> files);
+  void list (bool hints = false);
+  void download (std::vector<card_file> files);
+  void import_card (std::vector<card_file> files, import_options settings,
+                    const card_submit &submit);
   void thumbnail (object file);
   void live (bool on);
   void frame_rate (int fps);
@@ -65,6 +74,8 @@ public:
   report poll (bool monitor = true);
 
 private:
+  void open (address id, std::function<destination ()> capture,
+             bool require_capture);
   struct state;
   std::unique_ptr<state> impl;
 };

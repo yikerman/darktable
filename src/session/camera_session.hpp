@@ -54,6 +54,7 @@ using notification = std::function<void (arrival)>;
 class session
 {
 public:
+  session (address id, std::unique_ptr<device> camera);
   session (address id, std::unique_ptr<device> camera, destination settings);
   ~session ();
   session (const session &) = delete;
@@ -64,7 +65,9 @@ public:
   }
   std::vector<property> settings (std::stop_token stop);
   void set (const std::string &key, const value &next, std::stop_token stop);
+  void prepare_capture (destination settings);
   void start (destination settings, std::stop_token stop = {});
+  // mounting a card does not require a capture destination
   std::shared_ptr<const destination>
   target () const
   {
@@ -78,7 +81,7 @@ public:
     extensions.clear ();
   }
 
-  std::vector<object>
+  std::vector<card_file>
   files (std::stop_token stop)
   {
     return camera->files (stop);
@@ -100,6 +103,8 @@ public:
   // desktop event bus only on its owning thread
   arrival receive (catalog_store &store, const object &file,
                    std::stop_token stop);
+  arrival receive (catalog_store &store, const card_file &file,
+                   download_batch &batch, std::stop_token stop);
   void capture (catalog_store &store, const sequence &shots,
                 const notification &report, std::stop_token stop);
 

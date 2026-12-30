@@ -178,7 +178,7 @@ _strings (const auto &items, auto text)
 {
   auto *result = gtk_string_list_new (nullptr);
   for (const auto &item : items)
-    gtk_string_list_append (result, _utf8 (text (item)).c_str ());
+    gtk_string_list_append (result, _utf8 (std::invoke (text, item)).c_str ());
   return result;
 }
 
@@ -227,18 +227,19 @@ _card (GtkBox *box)
 
 void
 _set_files (GtkSelectionModel *selection,
-            const std::vector<camera::object> &files)
+            const std::vector<camera::card_file> &files)
 {
-  g_autoptr (GtkStringList) labels = _strings (
-      files, [] (const auto &f) { return f.folder + "/" + f.name; });
+  g_autoptr (GtkStringList) labels
+      = _strings (files, &camera::card_file::path);
   gtk_multi_selection_set_model (GTK_MULTI_SELECTION (selection),
                                  G_LIST_MODEL (labels));
 }
 
-std::vector<camera::object>
-_selected (GtkSelectionModel *card, const std::vector<camera::object> &objects)
+std::vector<camera::card_file>
+_selected (GtkSelectionModel *card,
+           const std::vector<camera::card_file> &objects)
 {
-  std::vector<camera::object> result;
+  std::vector<camera::card_file> result;
   for (guint i = 0; i < objects.size (); ++i)
     if (gtk_selection_model_is_selected (card, i))
       result.push_back (objects.at (i));
@@ -269,7 +270,7 @@ struct camera_mount::state : std::enable_shared_from_this<state>
   struct batch
   {
     std::size_t total, imported = 0;
-    std::string destination{};
+    std::set<std::filesystem::path> destinations{};
   };
   std::optional<batch> importing;
   gtk::source receipt;
@@ -310,10 +311,9 @@ struct camera_mount::state : std::enable_shared_from_this<state>
       if (file.version)
         {
           ++importing->imported;
-          importing->destination
-              = (importing->total == 1 ? file.path.filename ()
-                                       : file.path.parent_path ())
-                    .string ();
+          importing->destinations.insert (importing->total == 1
+                                              ? file.path.filename ()
+                                              : file.path.parent_path ());
         }
     if (!r.completed)
       return;
@@ -322,17 +322,22 @@ struct camera_mount::state : std::enable_shared_from_this<state>
     if (!report)
       return;
     auto error = std::exchange (r.error, {});
-    if (error.empty () && r.canceled)
-      error = _ ("camera import canceled");
     if (error.empty () && done.imported != done.total)
-      error = _ ("file already imported or skipped");
+      error = r.canceled ? _ ("camera import canceled")
+                         : _ ("file already imported or skipped");
     const auto level = error.empty () ? severity::note : severity::warning;
-    g_autofree char *text
-        = error.empty ()
-              ? g_strdup_printf (_ ("%zu/%zu imported to %s"), done.imported,
-                                 done.total, done.destination.c_str ())
-              : g_strdup_printf (_ ("%zu/%zu imported - %s"), done.imported,
-                                 done.total, error.c_str ());
+    g_autofree char *text = nullptr;
+    if (!error.empty ())
+      text = g_strdup_printf (_ ("%zu/%zu imported - %s"), done.imported,
+                              done.total, error.c_str ());
+    else if (done.destinations.size () > 1)
+      text = g_strdup_printf (_ ("%zu/%zu imported to %zu folders"),
+                              done.imported, done.total,
+                              done.destinations.size ());
+    else
+      text
+          = g_strdup_printf (_ ("%zu/%zu imported to %s"), done.imported,
+                             done.total, done.destinations.begin ()->c_str ());
     // let lighttable.cc:121-124 announce the collection size first
     receipt = gtk::idle ([this, message = std::string (text), level]
                            { report (message, level); });
@@ -361,7 +366,7 @@ struct camera_mount::state : std::enable_shared_from_this<state>
       }
     if (r.opened)
       caps = *r.opened;
-    if (r.target)
+    if (r.opened || r.target)
       {
         target = r.target;
         if (!r.opened && remember)
@@ -396,39 +401,92 @@ struct camera_mount::state::picker : std::enable_shared_from_this<picker>
 
   std::shared_ptr<state> mounted;
   files::form dialog;
+  settings_store &settings;
+  std::function<import_options ()> defaults;
+  camera::card_submit schedule;
+  std::optional<ingest::copy_controls> rules;
+  GtkCheckButton *only_new, *raw;
   GtkSelectionModel *selection
       = GTK_SELECTION_MODEL (gtk_multi_selection_new (nullptr));
   GtkLabel *summary = GTK_LABEL (gtk_label_new (nullptr));
   GtkToggleButton *all = nullptr;
   GtkWidget *submit = nullptr;
-  std::vector<camera::object> files;
-  std::vector<bool> visible;
+  std::vector<camera::card_file> listing, files;
+  std::set<camera::object> visible;
+  bool by_date = false, descending = false, repeat = false;
   // each picture belongs to one binding, independent of the selection
   struct request
   {
-    guint index;
+    camera::object file;
     gtk::weak<GtkPicture> picture;
   };
   std::deque<request> previews;
   gtk::connections links;
 
-  picker (state &s, GtkWindow *parent)
-      : mounted (s.shared_from_this ()), dialog (parent, _ (title))
+  picker (state &s, GtkWindow *parent, settings_store &settings,
+          std::function<import_options ()> defaults,
+          camera::card_submit schedule)
+      : mounted (s.shared_from_this ()), dialog (parent, _ (title)),
+        settings (settings), defaults (std::move (defaults)),
+        schedule (std::move (schedule))
   {
   }
 
   void
   count ()
   {
-    g_autoptr (GtkBitset) selected
-        = gtk_selection_model_get_selection (selection);
-    const std::size_t n = gtk_bitset_get_size (selected);
-    g_autofree char *text
-        = g_strdup_printf (ngettext ("%zu image out of %zu selected",
-                                     "%zu images out of %zu selected", n),
-                           n, files.size ());
-    gtk_label_set_text (summary, text);
-    gtk_widget_set_sensitive (submit, n && !mounted->control.busy ());
+    const bool chosen = ingest::selection_summary (summary, selection);
+    gtk_widget_set_sensitive (submit, chosen && !mounted->control.busy ());
+  }
+
+  void
+  select (bool fresh)
+  {
+    ingest::select_files (selection, [this, fresh] (guint i)
+                            { return !fresh || !files[i].known; });
+    count ();
+  }
+
+  void
+  populate ()
+  {
+    std::ranges::sort (files,
+                       [this] (const auto &a, const auto &b)
+                         {
+                           return by_date && a.modified != b.modified
+                                      ? a.modified < b.modified
+                                      : a.path () < b.path ();
+                         });
+    if (descending)
+      std::ranges::reverse (files);
+    _set_files (selection, files);
+    gtk_widget_set_sensitive (GTK_WIDGET (all), !files.empty ());
+  }
+
+  void
+  filter ()
+  {
+    files.clear ();
+    for (const auto &file : listing)
+      if (!files::read (raw) || file.raw ())
+        files.push_back (file);
+    populate ();
+    select (files::read (only_new));
+  }
+
+  void
+  sort (bool modified)
+  {
+    descending = modified == by_date && !descending;
+    by_date = modified;
+    std::set<camera::object> chosen;
+    for (guint i = 0; i < files.size (); ++i)
+      if (gtk_selection_model_is_selected (selection, i))
+        chosen.insert (files[i].remote);
+    populate ();
+    ingest::select_files (selection, [&] (guint i)
+                            { return chosen.contains (files[i].remote); });
+    count ();
   }
 
   void
@@ -436,11 +494,32 @@ struct camera_mount::state::picker : std::enable_shared_from_this<picker>
   {
     if (!gtk_widget_is_sensitive (submit))
       return;
-    auto chosen = _selected (selection, files);
-    const auto total = chosen.size ();
-    mounted->control.download (std::move (chosen));
-    mounted->importing.emplace (total);
-    gtk_window_destroy (dialog.window);
+    try
+      {
+        auto chosen = _selected (selection, files);
+        const auto total = chosen.size ();
+        auto options = defaults ();
+        rules->apply (options);
+        options.raw_only = files::read (raw);
+        check_download_names (options, chosen.front ().remote.name);
+        rules->remember (options);
+        mounted->control.import_card (std::move (chosen), std::move (options),
+                                      schedule);
+        mounted->importing.emplace (total);
+        if (!rules->repeat ())
+          {
+            gtk_window_destroy (dialog.window);
+            return;
+          }
+        repeat = true;
+        gtk_widget_set_sensitive (GTK_WIDGET (dialog.body), false);
+        gtk_selection_model_unselect_all (selection);
+        count ();
+      }
+    catch (const std::exception &e)
+      {
+        dialog.error (e.what ());
+      }
   }
 
   void
@@ -448,8 +527,8 @@ struct camera_mount::state::picker : std::enable_shared_from_this<picker>
   {
     while (!previews.empty () && !previews.front ().picture)
       previews.pop_front ();
-    if (!previews.empty ())
-      mounted->control.thumbnail (files.at (previews.front ().index));
+    if (!previews.empty () && !mounted->control.busy ())
+      mounted->control.thumbnail (previews.front ().file);
     count ();
   }
 
@@ -458,14 +537,23 @@ struct camera_mount::state::picker : std::enable_shared_from_this<picker>
   {
     if (!r.completed)
       return;
+    if (repeat)
+      {
+        repeat = false;
+        gtk_toggle_button_set_active (all, false);
+        visible.clear ();
+        mounted->control.list (true);
+        return;
+      }
+    gtk_widget_set_sensitive (GTK_WIDGET (dialog.body), true);
     if (r.files)
       {
-        files = std::move (*r.files);
-        visible.resize (files.size ());
-        _set_files (selection, files);
-        gtk_selection_model_select_all (selection);
-        gtk_widget_set_sensitive (GTK_WIDGET (all), !files.empty ());
-        if (files.empty ())
+        const bool again = !listing.empty ();
+        listing = std::move (*r.files);
+        filter ();
+        if (again)
+          gtk_selection_model_unselect_all (selection);
+        if (listing.empty ())
           dialog.error (_ ("no files on the camera"));
       }
     else if (!previews.empty ())
@@ -494,9 +582,10 @@ struct camera_mount::state::picker : std::enable_shared_from_this<picker>
   void
   toggle (guint i, GtkToggleButton *eye)
   {
-    visible[i] = gtk_toggle_button_get_active (eye);
-    if (!visible[i])
+    const auto &file = files.at (i).remote;
+    if (!gtk_toggle_button_get_active (eye))
       {
+        visible.erase (file);
         if (!previews.empty ()
             && GTK_WIDGET (previews.front ().picture.get ())
                    == gtk_button_get_child (GTK_BUTTON (eye)))
@@ -507,7 +596,8 @@ struct camera_mount::state::picker : std::enable_shared_from_this<picker>
     auto *image = gtk_picture_new ();
     gtk_widget_set_size_request (image, 100, 75);
     gtk_button_set_child (GTK_BUTTON (eye), image);
-    previews.emplace_back (i, GTK_PICTURE (image));
+    visible.insert (file);
+    previews.emplace_back (file, GTK_PICTURE (image));
     if (previews.size () == 1)
       {
         gtk_widget_set_visible (GTK_WIDGET (dialog.feedback), false);
@@ -530,11 +620,27 @@ struct camera_mount::state::picker : std::enable_shared_from_this<picker>
   {
     const auto i = gtk_list_item_get_position (item);
     auto *row = GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 5));
+    const auto &file = files.at (i);
+    auto *check = gtk_label_new (file.known ? "✓" : " ");
+    gtk_widget_set_size_request (check, 14, -1);
+    gtk_box_append (row, check);
     auto *name = _label (row);
     gtk_widget_set_hexpand (GTK_WIDGET (name), true);
     gtk_label_set_ellipsize (name, PANGO_ELLIPSIZE_MIDDLE);
     gtk_label_set_text (name, gtk_string_object_get_string (GTK_STRING_OBJECT (
                                   gtk_list_item_get_item (item))));
+    auto *when = _label (row);
+    if (file.modified)
+      {
+        g_autoptr (GDateTime) local
+            = g_date_time_new_from_unix_local (*file.modified);
+        if (local)
+          {
+            g_autofree char *stamp = g_date_time_format (local, "%x %X");
+            gtk_label_set_text (when, stamp);
+          }
+      }
+    gtk_widget_set_size_request (GTK_WIDGET (when), 152, -1);
     auto *eye = eye_button (row);
     gtk_list_item_set_child (item, GTK_WIDGET (row));
     auto &handlers = gtk::attach<gtk::connections> (item);
@@ -559,7 +665,7 @@ struct camera_mount::state::picker : std::enable_shared_from_this<picker>
                           gtk_toggle_button_set_active (
                               eye, gtk_toggle_button_get_active (w));
                         }));
-    gtk_toggle_button_set_active (eye, visible[i]);
+    gtk_toggle_button_set_active (eye, visible.contains (file.remote));
   }
 
   void
@@ -568,24 +674,59 @@ struct camera_mount::state::picker : std::enable_shared_from_this<picker>
     gtk_window_set_default_size (dialog.window, 800, 600);
     gtk_widget_add_css_class (gtk_window_get_child (dialog.window),
                               "workspace");
-    const auto &target = *mounted->target;
-    auto *destination = files::text (
-        dialog.body, _ ("destination"),
-        _utf8 ((target.directory / target.subfolder ()).string ()));
-    gtk_editable_set_editable (GTK_EDITABLE (destination), false);
+    gtk_box_set_spacing (dialog.body, 8);
+    auto *options = _box (dialog.body);
+    only_new = files::toggle (options, _ (ingest::select_new.label),
+                              settings.get (ingest::select_new));
+    raw = files::toggle (options, _ (ingest::raw_only.label),
+                         settings.get (ingest::raw_only));
+    gtk_box_set_homogeneous (options, true);
+    links.push_back (gtk::connect (only_new, "toggled",
+                                   [this]
+                                     {
+                                       settings.set (ingest::select_new,
+                                                     files::read (only_new));
+                                       if (files::read (only_new))
+                                         select (true);
+                                     }));
+    links.push_back (gtk::connect (raw, "toggled",
+                                   [this]
+                                     {
+                                       settings.set (ingest::raw_only,
+                                                     files::read (raw));
+                                       filter ();
+                                     }));
     auto *head = _box (dialog.body);
-    auto *name = _label (head);
-    gtk_label_set_text (name, _ ("name"));
-    gtk_widget_add_css_class (GTK_WIDGET (name), "heading");
-    gtk_widget_set_hexpand (GTK_WIDGET (name), true);
+    gtk_widget_set_margin_top (GTK_WIDGET (head), 9);
+    auto *check = gtk_label_new ("✓");
+    gtk_widget_set_tooltip_text (
+        check, _ ("same filename and modification time as a previous import"));
+    gtk_box_append (head, check);
+    const auto weak = weak_from_this ();
+    const auto sort_by = [weak] (bool modified)
+      {
+        if (auto p = weak.lock ())
+          p->sort (modified);
+      };
+    auto *name
+        = files::button (head, _ ("name"), [sort_by] { sort_by (false); });
+    gtk_widget_set_hexpand (name, true);
+    auto *modified
+        = files::button (head, _ ("modified"), [sort_by] { sort_by (true); });
+    gtk_widget_set_size_request (modified, 152, -1);
+    gtk_widget_set_tooltip_text (
+        modified,
+        _ ("file modification time may differ from EXIF date and time"));
     all = eye_button (head);
     gtk_widget_set_sensitive (GTK_WIDGET (all), false);
-    links.push_back (gtk::connect (
-        all, "toggled",
-        [this]
-          {
-            visible.assign (files.size (), gtk_toggle_button_get_active (all));
-          }));
+    links.push_back (gtk::connect (all, "toggled",
+                                   [this]
+                                     {
+                                       visible.clear ();
+                                       if (gtk_toggle_button_get_active (all))
+                                         for (const auto &file : files)
+                                           visible.insert (file.remote);
+                                     }));
     auto *factory = gtk_signal_list_item_factory_new ();
     links.push_back (gtk::connect (
         factory, "bind",
@@ -609,10 +750,10 @@ struct camera_mount::state::picker : std::enable_shared_from_this<picker>
                                        accept ();
                                      }));
 
+    rules.emplace (dialog.body, settings);
     auto *buttons = dialog.buttons;
     gtk_widget_set_halign (GTK_WIDGET (buttons), GTK_ALIGN_FILL);
     auto *cancel = gtk_widget_get_first_child (GTK_WIDGET (buttons));
-    const auto weak = weak_from_this ();
     files::button (buttons, _ ("select all"),
                    [weak]
                      {
@@ -624,6 +765,12 @@ struct camera_mount::state::picker : std::enable_shared_from_this<picker>
                      {
                        if (auto p = weak.lock ())
                          gtk_selection_model_unselect_all (p->selection);
+                     });
+    files::button (buttons, _ ("select new"),
+                   [weak]
+                     {
+                       if (auto p = weak.lock ())
+                         p->select (true);
                      });
     gtk_widget_set_hexpand (GTK_WIDGET (summary), true);
     gtk_box_append (buttons, GTK_WIDGET (summary));
@@ -638,25 +785,37 @@ struct camera_mount::state::picker : std::enable_shared_from_this<picker>
     gtk_window_set_default_widget (dialog.window, submit);
     links.push_back (
         gtk::connect (selection, "selection-changed", [this] { count (); }));
-    bind_input (GTK_WIDGET (dialog.window),
-                { .key =
-                      [weak] (guint key, GdkModifierType)
-                    {
-                      if (key == GDK_KEY_Escape)
-                        {
-                          if (auto p = weak.lock ())
-                            gtk_window_close (p->dialog.window);
-                          return true;
-                        }
-                      if (key != GDK_KEY_Return && key != GDK_KEY_KP_Enter)
-                        return false;
-                      if (auto p = weak.lock ())
-                        p->accept ();
-                      return true;
-                    },
-                  .capture = true });
+    const auto key = [weak] (guint key, GdkModifierType)
+      {
+        if (key == GDK_KEY_Escape)
+          {
+            if (auto p = weak.lock ())
+              gtk_window_close (p->dialog.window);
+            return true;
+          }
+        if (key != GDK_KEY_Return && key != GDK_KEY_KP_Enter)
+          return false;
+        if (auto p = weak.lock ())
+          p->accept ();
+        return true;
+      };
+    // accept before a list row or checkbox consumes Return, but let
+    // variable completion in an entry handle Return and Escape first
+    bind_input (
+        GTK_WIDGET (dialog.window),
+        { .key =
+              [w = dialog.window, key] (guint code, GdkModifierType mods)
+            {
+              return !GTK_IS_EDITABLE (gtk_window_get_focus (w))
+                     && key (code, mods);
+            },
+          .capture = true });
+    for (auto *entry : rules->entries ())
+      bind_input (
+          GTK_WIDGET (gtk_editable_get_delegate (GTK_EDITABLE (entry))),
+          { .key = key, .capture = true });
     gtk_label_set_text (summary, _ ("loading images..."));
-    mounted->control.list ();
+    mounted->control.list (true);
     gtk_window_present (dialog.window);
     gtk_window_set_focus (dialog.window, nullptr);
   }
@@ -683,12 +842,19 @@ camera_mount::available () const
 bool
 camera_mount::ready () const
 {
-  return data->control.connected () && data->caps.capture;
+  return data->control.connected () && data->target;
+}
+
+bool
+camera_mount::needs_destination () const
+{
+  return data->control.connected () && data->caps.capture && !data->target;
 }
 
 void
-camera_mount::import_panel (GtkBox *parent,
+camera_mount::import_panel (GtkBox *parent, settings_store &settings,
                             std::function<import_options ()> options,
+                            camera::card_submit schedule,
                             std::function<void ()> enter)
 {
   struct pick
@@ -712,7 +878,7 @@ camera_mount::import_panel (GtkBox *parent,
       gtk_widget_set_visible (shoot, mounted && s.caps.capture);
       gtk_widget_set_visible (list, mounted);
       gtk_widget_set_sensitive (list, ready && !chooser);
-      gtk_widget_set_sensitive (shoot, ready);
+      gtk_widget_set_sensitive (shoot, ready && s.target);
     }
     void
     show (const state &s, camera::report reply)
@@ -768,8 +934,12 @@ camera_mount::import_panel (GtkBox *parent,
           [options] (state &s, pick &p)
             {
               s.selected = files::read (p.devices);
-              s.control.connect (s.cameras.at (s.selected),
-                                 preferences::load ().initial (options ()));
+              s.control.mount (s.cameras.at (s.selected),
+                               [settings = options ()] () mutable
+                                 {
+                                   return preferences::load ().initial (
+                                       std::move (settings));
+                                 });
             }));
   const auto dismissed = bind (
       [] (state &s, pick &p)
@@ -781,10 +951,11 @@ camera_mount::import_panel (GtkBox *parent,
   ui.list = files::button (
       box, _ (state::picker::title),
       bind (
-          [dismissed] (state &s, pick &p)
+          [dismissed, &settings, options, schedule] (state &s, pick &p)
             {
               auto *parent = GTK_WINDOW (gtk_widget_get_root (p.list));
-              p.chooser = std::make_shared<state::picker> (s, parent);
+              p.chooser = std::make_shared<state::picker> (s, parent, settings,
+                                                           options, schedule);
               p.chooser->links.push_back (
                   gtk::connect (p.chooser->dialog.window, "unmap", dismissed));
               p.chooser->build ();
@@ -846,7 +1017,7 @@ struct tether_view::state : std::enable_shared_from_this<state>
   host callbacks;
   std::vector<camera::address> cameras;
   std::vector<camera::property> properties;
-  std::vector<camera::object> objects;
+  std::vector<camera::card_file> objects;
   camera::capabilities caps{};
   std::map<std::string, std::string> pinned;
   pointer_sample pressed{};
@@ -1849,7 +2020,7 @@ struct tether_view::state : std::enable_shared_from_this<state>
                              throw std::invalid_argument (
                                  _ ("stop live view before previewing files"));
                            s.control.thumbnail (
-                               _selected (s.card, s.objects).front ());
+                               _selected (s.card, s.objects).front ().remote);
                            if (s.still)
                              s.still->cancel ();
                            s.still.reset ();

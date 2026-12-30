@@ -71,7 +71,7 @@ target_link_libraries(dt_variable_completion PUBLIC dt_input)
 
 add_library(dt_files STATIC gui/import_metadata.cc gui/profile_fields.cc
   libs/export.cc libs/export_metadata.cc)
-target_link_libraries(dt_files PUBLIC dt_import dt_batch dt_dialogs dt_transfer dt_theme dt_input PRIVATE dt_variable_completion dt_bauhaus)
+target_link_libraries(dt_files PUBLIC dt_import dt_batch dt_dialogs dt_transfer dt_theme dt_input PRIVATE dt_variable_completion dt_bauhaus dt_settings)
 
 add_library(dt_map STATIC views/map.cc libs/geotagging.cc)
 target_link_libraries(dt_map PUBLIC dt_catalog_history dt_geography dt_input dt_paint dt_transfer dt_dialogs dt_thumbtable dt_files

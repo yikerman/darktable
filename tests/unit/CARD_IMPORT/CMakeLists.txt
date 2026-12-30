@@ -1,0 +1,5 @@
+dt_gtk_test(CARD_IMPORT import.cc)
+if(BUILD_DESKTOP)
+  dt_desktop(test_CARD_IMPORT)
+  dt_gtk_run(CARD_IMPORT_2X env GDK_SCALE=2 $<TARGET_FILE:test_CARD_IMPORT>)
+endif()

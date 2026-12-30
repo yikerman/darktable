@@ -11,7 +11,6 @@
 #include "ui/gui/preferences_dialogs.hpp"
 #include "ui/gui/presenter.hpp"
 #include "ui/libs/file_jobs.hpp"
-#include "ui/panels/variables.hpp"
 
 #include <algorithm>
 #include <glib/gi18n.h>
@@ -32,15 +31,6 @@ const setting<int> height{
 const setting<int> split{
   "ui_last", "import_dialog_paned_pos", N_ ("folders"), 212, 0, 16384
 };
-const setting<bool> keep_open{ "ui_last", "import_keep_open",
-                               N_ ("keep this window open") };
-const setting<bool> naming{ "ui_last", "session_expander_import",
-                            N_ ("naming rules") };
-const setting<std::string> jobcode{ "ui_last", "import_jobcode",
-                                    N_ ("import job"), "no_name" };
-const setting<std::string> date{ "ui_last", "import_datetime_override",
-                                 N_ ("override today's date") };
-
 struct preview
 {
   GtkPicture *image;
@@ -103,9 +93,8 @@ struct browser_window
   GtkLabel *summary = GTK_LABEL (gtk_label_new (nullptr));
   GtkWidget *submit = nullptr;
   GtkCheckButton *only_new = nullptr, *recursive_check = nullptr,
-                 *raw = nullptr, *original = nullptr, *keep = nullptr;
-  GtkEntry *job_name = nullptr, *override_time = nullptr, *root = nullptr,
-           *pattern = nullptr, *name = nullptr;
+                 *raw = nullptr;
+  std::optional<copy_controls> rules;
   bool by_date = true, descending = false;
   GtkToggleButton *thumbs = nullptr;
   std::vector<import_candidate> files{};
@@ -128,26 +117,15 @@ struct browser_window
   void
   count ()
   {
-    g_autoptr (GtkBitset) selected
-        = gtk_selection_model_get_selection (selection);
-    const std::size_t n = gtk_bitset_get_size (selected);
-    g_autofree char *text
-        = g_strdup_printf (ngettext ("%zu image out of %zu selected",
-                                     "%zu images out of %zu selected", n),
-                           n, files.size ());
-    gtk_label_set_text (summary, text);
-    gtk_widget_set_sensitive (submit, n != 0);
+    gtk_widget_set_sensitive (submit, selection_summary (summary, selection));
   }
 
   void
   select (bool fresh)
   {
-    g_autoptr (GtkBitset) picked = gtk_bitset_new_empty ();
-    g_autoptr (GtkBitset) all = gtk_bitset_new_range (0, files.size ());
-    for (std::size_t i = 0; i < files.size (); ++i)
-      if (!initial.empty () || !fresh || !files[i].known)
-        gtk_bitset_add (picked, i);
-    gtk_selection_model_set_selection (selection, picked, all);
+    select_files (
+        selection, [this, fresh] (guint i)
+          { return !initial.empty () || !fresh || !files[i].known; });
     count ();
   }
 
@@ -185,12 +163,8 @@ struct browser_window
     if (descending)
       std::ranges::reverse (files);
     populate ();
-    g_autoptr (GtkBitset) picked = gtk_bitset_new_empty ();
-    g_autoptr (GtkBitset) all = gtk_bitset_new_range (0, files.size ());
-    for (std::size_t i = 0; i < files.size (); ++i)
-      if (selected.contains (files[i].path))
-        gtk_bitset_add (picked, i);
-    gtk_selection_model_set_selection (selection, picked, all);
+    select_files (selection,
+                  [&] (guint i) { return selected.contains (files[i].path); });
   }
 
   void
@@ -266,31 +240,14 @@ struct browser_window
             }
         if (paths.empty ())
           return;
-        if (copy)
+        if (rules)
           {
-            options.jobcode = read (job_name);
-            options.base_pattern = read (root);
-            options.subdirectory = read (pattern);
-            options.original_name = read (original);
-            options.filename = read (name);
-            if (auto time = read (override_time); !time.empty ())
-              options.environment.time = import_datetime (time);
-            if (options.base_pattern->empty ())
-              throw std::invalid_argument (_ ("select a destination folder"));
-            settings.set (jobcode, options.jobcode);
-            settings.set (date, std::string{});
-            settings.set (base, *options.base_pattern);
-            settings.set (folder, options.subdirectory);
-            settings.set (filename, read (name));
-            settings.set (keep_name, read (original));
-            settings.set (keep_open, read (keep));
+            rules->apply (options);
+            rules->remember (options);
           }
         import_files (d, std::move (paths), options, !copy);
-        if (copy && read (keep))
-          {
-            gtk_editable_set_text (GTK_EDITABLE (override_time), "");
-            gtk_selection_model_unselect_all (selection);
-          }
+        if (rules && rules->repeat ())
+          gtk_selection_model_unselect_all (selection);
         else
           gtk_window_destroy (dialog.window);
       }
@@ -394,36 +351,6 @@ struct browser_window
   }
 
   void
-  rules (GtkBox *box)
-  {
-    compact (box, true);
-    job_name = text (box, _ (jobcode.label), settings.get (jobcode));
-    auto *body = group (box, _ (naming.label), settings.get (naming));
-    auto *fold = GTK_EXPANDER (gtk_widget_get_last_child (GTK_WIDGET (box)));
-    links.push_back (gtk::connect (
-        fold, "notify::expanded",
-        [this, fold]
-          {
-            settings.set (naming, bool (gtk_expander_get_expanded (fold)));
-          }));
-    override_time = text (body, _ (date.label), settings.get (date));
-    gtk_entry_set_placeholder_text (override_time, _ ("YYYY:MM:DD hh:mm:ss"));
-    root = path (body, _ (base.label), file_choice::folder,
-                 settings.get (base));
-    pattern = text (body, _ (folder.label), settings.get (folder));
-    original = toggle (body, _ (keep_name.label), settings.get (keep_name));
-    name = text (body, _ (filename.label), settings.get (filename));
-    for (auto *entry : { root, pattern, name })
-      complete_variables (entry);
-    g_object_bind_property (
-        original, "active", gtk_widget_get_parent (GTK_WIDGET (name)),
-        "visible",
-        GBindingFlags (G_BINDING_SYNC_CREATE | G_BINDING_INVERT_BOOLEAN));
-    keep = toggle (box, _ (keep_open.label), settings.get (keep_open));
-    gtk_widget_set_halign (GTK_WIDGET (keep), GTK_ALIGN_END);
-  }
-
-  void
   build ()
   {
     gtk_widget_add_css_class (gtk_window_get_child (dialog.window),
@@ -454,7 +381,7 @@ struct browser_window
     raw = toggle (row, _ (raw_only.label), settings.get (raw_only));
     table (box);
     if (copy)
-      rules (box);
+      rules.emplace (box, settings);
     auto *buttons = dialog.buttons;
     gtk_widget_set_halign (GTK_WIDGET (buttons), GTK_ALIGN_FILL);
     auto *cancel = gtk_widget_get_first_child (GTK_WIDGET (buttons));

@@ -110,9 +110,23 @@ main ()
       gtk_test_widget_wait_for_draw (body);
       auto *target
           = find (body, [] (GtkWidget *w) { return GTK_IS_ENTRY (w); });
-      check (target && !gtk_editable_get_editable (GTK_EDITABLE (target)));
-      check (gtk_editable_get_text (GTK_EDITABLE (target))
-             == paths.output / "card_studio");
+      check (target && gtk_editable_get_editable (GTK_EDITABLE (target)));
+      check (std::string_view (gtk_editable_get_text (GTK_EDITABLE (target)))
+             == "no_name");
+      auto *rules
+          = find (body, [] (GtkWidget *w) { return GTK_IS_EXPANDER (w); });
+      check (rules);
+      gtk_expander_set_expanded (GTK_EXPANDER (rules), true);
+      for (const auto &value :
+           { paths.output.string (), std::string ("card_$(JOBCODE)") })
+        check (find (rules,
+                     [&] (GtkWidget *w)
+                       {
+                         return GTK_IS_ENTRY (w)
+                                && gtk_editable_get_text (GTK_EDITABLE (w))
+                                       == value;
+                       }));
+      gtk_expander_set_expanded (GTK_EXPANDER (rules), false);
       return body;
     };
 
@@ -137,9 +151,9 @@ main ()
   g_signal_emit_by_name (_eye (first), "clicked");
   check (source->entered.try_acquire_for (2s));
   check (!gtk_widget_is_sensitive (button (dialog, title)));
-  check (gtk_selection_model_is_selected (selected, 0)
+  check (!gtk_selection_model_is_selected (selected, 0)
          && !gtk_selection_model_is_selected (selected, 1)
-         && !gtk_selection_model_is_selected (selected, 2));
+         && gtk_selection_model_is_selected (selected, 2));
   gtk_selection_model_select_item (selected, 1, true);
   source->proceed.release ();
   wait ([&] { return _image (first); });
@@ -184,7 +198,7 @@ main ()
   dialog = open ();
   list = find (dialog, [] (GtkWidget *w) { return GTK_IS_LIST_VIEW (w); });
   selected = gtk_list_view_get_model (GTK_LIST_VIEW (list));
-  gtk_selection_model_unselect_item (selected, 0);
+  gtk_selection_model_unselect_item (selected, 2);
   check (gtk_widget_grab_focus (list));
   stale = gtk::hold (button (dialog, title));
   std::vector<std::string> views;
@@ -198,6 +212,7 @@ main ()
   _key ("Return");
   wait ([] { return !window (title); });
   g_signal_emit_by_name (stale.get (), "clicked");
+  wait ([&] { return source->downloaded == 5; });
   check (source->entered.try_acquire_for (2s));
   check (!gtk_widget_is_sensitive (button (root, "tethered shoot")));
   send ("windowfocus --sync key t F8 l F8");
@@ -207,7 +222,7 @@ main ()
   check (views.at (0) == "lighttable" && views.at (1) == "lighttable");
   check (posted (d, "camera import in progress"));
   const auto receipt
-      = "2/2 imported to " + (paths.output / "card_studio").string ();
+      = "2/2 imported to " + (paths.output / "card_no_name").string ();
   wait ([&] { return posted (d, receipt); });
   check (d.messages ().history ().back ().text == receipt);
   check (d.messages ().history ().back ().level == severity::note);
@@ -218,7 +233,7 @@ main ()
           = source_versions (d.store (), camera::test::swatch (color).id ());
       check (ids.size () == 1);
       const auto saved = version_location (d.store (), ids.front ());
-      check (saved && saved->parent_path () == paths.output / "card_studio");
+      check (saved && saved->parent_path () == paths.output / "card_no_name");
     }
   check (
       source_versions (d.store (), camera::test::swatch (50).id ()).empty ());
@@ -246,6 +261,7 @@ main ()
   dialog = open ();
   source->block_file = true;
   click (dialog, title);
+  wait ([&] { return source->downloaded == 11; });
   check (source->entered.try_acquire_for (2s));
   press ("unmount camera");
   check (posted (d, "camera import canceled"));

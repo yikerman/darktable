@@ -6,6 +6,7 @@
 */
 
 #include "session/camera_session.hpp"
+#include "core/contract.hpp"
 #include "session/prepare_import.h"
 
 #include <algorithm>
@@ -122,11 +123,25 @@ _bind (destination next)
   return std::make_shared<const destination> (std::move (next));
 }
 
+session::session (address id, std::unique_ptr<device> camera)
+    : id (std::move (id)), camera (std::move (camera))
+{
+}
+
 session::session (address id, std::unique_ptr<device> camera,
                   destination settings)
-    : id (std::move (id)), camera (std::move (camera)),
-      active (_bind (std::move (settings)))
+    : session (std::move (id), std::move (camera))
 {
+  prepare_capture (std::move (settings));
+}
+
+void
+session::prepare_capture (destination settings)
+{
+  pre (!active);
+  if (!supports ().capture)
+    throw std::invalid_argument (_ ("camera does not support tethering"));
+  active = _bind (std::move (settings));
 }
 
 static fs::path
@@ -160,6 +175,8 @@ void
 session::start (destination next, std::stop_token stop)
 {
   check_canceled (stop);
+  if (!active)
+    throw std::invalid_argument (_ ("no capture session"));
   auto target = _bind (std::move (next));
   auto path = _open_folder (*target);
   check_canceled (stop);
@@ -238,16 +255,76 @@ session::preview (std::stop_token stop)
   return camera->preview (stop);
 }
 
+static std::string
+_extension (const fs::path &path)
+{
+  auto suffix = path.extension ().string ();
+  std::ranges::transform (suffix, suffix.begin (),
+                          [] (unsigned char c) { return std::tolower (c); });
+  return suffix;
+}
+
+bool
+card_file::raw () const
+{
+  return raw_extension (_extension (remote.name));
+}
+
+static arrival
+_admit (catalog_store &store, const object &file, fs::path path,
+        const pinned_source &original, const import_options &settings,
+        const std::string &jobcode, bool card)
+{
+  try
+    {
+      import_assets assets{ &store };
+      auto photo = prepare_photo_import (read_import_file (path), settings, {},
+                                         &assets);
+      if (photo.defaults->source != original.id ())
+        throw std::runtime_error ("transferred file changed");
+      photo.initial.metadata["jobcode"] = jobcode;
+      if (card && file.name != path.filename ())
+        photo.initial.metadata.try_emplace ("preserved_filename", file.name);
+      edit_events events;
+      const auto version
+          = import_photos (store, events, std::span{ &photo, 1 }).front ();
+      return { file, std::move (path), version };
+    }
+  catch (const std::exception &e)
+    {
+      throw std::runtime_error (
+          std::format ("camera file saved at {} but not imported - {}",
+                       path.string (), e.what ()));
+    }
+}
+
+arrival
+session::receive (catalog_store &store, const card_file &file,
+                  download_batch &batch, std::stop_token stop)
+{
+  _component (file.remote.name);
+  if (batch.settings.raw_only && !file.raw ())
+    return { file.remote, {}, {} };
+  check_canceled (stop);
+  const auto original = camera->download (file.remote, false, stop);
+  if (std::holds_alternative<resolved_source> (
+          resolve_source (store, original.id ())))
+    return { file.remote, {}, {} };
+  const auto path = batch.save (store, file.path (), original);
+  return _admit (store, file.remote, path, original, batch.settings,
+                 batch.settings.jobcode, true);
+}
+
 arrival
 session::receive (catalog_store &store, const object &file,
                   std::stop_token stop)
 {
+  if (!active)
+    throw std::invalid_argument (_ ("no capture session"));
   const auto &output = *active;
   _component (file.name);
   const fs::path name (file.name);
-  auto extension = name.extension ().string ();
-  std::ranges::transform (extension, extension.begin (),
-                          [] (unsigned char c) { return std::tolower (c); });
+  const auto extension = _extension (name);
   if ((output.defaults.ignore_jpeg
        && (extension == ".jpg" || extension == ".jpeg"))
       || (output.defaults.raw_only && !raw_extension (extension)))
@@ -310,25 +387,8 @@ session::receive (catalog_store &store, const object &file,
   last_stem = stem;
   extensions.insert (extension);
 
-  try
-    {
-      import_assets assets{ &store };
-      auto photo = prepare_photo_import (read_import_file (path),
-                                         output.defaults, {}, &assets);
-      if (photo.defaults->source != original.id ())
-        throw std::runtime_error ("transferred file changed");
-      photo.initial.metadata["jobcode"] = output.jobcode;
-      edit_events events;
-      const auto version
-          = import_photos (store, events, std::span{ &photo, 1 }).front ();
-      return { file, std::move (path), version };
-    }
-  catch (const std::exception &e)
-    {
-      throw std::runtime_error (
-          std::format ("camera file saved at {} but not imported - {}",
-                       path.string (), e.what ()));
-    }
+  return _admit (store, file, std::move (path), original, output.defaults,
+                 output.jobcode, false);
 }
 
 static std::vector<std::string>
@@ -388,9 +448,9 @@ void
 session::capture (catalog_store &store, const sequence &shots,
                   const notification &report, std::stop_token stop)
 {
-  if (!supports ().capture || shots.key.empty () || shots.count < 1
-      || shots.count > 9999 || shots.brackets < 0 || shots.brackets > 5
-      || shots.step < 1 || shots.step > 9 || shots.delay.count () < 0
+  if (!active || shots.key.empty () || shots.count < 1 || shots.count > 9999
+      || shots.brackets < 0 || shots.brackets > 5 || shots.step < 1
+      || shots.step > 9 || shots.delay.count () < 0
       || shots.delay > std::chrono::seconds (60))
     throw std::invalid_argument (
         "invalid capture sequence or unavailable shutter");

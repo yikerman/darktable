@@ -27,7 +27,10 @@ public:
                 std::function<void (const std::string &)> remember = {});
   bool available () const;
   bool ready () const;
-  void import_panel (GtkBox *parent, std::function<import_options ()> options,
+  bool needs_destination () const;
+  void import_panel (GtkBox *parent, settings_store &settings,
+                     std::function<import_options ()> options,
+                     camera::card_submit schedule,
                      std::function<void ()> enter);
 
 private:

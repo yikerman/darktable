@@ -147,9 +147,13 @@ _tether (desk &owner, view_spec::enter enter)
   auto service = _cameras (owner);
   if (!service || !service->ready ())
     {
-      owner.report (_ ("camera with tethering support is not connected or not "
-                       "mounted in the import module"),
-                    severity::warning);
+      owner.report (
+          service && service->needs_destination ()
+              ? _ ("set a valid capture destination and remount to use "
+                   "tethering")
+              : _ ("camera with tethering support is not connected or not "
+                   "mounted in the import module"),
+          severity::warning);
       return false;
     }
   return enter (
@@ -254,7 +258,27 @@ attach_cameras (desk &d, GtkBox *panel)
 {
   if (auto service = _cameras (d); service && service->available ())
     service->import_panel (
-        panel, [&d] { return _capture_defaults (d); },
+        panel, d.settings (), [&d] { return _capture_defaults (d); },
+        [&d] (camera::card_work work,
+              std::function<void (camera::report)> finish)
+          {
+            const auto id = d.jobs ().start (
+                _ ("copy & import from camera"),
+                [work = std::move (work)] (std::stop_token stop,
+                                           job_progress &) mutable
+                  { return work (stop); },
+                [finish = std::move (finish)] (
+                    std::optional<camera::report> report, bool canceled)
+                  {
+                    auto result = report ? std::move (*report)
+                                         : camera::report{ .completed = true };
+                    result.canceled |= canceled;
+                    finish (std::move (result));
+                    return job_report{};
+                  },
+                job_scope::catalog, job_kind::import);
+            return [&d, id] { d.jobs ().cancel (id); };
+          },
         [&d] { d.run ("view/tethering"); });
 }
 

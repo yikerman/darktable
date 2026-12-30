@@ -117,8 +117,27 @@ _frames (const cases::profile &paths)
   link.list ();
   wait ([] (const report &r) { return r.files && r.files->size () == 3; });
   link.disconnect ();
+  data->features = {};
+  link.connect (where, { paths.output, "no shutter" });
+  const auto limit = std::chrono::steady_clock::now () + 2s;
+  report rejected;
+  while (!rejected.completed && std::chrono::steady_clock::now () < limit)
+    {
+      rejected = link.poll ();
+      std::this_thread::sleep_for (1ms);
+    }
+  _require (!rejected.error.empty () && !link.connected ());
+  data->event_ready = true;
+  link.mount (where, [] () -> destination
+                { throw std::runtime_error ("unexpected capture settings"); });
+  wait ([] (const report &r)
+          { return r.opened && !r.opened->capture && !r.target; });
+  link.list (true);
+  wait ([] (const report &r) { return r.files.has_value (); });
+  _require (data->event_ready && data->downloaded == 0);
+  link.disconnect ();
   queue.drain ();
-  _require (data->closed == 2);
+  _require (data->closed == 4);
 }
 
 static void
@@ -180,6 +199,137 @@ _destinations (const cases::profile &paths)
             && !std::filesystem::exists (path));
 }
 
+static void
+_card_copy (const cases::profile &paths)
+{
+  namespace fs = std::filesystem;
+  const auto root = paths.output / "separate";
+  catalog_store store (paths.home / "separate.db");
+  auto source = std::make_shared<state> ();
+  session shots (where, simulated (source).connect (where, {}),
+                 { root, "press" });
+  const auto active = shots.target ();
+  arrival photo;
+  const auto note = [&] (arrival file) { photo = std::move (file); };
+  shots.capture (store, { "first" }, note, {});
+  _require (photo.version && photo.path == root / "press/press_0001.ppm");
+
+  download_batch batch{ { .ignore_jpeg = true,
+                          .copy_to = root,
+                          .jobcode = "card",
+                          .subdirectory = "$(YEAR)_$(JOBCODE)",
+                          .filename
+                          = "$(FILE_NAME)_$(SEQUENCE).$(FILE_EXTENSION)",
+                          .raw_only = true,
+                          .original_name = true } };
+  batch.settings.environment.time = "2024-02-29T11:00:00Z";
+  const auto card = root / "2024_card";
+  const card_file jpeg{ { "/DCIM", "photo.JPG" } };
+  const card_file other{ { "/DCIM", "other.ppm" }, 123 };
+  _require (!shots.receive (store, jpeg, batch, {}).version);
+  _require (source->downloaded == 1 && !fs::exists (card));
+  batch.settings.raw_only = false;
+  std::stop_source stop;
+  stop.request_stop ();
+  _require (_rejects<job_canceled> (
+      [&] { shots.receive (store, jpeg, batch, stop.get_token ()); }));
+  _require (source->downloaded == 1 && !fs::exists (card));
+  fs::create_directories (card);
+  copy_original (card / "photo.JPG", swatch (79));
+  const auto first = shots.receive (store, jpeg, batch, {});
+  _require (first.version && first.path == card / "photo_0001.JPG");
+  _require (pinned_source::read (first.path) == swatch (120)
+            && pinned_source::read (card / "photo.JPG") == swatch (79));
+  const auto saved = read_facts (store, *first.version);
+  _require (saved.metadata.at ("preserved_filename") == "photo.JPG"
+            && saved.metadata.at ("jobcode") == "card");
+  _require (!shots.receive (store, jpeg, batch, {}).version);
+  fs::rename (first.path, card / "offline.JPG");
+  const auto recovered = shots.receive (store, jpeg, batch, {});
+  _require (recovered.version
+            && pinned_source::read (recovered.path) == swatch (120));
+
+  batch.settings.original_name = false;
+  batch.settings.filename = "fixed.ppm";
+  batch.settings.metadata["preserved_filename"] = "camera negative";
+  copy_original (card / "fixed.ppm", swatch (80));
+  const auto second = shots.receive (store, other, batch, {});
+  _require (second.version && second.path == card / "fixed_01.ppm");
+  _require (pinned_source::read (second.path) == swatch (180)
+            && pinned_source::read (card / "fixed.ppm") == swatch (80));
+  _require (
+      read_facts (store, *second.version).metadata.at ("preserved_filename")
+      == "camera negative");
+
+  shots.capture (store, { "second" }, note, {});
+  _require (shots.target () == active && photo.version
+            && photo.path == root / "press/press_0002.ppm"
+            && pinned_source::read (photo.path) == swatch (2));
+  const auto damaged
+      = pinned_source (std::array<std::uint8_t, 4>{ 0, 1, 2, 3 });
+  source->image = [damaged] (const object &, bool) { return damaged; };
+  batch.settings.original_name = true;
+  _require (_rejects<std::runtime_error> (
+      [&] { shots.receive (store, { { "/DCIM", "bad.ppm" } }, batch, {}); }));
+  _require (pinned_source::read (card / "bad.ppm") == damaged
+            && source_versions (store, damaged.id ()).empty ());
+}
+
+static void
+_companions (const cases::profile &paths)
+{
+  catalog_store store (paths.home / "companions.db");
+  auto source = std::make_shared<state> ();
+  source->image = [] (const object &file, bool)
+    {
+      return swatch (file.name == "pair.crw"   ? 91
+                     : file.name == "pair.jpg" ? 92
+                                               : 93);
+    };
+  session shots (where, simulated (source).connect (where, {}),
+                 { paths.output });
+  const auto root = paths.output / "pairs";
+  std::filesystem::create_directories (root / "0000");
+  const auto previous = root / "0000/0001.jpg";
+  copy_original (previous, swatch (90));
+  edit_events events;
+  const auto old
+      = import_photos (store, events,
+                       prepare_imports ({ previous }, {}, {}).photos)
+            .front ();
+  download_batch batch{ { .copy_to = root,
+                          .subdirectory = "$(SEQUENCE)",
+                          .filename = "$(SEQUENCE).$(FILE_EXTENSION)" } };
+  const card_file raw{ { "/D", "pair.crw" } }, jpeg{ { "/D", "pair.jpg" } },
+      last{ { "/D", "third.jpg" } };
+  for (const auto &file : { raw, jpeg, last })
+    batch.select (file.path ());
+  auto a = shots.receive (store, raw, batch, {});
+  auto b = shots.receive (store, jpeg, batch, {});
+  auto c = shots.receive (store, last, batch, {});
+  _require (a.version && b.version && c.version && source->downloaded == 3);
+  _require (a.path == root / "0000/0002.crw"
+            && b.path == root / "0000/0002.jpg"
+            && c.path == root / "0002/0003.jpg");
+  _require (pinned_source::read (previous) == swatch (90));
+  const auto group = read_place (store, *a.version)->group;
+  _require (group == read_place (store, *b.version)->group
+            && group != read_place (store, old)->group);
+
+  download_batch keep{
+    { .copy_to = root, .filename = "bad/name", .original_name = true }
+  };
+  check_download_names (keep.settings, "free.jpg");
+  const auto kept = keep.save (store, "/D/free.jpg", swatch (94));
+  _require (kept == root / "free.jpg");
+  _require (_rejects<std::invalid_argument> (
+      [&] { keep.save (store, "/B/free.jpg", swatch (95)); }));
+  _require (pinned_source::read (kept) == swatch (94));
+  keep.settings.original_name = false;
+  _require (_rejects<std::invalid_argument> (
+      [&] { check_download_names (keep.settings, "free.jpg"); }));
+}
+
 int
 main ()
 {
@@ -187,6 +337,8 @@ main ()
   catalog_store store (paths.database);
   _frames (paths);
   _destinations (paths);
+  _card_copy (paths);
+  _companions (paths);
   auto data = std::make_shared<state> ();
   const auto provider = simulated (data);
   _require (bool (gphoto ().detect) == bool (DT_TEST_CAMERA));

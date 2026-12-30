@@ -10,6 +10,8 @@
 #include "core/source.h"
 #include "core/work_queue.h"
 
+#include <cstdint>
+#include <optional>
 #include <stdexcept>
 #include <string>
 
@@ -25,6 +27,21 @@ struct object
 {
   std::string folder, name;
   auto operator<=> (const object &) const = default;
+};
+
+struct card_file
+{
+  object remote;
+  std::optional<std::int64_t> modified{}; // camera time in Unix seconds
+  bool known = false;
+
+  std::string
+  path () const
+  {
+    return (remote.folder == "/" ? remote.folder : remote.folder + "/")
+           + remote.name;
+  }
+  bool raw () const;
 };
 
 using value = std::variant<std::string, bool, float, int>;
@@ -64,7 +81,7 @@ struct device
   virtual object capture (std::stop_token stop) = 0;
   virtual void keep_alive (std::stop_token stop) = 0;
   virtual event listen (std::stop_token stop) = 0;
-  virtual std::vector<object> files (std::stop_token stop) = 0;
+  virtual std::vector<card_file> files (std::stop_token stop) = 0;
   virtual pinned_source download (const object &file, bool thumbnail,
                                   std::stop_token stop) = 0;
   virtual pinned_source preview (std::stop_token stop) = 0;

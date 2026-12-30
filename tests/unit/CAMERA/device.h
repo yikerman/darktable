@@ -39,6 +39,10 @@ struct state
   std::binary_semaphore entered{ 0 }, proceed{ 0 };
   std::string program = "M", shutter = "1/500", iso = "100";
   std::vector<std::string> captured;
+  std::vector<card_file> files{ { button },
+                                { { "/DCIM", "other.ppm" } },
+                                { { "/DCIM", "external.ppm" } } };
+  std::function<pinned_source (const object &, bool)> image{};
   std::function<void ()> before_shutter{}, after_transfer{};
   void
   wait ()
@@ -129,10 +133,10 @@ struct simulation final : device
     return {};
   }
 
-  std::vector<object>
+  std::vector<card_file>
   files (std::stop_token) override
   {
-    return { button, { "/DCIM", "other.ppm" }, { "/DCIM", "external.ppm" } };
+    return s->files;
   }
 
   pinned_source
@@ -145,11 +149,12 @@ struct simulation final : device
     if (s->block_file.exchange (false))
       s->wait ();
     const auto payload
-        = swatch (thumbnail                   ? 50
-                  : f.name == "external.ppm"  ? 222
-                  : f.name == "other.ppm"     ? 180
-                  : f.name.ends_with (".JPG") ? 120
-                                              : s->clicks.load ());
+        = s->image ? s->image (f, thumbnail)
+                   : swatch (thumbnail                   ? 50
+                             : f.name == "external.ppm"  ? 222
+                             : f.name == "other.ppm"     ? 180
+                             : f.name.ends_with (".JPG") ? 120
+                                                         : s->clicks.load ());
     if (s->after_transfer)
       s->after_transfer ();
     return payload;

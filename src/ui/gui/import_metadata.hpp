@@ -9,8 +9,10 @@
 
 #include "session/jobs/export_batch.h"
 #include "session/jobs/film_jobs.hpp"
+#include "ui/gtk_ffi.hpp"
 #include "ui/gui/desktop/transfer.h"
 #include "ui/gui/settings.hpp"
+#include <array>
 #include <glib/gi18n.h>
 #include <utility>
 
@@ -54,6 +56,30 @@ inline const setting<std::string> filename{
   "session", "filename_pattern", N_ ("file naming pattern"),
   "$(YEAR)$(MONTH)$(DAY)_$(SEQUENCE).$(FILE_EXTENSION)"
 };
+
+class copy_controls
+{
+public:
+  copy_controls (GtkBox *box, settings_store &settings);
+  void apply (import_options &options) const;
+  void remember (const import_options &options) const;
+  bool repeat () const;
+  std::array<GtkEntry *, 5>
+  entries () const
+  {
+    return { job_name, override_time, root, pattern, name };
+  }
+
+private:
+  settings_store &settings;
+  GtkEntry *job_name, *override_time, *root, *pattern, *name;
+  GtkCheckButton *original, *keep;
+  gtk::connection expanded;
+};
+
+void select_files (GtkSelectionModel *selection,
+                   const std::function<bool (guint)> &include);
+bool selection_summary (GtkLabel *summary, GtkSelectionModel *selection);
 
 void apply_parameters (const settings_store &settings,
                        import_options &options);

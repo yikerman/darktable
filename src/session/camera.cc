@@ -9,6 +9,10 @@
 #include "codecs/input.h"
 #include "runtime/photo.h"
 
+#include <algorithm>
+#include <glib/gi18n.h>
+#include <map>
+#include <set>
 #include <utility>
 
 namespace dt::camera
@@ -41,6 +45,28 @@ struct imports
 {
   std::mutex mutex;
   std::vector<version_id> committed;
+  // only a selection hint, scoped to this open catalog. never an identity
+  std::map<std::pair<std::string, std::int64_t>, std::set<version_id>>
+      observations;
+
+  bool
+  known (catalog_store &store, const card_file &file)
+  {
+    if (!file.modified)
+      return false;
+    std::set<version_id> candidates;
+    {
+      std::lock_guard lock (mutex);
+      const auto found
+          = observations.find ({ file.remote.name, *file.modified });
+      if (found == observations.end ())
+        return false;
+      candidates = found->second;
+    }
+    return std::ranges::any_of (
+        candidates,
+        [&] (version_id id) { return find_version (store, id).has_value (); });
+  }
 };
 
 struct link
@@ -52,12 +78,17 @@ struct link
   std::function<void ()> news{};
 
   void
-  post (arrival file)
+  post (arrival file, std::optional<std::int64_t> modified = {})
   {
     {
       std::lock_guard lock (changes->mutex);
       if (file.version)
-        changes->committed.push_back (*file.version);
+        {
+          changes->committed.push_back (*file.version);
+          if (modified)
+            changes->observations[{ file.remote.name, *modified }].insert (
+                *file.version);
+        }
       received.push_back (std::move (file));
     }
     if (news)
@@ -78,63 +109,119 @@ struct controller::state
   std::function<void ()> news;
   std::shared_ptr<imports> changes = std::make_shared<imports> ();
   std::shared_ptr<link> channel{};
-  std::optional<job<report>> pending{};
+  struct ordered_job
+  {
+    std::shared_ptr<std::optional<report>> reply;
+    std::function<void ()> cancel;
+  };
+  std::optional<std::variant<job<report>, ordered_job>> pending{};
   command next{};
   bool foreground = false, online = false, live = false, restart = false;
-  bool leaving = false;
+  bool leaving = false, bound = false;
   clock::time_point due{};
   std::chrono::milliseconds period{ 67 };
   std::uint64_t generation = 0, requested = 0;
   clock::time_point next_frame{};
 
   void
-  submit (command op, bool user)
+  submit (command op, bool user, const card_submit &ordered = {})
   {
     // a transfer from the previous visit can still be in flight on entry
     if (std::exchange (restart, false))
       channel->active->restart_sequence ();
     foreground = user;
     requested = generation;
-    pending = workers.submit (
-        [owner = channel, op = std::move (op), user] (std::stop_token stop)
+    auto run = [current = std::weak_ptr (channel), op = std::move (op),
+                user] (std::stop_token stop)
+      {
+        report reply;
+        reply.completed = user;
+        try
           {
-            report reply;
-            reply.completed = user;
-            try
-              {
-                op (*owner, reply, stop);
-              }
-            catch (const job_canceled &)
-              {
-                reply.canceled = true;
-              }
-            catch (const disconnected &error)
-              {
-                reply.lost = true;
-                reply.error = error.what ();
-              }
-            catch (const std::exception &error)
-              {
-                reply.error = error.what ();
-              }
-            return reply;
-          },
-        news);
-    if (!pending)
-      throw std::runtime_error ("camera queue closed");
+            if (auto owner = current.lock ())
+              op (*owner, reply, stop);
+            else
+              reply.canceled = true;
+          }
+        catch (const job_canceled &)
+          {
+            reply.canceled = true;
+          }
+        catch (const disconnected &error)
+          {
+            reply.lost = true;
+            reply.error = error.what ();
+          }
+        catch (const std::exception &error)
+          {
+            reply.error = error.what ();
+          }
+        return reply;
+      };
+    if (ordered)
+      {
+        auto reply = std::make_shared<std::optional<report>> ();
+        auto cancel = ordered (std::move (run),
+                               [reply, wake = news] (report result)
+                                 {
+                                   *reply = std::move (result);
+                                   if (wake)
+                                     wake ();
+                                 });
+        pending.emplace (ordered_job{ std::move (reply), std::move (cancel) });
+      }
+    else
+      {
+        auto task = workers.submit (std::move (run), news);
+        if (!task)
+          throw std::runtime_error ("camera queue closed");
+        pending.emplace (std::move (*task));
+      }
   }
 
   void
-  enqueue (command op)
+  cancel ()
+  {
+    if (!pending)
+      return;
+    if (auto *ordered = std::get_if<ordered_job> (&*pending))
+      ordered->cancel ();
+    else
+      std::get_if<job<report>> (&*pending)->cancel ();
+  }
+
+  std::optional<report>
+  finished ()
+  {
+    if (!pending)
+      return {};
+    if (auto *ordered = std::get_if<ordered_job> (&*pending))
+      return std::move (*ordered->reply);
+    auto &task = std::get<job<report>> (*pending);
+    const auto status = task.status ();
+    if (status == job_status::accepted || status == job_status::running)
+      return {};
+    try
+      {
+        return task.get ();
+      }
+    catch (const job_canceled &)
+      {
+        return report{ .canceled = true, .completed = foreground };
+      }
+  }
+
+  void
+  enqueue (command op, const card_submit &ordered = {})
   {
     if (!online)
       throw std::logic_error ("no camera connected");
-    if (leaving || next || (pending && foreground))
+    if (leaving || next || (pending && (foreground || ordered)))
       throw std::logic_error ("camera busy");
     if (pending)
       next = std::move (op);
     else
-      submit (std::move (op), true);
+      submit (std::move (op), true, ordered);
   }
 };
 
@@ -169,9 +256,8 @@ controller::disconnect ()
   auto &s = *impl;
   ++s.generation;
   s.next = {};
-  if (s.pending)
-    s.pending->cancel ();
-  s.online = s.live = s.restart = s.leaving = false;
+  s.cancel ();
+  s.online = s.bound = s.live = s.restart = s.leaving = false;
   s.due = s.next_frame = {};
   s.pending.reset ();
   // idle devices also need an off-UI-thread close. an in-flight task
@@ -193,8 +279,7 @@ controller::cancel ()
     }
   ++impl->generation;
   impl->next = {};
-  if (impl->pending)
-    impl->pending->cancel ();
+  impl->cancel ();
 }
 
 void
@@ -220,6 +305,21 @@ controller::detect ()
 void
 controller::connect (address id, destination settings)
 {
+  open (
+      std::move (id), [settings = std::move (settings)] () mutable
+        { return std::move (settings); }, true);
+}
+
+void
+controller::mount (address id, std::function<destination ()> capture)
+{
+  open (std::move (id), std::move (capture), false);
+}
+
+void
+controller::open (address id, std::function<destination ()> capture,
+                  bool require_capture)
+{
   if (!available ())
     throw std::runtime_error ("camera support unavailable");
   disconnect ();
@@ -228,12 +328,24 @@ controller::connect (address id, destination settings)
   impl->channel->database = impl->database;
   impl->channel->news = impl->news;
   impl->submit (
-      [id = std::move (id), settings = std::move (settings),
-       open = impl->driver.connect] (link &w, report &r,
-                                     std::stop_token stop) mutable
+      [id = std::move (id), capture = std::move (capture), require_capture,
+       connect = impl->driver.connect] (link &w, report &r,
+                                        std::stop_token stop)
         {
-          auto active = std::make_unique<session> (id, open (id, stop),
-                                                   std::move (settings));
+          auto active = std::make_unique<session> (id, connect (id, stop));
+          if (require_capture)
+            active->prepare_capture (capture ());
+          else if (active->supports ().capture)
+            try
+              {
+                active->prepare_capture (capture ());
+              }
+            catch (const std::exception &e)
+              {
+                r.error = std::string (_ ("set a valid capture destination "
+                                          "and remount to use tethering"))
+                          + " - " + e.what ();
+              }
           r.properties = active->settings (stop);
           r.opened = active->supports ();
           r.target = active->target ();
@@ -293,41 +405,81 @@ controller::capture (sequence settings)
 }
 
 void
-controller::list ()
+controller::list (bool hints)
 {
-  impl->enqueue ([] (link &w, report &r, std::stop_token stop)
-                   { r.files = w.active->files (stop); });
+  impl->enqueue (
+      [hints] (link &w, report &r, std::stop_token stop)
+        {
+          auto files = w.active->files (stop);
+          if (hints)
+            {
+              auto store = catalog_store::read_only (w.database);
+              for (auto &file : files)
+                {
+                  check_canceled (stop);
+                  file.known = w.changes->known (store, file);
+                }
+            }
+          r.files = std::move (files);
+        });
+}
+
+static command
+_transfer (std::vector<card_file> files, std::optional<download_batch> batch)
+{
+  return [files = std::move (files), batch = std::move (batch)] (
+             link &w, report &r, std::stop_token stop) mutable
+    {
+      auto store = catalog_store::existing (w.database);
+      // remote path order keeps companions together regardless of display
+      // sorting
+      if (batch)
+        {
+          std::ranges::sort (files, {}, &card_file::path);
+          for (const auto &file : files)
+            batch->select (file.path ());
+        }
+      for (const auto &file : files)
+        {
+          try
+            {
+              if (batch)
+                w.post (w.active->receive (store, file, *batch, stop),
+                        file.modified);
+              else
+                w.post (w.active->receive (store, file.remote, stop));
+            }
+          catch (const job_canceled &)
+            {
+              throw;
+            }
+          catch (const disconnected &)
+            {
+              throw;
+            }
+          catch (const std::exception &e)
+            {
+              if (!r.error.empty ())
+                r.error += "\n";
+              r.error += file.remote.name + " - " + e.what ();
+            }
+        }
+    };
 }
 
 void
-controller::download (std::vector<object> files)
+controller::download (std::vector<card_file> files)
+{
+  impl->enqueue (_transfer (std::move (files), {}));
+}
+
+void
+controller::import_card (std::vector<card_file> files, import_options settings,
+                         const card_submit &submit)
 {
   impl->enqueue (
-      [files = std::move (files)] (link &w, report &r, std::stop_token stop)
-        {
-          auto store = catalog_store::existing (w.database);
-          for (const auto &file : files)
-            {
-              try
-                {
-                  w.post (w.active->receive (store, file, stop));
-                }
-              catch (const job_canceled &)
-                {
-                  throw;
-                }
-              catch (const disconnected &)
-                {
-                  throw;
-                }
-              catch (const std::exception &e)
-                {
-                  if (!r.error.empty ())
-                    r.error += "\n";
-                  r.error += file.name + " - " + e.what ();
-                }
-            }
-        });
+      _transfer (std::move (files), download_batch{ std::move (settings) }),
+      submit);
 }
 
 void
@@ -373,30 +525,20 @@ controller::poll (bool monitor)
 {
   auto &s = *impl;
   report r;
-  if (s.pending)
+  if (auto done = s.finished ())
     {
-      const auto status = s.pending->status ();
-      if (status != job_status::accepted && status != job_status::running)
+      s.pending.reset ();
+      r = std::move (*done);
+      if (r.image
+          && (s.requested != s.generation || r.image->target () != s.monitor))
+        r.image.reset ();
+      if (r.opened)
         {
-          auto done = std::exchange (s.pending, {});
-          try
-            {
-              r = done->get ();
-            }
-          catch (const job_canceled &)
-            {
-              r.canceled = true;
-              r.completed = s.foreground;
-            }
-          if (r.image
-              && (s.requested != s.generation
-                  || r.image->target () != s.monitor))
-            r.image.reset ();
-          if (r.opened)
-            s.online = true;
-          if (r.streaming)
-            s.live = *r.streaming;
+          s.online = true;
+          s.bound = bool (r.target);
         }
+      if (r.streaming)
+        s.live = *r.streaming;
     }
   {
     std::lock_guard lock (s.changes->mutex);
@@ -423,7 +565,7 @@ controller::poll (bool monitor)
     return r;
   if (s.next)
     s.submit (std::exchange (s.next, {}), true);
-  else if (s.leaving || !monitor)
+  else if (s.leaving || !monitor || !s.bound)
     {
       if (s.live)
         {

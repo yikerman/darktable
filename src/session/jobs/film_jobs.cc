@@ -8,6 +8,7 @@
 #include "session/jobs/film_jobs.hpp"
 #include "catalog/edit_presets.h"
 #include "catalog/keywords.h"
+#include "codecs/geotags.h"
 #include "core/geo.h"
 #include "core/work_queue.h"
 #include "session/thumbnail.h"
@@ -221,11 +222,15 @@ struct copy_plan
   std::set<fs::path> names{}, folders{};
   unsigned sequence = 0;
 
-  fs::path
-  directory (const output_variables &v)
+  std::pair<fs::path, fs::path>
+  paths (const output_variables &v, bool pending_metadata = false) const
   {
     const fs::path relative = expand_filename (settings.subdirectory, v);
-    if (relative.is_absolute () || relative.native ().contains ('\0'))
+    // an unknown leading field in $(EXIF.MODEL)/... expands to empty
+    const bool absolute = pending_metadata
+                              ? fs::path (settings.subdirectory).is_absolute ()
+                              : relative.is_absolute ();
+    if (absolute || relative.native ().contains ('\0'))
       throw std::invalid_argument (_ ("expected a relative import folder"));
     fs::path base = settings.copy_to;
     if (settings.base_pattern)
@@ -236,6 +241,15 @@ struct copy_plan
           throw std::invalid_argument (
               _ ("expected an absolute base directory"));
       }
+    if (std::ranges::contains (relative, fs::path ("..")))
+      throw std::invalid_argument (_ ("invalid import folder"));
+    return { std::move (base), relative };
+  }
+
+  fs::path
+  directory (const output_variables &v)
+  {
+    auto [base, relative] = paths (v);
     auto folder = fs::weakly_canonical (fs::absolute (base));
     if (names.contains (folder)
         || (fs::exists (folder) && !fs::is_directory (folder)))
@@ -246,7 +260,7 @@ struct copy_plan
         if (part.empty () || part == ".")
           continue;
         folder /= part;
-        if (part == ".." || names.contains (folder))
+        if (names.contains (folder))
           throw std::invalid_argument (_ ("invalid import folder"));
         if (folders.insert (folder).second)
           {
@@ -260,14 +274,17 @@ struct copy_plan
   }
 
   fs::path
-  filename (const output_variables &v) const
+  filename (const output_variables &v, bool pending_metadata = false) const
   {
     if (!settings.filename)
       return v.path.filename ();
     auto text = expand_filename (*settings.filename, v);
     text.erase (text.find_last_not_of (" \t\n\r\v\f") + 1);
     const fs::path name = text;
-    if (name.empty () || name.has_parent_path () || name == "." || name == ".."
+    const auto empty
+        = name.empty ()
+          && !(pending_metadata && settings.filename->contains ("$("));
+    if (empty || name.has_parent_path () || name == "." || name == ".."
         || text.contains ('\0'))
       throw std::invalid_argument (_ ("invalid import filename"));
     return name;
@@ -283,6 +300,13 @@ struct copy_plan
     const auto folder = directory (v);
     const auto first
         = settings.original_name ? v.path.filename () : filename (v);
+    return reserve (v, folder, first, photo.defaults->source, stop);
+  }
+
+  transfer
+  reserve (output_variables &v, const fs::path &folder, const fs::path &first,
+           source_id source, std::stop_token stop)
+  {
     auto name = first;
     std::set<fs::path> tried{ first };
     for (;;)
@@ -290,14 +314,13 @@ struct copy_plan
         check_canceled (stop);
         auto path = folder / name;
         if (!names.contains (path) && !folders.contains (path)
-            && (!catalog
-                || can_import_at (*catalog, path, photo.defaults->source)))
+            && (!catalog || can_import_at (*catalog, path, source)))
           {
             const auto status = fs::symlink_status (path);
             if (!fs::exists (status)
                 || (fs::is_regular_file (status)
                     && std::holds_alternative<resolved_source> (
-                        resolve_source (photo.defaults->source, path))))
+                        resolve_source (source, path))))
               {
                 names.emplace (path);
                 return { std::move (path), fs::exists (status) };
@@ -315,14 +338,21 @@ struct copy_plan
 };
 
 void
-_publish (photo_import &photo, const transfer &destination,
-          std::stop_token stop)
+_check_destination (const transfer &destination)
 {
   const auto &path = destination.path;
   if (fs::weakly_canonical (path.parent_path ()) != path.parent_path ())
     throw std::runtime_error (_ ("import folder changed"));
   if (destination.existing && !fs::is_regular_file (fs::symlink_status (path)))
     throw std::runtime_error (_ ("existing import file changed"));
+}
+
+void
+_publish (photo_import &photo, const transfer &destination,
+          std::stop_token stop)
+{
+  _check_destination (destination);
+  const auto &path = destination.path;
   const auto bytes = resolve_source (
       photo.defaults->source, destination.existing ? path : photo.location);
   const auto *original = std::get_if<resolved_source> (&bytes);
@@ -336,6 +366,103 @@ _publish (photo_import &photo, const transfer &destination,
     }
   photo.location = path;
 }
+}
+
+void
+check_download_names (const import_options &settings, const fs::path &name)
+{
+  const copy_plan plan{ settings, nullptr };
+  output_variables v{ .path = name,
+                      .jobcode = settings.jobcode,
+                      .environment = settings.environment };
+  plan.paths (v, true);
+  if (!settings.original_name)
+    {
+      v.sequence = 1;
+      plan.filename (v, true);
+    }
+}
+
+void
+download_batch::select (const fs::path &remote)
+{
+  selected[remote.parent_path () / remote.stem ()].extensions.insert (
+      remote.extension ());
+}
+
+fs::path
+download_batch::save (catalog_store &store, const fs::path &remote,
+                      const pinned_source &file)
+{
+  copy_plan plan{ .settings = settings,
+                  .catalog = &store,
+                  .sequence = sequence };
+  output_variables v{ .path = remote.filename (),
+                      .metadata = read_camera (file.bytes ()),
+                      .jobcode = settings.jobcode,
+                      .sequence = sequence,
+                      .next_id = plan.next,
+                      .environment = settings.environment };
+  v.metadata.merge (geo::read_fields (file.bytes ()).metadata);
+
+  auto &members = selected[remote.parent_path () / remote.stem ()];
+  fs::path first;
+  if (!members.destination.empty ())
+    {
+      first = members.destination;
+      first.replace_extension (remote.extension ());
+    }
+  else
+    {
+      auto folder = plan.directory (v);
+      // keeping the camera name does not consume a pattern expansion
+      if (!settings.original_name)
+        v.sequence = ++plan.sequence;
+      first = folder / (settings.original_name ? v.path : plan.filename (v));
+    }
+
+  // reserving a raw before noticing an occupied JPEG would group the
+  // unrelated originals at catalog/library.cc:18-49
+  const auto occupied = [&] (const fs::path &path)
+    {
+      for (const auto &extension : members.extensions)
+        {
+          if (extension == remote.extension ())
+            continue;
+          auto sibling = path;
+          sibling.replace_extension (extension);
+          if (fs::exists (fs::symlink_status (sibling))
+              || !location_versions (store, sibling).empty ()
+              || !can_import_at (store, sibling, file.id ()))
+            return true;
+        }
+      return false;
+    };
+  for (;;)
+    {
+      const auto target = plan.reserve (v, first.parent_path (),
+                                        first.filename (), file.id (), {});
+      if (members.destination.empty () && occupied (target.path))
+        continue;
+      _check_destination (target);
+      if (!target.existing)
+        {
+          fs::create_directories (target.path.parent_path ());
+          try
+            {
+              copy_original (target.path, file);
+            }
+          catch (const std::system_error &error)
+            {
+              if (error.code () == std::errc::file_exists)
+                continue;
+              throw;
+            }
+        }
+      members.destination = target.path;
+      sequence = plan.sequence;
+      return target.path;
+    }
 }
 
 import_result

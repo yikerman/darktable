@@ -8,6 +8,7 @@
 #include "ui/gtk_ffi.hpp"
 #include "ui/gui/desktop/input.h"
 #include "ui/gui/preferences_dialogs.hpp"
+#include "ui/panels/variables.hpp"
 
 #include <glib/gi18n.h>
 
@@ -286,5 +287,109 @@ path (GtkBox *body, const char *label, file_choice type,
                   read (entry));
             });
   return entry;
+}
+}
+
+namespace dt::ingest
+{
+namespace
+{
+const setting<bool> keep_open{ "ui_last", "import_keep_open",
+                               N_ ("keep this window open") };
+const setting<bool> naming{ "ui_last", "session_expander_import",
+                            N_ ("naming rules") };
+const setting<std::string> jobcode{ "ui_last", "import_jobcode",
+                                    N_ ("import job"), "no_name" };
+const setting<std::string> date{ "ui_last", "import_datetime_override",
+                                 N_ ("override today's date") };
+}
+
+copy_controls::copy_controls (GtkBox *box, settings_store &settings)
+    : settings (settings)
+{
+  using namespace files;
+  compact (box, true);
+  job_name = text (box, _ (jobcode.label), settings.get (jobcode));
+  auto *body = group (box, _ (naming.label), settings.get (naming));
+  auto *fold = GTK_EXPANDER (gtk_widget_get_last_child (GTK_WIDGET (box)));
+  expanded = gtk::connect (
+      fold, "notify::expanded", [&settings, fold]
+        { settings.set (naming, bool (gtk_expander_get_expanded (fold))); });
+  override_time = text (body, _ (date.label), settings.get (date));
+  gtk_entry_set_placeholder_text (override_time, _ ("YYYY:MM:DD hh:mm:ss"));
+  root = path (body, _ (base.label), file_choice::folder, settings.get (base));
+  pattern = text (body, _ (folder.label), settings.get (folder));
+  original = toggle (body, _ (keep_name.label), settings.get (keep_name));
+  name = text (body, _ (filename.label), settings.get (filename));
+  for (auto *entry : { root, pattern, name })
+    complete_variables (entry);
+  g_object_bind_property (
+      original, "active", gtk_widget_get_parent (GTK_WIDGET (name)), "visible",
+      GBindingFlags (G_BINDING_SYNC_CREATE | G_BINDING_INVERT_BOOLEAN));
+  keep = toggle (box, _ (keep_open.label), settings.get (keep_open));
+  gtk_widget_set_halign (GTK_WIDGET (keep), GTK_ALIGN_END);
+}
+
+void
+copy_controls::apply (import_options &options) const
+{
+  using namespace files;
+  options.jobcode = read (job_name);
+  options.base_pattern = read (root);
+  options.subdirectory = read (pattern);
+  options.original_name = read (original);
+  options.filename = read (name);
+  if (auto time = read (override_time); !time.empty ())
+    options.environment.time = import_datetime (time);
+  if (options.base_pattern->empty ())
+    throw std::invalid_argument (_ ("select a destination folder"));
+}
+
+void
+copy_controls::remember (const import_options &options) const
+{
+  settings.set (jobcode, options.jobcode);
+  settings.set (date, std::string{});
+  settings.set (base, *options.base_pattern);
+  settings.set (folder, options.subdirectory);
+  settings.set (filename, *options.filename);
+  settings.set (keep_name, options.original_name);
+  settings.set (keep_open, files::read (keep));
+}
+
+bool
+copy_controls::repeat () const
+{
+  if (!files::read (keep))
+    return false;
+  gtk_editable_set_text (GTK_EDITABLE (override_time), "");
+  return true;
+}
+
+void
+select_files (GtkSelectionModel *selection,
+              const std::function<bool (guint)> &include)
+{
+  const auto size = g_list_model_get_n_items (G_LIST_MODEL (selection));
+  g_autoptr (GtkBitset) picked = gtk_bitset_new_empty ();
+  g_autoptr (GtkBitset) all = gtk_bitset_new_range (0, size);
+  for (guint i = 0; i < size; ++i)
+    if (include (i))
+      gtk_bitset_add (picked, i);
+  gtk_selection_model_set_selection (selection, picked, all);
+}
+
+bool
+selection_summary (GtkLabel *summary, GtkSelectionModel *selection)
+{
+  g_autoptr (GtkBitset) selected
+      = gtk_selection_model_get_selection (selection);
+  const std::size_t n = gtk_bitset_get_size (selected);
+  g_autofree char *text = g_strdup_printf (
+      ngettext ("%zu image out of %zu selected",
+                "%zu images out of %zu selected", n),
+      n, std::size_t (g_list_model_get_n_items (G_LIST_MODEL (selection))));
+  gtk_label_set_text (summary, text);
+  return n != 0;
 }
 }

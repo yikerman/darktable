@@ -386,11 +386,11 @@ public:
     return {};
   }
 
-  std::vector<object>
+  std::vector<card_file>
   files (std::stop_token stop) override
   {
     context ctx (stop);
-    std::vector<object> results;
+    std::vector<card_file> results;
     std::vector<std::string> pending{ "/" };
     while (!pending.empty ())
       {
@@ -402,7 +402,20 @@ public:
                                              entries.get (), ctx));
         const auto files = _check (gp_list_count (entries.get ()));
         for (int i = 0; i < files; ++i)
-          results.push_back ({ path, _name (entries.get (), i) });
+          {
+            check_canceled (stop);
+            auto &file = results.emplace_back (
+                object{ path, _name (entries.get (), i) });
+            CameraFileInfo info{};
+            const auto result = gp_camera_file_get_info (
+                camera.get (), path.c_str (), file.remote.name.c_str (), &info,
+                ctx);
+            if (result == GP_ERROR_CANCEL || _lost (result))
+              _check (result);
+            if (result >= GP_OK && (info.file.fields & GP_FILE_INFO_MTIME)
+                && info.file.mtime)
+              file.modified = info.file.mtime;
+          }
         auto children = _list ();
         _check (gp_camera_folder_list_folders (camera.get (), path.c_str (),
                                                children.get (), ctx));
@@ -416,7 +429,7 @@ public:
             pending.push_back (path == "/" ? path + name : path + "/" + name);
           }
       }
-    std::ranges::sort (results);
+    std::ranges::sort (results, {}, &card_file::path);
     return results;
   }
 

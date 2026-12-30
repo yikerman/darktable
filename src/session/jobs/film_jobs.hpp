@@ -34,6 +34,29 @@ struct import_options
   variable_environment environment = capture_environment ();
 };
 
+// validate expressions without touching the destination or reading a camera
+void check_download_names (const import_options &settings,
+                           const std::filesystem::path &name);
+
+// one card job. companions share a destination stem, independently of display
+// order
+struct download_batch
+{
+  import_options settings;
+  unsigned sequence = 0;
+  struct group
+  {
+    std::set<std::filesystem::path> extensions;
+    std::filesystem::path destination;
+  };
+  std::map<std::filesystem::path, group> selected{};
+
+  void select (const std::filesystem::path &remote);
+  std::filesystem::path save (catalog_store &store,
+                              const std::filesystem::path &remote,
+                              const pinned_source &file);
+};
+
 // lowercase, with the dot
 bool raw_extension (std::string_view suffix);
 
