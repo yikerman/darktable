@@ -89,6 +89,9 @@ changes (where available).
 
 ## Other Changes
 
+- View and change slideshow shortcuts in the shortcut editor. Hold
+  H during a slideshow to see the active keys and mouse controls.
+
 - Drag a map marker to move just the photo it shows, even when other
   photos are selected. Hold Shift when starting the drag to move the
   marker's group.
