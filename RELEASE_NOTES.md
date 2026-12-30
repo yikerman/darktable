@@ -89,6 +89,10 @@ changes (where available).
 
 ## Other Changes
 
+- Show all copied edits in Selective Paste. Ordinary paste skips
+  photo-specific settings and no longer reuses edits from a previous
+  photo when the new source has nothing eligible.
+
 - Remove the standalone MCP server. The command line, D-Bus and Lua
   interfaces remain available.
 
