@@ -387,6 +387,7 @@ desk::let_go ()
 void
 desk::finish ()
 {
+  closing = true;
   if (clients)
     clients->stop ();
   board.stop ();
@@ -894,20 +895,29 @@ desk::show_options (std::string_view name)
   for (const auto &[action, button] : buttons)
     if (action->name == name && action->options)
       {
+        const auto build = action->options;
+        const gtk::weak<GtkWidget> anchor = button;
         close_options ();
-        auto *content = action->options (*this);
+        auto *launcher = anchor.get ();
+        if (!host || closing || action_options.popup || !launcher
+            || gtk_widget_get_root (launcher) != GTK_ROOT (host.get ()))
+          return;
+        auto *content = build (*this);
         if (!content)
           return;
         auto *popup = GTK_POPOVER (gtk_popover_new ());
-        options_popup = popup;
+        action_options.popup = gtk::hold (popup);
+        action_options.previous_focus = gtk_window_get_focus (host.get ());
         gtk_popover_set_position (popup, GTK_POS_TOP);
         gtk_popover_set_child (popup, content);
-        gtk_widget_set_parent (GTK_WIDGET (popup), button);
+        gtk_widget_set_parent (GTK_WIDGET (popup), launcher);
         bind_input (GTK_WIDGET (popup),
                     { .key = [this] (guint key, GdkModifierType mods)
                         { return this->key (key, mods); } });
-        options_closed
-            = gtk::connect (popup, "closed", [this] { close_options (); });
+        action_options.links.push_back (
+            gtk::connect (popup, "closed", [this] { close_options (); }));
+        action_options.links.push_back (
+            gtk::connect (launcher, "unmap", [this] { close_options (); }));
         gtk_popover_popup (popup);
         return;
       }
@@ -916,14 +926,32 @@ desk::show_options (std::string_view name)
 void
 desk::close_options ()
 {
-  if (auto *popup = options_popup.get ())
-    {
-      options_popup = {};
-      options_closed = {};
-      unbind_input (GTK_WIDGET (popup));
-      gtk_popover_popdown (popup);
-      gtk_widget_unparent (GTK_WIDGET (popup));
-    }
+  auto [popup, previous_focus, links] = std::exchange (action_options, {});
+  if (!popup)
+    return;
+  links.clear ();
+  auto *widget = GTK_WIDGET (popup.get ());
+  const gtk::weak<GtkWidget> launcher = gtk_widget_get_parent (widget);
+  unbind_input (widget);
+  gtk_popover_popdown (popup.get ());
+  if (gtk_widget_get_parent (widget))
+    gtk_widget_unparent (widget);
+
+  auto *window = host.get ();
+  if (!window || closing || action_options.popup)
+    return;
+  // GTK can still report the detached child or its launcher during dismissal
+  if (auto *focus = gtk_window_get_focus (window);
+      focus && focus != launcher.get ()
+      && gtk_widget_get_root (focus) == GTK_ROOT (window)
+      && gtk_widget_get_mapped (focus))
+    return;
+  auto *prior = previous_focus.get ();
+  if (prior && gtk_widget_get_root (prior) == GTK_ROOT (window)
+      && gtk_widget_get_mapped (prior) && gtk_widget_is_sensitive (prior)
+      && gtk_widget_grab_focus (prior))
+    return;
+  gtk_widget_grab_focus (shell.center);
 }
 
 void

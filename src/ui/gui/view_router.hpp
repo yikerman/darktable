@@ -334,8 +334,12 @@ private:
   GtkBox *switcher = nullptr;
   std::array<GtkBox *, unsigned (action_place::menu)> bars{};
   gtk::connections switch_links, bar_links;
-  gtk::weak<GtkPopover> options_popup;
-  gtk::connection options_closed;
+  struct
+  {
+    gtk::owned<GtkPopover> popup;
+    gtk::weak<GtkWidget> previous_focus;
+    gtk::connections links;
+  } action_options;
   void switch_views ();
   std::unique_ptr<window_display> screen;
   std::unique_ptr<panel_host> utilities;
