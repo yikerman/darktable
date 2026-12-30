@@ -27,11 +27,14 @@ public:
   ~wayland_layer ();
   wayland_layer (const wayland_layer &) = delete;
 
-  // called from the canvas's snapshot. false draws nothing: the caller has
-  // to show the texture itself, as while the first description is pending
+  void prepare (const std::shared_ptr<const render_frame> &frame,
+                pixel_point origin, double zoom);
+
+  // show the texture directly until both the description and the pixels
+  // match this frame and its position
   bool draw (GtkSnapshot *snapshot, GdkTexture *texture,
-             const render_frame &frame, const graphene_rect_t &target,
-             pixel_point origin, double zoom);
+             const std::shared_ptr<const render_frame> &frame,
+             const graphene_rect_t &target, pixel_point origin, double zoom);
   void hide ();
 
 private:

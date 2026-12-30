@@ -8,6 +8,9 @@ if(BUILD_DESKTOP AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
   if(TARGET PkgConfig::GTK_WAYLAND AND WAYLAND_SCANNER)
     add_executable(test_GTK_NATIVE_LAYER wayland.cc)
     target_link_libraries(test_GTK_NATIVE_LAYER PRIVATE dt_canvas dt_operations)
+    target_link_options(test_GTK_NATIVE_LAYER PRIVATE "-Wl,--wrap=memfd_create"
+      "-Wl,--wrap=dt_hl_resample_cpu" "-Wl,--wrap=dt_hl_frame_rgb_cpu" "-Wl,--wrap=dt_hl_layer_f16_cpu"
+      "-Wl,--wrap=dt_hl_print_paper_cpu")
     dt_nested_test(GTK_NATIVE_LAYER wayland test_GTK_NATIVE_LAYER)
   endif()
 

@@ -43,7 +43,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
       target_compile_definitions(dt_native PRIVATE DT_WAYLAND)
       target_sources(dt_native PRIVATE platform/wayland.cc gui/presenter_wayland.cc)
       target_link_libraries(dt_native PRIVATE PkgConfig::GTK_WAYLAND
-        dt_hl_frame_rgb_cpu dt_hl_layer_f16_cpu dt_hl_resample_cpu)
+        dt_hl_frame_rgb_cpu dt_hl_layer_f16_cpu dt_hl_print_paper_cpu dt_hl_resample_cpu)
       foreach(protocol IN ITEMS color-management-v1 viewporter)
         set(xml "${DT_SRC}/external/wayland-protocols/${protocol}.xml")
         set(out "${CMAKE_CURRENT_BINARY_DIR}/wayland/${protocol}")

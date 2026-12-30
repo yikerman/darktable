@@ -65,6 +65,7 @@ struct canvas_state
 #ifdef DT_WAYLAND
   std::unique_ptr<wayland_layer>
       layer; // while mapped, where the compositor converts
+  std::optional<gtk::wakeup> prepare{};
 #endif
   bool assessment = false, bypass = false;
   gtk::weak<GtkLabel> hinter{};
@@ -108,6 +109,15 @@ struct canvas_state
   {
     static const auto none = std::make_shared<const canvas_tool> ();
     return owner ? owner->tool : none;
+  }
+
+  void
+  prepare_layer () const
+  {
+#ifdef DT_WAYLAND
+    if (prepare)
+      (*prepare) ();
+#endif
   }
 
   void
@@ -362,10 +372,11 @@ _snapshot (GtkWidget *widget, GtkSnapshot *snapshot)
     }
 #ifdef DT_WAYLAND
   if (!state.layer
-      || !state.layer->draw (snapshot, state.texture.get (), *state.presented,
+      || !state.layer->draw (snapshot, state.texture.get (), state.presented,
                              rect, map->origin, map->scale))
 #endif
     {
+      state.prepare_layer ();
       // scale quantized values directly to device pixels, without an
       // intermediate logical-pixel raster on the Cairo renderer
       const auto device = _density (widget);
@@ -439,6 +450,7 @@ _clamp_center (GtkWidget *widget)
   // after a floating panel closes, keep only the allowance still in use
   state.held_left = std::max (0., (-state.center.x - limits.left) * pw);
   state.held_right = std::max (0., (state.center.x - limits.right) * pw);
+  state.prepare_layer ();
 }
 
 static void
@@ -496,7 +508,17 @@ dt_canvas_init (DtCanvas *canvas)
                                                });
 #ifdef DT_WAYLAND
                if (wayland_layer::supported (gtk_widget_get_display (self)))
-                 state.layer = std::make_unique<wayland_layer> (self);
+                 {
+                   state.layer = std::make_unique<wayland_layer> (self);
+                   state.prepare.emplace (
+                       [self]
+                         {
+                           auto &s = _state (self);
+                           if (const auto map = canvas_mapping (self))
+                             s.layer->prepare (s.presented, map->origin,
+                                               map->scale);
+                         });
+                 }
 #endif
              });
   gtk::on (widget, "unmap",
@@ -506,6 +528,7 @@ dt_canvas_init (DtCanvas *canvas)
                state.density = {};
                state.hide ();
 #ifdef DT_WAYLAND
+               state.prepare.reset ();
                state.layer.reset ();
 #endif
              });
@@ -625,6 +648,7 @@ set_display_texture (GtkWidget *canvas,
     return;
   state.texture.reset (frame_texture (*frame));
   state.presented = std::move (frame);
+  state.prepare_layer ();
   gtk_widget_queue_draw (canvas);
 }
 
