@@ -1,3 +1,10 @@
+add_library(dt_picker STATIC gui/color_picker_proxy.cc)
+target_link_libraries(dt_picker PUBLIC dt_switch dt_views dt_cpu)
+
+if(NOT BUILD_DESKTOP)
+  return()
+endif()
+
 # widgets and what they need from the display
 add_library(dt_input STATIC gui/desktop/input.cc)
 target_link_libraries(dt_input PUBLIC PkgConfig::GTK4)
@@ -46,9 +53,6 @@ add_library(dt_panels STATIC libs/lib.cc libs/history.cc gui/presets.cc gui/desk
 target_include_directories(dt_panels PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/panels")
 target_link_libraries(dt_panels PUBLIC dt_settings dt_mask_resize dt_quick dt_canvas dt_switch dt_style dt_theme dt_dialogs dt_paint dt_operations
   PRIVATE dt_guides dt_hl_colorize_pick_cpu dt_files dt_input_image dt_camera_profile ${libraries})
-
-add_library(dt_picker STATIC gui/color_picker_proxy.cc)
-target_link_libraries(dt_picker PUBLIC dt_switch dt_views dt_cpu)
 
 set(mask_presets "${PROJECT_SOURCE_DIR}/data/masks_group_presets.json")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${mask_presets}")
