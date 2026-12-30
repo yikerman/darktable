@@ -263,8 +263,9 @@ template <operation_settings T> struct operation_definition
   std::vector<operation_upgrade> upgrades{};
   std::optional<parameter_spec> view{};
   view_result view_kind = view_result::whole_picture;
-  bool single_instance = false;
+  instance_policy instances = instance_policy::multiple;
   bool unsafe_copy = false;
+  bool preserve_on_overwrite = false;
   bool scene_default = false;
   bool scene_workflow_preset = false;
   bool sensor_denoise = false;
@@ -288,11 +289,12 @@ template <operation_settings T> struct operation_definition
     spec.label = label;
     if constexpr (requires { T::aliases; })
       spec.aliases = T::aliases;
-    spec.single_instance = single_instance;
+    spec.instances = instances;
     spec.input_transfer = input_transfer;
     spec.filter_layer = filter_layer;
     spec.couple = couple;
     spec.unsafe_copy = unsafe_copy;
+    spec.preserve_on_overwrite = preserve_on_overwrite;
     spec.scene_default = scene_default;
     spec.scene_workflow_preset = scene_workflow_preset;
     spec.sensor_denoise = sensor_denoise;
@@ -381,7 +383,7 @@ template <operation_settings T> struct operation_definition
         { return f (x.as<T> (), original); };
     if (adapt_mosaic)
       {
-        pre (single_instance && spec.reads == picture::mosaic
+        pre (!spec.can_store_multiple () && spec.reads == picture::mosaic
              && spec.gives == picture::rgb);
         spec.adapt_mosaic
             = [f = adapt_mosaic] (const operation_values &values,

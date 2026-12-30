@@ -277,10 +277,15 @@ _fragments (const trial &t, const valid_edit &image)
   // behind the edit itself, everything has a new identity or takes the place
   // of what an edit does once
   const auto twice = append_fragment (*image, *parts);
-  const auto once = [] (const instance &item)
+  const auto once = [&] (const instance &item)
     {
       const auto &spec = operation (item.params.name);
-      return spec.single_instance
+      return spec.instances == instance_policy::single
+             || (spec.instances == instance_policy::saved_multiple
+                 && std::ranges::count_if (
+                        (*parts)->stack, [&] (const instance &other)
+                          { return item.params.name == other.params.name; })
+                        == 1)
              || (item.enabled && !item.coverage
                  && present (bind_operation (item.params)).unique ());
     };

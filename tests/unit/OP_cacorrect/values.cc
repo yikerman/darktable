@@ -61,7 +61,8 @@ _edits (const decoded_image &image)
 {
   constexpr instance_id id{ 42 };
   const auto &spec = operation ("cacorrect");
-  check (spec.presets.empty () && spec.single_instance && spec.order == 5);
+  check (spec.presets.empty () && spec.instances == instance_policy::single
+         && spec.order == 5);
   const auto initial = present (
       insert_default (*initial_edit (image), { id, cacorrect_settings{} }));
   check (!insert_default (*initial, { { 43 }, cacorrect_settings{} }));

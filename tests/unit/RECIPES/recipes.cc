@@ -264,10 +264,11 @@ _instances (catalog_store &store, edit_events &events,
   auto renamed = original;
   renamed.stack[2].enabled = false;
   renamed.stack[2].name = "custom";
+  renamed.stack[2].name_edited = true;
   auto merged = checked (append_fragment (renamed, scale.fragment));
   check (merged->stack.size () == 4 && merged->stack[2].enabled
          && merged->stack[2].id == instance_id{ 8 });
-  check (merged->stack[2].name == "custom");
+  check (merged->stack[2].name == "custom" && merged->stack[2].name_edited);
   auto changed = original;
   changed.stack.front ().params = exposure_settings{ -1 };
   check (save_revision (store, events, *find_version (store, source),
@@ -573,7 +574,7 @@ _presets (catalog_store &store, edit_events &events,
       const std::string_view name = spec->name;
       check (spec->unsafe_copy
              == (name == "rawprepare" || name == "flip"
-                 || name == "scalepixels"));
+                 || name == "scalepixels" || name == "lens"));
       for (const auto &entry : spec->presets)
         {
           const auto preset = builtin_preset (*spec, entry);

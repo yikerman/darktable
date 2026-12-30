@@ -219,7 +219,7 @@ static void
 _presets (const valid_edit &image, const std::filesystem::path &fixtures)
 {
   const auto &spec = operation ("rawprepare");
-  _check (spec.single_instance);
+  _check (spec.instances == instance_policy::single);
   constexpr std::array old_gains{ 2.f, 1.f, 1.5f, 1.f };
   constexpr std::array new_gains{ .5f, 2.f, 3.f, 1.f };
   constexpr raw_levels old_levels{ { 8, 16, 24, 32 }, 2048 };

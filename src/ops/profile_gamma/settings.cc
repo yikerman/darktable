@@ -214,7 +214,7 @@ extern const operation_spec profile_gamma_spec = operation_definition<s>{
                { N_ ("12 EV dynamic range (generic)"), _generic (12) },
                { N_ ("14 EV dynamic range (generic)"), _generic (14) },
                { N_ ("16 EV dynamic range (generic)"), _generic (16) } },
-  .single_instance = true,
+  .instances = instance_policy::single,
   .input_transfer = true,
   .couple = _couple
 };

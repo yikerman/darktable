@@ -50,7 +50,7 @@ module_defaults (const panel_context &c, std::string_view name,
       const auto first
           = std::ranges::find_if (root->stack, [name] (const instance &i)
                                     { return i.params.name == name; });
-      const bool secondary = !spec.single_instance
+      const bool secondary = spec.can_store_multiple ()
                              && first != root->stack.end ()
                              && first->id != resetting;
       const auto kind = spec.scene_default && monochrome_sensor (root)

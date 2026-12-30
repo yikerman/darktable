@@ -141,6 +141,6 @@ extern const operation_spec negadoctor_spec = operation_definition<s>{
           .dmax = 2.2f,
           .gamma = 5,
           .ev = 0 } } },
-  .single_instance = true
+  .instances = instance_policy::single
 };
 }

@@ -57,7 +57,7 @@ extern const operation_spec cacorrect_spec = operation_definition<s>{
   .reads = picture::mosaic,
   .gives = picture::mosaic,
   .order = 5,
-  .single_instance = true,
+  .instances = instance_policy::single,
   .purpose_variant = [] (const s &p, render_purpose purpose)
     { return purpose == render_purpose::preview && p.avoidshift; }
 };

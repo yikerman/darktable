@@ -125,6 +125,7 @@ extern const operation_spec crop_spec = operation_definition<s>{
   .geometry = _geometry,
   .valid = _valid,
   .order = 24.5,
-  .initial = _initial
+  .initial = _initial,
+  .instances = instance_policy::saved_multiple
 };
 }

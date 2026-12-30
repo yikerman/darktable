@@ -80,7 +80,7 @@ _pictures ()
           const bool enabled = random () % 8;
           const float opacity = random () % 8 ? 1 : .5f;
           const auto op = present (bind_operation (params));
-          if (spec->single_instance)
+          if (spec->instances == instance_policy::single)
             expected = expected
                        && std::ranges::none_of (
                            image.stack, [&] (const instance &item)
@@ -143,7 +143,7 @@ _initial ()
           const auto next
               = insert_default (*image, { instance_id{ 99 }, params });
           const bool taken
-              = spec->single_instance
+              = spec->instances == instance_policy::single
                 && std::ranges::contains (image.operations (), spec,
                                           &bound_operation::spec);
           _check (

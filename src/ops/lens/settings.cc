@@ -172,6 +172,7 @@ extern const operation_spec lens_spec = operation_definition<s>{
   .fixed_bounds = true,
   .order = 13,
   .view = parameters<lens_view> ({}),
-  .view_kind = view_result::mask
+  .view_kind = view_result::mask,
+  .unsafe_copy = true
 };
 }

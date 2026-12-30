@@ -307,7 +307,7 @@ extern const operation_spec demosaic_spec = operation_definition<s>{
           .choices = { N_ ("dual threshold"), N_ ("contrast sensitivity"),
                        N_ ("overall radius") } } }),
   .view_kind = view_result::mask,
-  .single_instance = true,
+  .instances = instance_policy::single,
   .preferred = [] (const preset_context &context)
     { return default_demosaic (context.kind); }
 };

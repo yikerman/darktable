@@ -282,7 +282,8 @@ extern const operation_spec rawprepare_spec = operation_definition<s>{
         { .levels = raw_levels{}, .borders = std::array{ 0, 0, 0, 0 } },
         { "levels", "borders", "flat_field" } } },
   .upgrades = { _add_levels, _add_borders, _add_flat_field },
-  .single_instance = true,
-  .unsafe_copy = true
+  .instances = instance_policy::single,
+  .unsafe_copy = true,
+  .preserve_on_overwrite = true
 };
 }

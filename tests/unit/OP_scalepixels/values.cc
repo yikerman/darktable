@@ -384,8 +384,8 @@ main (int argc, char **argv)
             : std::string_view (argv[1]) == "vulkan" ? backend::vulkan
                                                      : backend::opencl;
   const auto &spec = operation ("scalepixels");
-  check (spec.single_instance && spec.version () == 1 && spec.presets.empty ()
-         && !spec.initial
+  check (spec.instances == instance_policy::single && spec.version () == 1
+         && spec.presets.empty () && !spec.initial
          && defaults ("scalepixels").get ("pixel_aspect_ratio") == 1);
   for (const auto bad : { .49f, 2.01f, std::numeric_limits<float>::infinity (),
                           std::numeric_limits<float>::quiet_NaN () })

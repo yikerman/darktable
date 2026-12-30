@@ -106,7 +106,7 @@ main (int argc, char **argv)
   const memory_budget budget (32 * 1024 * 1024);
   const auto &spec = operation ("colormapping");
   const auto initial = defaults (spec.name).as<colormapping_settings> ();
-  if (!spec.single_instance || spec.order != 38
+  if (spec.instances != instance_policy::single || spec.order != 38
       || spec.model != color_model::lab || initial.n != 3
       || initial.dominance != 100 || initial.equalization != 50
       || initial.active ())

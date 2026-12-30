@@ -81,7 +81,7 @@ _cache (const image_buffer &input, input_facts facts)
   keys ({ .strength = 0, .markfixed = true }, true);
   keys ({ .markfixed = true }, false);
   _check (operation ("hotpixels").presets.empty ());
-  _check (operation ("hotpixels").single_instance);
+  _check (operation ("hotpixels").instances == instance_policy::single);
   const auto edit
       = present (insert_default (*initial, { id, hotpixels_settings{} }));
   _check (!insert_default (*edit, { { 43 }, hotpixels_settings{} }));

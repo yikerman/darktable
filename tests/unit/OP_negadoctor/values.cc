@@ -141,7 +141,8 @@ main (int argc, char **argv)
                           ? backend::vulkan
                           : backend::opencl;
   const auto &spec = operation (film::name);
-  _check (spec.single_instance && spec.presets.size () == 2);
+  _check (spec.instances == instance_policy::single
+          && spec.presets.size () == 2);
   _check (defaults (film::name).as<film> () == film{});
   _check (preset (film::name, spec.presets[0]).as<film> ()
           == film{ .base = { 1.13f, .49f, .27f }, .dmax = 1.6f });

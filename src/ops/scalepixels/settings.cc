@@ -118,7 +118,8 @@ extern const operation_spec scalepixels_spec = operation_definition<s>{
   .needs = _needs,
   .geometry = _geometry,
   .order = 12,
-  .single_instance = true,
-  .unsafe_copy = true
+  .instances = instance_policy::single,
+  .unsafe_copy = true,
+  .preserve_on_overwrite = true
 };
 }

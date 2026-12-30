@@ -1352,7 +1352,7 @@ struct panel_stack::state : std::enable_shared_from_this<state>
     for (bool duplicate : { false, true })
       {
         action activate;
-        if (!operation (item->params.name).single_instance)
+        if (operation (item->params.name).can_add_another ())
           activate
               = run ([id, duplicate] (state &s) { s.copy (id, duplicate); });
         choices.push_back (
@@ -1440,7 +1440,7 @@ struct panel_stack::state : std::enable_shared_from_this<state>
                 if (auto root = s->context.editor.with_instance (id))
                   s->commit (rename_instance (**root, id, std::move (name)));
           });
-    if (!operation (r.definition->name).single_instance)
+    if (operation (r.definition->name).can_add_another ())
       {
         gtk_widget_set_tooltip_text (
             r.header->instances,

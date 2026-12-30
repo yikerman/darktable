@@ -1,0 +1,6 @@
+dt_test(GEOMETRY_ACTIONS actions.cc dt_style dt_action dt_operations dt_cpu)
+if(BUILD_DESKTOP)
+  dt_gtk_test(GEOMETRY_ACTIONS_PANEL panel.cc TIFF::TIFF)
+  dt_desktop(test_GEOMETRY_ACTIONS_PANEL)
+  dt_gtk_run(GEOMETRY_ACTIONS_PANEL_2X env GDK_SCALE=2 $<TARGET_FILE:test_GEOMETRY_ACTIONS_PANEL>)
+endif()

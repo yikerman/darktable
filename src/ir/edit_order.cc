@@ -209,7 +209,7 @@ struct checker
             || (item.name_edited && item.name.empty ()))
           return at (edit_problem::settings, item);
         const auto &spec = *op->spec;
-        if (spec.single_instance && !singles.insert (&spec).second)
+        if (!spec.can_store_multiple () && !singles.insert (&spec).second)
           return at (edit_problem::duplicate_instance, item);
         const auto formats = spec.formats (source);
         if (formats.reads != now
@@ -565,7 +565,7 @@ validate_fragment (edit_fragment parts, fragment_choices options)
           || !_plain (label, max_instance_name_bytes))
         return std::unexpected (
             edit_error{ edit_problem::settings, {}, {}, name });
-      if (spec->single_instance && !singles.insert (name).second)
+      if (!spec->can_store_multiple () && !singles.insert (name).second)
         return std::unexpected (
             edit_error{ edit_problem::duplicate_instance, {}, {}, name });
     }
@@ -777,6 +777,7 @@ _copy (edit image, const std::vector<instance> &copies,
     return std::unexpected (edit_error{
         edit_problem::duplicate_mask, {}, remapped.masks.begin ()->first });
   std::vector<instance> added;
+  std::map<instance_id, std::string> edited_names;
   std::size_t after = 0;
   for (auto [original, item] : std::views::zip (copies, remapped.stack))
     {
@@ -817,7 +818,17 @@ _copy (edit image, const std::vector<instance> &copies,
         {
           auto &target
               = *std::ranges::find (image.stack, item.id, &instance::id);
-          if (!target.name.empty ())
+          if (spec && spec->instances == instance_policy::saved_multiple)
+            {
+              // an ordered style can refer to an omitted sibling by name.
+              // keep the incoming label until its position is resolved
+              if (target.name_edited)
+                {
+                  edited_names.emplace (item.id, std::move (target.name));
+                  item.name_edited = true;
+                }
+            }
+          else if (!target.name.empty ())
             {
               item.name = target.name;
               item.name_edited = target.name_edited;
@@ -848,6 +859,11 @@ _copy (edit image, const std::vector<instance> &copies,
   image.stack.insert (image.stack.begin () + position, added.begin (),
                       added.end ());
   _arrange (image.stack, choices.order, image.input.kind);
+  if (!edited_names.empty ())
+    for (auto &item : image.stack)
+      if (const auto label = edited_names.find (item.id);
+          label != edited_names.end ())
+        item.name = std::move (label->second);
   return validate_order (std::move (image));
 }
 
@@ -968,31 +984,42 @@ namespace
 template <class Stack> struct destinations
 {
   using pointer = decltype (std::declval<Stack &> ().data ());
+  Stack &stack;
   std::map<module_order::value_type, std::deque<pointer>> slots;
+  std::map<std::string, std::size_t> incoming;
 
-  static std::pair<std::string, std::string>
-  key (const instance &item)
-  {
-    const auto *spec = find_operation (item.params.name);
-    return { item.params.name,
-             spec && spec->single_instance ? "" : item.name };
-  }
-
-  explicit destinations (Stack &stack)
+  destinations (Stack &stack, std::span<const instance> source) : stack (stack)
   {
     for (auto &item : stack)
-      slots[key (item)].push_back (&item);
+      slots[{ item.params.name, item.name }].push_back (&item);
+    for (const auto &item : source)
+      ++incoming[item.params.name];
+  }
+
+  // a saved sequence of crops can have intervening layers and transforms.
+  // only a single incoming crop can replace one in place
+  bool
+  single (const instance &item) const
+  {
+    return !operation (item.params.name).can_add_another ()
+           && incoming.at (item.params.name) == 1;
   }
 
   pointer
   take (const instance &item)
   {
-    auto &matches = slots[key (item)];
-    if (matches.empty ())
-      return nullptr;
-    auto *target = matches.front ();
-    matches.pop_front ();
-    return target;
+    auto &matches = slots[{ item.params.name, item.name }];
+    if (!matches.empty ())
+      {
+        auto *target = matches.front ();
+        matches.pop_front ();
+        return target;
+      }
+    if (single (item))
+      for (auto &other : stack)
+        if (other.params.name == item.params.name)
+          return &other;
+    return nullptr;
   }
 };
 }
@@ -1001,7 +1028,7 @@ std::map<instance_id, instance_id>
 match_parts (const valid_fragment &style, const valid_fragment &history)
 {
   std::map<instance_id, instance_id> matches;
-  destinations slots (style->stack);
+  destinations slots (style->stack, history->stack);
   for (const auto &item : history->stack)
     if (auto *match = slots.take (item))
       matches.emplace (item.id, match->id);
@@ -1123,18 +1150,16 @@ _merge (edit image, const valid_fragment &added, bool replace,
     for (const auto id : mask_closure (image.masks, std::move (locked)))
       retain.insert (image.masks.at (id).producer);
 
-  destinations existing (image.stack);
+  destinations existing (image.stack, added->stack);
   std::set<instance_id> replaced, matched;
-  std::set<std::string> operations;
   std::vector<mask_id> roots;
   bool omit = false;
   for (const auto &item : added->stack)
     {
-      operations.insert (item.params.name);
       if (const auto *target = existing.take (item);
           target
           && (target->mask_locked || retain.contains (target->id)
-              || (!replace && operation (item.params.name).single_instance)
+              || (!replace && existing.single (item))
               || operation (item.params.name).input_transfer
               || operation (item.params.name).formats (image.input.kind).reads
                      != picture::rgb))
@@ -1159,7 +1184,7 @@ _merge (edit image, const valid_fragment &added, bool replace,
                        {
                          if (replaced.contains (item.id) || item.mask_locked
                              || retain.contains (item.id)
-                             || !operations.contains (item.params.name))
+                             || !existing.incoming.contains (item.params.name))
                            return false;
                          removed.insert (item.id);
                          return true;
@@ -1220,7 +1245,7 @@ overwrite_operations (edit fresh, const valid_edit &destination,
 
   // restore omitted producers before their first retained user. a
   // contradictory order explicitly requested by the style fails validation
-  destinations slots (next.stack);
+  destinations slots (next.stack, before.stack);
   std::int64_t last = 0;
   for (const auto &item : next.stack)
     last = std::max (last, item.id.value);

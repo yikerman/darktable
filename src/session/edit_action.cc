@@ -95,6 +95,9 @@ _create (const edit_session &editor, settings initial,
           || source->params.name != item.params.name)
         return std::unexpected (
             edit_error{ edit_problem::missing_instance, base });
+      if (!operation (item.params.name).can_add_another ())
+        return std::unexpected (edit_error{
+            edit_problem::duplicate_instance, id, {}, item.params.name });
       const auto added = image.stack.insert (source + 1, std::move (item));
       if (!blend)
         return validate_order (std::move (image));
@@ -111,7 +114,7 @@ activate_operation (const edit_session &editor, settings initial)
 {
   const auto before = editor.current ();
   if (const auto *spec = find_operation (initial.name);
-      spec && spec->single_instance)
+      spec && !spec->can_add_another ())
     for (const auto &[index, item] : std::views::enumerate (before->stack))
       if (item.params.name == initial.name)
         {
@@ -436,22 +439,38 @@ edit_actions::apply (const edit_command &command)
       return store (std::move (next), {});
     }
 
-  const auto changed = [&]
+  const auto commit = [&] (const edit_change &change)
+    { return change ? accept (*change) : edit_result::rejected; };
+  const auto *insert = std::get_if<add_instance> (&command);
+  const auto *add = std::get_if<add_default> (&command);
+  if (insert || add)
     {
-      if (const auto *add = std::get_if<add_instance> (&command))
-        return insert_instance (std::move (next), add->item, add->before,
-                                add->masks);
-      if (const auto *add = std::get_if<add_default> (&command))
-        return insert_default (std::move (next), add->item);
-      if (const auto *remove = std::get_if<delete_instance> (&command))
-        return remove_instance (std::move (next), remove->target);
-      if (const auto *move = std::get_if<reorder> (&command))
-        return move_instance (std::move (next), move->target, move->before);
-      const auto &copy = std::get<duplicate_group> (command);
-      return duplicate_instances (std::move (next), copy.first, copy.last,
-                                  copy.new_first, copy.new_mask);
-    }();
-  return changed ? accept (*changed) : edit_result::rejected;
+      const auto &item = insert ? insert->item : add->item;
+      if (const auto *spec = find_operation (item.params.name);
+          spec && !spec->can_add_another ()
+          && std::ranges::contains (session.current ().operations (), spec,
+                                    &bound_operation::spec))
+        return edit_result::rejected;
+      return commit (insert ? insert_instance (std::move (next), item,
+                                               insert->before, insert->masks)
+                            : insert_default (std::move (next), item));
+    }
+  if (const auto *remove = std::get_if<delete_instance> (&command))
+    return commit (remove_instance (std::move (next), remove->target));
+  if (const auto *move = std::get_if<reorder> (&command))
+    return commit (
+        move_instance (std::move (next), move->target, move->before));
+  const auto &copy = std::get<duplicate_group> (command);
+  auto from = std::ranges::find (next.stack, copy.first, &instance::id);
+  for (; from != next.stack.end (); ++from)
+    {
+      if (!operation (from->params.name).can_add_another ())
+        return edit_result::rejected;
+      if (from->id == copy.last)
+        break;
+    }
+  return commit (duplicate_instances (std::move (next), copy.first, copy.last,
+                                      copy.new_first, copy.new_mask));
 }
 
 static std::vector<instance_id>

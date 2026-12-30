@@ -120,6 +120,6 @@ extern const operation_spec colormapping_spec = operation_definition<s>{
   .memory = _memory,
   .valid = _valid,
   .order = 38,
-  .single_instance = true
+  .instances = instance_policy::single
 };
 }

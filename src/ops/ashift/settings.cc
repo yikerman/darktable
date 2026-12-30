@@ -482,6 +482,6 @@ extern const operation_spec ashift_spec = operation_definition<s>{
   .valid = _valid,
   .order = 15,
   .upgrades = { _input_lines, _input_axes },
-  .single_instance = true
+  .instances = instance_policy::single
 };
 }

@@ -54,7 +54,8 @@ _curves (backend device)
   const auto &spec = operation ("profile_gamma");
   auto params = defaults (spec.name);
   check (params == operation_values (profile_gamma_settings{}));
-  check (!spec.initial && spec.single_instance && spec.presets.size () == 5);
+  check (!spec.initial && spec.instances == instance_policy::single
+         && spec.presets.size () == 5);
   for (int i = 0; i < 5; ++i)
     {
       const auto p

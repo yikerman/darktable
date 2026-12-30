@@ -243,6 +243,6 @@ extern const operation_spec highlights_spec = operation_definition<s>{
           .choices = { N_ ("off"), N_ ("combine"), N_ ("candidating"),
                        N_ ("strength"), N_ ("clipped") } } }),
   .view_kind = view_result::tiled_picture,
-  .single_instance = true
+  .instances = instance_policy::single
 };
 }

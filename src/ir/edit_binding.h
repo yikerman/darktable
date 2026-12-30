@@ -376,17 +376,25 @@ template <class T> struct initial_settings
   bool enabled = true;
 };
 
+enum class instance_policy
+{
+  multiple,
+  single,
+  saved_multiple // older edits and styles can contain several
+};
+
 // what the program knows about an operation. authors write an
 // operation_definition instead
 struct operation_spec : parameter_spec
 {
   const char *name = nullptr, *label = nullptr, *aliases = nullptr;
-  bool single_instance = false;
+  instance_policy instances = instance_policy::multiple;
   void (*couple) (operation_values &, const operation_fields &) = nullptr;
   std::optional<layer_filter> (*filter_layer) (const operation_values &)
       = nullptr;
   bool input_transfer = false; // a manual transfer before the camera profile
   bool unsafe_copy = false;
+  bool preserve_on_overwrite = false;
   bool scene_default = false;
   bool scene_workflow_preset = false;
   bool sensor_denoise = false;
@@ -495,6 +503,18 @@ struct operation_spec : parameter_spec
   version () const
   {
     return 1 + upgrades.size ();
+  }
+
+  bool
+  can_add_another () const
+  {
+    return instances == instance_policy::multiple;
+  }
+
+  bool
+  can_store_multiple () const
+  {
+    return instances != instance_policy::single;
   }
 
   bool

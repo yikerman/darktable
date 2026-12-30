@@ -516,7 +516,13 @@ _fragments ()
       joined->stack.size () == 7 && joined->masks.size () == 3
       && std::ranges::equal (raw->stack, std::span (joined->stack).first (3)));
   const auto again = present (append_fragment (*joined, part));
-  _check (again->stack.size () == 11 && again->masks.size () == 6);
+  _check (again->stack.size () == 10 && again->masks.size () == 6);
+  _check (
+      std::ranges::count_if (again->stack, [] (const instance &item)
+                               { return item.params.is<crop_settings> (); })
+      == 1);
+  _check (cases::step<crop_settings> (*again)
+          == cases::step<crop_settings> (*joined));
 
   // what a new edit already does is not done twice
   auto fresh = _raw ();

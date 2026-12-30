@@ -353,7 +353,7 @@ resolve_style (catalog_store &store, version_id version,
     {
       const auto &spec = operation (item.params.name);
       const bool secondary
-          = !seen.insert (spec.name).second && !spec.single_instance;
+          = !seen.insert (spec.name).second && spec.can_store_multiple ();
       if (!choices.reset.contains (item.id))
         continue;
       item.params = preferred_settings (store, spec, facts, secondary,
@@ -397,7 +397,7 @@ preview_style (const valid_edit &root, const valid_fragment &style,
                      const auto &spec = operation (item.params.name);
                      return spec.formats (root->input.kind).reads
                                 == picture::rgb
-                            && !spec.unsafe_copy;
+                            && !spec.preserve_on_overwrite;
                    });
   std::erase_if (fresh.masks, [&] (const auto &part)
                    { return !find_instance (fresh, part.second.producer); });
