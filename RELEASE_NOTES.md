@@ -89,6 +89,9 @@ changes (where available).
 
 ## Other Changes
 
+- Keep a mask aligned with the photo when a new preview arrives
+  during a stroke or a drag.
+
 - Keep crop guides responsive during export and align liquify handles
   with the displayed photo while a new preview is loading.
 
