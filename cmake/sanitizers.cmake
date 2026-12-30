@@ -1,6 +1,6 @@
-# DT_SANITIZE=address finds memory errors, leaks and undefined behavior,
-# DT_SANITIZE=thread finds data races. The code that Halide generates and the
-# system libraries are not instrumented.
+# DT_SANITIZE=address finds memory errors, leaks and undefined behavior
+# DT_SANITIZE=thread finds data races, including in the generated Halide runtime and kernels
+# neither mode instruments system libraries
 set(DT_SANITIZE "" CACHE STRING "Instrument the build: address or thread")
 set_property(CACHE DT_SANITIZE PROPERTY STRINGS "" address thread)
 

@@ -1,5 +1,9 @@
-# All kernels in a pipe must use the same runtime and device context.
-add_halide_runtime(dt_halide_runtime)
+if(DT_SANITIZE STREQUAL "thread")
+  # all targets of the shared runtime must agree on tsan, so use only the targets supplied by the kernels
+  set(runtime_options NO_DEFAULT_TARGETS)
+  set(common_features tsan)
+endif()
+add_halide_runtime(dt_halide_runtime ${runtime_options})
 
 # Explicit capabilities keep AOT builds independent of the build machine's devices.
 set(features_vulkan vulkan vk_v12 vk_int16)
@@ -31,7 +35,8 @@ foreach(source IN LISTS sources)
     foreach(backend IN ITEMS cpu ${DT_GPUS})
       set(kernel "dt_hl_${op}_${backend}")
       add_halide_library(${kernel} FROM ${generator} GENERATOR dt_${op}
-                         USE_RUNTIME dt_halide_runtime FEATURES ${features_${backend}} ${dt_features_${backend}_${op}})
+                         USE_RUNTIME dt_halide_runtime
+                         FEATURES ${common_features} ${features_${backend}} ${dt_features_${backend}_${op}})
       list(APPEND kernels ${kernel})
     endforeach()
   endforeach()

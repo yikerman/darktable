@@ -1,9 +1,5 @@
 # one reason for each entry. libraries by name, never a function of darktable
 
-# the runtime in each binary parks threads with its own atomic words, which are
-# in code that Halide generated. TSan sees only the mutex of each parked thread
-race:Halide::Runtime::Internal::Synchronization::
-
 # GLib locks with futexes of its own, so TSan misses the order between threads
 # that use it and the libraries above it. this skips what those libraries call
 # in the C library. callbacks of darktable remain checked
