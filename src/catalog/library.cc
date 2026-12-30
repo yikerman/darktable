@@ -9,6 +9,7 @@
 #include "catalog/catalog_schema/locations.h"
 #include "catalog/catalog_schema/sql.h"
 #include "catalog/edit_presets.h"
+#include "catalog/variables.hpp"
 
 #include <algorithm>
 
@@ -50,6 +51,42 @@ _pair (catalog_write &tx, version_id id, const photo_import &photo)
         .run ();
 }
 
+static void
+_initial_facts (catalog_store &store, catalog_write &tx, version_id id,
+                const photo_import &photo)
+{
+  facts_change described;
+  if (!photo.calculated)
+    return catalog_detail::change_version (tx, id, photo.initial, described);
+
+  const auto &fields = *photo.calculated;
+  output_variables v{ .path = photo.location.filename (),
+                      .jobcode = "import",
+                      .id = id,
+                      .next_id = next_image_id (store),
+                      .stars
+                      = *photo.initial.rejected ? -1 : *photo.initial.rating,
+                      .environment
+                      = { fields.time, fields.username, {}, {}, {} } };
+  // import expressions see camera facts before descriptive metadata or tags.
+  // never copy a private field or location into a public description
+  for (const auto &field : camera_fields ())
+    if (field.key != "gps" && field.key != "artist" && field.key != "copyright"
+        && field.key != "description")
+      if (const auto item = photo.metadata.find (std::string (field.key));
+          item != photo.metadata.end ())
+        v.metadata.insert (*item);
+  v.metadata.try_emplace ("capture_time", fields.modified);
+
+  auto initial = photo.initial;
+  for (const auto &[key, pattern] : fields.patterns)
+    {
+      auto text = expand_variables (pattern, v, variable_context::text);
+      initial.metadata[key] = text.empty () ? pattern : std::move (text);
+    }
+  catalog_detail::change_version (tx, id, initial, described);
+}
+
 std::vector<version_id>
 import_photos (catalog_store &store, edit_events &events,
                std::span<const photo_import> photos)
@@ -83,8 +120,7 @@ import_photos (catalog_store &store, edit_events &events,
           catalog_detail::save_initial (store, tx, version, photo.defaults,
                                         photo.metadata, {}, {},
                                         photo.prepared);
-          facts_change described;
-          catalog_detail::change_version (tx, id, photo.initial, described);
+          _initial_facts (store, tx, id, photo);
           _pair (tx, id, photo);
           notice.versions.push_back (id);
         }

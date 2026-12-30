@@ -29,6 +29,13 @@ struct photo_import
       initial{}; // what the user says, for a photograph new to the library
   std::vector<derived_input> inputs{};
   prepared_defaults prepared{};
+  // the final name and catalog ID are only known when a new version is bound
+  struct calculated_fields
+  {
+    metadata_fields patterns;
+    std::string time, username, modified;
+  };
+  std::optional<calculated_fields> calculated{};
 };
 
 // originals of the same name in one folder form a group, led by the raw file

@@ -222,7 +222,8 @@ import_defaults (const settings_store &s)
   ingest::apply_parameters (s, options);
   options.ignore_jpeg = s.get (ignore_jpeg);
   for (const auto &field : metadata)
-    if (auto value = s.get (field); !value.empty ())
+    if (auto value = s.get (field);
+        !value.empty () && !options.formulas.contains (field.key))
       options.metadata.emplace (field.key, std::move (value));
   return options;
 }

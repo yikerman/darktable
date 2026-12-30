@@ -239,16 +239,26 @@ apply_parameters (const settings_store &settings, import_options &options)
   options.rating = { settings.get (rating), settings.get (ignore_rating) };
   options.recursive = settings.get (recursive);
   options.raw_only = settings.get (raw_only);
-  const bool enabled = settings.get (apply);
-  for (const auto &[key, value] :
-       labels::decode_metadata (settings.get (fields)))
+  options.import_tags = settings.get (embedded_tags);
+  auto values = labels::decode_metadata (settings.get (fields));
+  labels::field_list overrides;
+  for (const auto &[key, value] : values)
     if (key.starts_with ("exclude/"))
       options.metadata.try_emplace (key.substr (8));
-    else if (enabled && !value.empty ())
-      options.metadata[key] = value;
-  if (enabled)
-    options.tags.insert_range (labels::split_tags (settings.get (tags)));
-  options.import_tags = settings.get (embedded_tags);
+    else if (!value.empty ())
+      overrides.push_back ({ key, {} });
+  if (!settings.get (apply))
+    return;
+  for (const auto &field :
+       labels::ordered_fields (settings, true, std::move (overrides)))
+    if (field.visible)
+      {
+        auto &value = values.at (field.key);
+        auto &target
+            = value.contains ("$(") ? options.formulas : options.metadata;
+        target[field.key] = std::move (value);
+      }
+  options.tags.insert_range (labels::split_tags (settings.get (tags)));
 }
 }
 

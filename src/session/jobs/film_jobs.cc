@@ -180,6 +180,9 @@ prepare_photo_import (const import_file &file, const import_options &settings,
   set_output (photo, settings.output);
   for (const auto &[key, value] : settings.metadata)
     photo.initial.metadata[key] = value;
+  if (!settings.formulas.empty ())
+    photo.calculated.emplace (settings.formulas, settings.environment.time,
+                              settings.environment.username, file.modified);
   if (!settings.import_tags)
     photo.initial.tags.clear ();
   for (const auto &tag : settings.tags)

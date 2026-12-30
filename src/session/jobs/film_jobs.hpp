@@ -32,6 +32,8 @@ struct import_options
   std::optional<std::string> base_pattern{};
   std::map<std::filesystem::path, source_id> selected{};
   variable_environment environment = capture_environment ();
+  metadata_fields
+      formulas{}; // evaluated after naming, unlike literal metadata
 };
 
 // validate expressions without touching the destination or reading a camera

@@ -91,7 +91,9 @@ _parameters (desktop &d)
   check (import_defaults (d.settings ()).rating.initial == 1);
   d.settings ().set_text ("plugins/lighttable/metadata", "fields",
                           "[('description','comment',true,false), "
-                          "('title','hidden',false,false)]");
+                          "('creator','creator',true,true), "
+                          "('publisher','hidden',false,false)]");
+  d.settings ().set_text ("import", "title", "literal $(FILE_NAME)");
   define_tags (d.store (), d.events (), std::array{ tag_definition{ "sky" } });
   const auto id = list_tags (d.store ()).at (0).id;
   save_setting (d.store (), "tagging", "outdoors", std::format ("[{}]", id));
@@ -111,6 +113,10 @@ _parameters (desktop &d)
   gtk_check_button_set_active (_toggle (panel, "apply metadata"), true);
   check (gtk_widget_is_sensitive (comment) && !_contains (panel, "hidden"));
   _set (panel, "comment", "quiet");
+  _set (panel, "title", "frame $(FILE_NAME)");
+  _set (panel, "creator", "Élodie & <Alex>");
+  _set (panel, "notes", "$(JOBCODE) $(YEAR) $(SEQUENCE) $(CREATOR-anon)");
+  _set (panel, "version name", "$(EXIF.MODEL)");
   auto *keyword = GTK_DROP_DOWN (_field (panel, "tag presets"));
   gtk_drop_down_set_selected (keyword, 1);
   check (import_defaults (d.settings ()).tags
@@ -130,6 +136,32 @@ _parameters (desktop &d)
   check (options.metadata.at ("rights")
          == "Creative Commons Attribution (CC BY)");
   check (options.tags == std::set<std::string>{ "land|river", "sky" });
+  check (!options.metadata.contains ("title"));
+  auto *row = gtk_widget_get_parent (_field (panel, "title"));
+  auto *include = GTK_CHECK_BUTTON (gtk_widget_get_last_child (row));
+  gtk_check_button_set_active (include, false);
+  const auto excluded = import_defaults (d.settings ());
+  check (excluded.formulas.at ("title") == "frame $(FILE_NAME)"
+         && excluded.metadata.at ("title").empty ());
+  auto *apply = _toggle (panel, "apply metadata");
+  gtk_check_button_set_active (apply, false);
+  const auto disabled = import_defaults (d.settings ());
+  check (!gtk_widget_is_sensitive (comment) && disabled.tags.empty ()
+         && disabled.formulas.empty ()
+         && disabled.metadata.at ("title").empty ());
+  gtk_check_button_set_active (include, true);
+  check (import_defaults (d.settings ()).metadata.at ("title")
+         == "literal $(FILE_NAME)");
+  gtk_check_button_set_active (apply, true);
+  const auto layout
+      = d.settings ().text ("plugins/lighttable/metadata", "fields");
+  d.settings ().set_text (
+      "plugins/lighttable/metadata", "fields",
+      "[('title','title',false,false), ('creator','creator',false,true)]");
+  const auto hidden = import_defaults (d.settings ());
+  check (!hidden.formulas.contains ("title")
+         && !hidden.metadata.contains ("creator"));
+  d.settings ().set_text ("plugins/lighttable/metadata", "fields", layout);
   const auto choose = [&] (const char *command)
     {
       auto *toggle = button (GTK_WIDGET (d.window ()), "import");
@@ -153,7 +185,8 @@ _parameters (desktop &d)
   choose ("travel");
   const auto restored = import_defaults (d.settings ());
   check (restored.rating.initial == 0 && restored.tags == options.tags
-         && restored.metadata == options.metadata);
+         && restored.metadata == options.metadata
+         && restored.formulas == options.formulas);
 }
 
 static void
@@ -199,6 +232,10 @@ _copy (desktop &d, const cases::profile &paths, const fs::path &card)
   auto facts = read_facts (d.store (), d.browse ().page (0, 1).cell (0).id);
   check (facts.rating == 0 && facts.tags.contains ("sky")
          && facts.metadata.at ("description") == "quiet");
+  check (facts.metadata.at ("title") == "frame 20240229_0001");
+  check (facts.metadata.at ("creator") == "Élodie & <Alex>"
+         && facts.metadata.at ("notes") == "import 2024 0000 anon"
+         && facts.metadata.at ("version_name") == "$(EXIF.MODEL)");
   fs::rename (a, card / "moved.tif");
   check (d.run ("import/copy"));
   wait ([] { return window ("copy & import"); });
@@ -283,7 +320,10 @@ _refresh (desktop &d, const cases::profile &paths)
   const auto replacement = pinned_source::read (file).value ();
   check (replacement.id () != old.source
          && pinned_source::read (copied) == replacement);
-  check (source_versions (store, replacement.id ()).size () == 1);
+  const auto imported = source_versions (store, replacement.id ());
+  check (imported.size () == 1);
+  check (read_facts (store, imported.front ()).metadata.at ("title")
+         == "frame 20240229_0002");
   check (source_versions (store, old.source) == std::vector{ id, other });
   check (find_version (store, id)->head == old.head
          && read_facts (store, id).rating == 4);
