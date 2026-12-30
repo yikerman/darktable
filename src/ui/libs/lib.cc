@@ -631,7 +631,8 @@ struct panel_stack::state : std::enable_shared_from_this<state>
     const auto root = context.editor.current ();
     const auto draft = checked (context.editor.with_instance (id));
     const auto next = checked (
-        reset_instance (*draft, id, r->definition->defaults (context, id)));
+        reset_instance (*draft, id, r->definition->defaults (context, id),
+                        context.actions.automatic_names));
     const auto result = context.actions.send (context.editor.id (),
                                               apply_revision{ root, next });
     if (result == action_result::changed || result == action_result::unchanged)
@@ -742,8 +743,13 @@ struct panel_stack::state : std::enable_shared_from_this<state>
   {
     const auto draft = checked (context.editor.with_instance (id));
     const auto applied = checked (apply_preset (*draft, id, choice));
+    if (!context.actions.automatic_names
+        && choice.values.is<ops::flip_settings> ()
+        && find_instance (*draft, id)->params
+               != find_instance (*applied, id)->params)
+      return checked (name_preset (applied, id, {}, true));
     return checked (name_preset (applied, id, std::move (name),
-                                 preference (automatic_name),
+                                 context.actions.automatic_names,
                                  choice.edited_name));
   }
 
@@ -2001,6 +2007,7 @@ struct panel_stack::state : std::enable_shared_from_this<state>
   void
   refresh ()
   {
+    context.actions.automatic_names = preference (automatic_name);
     const auto root = context.editor.current ();
     if (document && colors.empty ())
       {

@@ -340,12 +340,16 @@ workflow (catalog_store &store)
   return _workflow (saved_settings (store, "workflow"));
 }
 
+bool
+preset_naming (catalog_store &store)
+{
+  return !saved_settings (store, "workflow").contains ("manual_names");
+}
+
 void
 set_preset_naming (catalog_store &store, bool automatic)
 {
-  const bool previous
-      = !saved_settings (store, "workflow").contains ("manual_names");
-  if (automatic != previous)
+  if (automatic != preset_naming (store))
     save_setting (store, "workflow", "manual_names",
                   automatic ? std::nullopt
                             : std::optional<std::string>{ "1" });

@@ -6,6 +6,7 @@
 */
 
 #include "session/jobs/library_jobs.hpp"
+#include "catalog/edit_presets.h"
 #include "catalog/local_copy.h"
 #include "codecs/input.h"
 #include "core/work_queue.h"
@@ -121,6 +122,7 @@ rotate_photos (catalog_store &store, edit_events &events,
     revision_closure revision;
   };
   std::vector<update> changed;
+  const bool naming = preset_naming (store);
   std::map<source_id, source_geometry> frames;
   for (const auto &version : targets)
     {
@@ -162,6 +164,7 @@ rotate_photos (catalog_store &store, edit_events &events,
         { throw std::invalid_argument (_ (reason)); };
       edit_events local;
       edit_actions actions (session, local);
+      actions.automatic_names = naming;
       const auto result = actions.send (
           session.id (),
           orient_photo{ target, turn, entry->second.orientation, insert });

@@ -5,6 +5,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "catalog/edit_presets.h"
 #include "catalog/map_regions.h"
 #include "ops/spektrafilm/activation.h"
 #include "ops/spektrafilm/pack.h"
@@ -751,6 +752,7 @@ change_edit (context &c, const record &a)
       }
   edit_events unheard;
   edit_actions actions (scratch, unheard);
+  actions.automatic_names = preset_naming (c.store);
   change (scratch, actions, changes, editor);
   const auto next = scratch.current ();
   bool decode = false;

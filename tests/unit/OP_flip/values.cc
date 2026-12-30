@@ -7,6 +7,7 @@
 
 #include "ir/edit_codec.h"
 #include "ops/crop/settings.h"
+#include "ops/exposure/settings.h"
 #include "session/edit_action.h"
 #include "tests/unit/OP_crop/labels.h"
 
@@ -71,6 +72,58 @@ _orientations (backend device)
 }
 
 static void
+_saved_orientation ()
+{
+  constexpr std::array labels{
+    "rotate by -90 degrees", "",
+    "rotate by  90 degrees", "",
+    "flip horizontally",     "rotate by 180 degrees",
+    "flip vertically",       "no rotation"
+  };
+  constexpr instance_id first{ 1 }, flip{ 2 };
+  constexpr mask_id lower{ 7 };
+  cases::labels photo (8, 4);
+  auto image
+      = photo.photo ({ { first, exposure_settings{} },
+                       { { 3 }, crop_settings{ .125f, .25f, .625f, .75f } },
+                       { { 4 }, exposure_settings{ 1 }, true, lower } });
+  image.masks
+      = { { lower, { first, threshold{ guide::input, channel::red, 200 } } } };
+  render_options options{};
+  options.plane = lower;
+  const auto absent = photo.render (image, options);
+  image.stack.insert (image.stack.begin () + 1,
+                      instance{ .id = flip,
+                                .params = flip_settings{ left },
+                                .enabled = false,
+                                .name = "saved" });
+  const auto bytes = encode_edit (cases::valid (image));
+  for (int exif = 1; exif <= 8; ++exif)
+    {
+      photo.image.facts.exif_orientation = exif;
+      edit_session editor (decode_edit (bytes));
+      edit_events events;
+      edit_actions actions (editor, events);
+      check (cases::same (photo.render (*editor.current ()).pixels,
+                          absent.pixels));
+      check (actions.send (editor.id (), orient_photo{ flip, right, exif })
+             == action_result::changed);
+      const auto turned = editor.current ();
+      check (editor.control (flip)->name == labels[exif - 1]);
+      const auto frame = photo.render (*turned, options);
+      check (frame.pixels.bounds () == pixel_rect{ 0, 0, 2, 4 });
+      for (int y = 0; y < 4; ++y)
+        for (int x = 0; x < 2; ++x)
+          {
+            check (frame.pixels (x, y) == absent.pixels (y, 1 - x));
+            check ((*frame.plane) (x, y) == float (x == 0));
+          }
+      check (actions.send (editor.id (), undo{}) == action_result::changed
+             && encode_edit (editor.current ()) == bytes);
+    }
+}
+
+static void
 _crop ()
 {
   constexpr instance_id id{ 1 };
@@ -128,5 +181,6 @@ main (int argc, char **argv)
                           ? backend::vulkan
                           : backend::opencl;
   _orientations (device);
+  _saved_orientation ();
   _crop ();
 }

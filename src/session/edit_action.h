@@ -72,7 +72,8 @@ new_instance (const edit_session &editor, instance_id base, settings initial);
 [[nodiscard]] instance_change duplicate_instance (const edit_session &editor,
                                                   instance_id base);
 [[nodiscard]] edit_change reset_instance (edit image, instance_id target,
-                                          settings initial);
+                                          settings initial,
+                                          bool automatic_names = true);
 
 bool adapts_scene (const instance &item);
 settings calibration_defaults (const valid_edit &root, bool monochrome,
@@ -192,6 +193,7 @@ public:
 
   std::optional<ops::film::installation> film_pack{};
   std::string film_preference{};
+  bool automatic_names = true;
   // the end of a gesture that changed nothing has no event. must not throw
   std::function<void ()> gesture_ended{};
   // committing a preview or reshaping history leaves the live image alone

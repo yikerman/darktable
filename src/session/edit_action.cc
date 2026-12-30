@@ -158,12 +158,33 @@ duplicate_instance (const edit_session &editor, instance_id base)
   return _create (editor, item->params, base, std::move (blend));
 }
 
+static void
+_name_orientation (instance &item, const settings &params,
+                   bool automatic_names)
+{
+  if (item.name_edited || !params.is<ops::flip_settings> ())
+    return;
+  item.name.clear ();
+  if (automatic_names)
+    for (const auto &choice : operation (params.name).presets)
+      if (choice.fields == params.fields)
+        {
+          item.name = choice.label;
+          break;
+        }
+}
+
 edit_change
-reset_instance (edit image, instance_id target, settings initial)
+reset_instance (edit image, instance_id target, settings initial,
+                bool automatic_names)
 {
   if (!valid_operation (initial))
     return std::unexpected (
         edit_error{ edit_problem::settings, target, {}, initial.name });
+  if (auto item = std::ranges::find (image.stack, target, &instance::id);
+      item != image.stack.end ()
+      && (!item->enabled || item->params != initial))
+    _name_orientation (*item, initial, automatic_names);
   partial_settings reset{ std::move (initial), {}, true, preset_blend{} };
   for (const auto &[key, value] : reset.values.fields)
     reset.keys.push_back (key);
@@ -343,7 +364,10 @@ edit_actions::apply (const edit_command &command)
       if (!item || !allows (change->drag, change->target)
           || change->params.name != item->params.name)
         return edit_result::rejected;
-      activate (*item, change->enable, item->params != change->params);
+      const bool changed = item->params != change->params;
+      activate (*item, change->enable, changed);
+      if (changed)
+        _name_orientation (*item, change->params, automatic_names);
       item->params = change->params;
       return store (std::move (next), change->drag);
     }
@@ -410,12 +434,15 @@ edit_actions::apply (const edit_command &command)
           }
       if (item)
         {
+          if (!item->enabled || before != after)
+            _name_orientation (*item, after, automatic_names);
           item->params = after;
           item->enabled = true;
           return store (std::move (next), {});
         }
-      const auto result
-          = insert_default (std::move (next), { turn->target, after });
+      instance added{ turn->target, after };
+      _name_orientation (added, added.params, automatic_names);
+      const auto result = insert_default (std::move (next), std::move (added));
       return result ? session.apply (*result) : edit_result::rejected;
     }
 
@@ -445,15 +472,18 @@ edit_actions::apply (const edit_command &command)
   const auto *add = std::get_if<add_default> (&command);
   if (insert || add)
     {
-      const auto &item = insert ? insert->item : add->item;
+      auto item = insert ? insert->item : add->item;
+      if (item.name.empty ())
+        _name_orientation (item, item.params, automatic_names);
       if (const auto *spec = find_operation (item.params.name);
           spec && !spec->can_add_another ()
           && std::ranges::contains (session.current ().operations (), spec,
                                     &bound_operation::spec))
         return edit_result::rejected;
-      return commit (insert ? insert_instance (std::move (next), item,
-                                               insert->before, insert->masks)
-                            : insert_default (std::move (next), item));
+      return commit (
+          insert ? insert_instance (std::move (next), std::move (item),
+                                    insert->before, insert->masks)
+                 : insert_default (std::move (next), std::move (item)));
     }
   if (const auto *remove = std::get_if<delete_instance> (&command))
     return commit (remove_instance (std::move (next), remove->target));

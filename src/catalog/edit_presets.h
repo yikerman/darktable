@@ -52,6 +52,7 @@ pixel_workflow workflow (catalog_store &store);
 void set_workflow (catalog_store &store, pixel_workflow choice,
                    bool per_camera = false,
                    std::string_view preferred_asset = {});
+bool preset_naming (catalog_store &store);
 void set_preset_naming (catalog_store &store, bool automatic);
 settings preferred_settings (const operation_spec &spec,
                              const metadata_fields &facts, bool secondary,
