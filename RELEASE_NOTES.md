@@ -89,6 +89,10 @@ changes (where available).
 
 ## Other Changes
 
+- Update measurements when you change how darktable-chart interprets
+  loaded PFM files. The editor starts the chart corners 5% inside the
+  image and recognizes .ti3 reference files on the command line.
+
 - Show photos in Slideshow on high-density displays and request
   map thumbnails at the correct display scale.
 
