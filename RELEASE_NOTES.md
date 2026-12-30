@@ -89,6 +89,10 @@ changes (where available).
 
 ## Other Changes
 
+- Moving modules in darkroom keeps Orientation before Crop even
+  when one of them is hidden by a search. Previously saved orders
+  still open as before.
+
 - RGB Levels keeps Auto Region active for successive selections.
   Drag again to measure a different area of the photo.
 
