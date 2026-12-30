@@ -89,6 +89,11 @@ changes (where available).
 
 ## Other Changes
 
+- Use the existing Crop when adding it again. Photos and styles saved
+  with several Crops still open with all of them intact.
+- Leave lens correction out of ordinary history copies. Use Selective
+  Copy or Selective Paste to include it.
+
 - Show all copied edits in Selective Paste. Ordinary paste skips
   photo-specific settings and no longer reuses edits from a previous
   photo when the new source has nothing eligible.
