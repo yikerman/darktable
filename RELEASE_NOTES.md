@@ -89,6 +89,9 @@ changes (where available).
 
 ## Other Changes
 
+- Fit the Watermark and Composite placement controls into less vertical
+  space and keep long watermark names from widening the panel.
+
 - Keep Exposure slider labels consistent in the full panel and Quick
   Access after applying a preset or renaming a module instance.
 
