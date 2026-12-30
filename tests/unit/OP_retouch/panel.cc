@@ -9,6 +9,7 @@
 #include "ops/exposure/settings.h"
 #include "ops/flip/settings.h"
 #include "ops/retouch/settings.h"
+#include "tests/unit/FRAME_PROJECTION/frame.h"
 #include "tests/unit/INPUT/fixtures.h"
 #include "tests/unit/OP_crop/labels.h"
 #include "tests/unit/support/edits.h"
@@ -178,11 +179,10 @@ _first_stroke (const std::filesystem::path &file)
   auto panel = definition.build (context, id);
   const auto body = gtk::hold (panel.widget);
   auto *brush = _find (body.get (), "brush");
-  const auto frame = std::make_shared<view_frame> ();
-  frame->request = photo.request (*initial);
-  const canvas_frame shown{ { { 0, 0, width, height }, {}, { 0, 0 }, 4 },
-                            frame,
-                            original };
+  canvas_frame shown{ { { 0, 0, width, height }, {}, { 0, 0 }, 4 },
+                      cases::preview_view (photo.request (*initial),
+                                           *original),
+                      original };
   const auto pick = [&] (GdkModifierType modifiers)
     {
       _check (tool.drag (drag_phase::begin, { 200, 40, 1, modifiers }, shown));
@@ -228,9 +228,9 @@ _first_stroke (const std::filesystem::path &file)
   rotated.stack.push_back (
       { instance_id{ 3 }, crop_settings{ .left = .25f, .right = .75f } });
   _check (editor.apply (cases::valid (rotated)) == edit_result::changed);
-  frame->request = photo.request (rotated);
   const canvas_frame cropped{ { { 0, 0, 32, 96 }, {}, { 30, -5 }, 3 },
-                              frame,
+                              cases::preview_view (photo.request (rotated),
+                                                   *original),
                               original };
   gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (brush), true);
   const pointer_sample fixed{
@@ -238,10 +238,11 @@ _first_stroke (const std::filesystem::path &file)
   };
   _check (tool.drag (drag_phase::begin, fixed, cropped)
           && tool.drag (drag_phase::end, fixed, cropped));
-  render_options options;
+  render_options options{};
   tool.view (options);
   _check (options.unframed == std::set{ instance_id{ 2 }, instance_id{ 3 } });
-  frame->request = photo.request (rotated, options);
+  shown.image
+      = cases::preview_view (photo.request (rotated, options), *original);
   for (const auto start : { 48., 192. })
     {
       gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (brush), true);

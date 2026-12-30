@@ -184,6 +184,9 @@ struct operation_frame
   bool monitor_codes = false; // the input is already a diagnostic picture
   bool before_scan
       = false; // a rounding difference can change all later samples
+  // a preview may keep the maps after evaluation. admit their variable
+  // storage during geometry(), never capture this pointer in a transform
+  const std::function<void (std::size_t)> *retain_geometry = nullptr;
 };
 
 // what the samples between two operations are. a stack starts with what the

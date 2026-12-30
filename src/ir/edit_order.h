@@ -261,6 +261,9 @@ insert_instance (edit image, instance item,
 // before the first instance that reads the same picture and comes later by
 // operation_spec::order
 [[nodiscard]] edit_change insert_default (edit image, instance item);
+// default slot of a disabled control already valid for this original
+std::optional<std::size_t> control_position (const valid_edit &image,
+                                             const instance &item);
 [[nodiscard]] edit_change remove_instance (edit image, instance_id id);
 [[nodiscard]] edit_change move_instance (edit image, instance_id id,
                                          std::optional<instance_id> before

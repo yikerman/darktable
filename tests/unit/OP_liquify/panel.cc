@@ -7,6 +7,7 @@
 
 #include "ops/crop/settings.h"
 #include "ops/liquify/settings.h"
+#include "tests/unit/FRAME_PROJECTION/frame.h"
 #include "tests/unit/OP_crop/labels.h"
 #include "tests/unit/support/profile.h"
 #include "ui/gtk_ffi.hpp"
@@ -72,11 +73,11 @@ main ()
       = [&] { return context.find<liquify_settings> (id)->nodes; };
   active (-1);
   click (0);
-  render_options options;
+  render_options options{};
   callbacks.view (options);
   check (!options.unframed.contains (id) && options.unframed.contains ({ 2 }));
-  const auto frame = std::make_shared<view_frame> ();
-  frame->request = photo.request (*initial, options);
+  const auto frame
+      = cases::preview_view (photo.request (*initial, options), *original);
   const canvas_frame shown{ { { 0, 0, 128, 96 }, {}, { 0, 0 }, 4 },
                             frame,
                             original };
@@ -119,8 +120,8 @@ main ()
   check (saved ()[0].strength == ops::warp_point{ 52.f / 512, 18.f / 512 });
   // zoom a rounded preview grid until a half-sample error misses the knot
   options.grid = { .4 };
-  const auto reduced = std::make_shared<view_frame> ();
-  reduced->request = photo.request (*editor.current (), options);
+  const auto reduced = cases::preview_view (
+      photo.request (*editor.current (), options), *original);
   const canvas_frame zoomed{
     { { 0, 0, 52, 39 }, options.grid, { -600, -900 }, 50 }, reduced, original
   };

@@ -122,14 +122,39 @@ photo_frame (const decoded_image &original)
   return frame;
 }
 
+struct frame_projection
+{
+  struct step
+  {
+    std::size_t index;
+    bool grid;
+    frame_change map;
+  };
+
+  std::vector<memory_budget::claim> storage{};
+  std::vector<step> steps{};
+  std::size_t end{};
+  input_area original{};
+
+  input_area
+  bounds (std::size_t first) const
+  {
+    return first ? next (steps[first - 1].map.bounds) : original;
+  }
+};
+
 static control_projection
 _projection (const edit &image, operation_frame frame,
              const render_options &options,
              std::optional<instance_id> from = {},
-             std::optional<instance_id> until = {})
+             std::optional<instance_id> until = {},
+             frame_projection *record = nullptr,
+             std::span<const bound_operation> operations = {})
 {
   if (image.input.kind != input_kind::rgb)
     frame.bounds = tag<space::input> (frame.facts->full);
+  if (record)
+    record->original = frame.bounds;
   control_projection path{ frame.bounds, unchanged (frame.bounds) };
   auto bounds = frame.bounds;
   const auto last
@@ -138,11 +163,14 @@ _projection (const edit &image, operation_frame frame,
               { return item.enabled && operation (item.params.name).project; })
             .base ();
   std::optional<frame_change> after;
-  const auto append = [&] (frame_change change)
+  std::size_t i = 0;
+  const auto append = [&] (frame_change change, bool grid = false)
     {
-      if (after)
-        after = *after | change;
       frame.bounds = next (change.bounds);
+      if (after)
+        after = std::move (*after) | std::move (change);
+      else if (record)
+        record->steps.push_back ({ i, grid, std::move (change) });
     };
   const auto resize = [&]
     {
@@ -154,15 +182,14 @@ _projection (const edit &image, operation_frame frame,
               frame.native_offset
                   = { options.grid.offset_x, options.grid.offset_y };
             }
-          append (grid_map (frame.bounds, 1, options.grid));
+          append (grid_map (frame.bounds, 1, options.grid), true);
           frame.scale = options.grid.scale;
         }
     };
   const auto first = resize_start (image, options);
-  std::size_t i = 0;
   for (const auto &item : image.stack)
     {
-      if (i++ == first)
+      if (i == first)
         resize ();
       if (item.id == until)
         return path;
@@ -174,12 +201,13 @@ _projection (const edit &image, operation_frame frame,
       if (item.enabled && !options.unframed.contains (item.id)
           && operation (item.params.name).geometry)
         {
-          auto op = present (bind_operation (item.params));
+          auto op = record ? operations[i]
+                           : present (bind_operation (item.params));
           if (op.spec->project)
             op.settings = op.spec->project (op.settings, path);
           frame.uncropped = options.uncropped == item.id;
-          const auto change = op.geometry (frame);
-          const bool project = until || image.stack.begin () + i < last;
+          auto change = op.geometry (frame);
+          const bool project = until || image.stack.begin () + i + 1 < last;
           const bool resample = frame.native && !op.spec->fixed_bounds;
           if (project || resample)
             {
@@ -201,14 +229,174 @@ _projection (const edit &image, operation_frame frame,
                       = { map.grid.offset_x, map.grid.offset_y };
                 }
             }
-          append (change);
+          append (std::move (change));
         }
+      ++i;
       if (item.id == options.through)
         break;
     }
   if (i <= first)
     resize ();
   return { bounds, std::move (after).value_or (unchanged (frame.bounds)) };
+}
+
+std::shared_ptr<const frame_projection>
+prepare_projection (
+    const render_request &request, const decoded_image &original,
+    const std::function<memory_budget::claim (std::size_t)> &reserve)
+{
+  const auto &root = request.closure.root;
+  const auto operations = root.operations ();
+  const auto &options = request.options;
+  auto frame = original_frame (original);
+  std::size_t count = options.grid != sample_grid{ frame.scale };
+  std::size_t end = 0;
+  for (auto &&[item, op] : std::views::zip (root->stack, operations))
+    {
+      ++end;
+      if (item.enabled && op.spec->geometry
+          && !options.unframed.contains (item.id))
+        ++count;
+      if (item.id == options.through)
+        break;
+    }
+  auto storage = reserve (sizeof (frame_projection)
+                          + count * sizeof (frame_projection::step));
+  auto path = std::make_shared<frame_projection> ();
+  path->storage.push_back (std::move (storage));
+  // a trailing insertion is visible only for the complete stack
+  path->end = end + !options.through;
+  path->steps.reserve (count);
+  const decode_admission admit
+      = [&] (std::size_t bytes) { path->storage.push_back (reserve (bytes)); };
+  frame.retain_geometry = &admit;
+  _projection (*root, frame, options, {}, {}, path.get (), operations);
+  return path;
+}
+
+namespace
+{
+struct slot
+{
+  std::size_t input, output;
+};
+
+std::optional<std::size_t>
+_position (const valid_edit &root, instance_id id, const instance *absent)
+{
+  const auto &stack = root->stack;
+  const auto found = std::ranges::find (stack, id, &instance::id);
+  if (found != stack.end ())
+    return found - stack.begin ();
+  return absent ? control_position (root, *absent) : std::nullopt;
+}
+
+std::optional<slot>
+_locate (const frame_projection &path, const render_request &request,
+         instance_id id, const instance *absent)
+{
+  const auto &root = request.closure.root;
+  const auto at = _position (root, id, absent);
+  if (!at || *at >= path.end)
+    return {};
+  const auto &steps = path.steps;
+  auto first = std::ranges::lower_bound (steps, *at, {},
+                                         &frame_projection::step::index);
+  const bool stored = *at < root->stack.size () && root->stack[*at].id == id;
+  // an ordinary control inserted before an output effect is still native.
+  // the existing effect itself reads the resized picture
+  if (first != steps.end () && first->index == *at && first->grid
+      && (stored || request.options.resize_early
+          || operation (absent->params.name).output_effect))
+    ++first;
+  const std::size_t input = first - steps.begin ();
+  const bool applies = stored && first != steps.end () && first->index == *at;
+  return slot{ input, input + applies };
+}
+
+template <coordinate_space To>
+transform<space::input, To>
+_maps (const std::shared_ptr<const frame_projection> &path, std::size_t first,
+       std::size_t end)
+{
+  const auto range = [path, first, end]
+    { return std::span (path->steps).subspan (first, end - first); };
+  return { tag<To> (path->bounds (end)),
+           [range] (point_in<space::input> p)
+             {
+               for (const auto &step : range ())
+                 p = next (step.map.forward (p));
+               return tag<To> (p);
+             },
+           [range] (point_in<To> p)
+             {
+               auto q = tag<space::input> (p);
+               for (const auto &step : range () | std::views::reverse)
+                 q = step.map.reverse (tag<space::output> (q));
+               return q;
+             } };
+}
+
+}
+
+bool
+same_control_input (const valid_edit &shown, const valid_edit &live,
+                    const instance &item, const render_options &options)
+{
+  if (shown == live && options.unframed.empty () && !options.uncropped)
+    return true;
+  const auto before = _position (shown, item.id, &item);
+  const auto now = _position (live, item.id, &item);
+  if (!before || !now || shown->source != live->source)
+    return false;
+  // only the ordered changes of frame before this control affect its input
+  const auto geometry = [] (const instance &step)
+    { return step.enabled && operation (step.params.name).geometry; };
+  auto displayed
+      = std::span (shown->stack).first (*before)
+        | std::views::filter (
+            [&] (const instance &step)
+              {
+                return geometry (step) && !options.unframed.contains (step.id);
+              });
+  auto current
+      = std::span (live->stack).first (*now) | std::views::filter (geometry);
+  return std::ranges::equal (
+      displayed, current, [&] (const instance &a, const instance &b)
+        { return options.uncropped != a.id && a.params == b.params; });
+}
+
+std::optional<edit_projection>
+project_instance (const std::shared_ptr<const frame_projection> &path,
+                  const render_request &request, instance_id id,
+                  const instance *absent)
+{
+  if (path)
+    if (const auto position = _locate (*path, request, id, absent))
+      return edit_projection (path, position->input);
+  return {};
+}
+
+std::optional<warp_projection>
+project_warp (const std::shared_ptr<const frame_projection> &path,
+              const render_request &request, const valid_edit &live,
+              const instance &item)
+{
+  if (!path)
+    return {};
+  const auto at = _locate (*path, request, item.id, &item);
+  if (!at)
+    return {};
+  const auto after = std::span (path->steps).subspan (at->output);
+  const auto scale = std::ranges::any_of (after, &frame_projection::step::grid)
+                         ? request.options.grid.scale
+                         : 1.;
+  return warp_projection{
+    { path->original, _maps<space::output> (path, 0, at->input) },
+    edit_projection (path, at->output),
+    scale,
+    same_control_input (request.closure.root, live, item, request.options)
+  };
 }
 
 control_projection
@@ -232,6 +420,13 @@ edit_projection::edit_projection (const edit &image, instance_id instance,
   bounds = path.original;
   const auto last = next (path.input.bounds);
   map = std::move (path.input) | unchanged<space::shown> (last);
+}
+
+edit_projection::edit_projection (
+    const std::shared_ptr<const frame_projection> &path, std::size_t first)
+    : bounds (path->bounds (first)),
+      map (_maps<space::shown> (path, first, path->steps.size ()))
+{
 }
 
 point_in<space::shown>

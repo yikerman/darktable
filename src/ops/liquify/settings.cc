@@ -39,32 +39,41 @@ _round_trips (const warp_node &local, const warp_node &stored,
 }
 }
 
-liquify_settings
-liquify_settings::in (control_space to, const control_projection &path) const
+warp_node
+warp_node::mapped (const std::function<pixel_point (pixel_point)> &map) const
 {
   const auto convert = [&] (coordinate point)
     {
-      const auto q = path.convert ({ point.real (), point.imag () }, to,
-                                   control_units::long_side);
+      const auto q = map ({ point.real (), point.imag () });
       return coordinate{ q.x, q.y };
     };
+  // subtract endpoints before narrowing. a projective warp can put
+  // both ends of a nonzero radius in the same float
+  const coordinate p = point;
+  const auto origin = convert (p);
+  auto result = *this;
+  result.radius = convert (p + coordinate (radius)) - origin;
+  result.strength = convert (p + coordinate (strength)) - origin;
+  result.point = origin;
+  if (segment == warp_segment::curve)
+    {
+      result.first = convert (first);
+      result.second = convert (second);
+    }
+  return result;
+}
+
+liquify_settings
+liquify_settings::in (control_space to, const control_projection &path) const
+{
+  const std::function<pixel_point (pixel_point)> convert = [&] (pixel_point p)
+    { return path.convert (p, to, control_units::long_side); };
   auto result = *this;
   for (auto &n : result.nodes)
     if (n.coordinates != to)
       {
-        // subtract endpoints before narrowing. a projective warp can put
-        // both ends of a nonzero radius in the same float
         const auto local = n;
-        const coordinate point = n.point;
-        const auto origin = convert (point);
-        n.radius = convert (point + coordinate (n.radius)) - origin;
-        n.strength = convert (point + coordinate (n.strength)) - origin;
-        n.point = origin;
-        if (n.segment == warp_segment::curve)
-          {
-            n.first = convert (n.first);
-            n.second = convert (n.second);
-          }
+        n = n.mapped (convert);
         n.coordinates = to;
         if (to == control_space::original && !_round_trips (local, n, path))
           n = local;
@@ -176,8 +185,9 @@ warp_stamp::weight (int index) const
   return float (y1 + (y1 - y0) * std::min (1., (x - x0) / (x1 - x0)));
 }
 
-std::vector<warp_stamp>
-warp_map (const liquify_settings &p, input_area frame, output_area window)
+static std::vector<warp_stamp>
+_warp_map (const liquify_settings &p, input_area frame, output_area window,
+           const std::function<void (std::size_t)> *retain)
 {
   std::vector<warp_stamp> stamps;
   const float scale = std::max (frame.width, frame.height);
@@ -198,12 +208,24 @@ warp_map (const liquify_settings &p, input_area frame, output_area window)
           const auto strength = n.strength * (scale * (along ? .05f : .5f));
           const bool linear = n.mode == warp_mode::linear;
           const float radial = n.mode == warp_mode::grow ? -1.f : 1.f;
+          if (retain && stamps.size () == stamps.capacity ())
+            {
+              const auto extra = std::max (std::size_t{ 1 }, stamps.size ());
+              (*retain) (extra * sizeof (warp_stamp));
+              stamps.reserve (stamps.size () + extra);
+            }
           stamps.push_back (
               { int (x), int (y), int (r), linear ? -strength : warp_point{},
                 linear ? 0.f : radial * std::abs (strength) / float (r),
                 n.center, n.feather });
         });
   return stamps;
+}
+
+std::vector<warp_stamp>
+warp_map (const liquify_settings &p, input_area frame, output_area window)
+{
+  return _warp_map (p, frame, window, nullptr);
 }
 
 static input_area
@@ -345,7 +367,8 @@ frame_change
 _geometry (const liquify_settings &p, const operation_frame &frame)
 {
   auto stamps = std::make_shared<const std::vector<warp_stamp>> (
-      warp_map (p, frame.bounds, tag<space::output> (frame.bounds)));
+      _warp_map (p, frame.bounds, tag<space::output> (frame.bounds),
+                 frame.retain_geometry));
   if (stamps->empty ())
     return unchanged (frame.bounds);
   return {

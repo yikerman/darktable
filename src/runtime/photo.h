@@ -34,6 +34,11 @@ operation_frame photo_frame (const decoded_image &original);
 control_projection controls_before (const edit &image, instance_id id,
                                     operation_frame original);
 
+struct frame_projection;
+std::shared_ptr<const frame_projection> prepare_projection (
+    const render_request &request, const decoded_image &original,
+    const std::function<memory_budget::claim (std::size_t)> &reserve);
+
 // between the full input of one instance and the picture that options show.
 // only geometry downstream of the instance moves a point
 struct edit_projection
@@ -44,12 +49,36 @@ struct edit_projection
   edit_projection (const edit &image, instance_id instance,
                    operation_frame original,
                    const render_options &options = {});
+  edit_projection (const std::shared_ptr<const frame_projection> &path,
+                   std::size_t first);
   point_in<space::shown> forward (point_in<space::input> input) const;
   point_in<space::input> reverse (point_in<space::shown> shown) const;
   // fractions of the bounds
   point_in<space::shown> forward (mask_point input) const;
   mask_point normalize (point_in<space::shown> shown) const;
 };
+
+std::optional<edit_projection>
+project_instance (const std::shared_ptr<const frame_projection> &path,
+                  const render_request &request, instance_id id,
+                  const instance *absent = nullptr);
+
+// controls attached to a fixed-bounds warp skip their own displacement
+struct warp_projection
+{
+  control_projection before;
+  edit_projection after;
+  double scale;
+  bool current;
+};
+
+bool same_control_input (const valid_edit &shown, const valid_edit &live,
+                         const instance &item,
+                         const render_options &options = {});
+std::optional<warp_projection>
+project_warp (const std::shared_ptr<const frame_projection> &path,
+              const render_request &request, const valid_edit &live,
+              const instance &item);
 
 struct prepared_photo
 {

@@ -648,16 +648,21 @@ insert_instance (edit image, instance item, std::optional<instance_id> before,
   return validate_order (std::move (image));
 }
 
+static bool
+_precedes (const operation_spec &added, const operation_spec &other,
+           input_kind kind)
+{
+  return other.formats (kind).reads == added.formats (kind).reads
+         && (other.gives != other.reads || other.order > added.order);
+}
+
 static std::optional<instance_id>
 _default_place (const edit &image, const instance &item)
 {
   if (const auto *added = find_operation (item.params.name))
     for (const auto &other : image.stack)
       if (const auto *spec = find_operation (other.params.name);
-          spec
-          && spec->formats (image.input.kind).reads
-                 == added->formats (image.input.kind).reads
-          && (spec->gives != spec->reads || spec->order > added->order))
+          spec && _precedes (*added, *spec, image.input.kind))
         return other.id;
   return {};
 }
@@ -667,6 +672,37 @@ insert_default (edit image, instance item)
 {
   const auto place = _default_place (image, item);
   return insert_instance (std::move (image), std::move (item), place);
+}
+
+std::optional<std::size_t>
+control_position (const valid_edit &image, const instance &item)
+{
+  const auto &control = operation (item.params.name);
+  const auto formats = control.formats (image->input.kind);
+  const auto operations = image.operations ();
+  if (image->stack.size () == max_items || formats.reads != formats.gives
+      || (!control.can_store_multiple ()
+          && std::ranges::contains (operations, &control,
+                                    &bound_operation::spec)))
+    return {};
+  const auto to = std::ranges::find_if (
+      operations, [&] (const auto &op)
+        { return _precedes (control, *op.spec, image->input.kind); });
+  if (to == operations.end () && formats.reads != picture::rgb)
+    return {};
+  const auto index = to - operations.begin ();
+  if (const auto *layer = layer_of (item.params);
+      layer && !layer->revision && layer->through)
+    {
+      const auto first = image->stack.begin ();
+      const auto source = std::ranges::find (first, first + index,
+                                             *layer->through, &instance::id);
+      if (source == first + index
+          || operations[source - first].spec->formats (image->input.kind).gives
+                 != picture::rgb)
+        return {};
+    }
+  return index;
 }
 
 edit_change

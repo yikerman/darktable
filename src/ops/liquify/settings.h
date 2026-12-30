@@ -46,6 +46,7 @@ struct warp_node
       second{};
   float center = .5f, feather = .75f;
   control_space coordinates = control_space::input;
+  warp_node mapped (const std::function<pixel_point (pixel_point)> &map) const;
   bool operator== (const warp_node &) const = default;
 };
 

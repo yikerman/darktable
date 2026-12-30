@@ -296,6 +296,15 @@ lens_calibration::lens_calibration (const lens_settings &p,
           2
           / std::hypot (float (sensor.area.width), float (sensor.area.height)))
 {
+  const auto retain = [&] (std::size_t extra)
+    {
+      // both directions share one copy, including any calibration tables
+      if (warp && f.retain_geometry)
+        (*f.retain_geometry) (
+            sizeof (lens_calibration) + extra + settings.camera.maker.size ()
+            + settings.camera.model.size () + settings.camera.variant.size ()
+            + settings.lens.size () + settings.lens_maker.size () + 5);
+    };
   if (settings.method == lens_method::metadata && settings.modify_flags)
     {
       embedded = embedded_profile (settings, f.facts->correction, sensor.area,
@@ -305,19 +314,24 @@ lens_calibration::lens_calibration (const lens_settings &p,
       warp = settings.scale_md != 1
              || std::ranges::any_of (embedded->factors,
                                      [] (float v) { return v != 1; });
+      retain (sizeof (float)
+              * (embedded->radii.size () + embedded->factors.size ()
+                 + embedded->vig_radii.size () + embedded->vignette.size ()));
     }
   if (settings.method != lens_method::lensfun || settings.lens.empty ()
       || sensor.area.width < 2 || sensor.area.height < 2)
     return;
-  const std::lock_guard lock (_database ().queries);
-  const auto *cam = _camera (settings.camera);
-  if (!cam || !(cam->CropFactor > 0))
-    return;
-  const auto *lens = _lens (cam, settings);
-  if (!lens)
-    return;
-  profile = std::make_shared<modifier> (*lens, cam->CropFactor, sensor.area,
-                                        settings);
+  {
+    const std::lock_guard lock (_database ().queries);
+    const auto *cam = _camera (settings.camera);
+    if (!cam || !(cam->CropFactor > 0))
+      return;
+    const auto *lens = _lens (cam, settings);
+    if (!lens)
+      return;
+    profile = std::make_shared<modifier> (*lens, cam->CropFactor, sensor.area,
+                                          settings);
+  }
   const auto flags = profile->flags;
   applied = (flags & LF_MODIFY_TCA ? 1 : 0)
             | (flags & LF_MODIFY_VIGNETTING ? 2 : 0)
@@ -325,6 +339,7 @@ lens_calibration::lens_calibration (const lens_settings &p,
   warp = flags
          & (LF_MODIFY_TCA | LF_MODIFY_DISTORTION | LF_MODIFY_GEOMETRY
             | LF_MODIFY_SCALE);
+  retain (sizeof (modifier));
 }
 
 std::array<float, 6>
@@ -359,8 +374,10 @@ lens_calibration::geometry (input_area bounds) const
 {
   if (!warp)
     return unchanged (bounds);
-  auto remap = [cal = *this] (pixel_point q, bool invert) -> pixel_point
+  auto remap = [owner = std::make_shared<const lens_calibration> (*this)] (
+                   pixel_point q, bool invert) -> pixel_point
     {
+      const auto &cal = *owner;
       if (cal.embedded)
         {
           const auto &curve = *cal.embedded;

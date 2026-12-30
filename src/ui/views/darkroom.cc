@@ -2054,6 +2054,8 @@ _reuse_photo (const view_frame &last, const render_request &request,
   const auto &before = last.request;
   // display keys identify pixels, but observations belong to their request
   if (before->closure.root != request.closure.root || before->options.view
+      || before->options.through != request.options.through
+      || before->options.unframed != request.options.unframed
       || before->options.measurements != request.options.measurements
       || make_cache_key (*before, input, cache_stage::display)
              != make_cache_key (request, input, cache_stage::display))
@@ -2243,8 +2245,13 @@ darkroom::poll ()
                 return photo;
           const auto image = engine->render (request, *input, stop);
           check_canceled (stop);
-          return std::make_shared<const render_frame> (make_frame (
-              *request, image, input.get (), stop, primary_output));
+          auto frame = make_frame (*request, image, input.get (), stop,
+                                   primary_output);
+          if (primary_output)
+            frame.projection = prepare_projection (
+                *request, *input, [&] (std::size_t bytes)
+                  { return engine->reserve (bytes, stop); });
+          return std::make_shared<const render_frame> (std::move (frame));
         };
     };
   for (auto *s : { &primary, &second })

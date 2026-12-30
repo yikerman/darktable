@@ -5,6 +5,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "runtime/frame_output.h"
 #include "tool.h"
 #include "ui/gtk_ffi.hpp"
 #include "ui/libs/modulegroups.hpp"
@@ -292,6 +293,21 @@ _paint (cairo_t *cr, const liquify_settings &p,
     }
 }
 
+liquify_settings
+_shown (liquify_settings p, const edit_projection &view)
+{
+  const auto b = view.bounds;
+  const double size = std::max (b.width, b.height);
+  const std::function<pixel_point (pixel_point)> project = [&] (pixel_point q)
+    {
+      return view.forward (
+          point_in<space::input>{ b.x + q.x * size, b.y + q.y * size });
+    };
+  for (auto &node : p.nodes)
+    node = node.mapped (project);
+  return p;
+}
+
 struct controls : std::enable_shared_from_this<controls>
 {
   panel_context context;
@@ -315,7 +331,8 @@ struct controls : std::enable_shared_from_this<controls>
   controls (const panel_context &c, instance_id target)
       : context (c), id (target)
   {
-    saved = draft = local (*c.find<liquify_settings> (id));
+    saved = draft = *c.find<liquify_settings> (id);
+    source = c.editor.current ();
     if (auto *prefs = context.preferences)
       {
         radius_px = prefs->get (radius);
@@ -328,6 +345,11 @@ struct controls : std::enable_shared_from_this<controls>
   creating () const
   {
     return mode < tool::edit;
+  }
+  bool
+  drawing () const
+  {
+    return pressed || draft.nodes.size () != saved.nodes.size ();
   }
   void
   sync ()
@@ -365,33 +387,22 @@ struct controls : std::enable_shared_from_this<controls>
     sync ();
   }
 
-  control_projection
-  path () const
-  {
-    return controls_before (*checked (context.editor.with_instance (id)), id,
-                            original_frame (*context.original));
-  }
-
-  liquify_settings
-  local (const liquify_settings &p)
-  {
-    source = context.editor.current ();
-    return !context.original || p.nodes.empty ()
-               ? p
-               : p.in (control_space::input, path ());
-  }
-
   void
   refresh ()
   {
     if (!bound || source == context.editor.current ())
       return;
-    const auto now = context.find<liquify_settings> (id);
-    if (!now)
+    const auto *item = context.find (id);
+    if (!item)
       return;
-    if (auto projected = local (*now); saved != projected)
+    auto now = item->params.as<liquify_settings> ();
+    const auto next = context.editor.current ();
+    const bool moved
+        = drawing () && source && !same_control_input (*source, next, *item);
+    source = next;
+    if (moved || saved != now)
       {
-        saved = std::move (projected);
+        saved = std::move (now);
         choose (mode == tool::off ? tool::off : tool::edit);
       }
   }
@@ -407,26 +418,44 @@ struct controls : std::enable_shared_from_this<controls>
       }
   }
 
-  // tools are in the input coordinates of this operation. downstream
-  // framing is hidden, and the displayed warp must not move its own handles
-  edit_projection
+  std::optional<warp_projection>
   projection (const canvas_frame &f) const
   {
-    auto options = f.image->request->options;
-    options.unframed.insert (id);
-    const auto image = checked (context.editor.with_instance (id));
-    return { *image, id, photo_frame (*f.original), options };
+    const auto *item = context.find (id);
+    if (!f.original || !item)
+      return {};
+    return project_warp (f.image->frame->projection, *f.image->request,
+                         context.editor.current (), *item);
   }
 
-  warp_point
+  struct cursor
+  {
+    warp_point point;
+    warp_hit hit;
+    control_projection before;
+  };
+
+  std::optional<cursor>
   position (pointer_sample p, const canvas_frame &f)
   {
-    const auto view = projection (f);
-    const auto b = view.bounds;
-    const auto q = view.reverse (f.map.reverse ({ p.x, p.y }));
+    auto view = projection (f);
+    if (!view || !view->current)
+      return {};
+    const auto b = view->after.bounds;
+    const auto screen = f.map.reverse ({ p.x, p.y });
+    const auto q = view->after.reverse (screen);
     size = std::max (b.width, b.height);
-    pixels = float (size * f.map.scale * f.map.grid.scale);
-    return { float ((q.x - b.x) / size), float ((q.y - b.y) / size) };
+    pixels = float (size * f.map.scale * view->scale);
+    if (!pressed && draft.nodes.size () == saved.nodes.size ())
+      draft = saved.in (control_space::input, view->before);
+    warp_hit hit;
+    if (!creating () && !pressed)
+      hit = warp_pick (_shown (draft, view->after), selected,
+                       { float (screen.x), float (screen.y) },
+                       8 / f.map.scale);
+    return cursor{ { float ((q.x - b.x) / size), float ((q.y - b.y) / size) },
+                   hit,
+                   std::move (view->before) };
   }
 
   void
@@ -457,14 +486,14 @@ struct controls : std::enable_shared_from_this<controls>
   }
 
   void
-  commit ()
+  commit (const control_projection &path)
   {
     smooth_warps (draft);
     const auto next = repeat && creating () ? mode : tool::edit;
-    if (saved != draft)
+    if (saved.in (control_space::input, path) != draft)
       {
-        const auto authored = draft.in (control_space::original, path ());
-        saved = draft;
+        const auto authored = draft.in (control_space::original, path);
+        saved = authored;
         source.reset ();
         if (context.actions.send (context.editor.id (),
                                   replace_settings{ id, authored })
@@ -473,6 +502,7 @@ struct controls : std::enable_shared_from_this<controls>
       }
     if (!bound || !context.find (id))
       return;
+    draft = saved;
     if (creating ())
       choose (next, repeat);
     else
@@ -488,17 +518,22 @@ struct controls : std::enable_shared_from_this<controls>
           choose (tool::edit);
         return true;
       }
-    if (!f.original || !context.find (id))
-      return false;
     refresh ();
-    const auto q = position (p, f);
+    const auto point = position (p, f);
+    if (!point)
+      {
+        if (pressed && phase == drag_phase::end)
+          choose (tool::edit);
+        return false;
+      }
+    const auto q = point->point;
     if (phase == drag_phase::begin)
       {
         if (creating ())
           preview (q);
         else
           {
-            hot = warp_pick (draft, selected, q, 8 / pixels);
+            hot = point->hit;
             if (hot.handle == warp_handle::none)
               {
                 selected.clear ();
@@ -528,7 +563,7 @@ struct controls : std::enable_shared_from_this<controls>
         if (mode == tool::line || mode == tool::curve)
           {
             if (draft.nodes.size () == liquify_settings::limit)
-              commit ();
+              commit (point->before);
             else
               {
                 const auto &last = draft.nodes.back ();
@@ -581,7 +616,7 @@ struct controls : std::enable_shared_from_this<controls>
                   }
                 remember ();
               }
-            commit ();
+            commit (point->before);
           }
       }
     if (bound)
@@ -592,19 +627,21 @@ struct controls : std::enable_shared_from_this<controls>
   void
   secondary (pointer_sample p, const canvas_frame &f)
   {
+    const auto point = position (p, f);
+    if (!point)
+      return;
     if (creating ())
       {
         if (draft.nodes.size () > saved.nodes.size () + 1)
           {
             draft.nodes.pop_back ();
-            commit ();
+            commit (point->before);
           }
         else
           choose (tool::edit);
         return;
       }
-    const auto q = position (p, f);
-    const auto hit = warp_pick (draft, selected, q, 8 / pixels);
+    const auto hit = point->hit;
     if (hit.handle == warp_handle::none)
       {
         choose (tool::off);
@@ -613,7 +650,7 @@ struct controls : std::enable_shared_from_this<controls>
     warp_delete (draft, hit);
     selected.clear ();
     hot = {};
-    commit ();
+    commit (point->before);
   }
 
   bool
@@ -621,7 +658,10 @@ struct controls : std::enable_shared_from_this<controls>
   {
     if (!creating () || pressed || !dy)
       return false;
-    preview (position (p, f));
+    const auto q = position (p, f);
+    if (!q)
+      return false;
+    preview (q->point);
     if (context.preferences && context.preferences->get (masks::scroll_down))
       dy = -dy;
     const float factor = dy < 0 ? 1 / .97f : .97f;
@@ -645,23 +685,27 @@ struct controls : std::enable_shared_from_this<controls>
   void
   overlay (GtkSnapshot *snapshot, const canvas_frame &f)
   {
-    if (!f.original || draft.nodes.empty ())
+    if (draft.nodes.empty ())
       return;
     const auto &m = f.map;
     const auto view = projection (f);
-    const auto b = view.bounds;
-    const auto first = m.forward (
-        view.forward (point_in<space::input>{ double (b.x), double (b.y) }));
+    if (!view)
+      return;
+    const auto shown
+        = _shown (drawing () && view->current
+                      ? draft
+                      : saved.in (control_space::input, view->before),
+                  view->after);
+    const auto first = m.forward ({ 0, 0 });
     const float w = m.bounds.width * m.scale, h = m.bounds.height * m.scale;
     const auto area
         = GRAPHENE_RECT_INIT (float (m.origin.x), float (m.origin.y), w, h);
     auto *cr = gtk_snapshot_append_cairo (snapshot, &area);
     cairo_translate (cr, first.x, first.y);
-    const float scale = std::max (b.width, b.height) * m.scale * m.grid.scale;
-    cairo_scale (cr, scale, scale);
-    _paint (cr, draft, selected, hot, mode,
+    cairo_scale (cr, m.scale, m.scale);
+    _paint (cr, shown, selected, hot, mode,
             (!pressed || hot.handle == warp_handle::strength) && !creating (),
-            scale);
+            m.scale);
     cairo_destroy (cr);
   }
 
@@ -697,11 +741,12 @@ struct controls : std::enable_shared_from_this<controls>
                   if (p && f.original && !s.pressed)
                     {
                       const auto q = s.position (*p, f);
-                      if (s.creating ())
-                        s.preview (q);
+                      if (!q)
+                        s.hot = {};
+                      else if (s.creating ())
+                        s.preview (q->point);
                       else
-                        s.hot
-                            = warp_pick (s.draft, s.selected, q, 8 / s.pixels);
+                        s.hot = q->hit;
                     }
                   else
                     s.hot = {};

@@ -8,6 +8,7 @@
 #include "ui/panels/operation_gui.hpp"
 #include "dt_hl_colorize_pick_cpu.h"
 #include "operation_panels.inc"
+#include "runtime/frame_output.h"
 #include "ui/gtk_ffi.hpp"
 #include "ui/gui/module_defaults.hpp"
 
@@ -24,21 +25,12 @@ std::optional<edit_projection>
 project_control (const canvas_frame &frame, const edit_session &editor,
                  instance_id id)
 {
-  if (auto view = frame.project (id))
-    return view;
-
+  if (!frame.original)
+    return {};
   // place a dormant control in the stack being shown, even during its
   // first gesture when a preview may already have enabled the operation
-  const auto *item = editor.control (id);
-  if (!item || !frame.original)
-    return {};
-  const auto &request = *frame.image->request;
-  const auto draft
-      = insert_default (*request.closure.root, { id, item->params, false });
-  if (!draft)
-    return {};
-  return edit_projection (**draft, id, photo_frame (*frame.original),
-                          request.options);
+  return project_instance (frame.image->frame->projection,
+                           *frame.image->request, id, editor.control (id));
 }
 
 std::optional<edit_projection>

@@ -6,6 +6,7 @@
 */
 
 #include "ops/ashift/fit.h"
+#include "tests/unit/FRAME_PROJECTION/frame.h"
 #include "tests/unit/INPUT/fixtures.h"
 #include "tests/unit/OP_crop/labels.h"
 #include "tests/unit/support/gtk_x11.h"
@@ -103,8 +104,8 @@ main ()
         tool.view (options);
         const auto area = photo_bounds (preview, *original, options);
         check (area.width > 320 && area.height > 180);
-        auto shown = std::make_shared<view_frame> (
-            view_frame{ {}, photo.request (preview, options), {} });
+        const auto shown = cases::preview_view (
+            photo.request (preview, options), *original);
         return canvas_frame{ { area, {}, { 0, 0 }, 1 }, shown, original };
       };
     const auto alpha = [&] (const canvas_frame &frame, int x, int y)
@@ -208,8 +209,7 @@ main ()
     const auto frame = [&] ()
       {
         auto request = photo.request (photo.photo ({ { id, current () } }));
-        auto shown
-            = std::make_shared<view_frame> (view_frame{ {}, request, {} });
+        const auto shown = cases::preview_view (request, *original);
         return canvas_frame{ { { 0, 0, 320, 180 }, {}, { 0, 0 }, 1 },
                              shown,
                              original };

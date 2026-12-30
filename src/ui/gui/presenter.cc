@@ -35,13 +35,9 @@ canvas_transform::reverse (pixel_point p) const
 std::optional<edit_projection>
 canvas_frame::project (instance_id id) const
 {
-  const auto &root = *image->request->closure.root;
-  if (!original
-      || std::ranges::find (root.stack, id, &instance::id)
-             == root.stack.end ())
+  if (!original)
     return {};
-  return edit_projection (root, id, photo_frame (*original),
-                          image->request->options);
+  return project_instance (image->frame->projection, *image->request, id);
 }
 
 struct canvas_state

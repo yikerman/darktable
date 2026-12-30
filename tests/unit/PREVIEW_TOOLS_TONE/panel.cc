@@ -9,6 +9,7 @@
 #include "runtime/dispatch.h"
 #include "runtime/frame_output.h"
 #include "tests/unit/COLOR_BOUNDARY/check.h"
+#include "tests/unit/FRAME_PROJECTION/frame.h"
 #include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 #include "ui/gtk_ffi.hpp"
@@ -82,8 +83,8 @@ main ()
       auto request = capture_request (root, files, options);
       const auto wanted = view->request (request);
       auto result = engine.render (request, *original);
-      check (view->accept (wanted, std::make_shared<const render_frame> (
-                                       make_frame (*request, result))));
+      check (view->accept (
+          wanted, cases::preview_frame (*request, *original, result)));
       auto accepted = view->accepted ();
       const auto &reports = accepted->frame->readings;
       const auto report = reports.find (id);

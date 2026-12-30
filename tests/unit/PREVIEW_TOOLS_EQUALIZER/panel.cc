@@ -9,6 +9,7 @@
 #include "runtime/dispatch.h"
 #include "runtime/frame_output.h"
 #include "tests/unit/COLOR_BOUNDARY/check.h"
+#include "tests/unit/FRAME_PROJECTION/frame.h"
 #include "tests/unit/support/edits.h"
 #include "tests/unit/support/operations.h"
 #include "tests/unit/support/profile.h"
@@ -162,8 +163,8 @@ main ()
       const auto request = capture_request (initial, files, options);
       const auto next = view->request (request);
       const auto result = render_dispatch ().render (request, *original);
-      check (view->accept (next, std::make_shared<const render_frame> (
-                                     make_frame (*request, result))));
+      check (view->accept (
+          next, cases::preview_frame (*request, *original, result)));
       const auto accepted = view->accepted ();
       panel.preview (accepted.get ());
       return canvas_frame{ { options.region, options.grid, { 10, 20 }, 2 },

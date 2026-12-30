@@ -11,6 +11,8 @@
 
 namespace dt
 {
+struct frame_projection;
+
 // simulated light in the image output space, before paper or monitor
 struct scope_image
 {
@@ -49,6 +51,7 @@ struct render_frame
   std::optional<image_buffer> warnings{}; // marked monitor codes
   std::optional<scope_image> scope{};
   bool exceeds_display_gamut = false;
+  std::shared_ptr<const frame_projection> projection{};
 
   std::optional<float> limited_peak () const;
 
