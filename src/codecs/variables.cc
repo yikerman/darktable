@@ -405,7 +405,7 @@ _value (const output_variables &v, view name, view first, view second,
       || name == "VERSION_IF_MULTI")
     return name == "VERSION" || v.multiple ? std::to_string (v.version) : "";
   if (name == "JOBCODE")
-    return v.jobcode.empty () ? (info ? "infos" : "export") : v.jobcode;
+    return v.jobcode.value_or (info ? "infos" : "export");
   if (name == "EXPORT.EXTENSION")
     return v.export_extension;
   if (name == "IMAGE.FILENAME")
@@ -584,8 +584,8 @@ _start (expression &e, view &input, const output_variables &v,
       if (_consume (params, ','))
         second = params;
     }
-  const bool info = v.jobcode.empty () ? context != variable_context::filename
-                                       : v.jobcode == "infos";
+  const bool info = v.jobcode ? *v.jobcode == "infos"
+                              : context != variable_context::filename;
   const bool icons = name == "LABELS.ICONS" || name == "LABELS_ICONS"
                      || name == "LABELS.COLORICONS"
                      || name == "LABELS_COLORICONS";

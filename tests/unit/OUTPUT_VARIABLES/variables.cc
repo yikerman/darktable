@@ -60,6 +60,40 @@ _paths ()
 }
 
 void
+_jobcodes ()
+{
+  constexpr auto job = "$(JOBCODE)";
+  constexpr auto with_fallback = "$(JOBCODE-$(FILE.NAME))$(JOBCODE+_set)";
+  constexpr auto with_newline = "$(JOBCODE)$(NL)label";
+  output_variables v{ .path = "source.jpg" };
+  check (expand_filename (job, v) == "export");
+  check (expand_variables (with_newline, v, text) == "infos\nlabel");
+  check (expand_variables (with_newline, v, markup) == "infos\nlabel");
+  check (expand_variables (job, v, svg) == "infos");
+
+  v.jobcode = "";
+  check (expand_filename ("20261230_$(JOBCODE)", v) == "20261230_");
+  check (expand_filename (with_fallback, v) == "source");
+  check (expand_variables (with_newline, v, text) == "label");
+  check (expand_variables ("<b>$(JOBCODE)</b>", v, markup) == "<b></b>");
+  check (expand_variables (job, v, svg).empty ());
+
+  v.jobcode = "no_name";
+  check (expand_filename (with_fallback, v) == "no_name_set");
+  v.jobcode = "job & name";
+  check (expand_filename (job, v) == "job & name");
+  check (expand_variables (job, v, markup) == "job &amp; name");
+  check (expand_variables (job, v, svg) == "job &amp; name");
+
+  v.jobcode = "infos";
+  check (expand_filename (job, v) == "infos");
+  check (expand_variables (with_newline, v, markup) == "infos\nlabel");
+  v.jobcode = "export";
+  check (expand_paths (job, v) == std::vector<std::string>{ "export" });
+  check (expand_variables (with_newline, v, text) == "exportlabel");
+}
+
+void
 _lists ()
 {
   output_variables v{ .sequence = 7,
@@ -262,6 +296,7 @@ main ()
 {
   const cases::profile paths;
   _paths ();
+  _jobcodes ();
   _lists ();
   _dates ();
   _capture (paths);

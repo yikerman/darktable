@@ -12,6 +12,7 @@
 
 #include <array>
 #include <filesystem>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -37,7 +38,8 @@ struct output_variables
 {
   std::filesystem::path path{};
   metadata_fields metadata{};
-  std::string jobcode{}, export_extension{};
+  std::optional<std::string> jobcode{};
+  std::string export_extension{};
   unsigned sequence = 0, conflict = 0;
 
   version_id id{}, next_id{ 1 };
