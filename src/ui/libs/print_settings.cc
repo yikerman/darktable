@@ -141,7 +141,7 @@ controls::controls (GtkBox *root, std::vector<std::string> names,
                                { _ ("portrait"), _ ("landscape") }, 0);
   unit = files::choice (sheet, _ ("unit"), { _ ("mm"), _ ("cm"), _ ("inch") },
                         0);
-  lock = files::toggle (sheet, _ ("link margins"), true);
+  lock = files::toggle (sheet, _ ("link margins"), false);
   const char *sides[]{ _ ("top margin"), _ ("right margin"),
                        _ ("bottom margin"), _ ("left margin") };
   for (int i = 0; i < 4; ++i)
@@ -151,19 +151,25 @@ controls::controls (GtkBox *root, std::vector<std::string> names,
   pitch = files::number (sheet, _ ("grid spacing"), 1, 5080, 10);
 
   auto *area = files::group (GTK_BOX (settings), _ ("layout"), !hosted);
-  auto *row = GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6));
-  gtk_box_append (area, GTK_WIDGET (row));
+  const auto layout_row = [] (GtkBox *parent)
+    {
+      auto *row = GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6));
+      gtk_box_set_homogeneous (row, true);
+      gtk_box_append (parent, GTK_WIDGET (row));
+      return row;
+    };
+  auto *row = layout_row (area);
   button (row, _ ("use selection"), action::select);
   button (row, _ ("add photo"), action::add);
+  row = layout_row (area);
   gtk_widget_set_tooltip_text (button (row, _ ("add area"), action::area),
-                               _ ("or drag on an empty part of the page, then "
-                                  "drop a photo on the area"));
+                               _ ("drag on the page to place the area, then "
+                                  "drop a photo on it"));
   button (row, _ ("clear"), action::clear);
   editing = gtk_box_new (GTK_ORIENTATION_VERTICAL, 4);
   gtk_box_append (area, editing);
   auto *box = GTK_BOX (editing);
-  row = GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6));
-  gtk_box_append (box, GTK_WIDGET (row));
+  row = layout_row (box);
   button (row, _ ("fill page"), action::full);
   button (row, _ ("remove photo"), action::remove);
   align = files::choice (
@@ -259,15 +265,16 @@ controls::change (GtkWidget *field)
   if (field == GTK_WIDGET (queue) || field == GTK_WIDGET (paper)
       || field == GTK_WIDGET (medium))
     remember_printer ();
-  if (files::read (lock))
-    for (auto *c : margin)
-      if (field == GTK_WIDGET (c))
-        for (auto *other : margin)
-          gtk_spin_button_set_value (other, gtk_spin_button_get_value (c));
+  if (field == GTK_WIDGET (lock)
+      || (field == GTK_WIDGET (margin.front ()) && files::read (lock)))
+    for (auto *other : std::span (margin).subspan (1))
+      gtk_spin_button_set_value (other,
+                                 gtk_spin_button_get_value (margin.front ()));
   sensitivity ();
   updating = false;
-  const std::array<void *, 7> passive{ grid, pitch,  snap, unit,
-                                       lock, medium, force };
+  const std::array<void *, 6> passive{
+    grid, pitch, snap, unit, medium, force
+  };
   if (std::ranges::find (passive, static_cast<void *> (field))
       != passive.end ())
     respond (action::grid);
@@ -279,6 +286,8 @@ controls::change (GtkWidget *field)
 void
 controls::sensitivity ()
 {
+  for (auto *other : std::span (margin).subspan (1))
+    gtk_widget_set_sensitive (GTK_WIDGET (other), !files::read (lock));
   const bool managed = !files::read (profile).empty ();
   gtk_widget_set_sensitive (GTK_WIDGET (intent), managed);
   gtk_widget_set_sensitive (
@@ -298,9 +307,13 @@ controls::choose_printer ()
   _choices (paper, sizes);
   gtk_drop_down_set_selected (paper, _find (sizes, wanted.paper));
   auto media = _names (device.media);
+  const unsigned coating
+      = media.empty () || (wanted.medium && wanted.medium->empty ()) ? 0
+        : wanted.medium ? 1 + _find (media, *wanted.medium)
+                        : 1;
   media.insert (media.begin (), _ ("printer default"));
   _choices (medium, media);
-  gtk_drop_down_set_selected (medium, _find (media, wanted.medium));
+  gtk_drop_down_set_selected (medium, coating);
   gtk_spin_button_set_value (dpi, device.dpi);
 }
 
@@ -311,8 +324,11 @@ controls::remember_printer ()
     return;
   const auto &device = devices[files::read (queue)];
   const auto coating = files::read (medium);
-  wanted = { device.name, _name (device.papers.at (files::read (paper))),
-             coating ? _name (device.media.at (coating - 1)) : std::string{} };
+  wanted.printer = device.name;
+  wanted.paper = _name (device.papers.at (files::read (paper)));
+  if (!device.media.empty ())
+    wanted.medium
+        = coating ? _name (device.media.at (coating - 1)) : std::string{};
 }
 
 void
@@ -384,7 +400,7 @@ controls::exchange (GKeyFile *f, setting_io mode)
     }
   pick ("orientation", orientation, 0);
   if (mode == setting_io::save || (!write && known ("link_margins")))
-    flag ("link_margins", lock, true);
+    flag ("link_margins", lock, false);
   const char *sides[]{ "top", "right", "bottom", "left" };
   for (int i = 0; i < 4; ++i)
     length (sides[i], margin[i], 17);
@@ -435,9 +451,21 @@ controls::exchange (GKeyFile *f, setting_io mode)
   flag ("append_style", append, true);
   text ("printer", wanted.printer);
   text ("paper", wanted.paper);
-  text ("medium", wanted.medium);
-  if (!write)
-    select_printer ();
+  if (write)
+    {
+      if (wanted.medium)
+        text ("medium", *wanted.medium);
+      else
+        g_key_file_remove_key (f, g, "medium", nullptr);
+    }
+  else
+    {
+      if (known ("medium"))
+        text ("medium", wanted.medium.emplace ());
+      else
+        wanted.medium.reset ();
+      select_printer ();
+    }
 }
 
 void

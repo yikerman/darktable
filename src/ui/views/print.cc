@@ -100,7 +100,7 @@ struct print_view::state : std::enable_shared_from_this<state>
   GtkBox *notice = GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 8));
   GtkLabel *warning = GTK_LABEL (gtk_label_new (nullptr));
   std::optional<handoff_record> reviewing;
-  GtkLabel *info = GTK_LABEL (gtk_label_new (nullptr));
+  GtkLabel *info = GTK_LABEL (gtk_label_new ("\n"));
   std::unique_ptr<thumb_table> strip;
   std::unique_ptr<printing::controls> controls;
   std::vector<box> boxes;
@@ -117,12 +117,14 @@ struct print_view::state : std::enable_shared_from_this<state>
   bool mapped = false;
   // the page turns with a single photo until the layout is edited
   bool follow = false;
+  bool adding_area = false;
 
   struct gesture
   {
     pixel_point start;
     std::optional<rect> before; // empty while drawing a new area
-    bool left, right, top, bottom;
+    bool left = false, right = false, top = false, bottom = false;
+    std::optional<rect> draft{};
   };
   std::optional<gesture> drag;
 
@@ -142,7 +144,7 @@ struct print_view::state : std::enable_shared_from_this<state>
     gtk_box_append (content, GTK_WIDGET (left));
     gtk_box_append (left, canvas);
 
-    gtk_label_set_ellipsize (info, PANGO_ELLIPSIZE_END);
+    gtk_label_set_wrap (info, true);
     gtk_widget_set_focusable (canvas, true);
     gtk_widget_set_hexpand (canvas, true);
     gtk_widget_set_vexpand (canvas, true);
@@ -251,7 +253,15 @@ struct print_view::state : std::enable_shared_from_this<state>
           .key =
               [this] (guint key, GdkModifierType mods)
             {
-              if (mods || drag || printing || boxes.empty ())
+              if (mods || drag || printing)
+                return false;
+              if (key == GDK_KEY_Escape && adding_area)
+                {
+                  arm_area (false);
+                  sync ();
+                  return true;
+                }
+              if (boxes.empty ())
                 return false;
               if (key == GDK_KEY_Delete)
                 command (action::remove);
@@ -270,7 +280,7 @@ struct print_view::state : std::enable_shared_from_this<state>
         canvas,
         [this] (transfer_payload payload, std::optional<drop_point> p)
           {
-            if (!mapped || printing || !p)
+            if (!mapped || printing || drag || !p)
               return false;
             const auto *drop = std::get_if<version_transfer> (&payload);
             if (!drop || drop->session.value != browse.generation ()
@@ -417,14 +427,19 @@ struct print_view::state : std::enable_shared_from_this<state>
   }
 
   void
+  arm_area (bool armed)
+  {
+    adding_area = armed;
+    gtk_widget_set_cursor_from_name (canvas, armed ? "crosshair" : nullptr);
+  }
+
+  void
   revert ()
   {
     if (!drag)
       return;
     if (drag->before)
       boxes[selected].area = *drag->before;
-    else if (selected < boxes.size ())
-      boxes.erase (boxes.begin () + selected);
     drag.reset ();
   }
 
@@ -442,6 +457,7 @@ struct print_view::state : std::enable_shared_from_this<state>
         }
     pending = {};
     revert ();
+    arm_area (false);
     cancel_transfer (canvas);
     _retire (loading);
     _retire (searching);
@@ -461,7 +477,7 @@ struct print_view::state : std::enable_shared_from_this<state>
   {
     controls->availability (
         accepted && pdf_available (), device.discover && device.submit,
-        bool (searching), bool (printing), busy (),
+        bool (searching), bool (printing), busy () || adding_area,
         simulate && accepted && accepted->plan.color.printer
             && selected < boxes.size () && boxes[selected].version);
     if (strip)
@@ -565,14 +581,15 @@ struct print_view::state : std::enable_shared_from_this<state>
     if (active)
       {
         const auto p = physical (page, boxes[selected].area);
-        auto text = std::format ("{} / {}    {:.1f} × {:.1f} mm", selected + 1,
-                                 boxes.size (), p.width, p.height);
+        auto text
+            = std::format ("{} / {}    {:.1f} × {:.1f} mm\n", selected + 1,
+                           boxes.size (), p.width, p.height);
         if (const auto tile = std::ranges::find (frames, selected, &tile::box);
             tile != frames.end ())
           {
             const auto full = tile->original;
             const auto size = place (page, boxes[selected], full).image;
-            text += std::format ("    {} × {} px    {:.1f}%", full.width,
+            text += std::format ("{} × {} px    {:.1f}%", full.width,
                                  full.height,
                                  size.width * 100. * controls->read_page ().dpi
                                      / (25.4 * full.width));
@@ -580,7 +597,7 @@ struct print_view::state : std::enable_shared_from_this<state>
         gtk_label_set_text (info, text.c_str ());
       }
     else
-      gtk_label_set_text (info, "");
+      gtk_label_set_text (info, "\n");
     gtk_widget_queue_draw (canvas);
   }
 
@@ -712,18 +729,21 @@ struct print_view::state : std::enable_shared_from_this<state>
       {
         if (what == action::cancel)
           {
+            revert ();
+            arm_area (false);
             if (printing)
               printing->cancel ();
             pending = {};
             _retire (loading);
             _retire (searching);
             message (printing ? _ ("canceling print") : _ ("canceled"));
-            availability ();
+            sync ();
             return;
           }
         if (printing)
           return;
         revert ();
+        arm_area (false);
         switch (what)
           {
           case action::discover:
@@ -763,9 +783,10 @@ struct print_view::state : std::enable_shared_from_this<state>
               break;
             }
           case action::area:
-            selected = boxes.size ();
-            boxes.push_back ({ {}, { .25, .25, .5, .5 } });
-            break;
+            arm_area (true);
+            gtk_widget_grab_focus (canvas);
+            availability ();
+            return;
           case action::apply:
             controls->apply_preset (preset, boxes);
             selected = 0;
@@ -857,9 +878,10 @@ struct print_view::state : std::enable_shared_from_this<state>
     if (phase == drag_phase::begin)
       {
         gtk_widget_grab_focus (canvas);
-        selected = hit (point);
+        if (!adding_area)
+          selected = hit (point);
         sync ();
-        if (selected == boxes.size ())
+        if (adding_area || selected == boxes.size ())
           {
             drag.emplace (point);
             return;
@@ -887,6 +909,7 @@ struct print_view::state : std::enable_shared_from_this<state>
     if (phase == drag_phase::cancel)
       {
         revert ();
+        arm_area (false);
         sync ();
         return;
       }
@@ -895,15 +918,22 @@ struct print_view::state : std::enable_shared_from_this<state>
     const double pitch = controls->spacing (true);
     if (!drag->before)
       {
-        draw (drag->start, point, pitch);
-        sync ();
+        drag->draft = draw (drag->start, point, pitch);
         if (phase == drag_phase::end)
           {
-            const bool created = selected < boxes.size ();
+            const auto area = drag->draft;
             drag.reset ();
-            if (created)
-              command (action::preview);
+            arm_area (false);
+            if (area)
+              {
+                selected = boxes.size ();
+                boxes.push_back ({ {}, *area });
+                follow = false;
+                command (action::preview);
+                return;
+              }
           }
+        availability ();
         return;
       }
     auto &current = boxes[selected].area;
@@ -959,8 +989,8 @@ struct print_view::state : std::enable_shared_from_this<state>
       }
   }
 
-  void
-  draw (pixel_point from, pixel_point point, double pitch)
+  std::optional<rect>
+  draw (pixel_point from, pixel_point point, double pitch) const
   {
     constexpr double smallest = 5; // mm. a click on the paper is not an area
     const auto &r = page.printable;
@@ -977,14 +1007,9 @@ struct print_view::state : std::enable_shared_from_this<state>
       };
     const auto [x, w] = axis (from.x, point.x, r.x, r.width);
     const auto [y, h] = axis (from.y, point.y, r.y, r.height);
-    const bool visible = w * r.width >= smallest && h * r.height >= smallest;
-    if (selected < boxes.size ())
-      {
-        if (visible)
-          boxes[selected].area = { x, y, w, h };
-      }
-    else if (visible)
-      boxes.push_back ({ {}, { x, y, w, h } });
+    if (w * r.width >= smallest && h * r.height >= smallest)
+      return rect{ x, y, w, h };
+    return {};
   }
 
   void
@@ -1025,18 +1050,12 @@ struct print_view::state : std::enable_shared_from_this<state>
           }
         cairo_stroke (cr);
       }
-    for (std::size_t i = 0; i < boxes.size (); ++i)
+    const auto outline = [&] (rect area, bool active, bool empty)
       {
-        if (!drag && boxes[i].version && boxes.size () == 1
-            && boxes[i].area == rect{ 0, 0, 1, 1 })
-          continue;
-        const auto b = physical (page, boxes[i].area);
-        if (i == selected)
-          cairo_set_source_rgba (cr, .4, .4, .4, 1);
-        else
-          cairo_set_source_rgba (cr, .4, .4, .4, .8);
+        const auto b = physical (page, area);
+        cairo_set_source_rgba (cr, .4, .4, .4, active ? 1 : .8);
         cairo_rectangle (cr, b.x, b.y, b.width, b.height);
-        if (!boxes[i].version)
+        if (empty)
           {
             cairo_move_to (cr, b.x, b.y);
             cairo_line_to (cr, b.x + b.width, b.y + b.height);
@@ -1044,7 +1063,7 @@ struct print_view::state : std::enable_shared_from_this<state>
             cairo_line_to (cr, b.x, b.y + b.height);
           }
         cairo_stroke (cr);
-        if (i == selected)
+        if (active)
           {
             const double d = 4. / map.scale;
             for (double x : { b.x, b.x + b.width })
@@ -1052,7 +1071,17 @@ struct print_view::state : std::enable_shared_from_this<state>
                 cairo_rectangle (cr, x - d, y - d, 2 * d, 2 * d);
             cairo_fill (cr);
           }
+      };
+    for (std::size_t i = 0; i < boxes.size (); ++i)
+      {
+        if (!drag && boxes[i].version && boxes.size () == 1
+            && boxes[i].area == rect{ 0, 0, 1, 1 })
+          continue;
+        outline (boxes[i].area, i == selected && !(drag && drag->draft),
+                 !boxes[i].version);
       }
+    if (drag && drag->draft)
+      outline (*drag->draft, true, true);
     cairo_destroy (cr);
   }
 };

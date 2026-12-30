@@ -11,6 +11,8 @@
 #include "ui/gtk_ffi.hpp"
 #include "ui/gui/preferences_dialogs.hpp"
 
+#include <optional>
+
 namespace dt::printing
 {
 enum class action
@@ -79,7 +81,8 @@ private:
   gtk::connections links;
   struct
   {
-    std::string printer, paper, medium;
+    std::string printer, paper;
+    std::optional<std::string> medium;
   } wanted;
   std::unique_ptr<GKeyFile, decltype (&g_key_file_unref)> file{
     g_key_file_new (), g_key_file_unref
