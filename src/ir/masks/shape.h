@@ -103,6 +103,7 @@ struct stroke
 {
   std::vector<mask_knot> knots;
   bool closed = false;
+  bool linear_falloff = false;
   bool operator== (const stroke &) const = default;
 };
 

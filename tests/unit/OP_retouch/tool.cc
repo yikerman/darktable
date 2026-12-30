@@ -85,7 +85,7 @@ main ()
     _check (strokes.size () == 1 && strokes[0].algorithm == repair::heal
             && strokes[0].layer == 2);
     const auto &path = std::get<stroke> (strokes[0].shape);
-    _check (path.closed && path.knots.size () == 4);
+    _check (path.closed && !path.linear_falloff && path.knots.size () == 4);
   }
 
   // only shapes of the displayed scale react. the source lies beside the shape
@@ -133,9 +133,9 @@ main ()
   const auto pressed = brush.update ({ .5f, .5f }, .125f);
   const auto brushed = *brush.update ({ .6f, .6f }, 0, true);
   _check (pressed->strokes == brushed.strokes);
-  const auto &dot = std::get<stroke> (brushed.strokes[2].shape).knots;
-  _check (dot.size () == 1
-          && dot.front () == mask_knot{ { .5f, .5f }, .05f, .66f, 1 });
+  const auto &dot = std::get<stroke> (brushed.strokes[2].shape);
+  _check (dot.linear_falloff && dot.knots.size () == 1
+          && dot.knots.front () == mask_knot{ { .5f, .5f }, .05f, .66f, 1 });
   next.tip.pressure = masks::pressure_mode::size_relative;
   retouch_gesture drag (v, domain, next, { .5f, .5f });
   drag.update ({ .5f, .5f }, .25f);
@@ -145,9 +145,10 @@ main ()
   const auto preview = drag.adjust_brush (next);
   const auto release = drag.update ({ .6f, .5f }, 0, true);
   const auto &taper = std::get<stroke> (release->strokes[2].shape);
-  _check (release->strokes[2].opacity == .75f
-          && std::get<stroke> (preview->strokes[2].shape).knots.back ().radius
-                 == taper.knots.back ().radius);
+  const auto &held = std::get<stroke> (preview->strokes[2].shape);
+  _check (release->strokes[2].opacity == .75f && held.linear_falloff
+          && taper.linear_falloff
+          && held.knots.back ().radius == taper.knots.back ().radius);
   _check (taper.knots.size () == 2 && taper.knots.front ().radius == .0125f
           && _near (taper.knots.back ().radius, .025 / .97));
 

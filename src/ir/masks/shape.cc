@@ -150,7 +150,8 @@ valid_shape (const drawn_shape &shape)
     return point (g->center) && finite (g->angle) && g->width > 0
            && finite (g->width) && std::abs (g->curvature) <= 2;
   const auto &s = std::get<stroke> (shape);
-  return s.knots.size () >= (s.closed ? 3u : 1u) && s.knots.size () <= 65536
+  return !(s.closed && s.linear_falloff)
+         && s.knots.size () >= (s.closed ? 3u : 1u) && s.knots.size () <= 65536
          && std::ranges::all_of (
              s.knots,
              [&] (const mask_knot &k)

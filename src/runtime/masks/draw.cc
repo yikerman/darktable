@@ -55,6 +55,7 @@ draw_shape (device_chain &chain, const drawn_shape &shape, pixel_rect domain,
       5, int (vertices.size ()));
   std::memcpy (points->data (), vertices.data (),
                vertices.size () * sizeof (stroke_vertex));
-  return draw (kernels::mask_stroke, points, int (s.closed));
+  return draw (kernels::mask_stroke, points, int (s.closed),
+               int (s.linear_falloff));
 }
 }

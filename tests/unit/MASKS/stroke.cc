@@ -160,12 +160,13 @@ main ()
     const auto id = std::get<mask_group> (first->masks.at (root).value)
                         .members.at (0)
                         .child;
-    const auto &points = std::get<stroke> (first->masks.at (id).value).knots;
+    const auto &line = std::get<stroke> (first->masks.at (id).value);
+    const auto &points = line.knots;
     // the photograph is cropped after the mask producer. samples are relative
     // to the full original
-    if (points.size () != 2 || !points.front ().out || !points.back ().in
-        || points.front ().radius != .05f || points.front ().hardness != .66f
-        || points.front ().density != 1
+    if (!line.linear_falloff || points.size () != 2 || !points.front ().out
+        || !points.back ().in || points.front ().radius != .05f
+        || points.front ().hardness != .66f || points.front ().density != 1
         || std::abs (points.front ().point.x - .4f) > .01f
         || std::abs (points.back ().point.x - .6f) > .01f
         || std::abs (points.front ().point.y - .5f) > .01f)
@@ -181,6 +182,13 @@ main ()
     zoom_canvas (canvas, canvas_mapping (canvas)->forward ({ 1, 1 }), 1.5);
     const auto p = canvas_mapping (canvas)->forward ({ 1, 1 });
     g_signal_emit_by_name (pen, "down", p.x, p.y);
+    const auto held = editor.current ();
+    const auto &members
+        = std::get<mask_group> (held->masks.at (root).value).members;
+    if (members.size () != 2
+        || !std::get<stroke> (held->masks.at (members.back ().child).value)
+                .linear_falloff)
+      return 23;
     g_signal_emit_by_name (pen, "motion", p.x + 10, p.y + 10);
     if (!editor.dragging () || editor.current () == first)
       return 9;

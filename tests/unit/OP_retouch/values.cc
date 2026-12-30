@@ -380,6 +380,24 @@ _healing ()
       for (int c = 0; c < 4; ++c)
         _near (clean (x, y, c), slope (x, y, c), 2e-3);
 
+  // the source and destination agree around the whole boundary, so Heal
+  // and Clone both place the white sample halfway through the fade
+  const auto spot
+      = _image (frame, [] (int x, int y, int c)
+                  { return c == 3 ? .5f : float (x == 34 && y == 14); });
+  for (int how : { cloned, healed })
+    for (bool linear : { false, true })
+      {
+        auto brush = _repair (how, frame, 20, 8, 4, 14, 3);
+        const auto center
+            = std::get<ellipse> (brush.get<drawn_shape> ("shape")).center;
+        brush.fields.at ("shape") = drawn_shape (stroke{
+            .knots = { { center, .125f, .5f } }, .linear_falloff = linear });
+        const auto result = _apply (spot, _retouch ({ brush }));
+        _near (result (20, 11, 0), linear ? .5f : .25f, 2e-3);
+        _near (result (20, 11, 3), .5f, 0);
+      }
+
   // the right border behaves as the others, for odd and even widths of the
   // area
   for (const int x : { 34, 35, 46, 47, 20 })
@@ -799,6 +817,28 @@ _state ()
       .fields.at ("shape") = drawn_shape (path);
   const auto again = describe (settings (p));
   _check (patch (default_settings ("retouch"), *again.as<record> ()) == p);
+  auto &strokes
+      = std::get<std::vector<operation_record>> (p.fields.at ("strokes"));
+  for (bool linear : { false, true })
+    {
+      auto dot = strokes.front ();
+      dot.fields.at ("shape") = drawn_shape (stroke{
+          .knots = { path.knots.front () }, .linear_falloff = linear });
+      strokes.push_back (std::move (dot));
+    }
+  auto mixed = *describe (p).as<record> ();
+  auto &entries = std::get<automation::list> (mixed.at ("strokes"));
+  const auto shape_of = [&] (std::size_t index) -> record &
+    {
+      return std::get<record> (
+          std::get<record> (entries.at (index)).at ("shape"));
+    };
+  _check (!shape_of (0).contains ("linear_falloff")
+          && !shape_of (1).contains ("linear_falloff")
+          && *shape_of (2).at ("linear_falloff").as<bool> ());
+  mixed.at ("scales") = 4;
+  p.fields.at ("scales") = 4;
+  _check (patch (default_settings ("retouch"), mixed) == p);
   const auto refused = [&] (record shape)
     {
       try
@@ -813,7 +853,8 @@ _state ()
         }
       return false;
     };
-  _check (refused ({ { "shape", "square" } })
+  shape_of (0).emplace ("linear_falloff", true);
+  _check (refused (shape_of (0)) && refused ({ { "shape", "square" } })
           && refused ({ { "shape", "ellipse" }, { "size", 2. } })
           && refused ({ { "shape", "ellipse" }, { "rx", -1. } }));
   const auto schema = operation_schema ("retouch");

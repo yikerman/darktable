@@ -1899,7 +1899,7 @@ mask_editor::initial_shape (mask_point origin) const
                     float (d.angle * std::numbers::pi / 180), float (d.fade) };
   if (mode == tool::gradient)
     return gradient{ origin, 0, float (d.compression), float (d.curvature) };
-  return stroke{};
+  return stroke{ .knots = {}, .linear_falloff = true };
 }
 
 bool

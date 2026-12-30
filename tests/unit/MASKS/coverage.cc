@@ -141,6 +141,20 @@ main (int argc, char **argv)
   _close (pressure (27, 26), .5f);
   _close (pressure (17, 29), 0);
   _close (pressure (37, 29), .5f + 10.f / 41);
+  // midway along the line the radius is 8, hardness and density are .5
+  stroke taper{ { { { .25f, .5f }, 6.f / 31, .25f, .25f },
+                  { { .75f, .5f }, 10.f / 31, .75f, .75f } } };
+  for (bool linear : { false, true })
+    {
+      taper.linear_falloff = linear;
+      _close (plane ({ creator, taper }) (27, 32), linear ? .25f : .125f);
+      auto hard = taper;
+      for (auto &k : hard.knots)
+        k.hardness = 1;
+      const auto solid = plane ({ creator, hard });
+      _close (solid (27, 34), .5f);
+      _close (solid (27, 35), 0);
+    }
   const auto dot = plane ({ creator, stroke{ { { { .5f, .5f }, .06f } } } });
   _close (dot (27, 26), 1);
   _close (dot (30, 26), 0);

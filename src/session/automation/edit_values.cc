@@ -62,6 +62,9 @@ fields (auto &params, auto visit)
     {
       visit ("knots", p.knots);
       visit ("closed", p.closed);
+      if (p.linear_falloff
+          || !std::is_const_v<std::remove_reference_t<decltype (p)>>)
+        visit ("linear_falloff", p.linear_falloff);
     }
 }
 

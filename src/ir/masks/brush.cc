@@ -102,7 +102,8 @@ brush::finish (const stroke &samples) const
   constexpr std::array factors{ .0025f, .01f, .04f };
   const float limit = factors[std::size_t (smoothing)] * effective_radius ()
                       * effective_radius ();
-  stroke result{ { samples.knots.front () } };
+  stroke result{ .knots = { samples.knots.front () },
+                 .linear_falloff = samples.linear_falloff };
   // the Ramer-Douglas-Peucker split can be as deep as the input
   std::vector<std::span<const mask_knot>> pending{ samples.knots };
   while (!pending.empty ())

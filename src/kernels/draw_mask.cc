@@ -79,7 +79,7 @@ class Stroke : public Generator<Stroke>
 {
 public:
   Input<Buffer<float, 2>> points{ "points" };
-  Input<int> closed{ "closed" };
+  Input<int> closed{ "closed" }, linear{ "linear" };
   Output<Buffer<float, 3>> out{ "out" };
 
   void
@@ -102,8 +102,9 @@ public:
     const Expr distance = sqrt (u * u + v * v);
     const Expr falloff
         = clamp ((r - distance) / max (1e-12f, r - solid), 0.f, 1.f);
-    const Expr brush
-        = at (4) * select (distance <= solid, 1.f, falloff * falloff);
+    const Expr brush = at (4)
+                       * select (distance <= solid, 1.f, linear != 0, falloff,
+                                 falloff * falloff);
 
     // half-open crossings count an on-ray vertex only once
     const Expr hit = ((ay > y) != (by > y))

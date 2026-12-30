@@ -84,7 +84,9 @@ hit_stroke (const retouch_settings &values, int layer, pixel_rect domain,
 retouch_gesture::retouch_gesture (retouch_settings values, pixel_rect domain,
                                   const retouch_template &next, mask_point at)
     : base (std::move (values)), domain (domain), origin (at),
-      grabbed{ base.strokes.size (), retouch_part::shape }, drawing (next)
+      grabbed{ base.strokes.size (), retouch_part::shape }, drawing (next),
+      line{ .knots = {},
+            .linear_falloff = next.kind == retouch_drawing::brush }
 {
 }
 

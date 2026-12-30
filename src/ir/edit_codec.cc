@@ -210,7 +210,15 @@ _drawing (IO &io, auto &shape)
     }
   else if (auto s = _choice<stroke> (io, shape, "stroke"))
     {
-      _flag (io, s->closed);
+      // the closed flag of encodings 4-8 implies squared falloff either way
+      std::uint8_t kind = s->linear_falloff ? 2 : s->closed;
+      _number (io, kind);
+      if constexpr (std::is_same_v<IO, reader>)
+        {
+          _require (kind <= (io.encoding >= 9 ? 2 : 1));
+          s->closed = kind == 1;
+          s->linear_falloff = kind == 2;
+        }
       const auto n = _count (io, s->knots.size ());
       if constexpr (std::is_same_v<IO, reader>)
         s->knots.resize (n);
