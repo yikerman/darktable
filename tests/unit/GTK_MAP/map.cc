@@ -172,6 +172,7 @@ main ()
   cases::write_chart (b, 3);
   auto first = prepare_import (a), second = prepare_import (b);
   first.metadata["gps"] = "0,15";
+  second.metadata["gps"] = "0,16";
   first.initial.metadata.erase ("capture_time");
   first.metadata["capture_time"] = "2020-08-09T08:00:05Z";
   const auto ids = import_photos (store, events, std::array{ first, second });
@@ -230,6 +231,7 @@ main ()
     auto pixel = before.project (*original.at (ids[0]).gps);
     _send (move (int (pixel.x), int (pixel.y)) + " click 1");
     _wait ([&] { return browse.selection ().contains (ids[0]); });
+    _check (!history.can_undo ());
     _send (move (34, 55) + " mousedown 1 " + move (63, 66) + " mouseup 1");
     _wait ([&] { return map.viewport ().center != before.center; });
     const auto after = map.viewport ();
@@ -266,25 +268,63 @@ main ()
       };
     click ("fit selection");
     pixel = map.viewport ().project (*original.at (ids[0]).gps);
-    const auto start = move (int (pixel.x), int (pixel.y));
+    const auto start = move (int (pixel.x) + 8, int (pixel.y) + 5);
     const auto end = move (55, 64);
+    browse.select ({ browse.generation (), ids[1] });
+    _send (start + " keydown shift click 1 keyup shift");
+    _wait ([&] { return browse.selection ().size () == 2; });
     _send (start + " mousedown 1 " + end + " key Escape mouseup 1");
     gtk_test_widget_wait_for_draw (canvas);
-    _check (geo::read_photos (store) == original);
+    _send (start + " mousedown 1 " + end);
+    gtk_test_widget_wait_for_draw (canvas);
+    browse.refresh (store);
+    _send ("mouseup 1");
+    gtk_test_widget_wait_for_draw (canvas);
+    _check (!history.can_undo () && geo::read_photos (store) == original);
+
     const auto where = map.viewport ().unproject ({ 55, 64 });
     _send (start + " mousedown 1 " + end + " mouseup 1");
-    _wait (
-        [&]
-          {
-            return geo::read_photos (store).at (ids[0]).gps
-                   != original.at (ids[0]).gps;
-          });
+    _wait ([&] { return history.can_undo (); });
     const auto placed = geo::read_photos (store);
-    _check (placed.at (ids[0]).gps == where && !placed.at (ids[1]).gps);
+    _check (placed.at (ids[1]) == original.at (ids[1]));
+    _check (placed.at (ids[0]).gps == where);
+    _check (browse.selection ().size () == 2);
+    click ("undo");
+    _check (geo::read_photos (store) == original);
+    _check (history.redo () && geo::read_photos (store) == placed);
+    click ("undo");
+    _send (start + " mousedown 1 " + end
+           + " keydown ctrl mouseup 1 keyup ctrl");
+    gtk_test_widget_wait_for_draw (canvas);
+    _check (!history.can_undo () && geo::read_photos (store) == original);
+
+    auto *mode = GTK_DROP_DOWN (_field (map.widget (), "drag or click"));
+    gtk_drop_down_set_selected (mode, 1);
+    _send (end + " click 1");
+    _wait ([&] { return history.can_undo (); });
+    const auto grouped = geo::read_photos (store);
+    for (auto id : ids)
+      _check (grouped.at (id).gps == where);
+    gtk_drop_down_set_selected (mode, 0);
+    auto drag_group = [&] (const std::string &press, bool both)
+      {
+        _send (end + " " + press + " " + start + " mouseup 1");
+        gtk_test_widget_wait_for_draw (canvas);
+        const auto moved = geo::read_photos (store);
+        _check (moved.at (ids[0]).gps != where);
+        _check (moved.at (ids[1]).gps
+                == (both ? moved.at (ids[0]).gps : where));
+        click ("undo");
+        _check (geo::read_photos (store) == grouped);
+      };
+    browse.select ({ browse.generation (), ids[1] });
+    drag_group ("mousedown 1", false);
+    browse.select ({ browse.generation (), ids[0] });
+    drag_group ("keydown ctrl+shift mousedown 1 keyup ctrl+shift", false);
+    drag_group ("keydown shift mousedown 1 keyup shift", true);
     click ("undo");
     _check (geo::read_photos (store) == original);
 
-    auto *mode = GTK_DROP_DOWN (_field (map.widget (), "drag or click"));
     gtk_drop_down_set_selected (mode, 2);
     gtk_editable_set_text (
         GTK_EDITABLE (_field (map.widget (), "location name")), "home");
@@ -349,7 +389,7 @@ main ()
                            "clicked");
     const auto matched = geo::read_photos (store);
     _check (std::abs (matched.at (ids[0]).gps.value ().longitude - 4) < 1e-8
-            && !matched.at (ids[1]).gps);
+            && matched.at (ids[1]) == original.at (ids[1]));
     click ("undo");
     _check (geo::read_photos (store) == original);
 

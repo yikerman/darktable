@@ -523,17 +523,25 @@ struct map_view::state : std::enable_shared_from_this<state>
     if (phase == drag_phase::begin)
       {
         gtk_widget_grab_focus (canvas);
-        drag.emplace (gesture_state{
-            view, cursor, tool (files::read (mode)), browse.freeze (), {} });
-        if (drag->action == tool::rectangle || drag->action == tool::ellipse)
+        drag.emplace (gesture_state{ view,
+                                     cursor,
+                                     tool (files::read (mode)),
+                                     { browse.generation (), {} },
+                                     {} });
+        if (drag->action == tool::position)
+          drag->targets = browse.freeze ();
+        else if (drag->action == tool::rectangle
+                 || drag->action == tool::ellipse)
           drag->previous = std::exchange (draft, {});
-        if (drag->action == tool::navigate)
+        else if (drag->action == tool::navigate)
           for (auto it = markers.rbegin (); it != markers.rend (); ++it)
             if (std::hypot (it->position.x - p.x, it->position.y - p.y) < 15)
               {
                 drag->hit = it->versions;
-                if (!browse.selection ().contains (it->versions.front ()))
+                if (cursor.modifiers == GDK_SHIFT_MASK)
                   drag->targets.versions = drag->hit;
+                else
+                  drag->targets.versions = { drag->hit.front () };
                 break;
               }
         return;
@@ -575,7 +583,10 @@ struct map_view::state : std::enable_shared_from_this<state>
         if (gesture->action == tool::navigate && !gesture->hit.empty ()
             && !moved)
           select (gesture->hit, cursor.modifiers);
-        else if (gesture->action == tool::position || !gesture->hit.empty ())
+        // the map accepts moves only. ctrl at drop requests a copy or link
+        else if (gesture->action == tool::position
+                 || (!gesture->hit.empty ()
+                     && !(cursor.modifiers & GDK_CONTROL_MASK)))
           place (gesture->targets, view.unproject (p));
         else if (gesture->action == tool::polygon)
           {
