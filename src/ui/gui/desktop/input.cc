@@ -22,7 +22,7 @@ struct binding
   std::vector<GtkEventController *> controllers;
   gtk::connections links;
   GtkGesture *active = nullptr;
-  bool second_press = false;
+  bool second_press = false, pen_pressure = false;
   double pinch = 1;
   pointer_sample start{}, last{}, cursor{};
 
@@ -68,8 +68,11 @@ _sample (GtkEventController *controller, double x, double y)
       if (gdk_event_get_event_type (event) == GDK_SCROLL)
         point.smooth
             = gdk_scroll_event_get_direction (event) == GDK_SCROLL_SMOOTH;
-      if (auto *device = gdk_event_get_device (event);
-          device && point.source != GDK_SOURCE_PEN)
+      // the X11 event can name the virtual core pointer even for a pen
+      if (gdk_event_get_device_tool (event))
+        point.source = GDK_SOURCE_PEN;
+      else if (auto *device = gdk_event_get_device (event);
+               device && point.source != GDK_SOURCE_PEN)
         point.source = gdk_device_get_source (device);
       double pressure;
       if (point.source == GDK_SOURCE_PEN
@@ -93,6 +96,8 @@ _drag (GtkGesture *gesture, double x, double y, const owner &state)
       // the stylus and primary button gestures can both see a pen press
       auto *event = gtk_event_controller_get_current_event (controller);
       if (state->active
+          || (pen && event
+              && gdk_button_event_get_button (event) != GDK_BUTTON_PRIMARY)
           || (button == GDK_BUTTON_SECONDARY && !state->secondary_drag ())
           || (!pen
               && ((button == GDK_BUTTON_PRIMARY && state->second_press)
@@ -134,6 +139,8 @@ _motion (GtkEventControllerMotion *controller, double x, double y,
          const owner &state, bool enter)
 {
   state->cursor = _sample (GTK_EVENT_CONTROLLER (controller), x, y);
+  if (!enter && state->cursor.source == GDK_SOURCE_PEN)
+    state->pen_pressure = state->cursor.pressure != 1;
   // a popover mapping under a stationary pointer can synthesize motion
   // with GDK_CURRENT_TIME, including on a later popup without another enter
   if (!state->handlers.motion_on_enter)
@@ -161,6 +168,17 @@ _button (GtkGestureClick *gesture, double x, double y, const owner &state)
       = gtk_gesture_single_get_button (GTK_GESTURE_SINGLE (gesture));
   if (button == GDK_BUTTON_SECONDARY && state->secondary_drag ())
     return;
+  // GTK would cancel the tip and emit another stylus down for this press
+  if (button == GDK_BUTTON_SECONDARY && GTK_IS_GESTURE_STYLUS (state->active)
+      && state->handlers.finish_pen_stroke
+      && state->handlers.finish_pen_stroke ())
+    {
+      state->active = nullptr;
+      gtk_gesture_set_state (GTK_GESTURE (gesture),
+                             GTK_EVENT_SEQUENCE_CLAIMED);
+      state->handlers.drag (drag_phase::end, state->last);
+      return;
+    }
   gtk_gesture_set_state (GTK_GESTURE (gesture), GTK_EVENT_SEQUENCE_CLAIMED);
   auto &handler = button == GDK_BUTTON_MIDDLE ? state->handlers.middle
                                               : state->handlers.secondary;
@@ -319,6 +337,12 @@ bind_sidebar_scroll (GtkScrolledWindow *sidebar, bool scroll_by_default)
 {
   bind_sidebar_scroll (sidebar,
                        [scroll_by_default] { return scroll_by_default; });
+}
+
+bool
+have_pen_pressure (GtkWidget *widget)
+{
+  return _binding (widget)->pen_pressure;
 }
 
 void

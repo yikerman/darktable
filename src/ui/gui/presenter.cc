@@ -1146,6 +1146,14 @@ bind_canvas (GtkWidget *canvas, std::shared_ptr<render_view> view,
           {
             const auto &s = _state (canvas);
             return !s.bypass && s.tool ()->double_click && _frame (canvas);
+          },
+        .finish_pen_stroke =
+            [canvas]
+          {
+            const auto &s = _state (canvas);
+            const auto tool = s.tool ();
+            return s.held && tool->finish_pen_stroke
+                   && tool->finish_pen_stroke ();
           } });
 }
 

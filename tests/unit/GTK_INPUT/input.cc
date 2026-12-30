@@ -245,6 +245,37 @@ main ()
     return 4;
   g_object_unref (pen);
 
+  bool drawing = false;
+  bind_input (label, { .drag = [&] (drag_phase phase, pointer_sample)
+                         { phases.push_back (phase); },
+                       .secondary = [&] (pointer_sample) { ++secondary; },
+                       .finish_pen_stroke = [&] { return drawing; } });
+  pen = _pen (label);
+  for (const bool brush : { false, true })
+    {
+      drawing = brush;
+      secondary = 0;
+      phases.clear ();
+      g_signal_emit_by_name (pen, "down", 8., 9.);
+      _send (move (80, 51) + " click 3");
+      _wait ([&] { return secondary || phases.size () == 2; });
+      g_signal_emit_by_name (pen, "cancel", nullptr);
+      g_signal_emit_by_name (pen, "up", 8., 9.);
+      if (secondary != int (!brush)
+          || phases
+                 != std::vector{ drag_phase::begin, brush
+                                                        ? drag_phase::end
+                                                        : drag_phase::cancel })
+        return 14;
+    }
+  phases.clear ();
+  g_signal_emit_by_name (pen, "down", 8., 9.);
+  g_signal_emit_by_name (pen, "cancel", nullptr);
+  if (phases != std::vector{ drag_phase::begin, drag_phase::cancel })
+    return 15;
+  g_object_unref (pen);
+  unbind_input (label);
+
   for (const bool replace : { false, true })
     {
       int presses = 0, resets = 0;

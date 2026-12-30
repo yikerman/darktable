@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include "ir/masks/brush.h"
 #include "ops/retouch/settings.h"
 
 namespace dt::ops
@@ -23,7 +24,8 @@ enum class retouch_drawing
 struct retouch_template
 {
   retouch_drawing kind = retouch_drawing::circle;
-  float radius = .02f, border = .02f, hardness = .5f;
+  float radius = .02f, border = .02f;
+  masks::brush tip{};
   retouch_stroke values{};            // everything but the shape
   std::optional<mask_point> source{}; // offset chosen for an earlier shape
 };
@@ -68,7 +70,9 @@ public:
                    retouch_motion motion = retouch_motion::move);
 
   // nothing as long as the drawing is not a shape yet
-  std::optional<retouch_settings> update (mask_point p, float pressure = 1);
+  std::optional<retouch_settings> update (mask_point p, float pressure = 1,
+                                          bool release = false);
+  std::optional<retouch_settings> adjust_brush (const retouch_template &next);
   std::size_t
   index () const
   {
@@ -83,6 +87,7 @@ private:
   retouch_motion motion = retouch_motion::move;
   std::optional<retouch_template> drawing;
   stroke line{};
+  float last_pressure = 1;
 };
 
 // adjustments of one shape. they keep its center and stay in the valid range

@@ -82,6 +82,42 @@ _box (GtkBox *parent, bool row = true)
 }
 
 void
+_brush_icon (const paint_context &p)
+{
+  auto *cr = p.cr;
+  cairo_scale (cr, p.width / 16., p.height / 16.);
+  cairo_set_line_width (cr, 1.25);
+  cairo_move_to (cr, 6, 10);
+  cairo_line_to (cr, 15, 1);
+  cairo_line_to (cr, 9, 12);
+  cairo_arc (cr, 5, 12, 2, 0, 2 * std::numbers::pi);
+  cairo_stroke (cr);
+}
+
+void
+_pending_brush (GtkBox *box, int depth)
+{
+  auto *line = _box (box);
+  gtk_widget_set_margin_start (GTK_WIDGET (line), 8 * std::min (depth, 8));
+  gtk_box_append (line, drawing_area (nullptr, 18, 18, _brush_icon));
+  gtk_box_append (line, gtk_label_new (_ ("new brush")));
+  gtk_widget_set_tooltip_text (GTK_WIDGET (line),
+                               _ ("this shape has not been added yet -- "
+                                  "finish drawing it on canvas to add it"));
+}
+
+GtkBox *
+_controls_box (GtkBox *box)
+{
+  auto *controls = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 1));
+  auto *expander = gtk_expander_new (_ ("controls"));
+  gtk_expander_set_expanded (GTK_EXPANDER (expander), true);
+  gtk_expander_set_child (GTK_EXPANDER (expander), GTK_WIDGET (controls));
+  gtk_box_append (box, expander);
+  return controls;
+}
+
+void
 _space (GtkBox *box)
 {
   auto *s = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0);
@@ -598,7 +634,7 @@ mask_editor::reset_mask ()
 void
 mask_editor::remove ()
 {
-  if (!focus)
+  if (mode == tool::brush || !focus)
     return;
   if (!focus->parent)
     {
@@ -802,15 +838,21 @@ mask_editor::refresh ()
                std::pair{ "object-flip-vertical-symbolic", _ ("invert") },
                std::pair{ "view-reveal-symbolic", _ ("enable") } })
         gtk_widget_set_sensitive (_icon (line, icon, caption), false);
+      if (mode == tool::brush)
+        _pending_brush (area, 1);
     }
   else
     {
+      const auto pending
+          = mode == tool::brush ? selected_group () : std::nullopt;
       int hidden = INT_MAX;
       for (const auto &node : list)
         {
           if (node.depth > hidden)
             continue;
           branch (area, node);
+          if (pending == node.at)
+            _pending_brush (area, node.depth + 1);
           hidden = collapsed.contains (node.at.id) ? node.depth : INT_MAX;
         }
     }
@@ -820,7 +862,9 @@ mask_editor::refresh ()
       gtk_widget_set_sensitive (GTK_WIDGET (area), !op->mask_locked);
     }
   toolbar (area);
-  if (focus && picks.empty ())
+  if (mode == tool::brush)
+    brush_controls (area);
+  else if (focus && picks.empty ())
     settings (area, *focus, doc->masks.at (focus->id));
   if (claim)
     claim->redraw ();
@@ -1052,11 +1096,11 @@ mask_editor::toolbar (GtkBox *box)
 {
   const auto doc = editor.current ();
   auto *line = _box (box);
-  const bool nested = focus && focus->parent;
+  const bool nested = mode != tool::brush && focus && focus->parent;
   gtk_widget_set_sensitive (button (line, "user-trash-symbolic",
                                     _ ("delete selection"),
                                     [this] { remove (); }),
-                            bool (focus));
+                            mode != tool::brush && focus);
   if (nested)
     {
       button (line, "folder-new-symbolic", _ ("wrap in group"),
@@ -1089,7 +1133,8 @@ mask_editor::toolbar (GtkBox *box)
         }
     }
   auto *label = gtk_label_new (
-      picks.empty ()
+      mode == tool::brush ? _ ("new brush")
+      : picks.empty ()
           ? (nested ? _name (focus->id, doc->masks.at (focus->id)).c_str ()
                     : _ ("whole mask"))
           : _ ("selection"));
@@ -1115,6 +1160,8 @@ mask_editor::toolbar (GtkBox *box)
               label,
               [kind] (const paint_context &p)
                 {
+                  if (kind == tool::brush)
+                    return _brush_icon (p);
                   auto *cr = p.cr;
                   cairo_scale (cr, p.width / 16., p.height / 16.);
                   cairo_set_line_width (cr, 1.25);
@@ -1132,13 +1179,6 @@ mask_editor::toolbar (GtkBox *box)
                       cairo_move_to (cr, 8, 8);
                       cairo_line_to (cr, 5, 1);
                     }
-                  if (kind == tool::brush)
-                    {
-                      cairo_move_to (cr, 6, 10);
-                      cairo_line_to (cr, 15, 1);
-                      cairo_line_to (cr, 9, 12);
-                      cairo_arc (cr, 5, 12, 2, 0, 2 * std::numbers::pi);
-                    }
                   if (kind == tool::gradient)
                     {
                       auto *r = cairo_pattern_create_linear (0, 1, 0, 15);
@@ -1153,9 +1193,14 @@ mask_editor::toolbar (GtkBox *box)
                 });
           gtk_widget_add_css_class (w, "flat");
           gtk_widget_set_name (w, id);
-          controls.push_back (
-              gtk::connect (w, "clicked", [this, kind]
-                              { use (mode == kind ? tool::pan : kind); }));
+          controls.push_back (gtk::connect (
+              w, "clicked",
+              [this, kind, w]
+                {
+                  if (kind == tool::brush)
+                    brush_panel.repeat = masks::continuous_drawing (w);
+                  use (mode == kind ? tool::pan : kind);
+                }));
           gtk_box_append (bar, w);
           _pressed (w, kind == mode);
         };
@@ -1239,6 +1284,7 @@ mask_editor::cancel ()
   suppress = false;
   empty_hint.reset ();
   hide_hint = {};
+  brush_panel.feedback = {};
   claim.reset ();
 }
 
@@ -1397,6 +1443,11 @@ mask_editor::take_canvas ()
         .key =
             [this] (tool_key key)
           {
+            if (key == tool_key::cancel && mode == tool::brush)
+              {
+                use (tool::edit);
+                return true;
+              }
             if (key == tool_key::accept && mode == tool::object)
               {
                 apply_object ();
@@ -1459,7 +1510,8 @@ mask_editor::take_canvas ()
                     masks::include_handles (limits, *shape, *stage,
                                             frame.map.bounds);
               }
-          } });
+          },
+        .finish_pen_stroke = [this] { return mode == tool::brush; } });
 }
 
 void
@@ -1487,6 +1539,8 @@ mask_editor::drag (drag_phase phase, pointer_sample p,
     {
       if (mode == tool::path)
         use (tool::pan);
+      else if (mode == tool::brush && claim && claim->active ())
+        use (tool::edit);
       else
         end (true);
       start.reset ();
@@ -1599,15 +1653,16 @@ mask_editor::drag (drag_phase phase, pointer_sample p,
   const float side = std::min (bounds.width, bounds.height);
   const float x = (point.x - d.origin.x) * bounds.width / side,
               y = (point.y - d.origin.y) * bounds.height / side;
-  if (mode == tool::brush && !(phase == drag_phase::end && p.pressure == 0))
+  if (mode == tool::brush)
     {
-      auto &knots = std::get<stroke> (d.shape).knots;
-      const mask_knot next{ point,
-                            float (defaults.brush)
-                                * std::clamp (float (p.pressure), .01f, 1.f),
-                            float (defaults.hardness) };
-      if (knots.empty () || knots.back () != next)
-        knots.push_back (next);
+      auto &line = std::get<stroke> (d.shape);
+      if (phase == drag_phase::end)
+        line = defaults.tip.finish (line);
+      else
+        {
+          d.pressure = p.pressure;
+          line.knots.push_back (defaults.tip.sample (point, d.pressure));
+        }
     }
   auto shape = d.shape;
   if (mode == tool::edit)
@@ -1635,11 +1690,12 @@ mask_editor::drag (drag_phase phase, pointer_sample p,
     {
       if (ok)
         focus_one (d.at);
-      const bool repeat = d.mods & GDK_CONTROL_MASK;
+      const bool repeat = mode == tool::brush ? brush_panel.repeat
+                                              : d.mods & GDK_CONTROL_MASK;
       end (!ok);
       if (ok && mode != tool::edit)
         reset_opacity ();
-      if (!repeat && mode != tool::brush)
+      if (!repeat)
         mode = tool::edit;
     }
   return true;
@@ -1713,6 +1769,85 @@ mask_editor::resize (const stroke &shape, pixel_rect bounds, int value,
 }
 
 void
+mask_editor::brush_controls (GtkBox *box)
+{
+  auto *controls = _controls_box (box);
+  const auto life = std::weak_ptr (binding);
+  const auto percent = [&] (const char *label, double &value, double min,
+                            double max, const char *tooltip)
+    {
+      const auto shown = 100 * std::max (min, value);
+      auto *w = bauhaus::slider (
+          label,
+          { 100 * min, 100 * max, 0, shown, 0, 100 * min, 100 * max, "%" },
+          shown,
+          [this, life, &value] (drag_phase phase, double v)
+            {
+              if (life.expired () || phase == drag_phase::begin)
+                return;
+              value = v / 100;
+              if (phase == drag_phase::end)
+                shape_settings (true);
+              gtk_widget_queue_draw (canvas);
+            });
+      gtk_widget_set_tooltip_text (w, tooltip);
+      gtk_box_append (controls, w);
+      return w;
+    };
+  brush_panel.opacity
+      = percent (_ ("opacity"), defaults.opacity, 0, 1,
+                 _ ("opacity of the next shape, before it is placed"));
+  brush_panel.size = percent (
+      _ ("size"), defaults.tip.radius, .0001, 1,
+      _ ("width of the next brush stroke -- same as scrolling on canvas"));
+  brush_panel.hardness = percent (
+      _ ("hardness"), defaults.tip.hardness, .0001, 1,
+      _ ("hardness of the next brush stroke -- same as shift+scrolling "
+         "on canvas"));
+  const auto choice =
+      [&]<typename T> (const setting<int> &key, T &value, const char *tooltip)
+    {
+      std::vector<bauhaus::option> items;
+      for (const auto &item : key.choices)
+        items.push_back ({ item.value, _ (item.label) });
+      auto *w = bauhaus::chooser (
+          _ (key.label), items, int (value),
+          [this, life, &key, &value] (int n)
+            {
+              if (life.expired ())
+                return;
+              value = T (n);
+              if (preferences)
+                preferences->set (key, n);
+            },
+          key.initial);
+      gtk_widget_set_name (w, key.key);
+      gtk_widget_set_tooltip_text (w, tooltip);
+      gtk_box_append (controls, w);
+    };
+  if (have_pen_pressure (canvas))
+    choice (masks::pressure_sensitivity, defaults.tip.pressure,
+            _ ("off ignores pen pressure\nrelative pressure multiplies the "
+               "current setting"
+               "\nabsolute pressure replaces it"));
+  choice (masks::smoothing, defaults.tip.smoothing,
+          _ ("stronger smoothing leads to fewer nodes and easier editing but "
+             "with lower accuracy"));
+  auto *panel = GTK_WIDGET (controls);
+  gtk::each_frame (
+      panel,
+      [panel]
+        {
+          if (!gtk_widget_get_height (panel))
+            return true;
+          if (auto *viewport
+              = gtk_widget_get_ancestor (panel, GTK_TYPE_VIEWPORT))
+            gtk_viewport_scroll_to (GTK_VIEWPORT (viewport), panel, nullptr);
+          return false;
+        });
+}
+
+void
 mask_editor::shape_settings (bool save)
 {
   const auto sync = [&] (double &value, const setting<double> &key)
@@ -1727,15 +1862,17 @@ mask_editor::shape_settings (bool save)
   const auto brush = "plugins/darkroom/masks/brush";
   const auto grad = "plugins/darkroom/masks/gradient";
   auto &d = defaults;
-  sync (d.opacity, { "plugins/darkroom/masks", "opacity", "", 1, .05, 1 });
+  sync (d.opacity, { "plugins/darkroom/masks", "opacity", "", 1, 0, 1 });
   sync (d.radius, { circle, "size", "", .05, .0005, 1 });
   sync (d.border, { circle, "border", "", .05, .0005, 1 });
   sync (d.major, { oval, "radius_a", "", .05, .001, 1 });
   sync (d.minor, { oval, "radius_b", "", .03535, .00001, 1 });
   sync (d.fade, { oval, "border", "", .05, .001, 1 });
   sync (d.angle, { oval, "rotation", "", 90, 0, 360 });
-  sync (d.brush, { brush, "border", "", .05, .00005, .5 });
-  sync (d.hardness, { brush, "hardness", "", .66, .0005, 1 });
+  sync (d.tip.radius, { brush, "border", "", .05, .00005, 1 });
+  sync (d.tip.hardness, { brush, "hardness", "", .66, .0001, 1 });
+  if (preferences && !save)
+    masks::read_brush_settings (d.tip, *preferences);
   sync (d.compression, { grad, "compression", "", .5, .0008, 1 });
   sync (d.curvature, { grad, "curvature", "", 0, -2, 2 });
 }
@@ -1782,6 +1919,24 @@ mask_editor::adjust_shape (GdkModifierType modifiers, bool up)
             .members.at (active->at.index)
             .opacity = d.opacity;
     }
+  else if (mode == tool::brush && (!modifiers || modifiers == GDK_SHIFT_MASK))
+    {
+      const bool hardness = modifiers == GDK_SHIFT_MASK;
+      d.tip.adjust (hardness, up);
+      g_autofree char *text
+          = hardness
+                ? g_strdup_printf (_ ("hardness: %3.2f%%"),
+                                   d.tip.hardness * 100)
+                : g_strdup_printf (_ ("size: %3.2f%%"), d.tip.radius * 200);
+      brush_panel.text = text;
+      brush_panel.feedback
+          = gtk::after (1500, [this] { gtk_widget_queue_draw (canvas); });
+      if (active)
+        {
+          auto &last = std::get<stroke> (active->shape).knots.back ();
+          last = d.tip.sample (last.point, active->pressure);
+        }
+    }
   else if (mode == tool::path)
     return false;
   else if (modifiers == (GDK_SHIFT_MASK | GDK_CONTROL_MASK)
@@ -1796,13 +1951,6 @@ mask_editor::adjust_shape (GdkModifierType modifiers, bool up)
       if (mode == tool::gradient)
         d.compression
             = std::min (1., std::max (.001, d.compression) * (up ? 1.25 : .8));
-      if (mode == tool::brush)
-        {
-          scale (d.hardness, .0005, 1);
-          if (active)
-            std::get<stroke> (active->shape).knots.back ().hardness
-                = d.hardness;
-        }
     }
   else if (!modifiers)
     {
@@ -1816,14 +1964,19 @@ mask_editor::adjust_shape (GdkModifierType modifiers, bool up)
         }
       if (mode == tool::gradient)
         d.curvature = std::clamp (d.curvature + (up ? .01 : -.01), -2., 2.);
-      if (mode == tool::brush)
-        {
-          scale (d.brush, .00005, .5);
-          if (active)
-            std::get<stroke> (active->shape).knots.back ().radius = d.brush;
-        }
     }
   shape_settings (true);
+  if (mode == tool::brush)
+    {
+      // a live gesture holds the editor binding until release
+      if (brush_panel.opacity)
+        bauhaus::set_value (brush_panel.opacity.get (), 100 * d.opacity);
+      if (brush_panel.size)
+        bauhaus::set_value (brush_panel.size.get (),
+                            100 * std::max (.0001, d.tip.radius));
+      if (brush_panel.hardness)
+        bauhaus::set_value (brush_panel.hardness.get (), 100 * d.tip.hardness);
+    }
   return true;
 }
 
@@ -1915,6 +2068,12 @@ mask_editor::empty_notice (GtkSnapshot *snapshot, const canvas_frame &frame)
   g_autofree char *text = g_strdup_printf (
       _ ("the mask is empty - blend mode %s - blend opacity %.0f%%"),
       _ (choice.second), current.second * 100);
+  notice (snapshot, text);
+}
+
+void
+mask_editor::notice (GtkSnapshot *snapshot, const char *text)
+{
   g_autoptr (PangoLayout) layout
       = gtk_widget_create_pango_layout (canvas, text);
   g_autoptr (PangoAttrList) style = pango_attr_list_new ();
@@ -1945,7 +2104,10 @@ mask_editor::draw (GtkSnapshot *snapshot, const canvas_frame &frame)
 {
   if (!item ())
     return;
-  empty_notice (snapshot, frame);
+  if (brush_panel.feedback)
+    notice (snapshot, brush_panel.text.c_str ());
+  else
+    empty_notice (snapshot, frame);
   if (item ()->mask_locked || mode == tool::pan)
     return;
   const auto rect
@@ -1980,6 +2142,22 @@ mask_editor::draw (GtkSnapshot *snapshot, const canvas_frame &frame)
           masks::paint_handles (cr, path, { *where, frame.map }, cursor);
         }
     }
+  else if (mode == tool::brush)
+    {
+      if (active)
+        masks::paint_brush (cr, std::get<stroke> (active->shape),
+                            active->view);
+      else if (cursor)
+        if (const auto where = project_control (frame, editor, *target))
+          {
+            const masks::coordinates view{ *where, frame.map };
+            const mask_knot tip{ view.normalize (*cursor),
+                                 defaults.tip.effective_radius (),
+                                 float (defaults.tip.hardness),
+                                 float (defaults.opacity) };
+            masks::paint_brush (cr, stroke{ { tip } }, view);
+          }
+    }
   else
     for (const auto &node : masks::rows (*doc, item ()->coverage))
       {
@@ -2000,27 +2178,18 @@ mask_editor::draw (GtkSnapshot *snapshot, const canvas_frame &frame)
       }
   if (cursor && !active
       && (mode == tool::circle || mode == tool::ellipse
-          || mode == tool::gradient || mode == tool::brush))
+          || mode == tool::gradient))
     if (const auto where = project_control (frame, editor, *target))
       {
         const auto origin
             = masks::coordinates{ *where, frame.map }.normalize (*cursor);
-        if (mode == tool::brush)
+        auto shape = initial_shape (origin);
+        trace_shape (cr, shape, *where, frame.map);
+        if (auto *e = std::get_if<ellipse> (&shape))
           {
-            const float r = defaults.brush, h = r * defaults.hardness;
-            trace_shape (cr, ellipse{ origin, r, r }, *where, frame.map);
-            trace_shape (cr, ellipse{ origin, h, h }, *where, frame.map);
-          }
-        else
-          {
-            auto shape = initial_shape (origin);
+            e->rx += e->border;
+            e->ry += e->border;
             trace_shape (cr, shape, *where, frame.map);
-            if (auto *e = std::get_if<ellipse> (&shape))
-              {
-                e->rx += e->border;
-                e->ry += e->border;
-                trace_shape (cr, shape, *where, frame.map);
-              }
           }
         paint_trace (cr);
       }
@@ -2129,11 +2298,7 @@ mask_editor::shape_controls (GtkBox *box, const drawn_shape &shape)
               _assign (t.write (id), next);
             });
     };
-  auto *controls_box = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 1));
-  auto *expander = gtk_expander_new (_ ("controls"));
-  gtk_expander_set_expanded (GTK_EXPANDER (expander), true);
-  gtk_expander_set_child (GTK_EXPANDER (expander), GTK_WIDGET (controls_box));
-  gtk_box_append (box, expander);
+  auto *controls_box = _controls_box (box);
   const auto percent = [&] (const char *label, float value, auto apply)
     {
       slider (controls_box, label,

@@ -88,6 +88,7 @@ struct canvas_tool
   decltype (drag) secondary_drag{};
   std::function<void (canvas_limits &, const canvas_frame &)> extend{};
   std::function<void ()> double_click{};
+  std::function<bool ()> finish_pen_stroke{};
 };
 
 // the one owner of a canvas. another claim, escape, a new photograph or the

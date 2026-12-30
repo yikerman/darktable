@@ -93,6 +93,7 @@ private:
     row at;
     set_masks changes;
     GdkModifierType mods;
+    float pressure = 1;
   };
   GtkWidget *canvas;
   std::shared_ptr<bound_image> image;
@@ -151,9 +152,18 @@ private:
   struct
   {
     double radius, border, major, minor, fade, angle;
-    double brush, hardness, compression, curvature, opacity;
+    double compression, curvature, opacity;
+    masks::brush tip;
     bool sticky = true;
   } defaults;
+  struct
+  {
+    gtk::weak<GtkWidget> opacity, size, hardness;
+    gtk::source feedback;
+    std::string text;
+    bool repeat = false;
+  } brush_panel;
+  void brush_controls (GtkBox *box);
   void shape_settings (bool save);
   void reset_opacity ();
   bool adjust_shape (GdkModifierType modifiers, bool up);
@@ -288,6 +298,7 @@ private:
   bool scroll (pointer_sample p, double dy, const canvas_frame &frame);
   void secondary (pointer_sample p, const canvas_frame &frame);
   void empty_notice (GtkSnapshot *snapshot, const canvas_frame &frame);
+  void notice (GtkSnapshot *snapshot, const char *text);
   void draw (GtkSnapshot *snapshot, const canvas_frame &frame);
   void close_path ();
   void pick (pixel_point end, const canvas_frame &frame);

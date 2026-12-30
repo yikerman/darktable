@@ -142,7 +142,7 @@ _move (GtkWidget *canvas, double x, double y)
 }
 
 void
-_first_stroke ()
+_first_stroke (const std::filesystem::path &file)
 {
   const cases::labels photo (width, height);
   const auto initial = cases::valid (photo.photo ({}));
@@ -155,23 +155,27 @@ _first_stroke ()
       "retouch", std::make_shared<render_view> (editor.id (), view_id{ 1 }),
       original));
   canvas_tool tool;
+  settings_store preferences (file);
+  preferences.set_text ("masks", "pressure_sensitivity", "opacity (relative)");
+  preferences.set_text ("masks", "brush_smoothing", "high");
   panel_context context{ .editor = editor,
                          .actions = actions,
                          .events = events,
                          .facts = {},
                          .original = original,
-                         .take_canvas = [&] (canvas_tool t)
+                         .take_canvas =
+                             [&] (canvas_tool t)
                            {
                              tool = t;
                              return claim_canvas (canvas.get (),
                                                   std::move (t));
-                           } };
+                           },
+                         .preferences = &preferences };
   const auto &definition = *std::ranges::find (
       editor_panels (), std::string_view ("retouch"), &panel_definition::name);
   auto panel = definition.build (context, id);
   const auto body = gtk::hold (panel.widget);
   auto *brush = _find (body.get (), "brush");
-  gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (brush), true);
   const auto frame = std::make_shared<view_frame> ();
   frame->request = photo.request (*initial);
   const canvas_frame shown{ { { 0, 0, width, height }, {}, { 0, 0 }, 4 },
@@ -179,17 +183,24 @@ _first_stroke ()
                             original };
   for (bool cancel : { true, false })
     {
-      _check (tool.drag (drag_phase::begin, { 80, 80 }, shown));
-      _check (tool.drag (drag_phase::update, { 100, 96 }, shown));
+      gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (brush), true);
+      _check (tool.drag (drag_phase::begin, { 80, 80, .25 }, shown));
+      _check (tool.drag (drag_phase::update, { 90, 90, .5 }, shown));
+      _check (tool.drag (drag_phase::update, { 100, 96, .75 }, shown));
       _check (editor.control (id)->enabled);
       _check (tool.drag (cancel ? drag_phase::cancel : drag_phase::end,
-                         { 120, 104 }, shown));
+                         { 120, 104, 0 }, shown));
+      _check (!gtk_toggle_button_get_active (GTK_TOGGLE_BUTTON (brush)));
       if (cancel)
         _check (editor.current () == initial && editor.untouched ());
     }
   const auto after = context.find<ops::retouch_settings> (id);
   _check (after && after->strokes.size () == 1
           && editor.revisions ().size () == 2);
+  const auto &points = std::get<stroke> (after->strokes.front ().shape).knots;
+  _check (points.size () == 2 && points.front ().density == .25f
+          && points.back ().density == .75f && points.front ().radius == .05f
+          && points.back ().hardness == .66f);
   _check (editor.undo () && editor.current () == initial);
   panel.unbind ();
 }
@@ -265,7 +276,7 @@ main ()
   auto *app = gtk_application_new ("org.darktable.test.retouch",
                                    G_APPLICATION_NON_UNIQUE);
   _check (g_application_register (G_APPLICATION (app), nullptr, nullptr));
-  _first_stroke ();
+  _first_stroke (paths.config / "brush.ini");
   catalog_store store (paths.database);
   edit_events events;
   work_queue queue{ 2 };

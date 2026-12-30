@@ -43,6 +43,13 @@ const setting<int> default_algorithm{
   4
 };
 
+const setting<double> brush_size{
+  "plugins/darkroom/spots", "brush_border", "", .05, .00005, .5
+};
+const setting<double> brush_hardness{
+  "plugins/darkroom/spots", "brush_hardness", "", .66, .0005, 1
+};
+
 // retouch glyphs use the unit square from src/dtgtk/paint.c at 568e41788a
 cairo_t *
 _glyph (const paint_context &ctx)
@@ -135,15 +142,6 @@ _row (GtkWidget *box)
   return row;
 }
 
-bool
-_control_held (GtkWidget *widget)
-{
-  auto *seat = gdk_display_get_default_seat (gtk_widget_get_display (widget));
-  auto *keyboard = seat ? gdk_seat_get_keyboard (seat) : nullptr;
-  return keyboard
-         && (gdk_device_get_modifier_state (keyboard) & GDK_CONTROL_MASK);
-}
-
 using rgb = std::array<float, 3>;
 rgb
 _convert (rgb color, dt_colorspaces_color_profile_type_t from,
@@ -202,7 +200,7 @@ struct retoucher : std::enable_shared_from_this<retoucher>
     GdkModifierType mods;
 
     std::optional<retouch_settings>
-    update (mask_point end, float) const
+    update (mask_point end, float, bool) const
     {
       auto result = base;
       masks::drag (result.strokes[selected].shape, handle, domain, start, end,
@@ -366,7 +364,9 @@ struct retoucher : std::enable_shared_from_this<retoucher>
             {
               if (const auto s = weak.lock ())
                 s->stop ();
-            } });
+            },
+          .finish_pen_stroke
+          = with (false, [] (retoucher &s) { return s.brushing (); }) });
     return claim && claim->active ();
   }
 
@@ -383,6 +383,12 @@ struct retoucher : std::enable_shared_from_this<retoucher>
       sync ();
   }
 
+  bool
+  brushing () const
+  {
+    return tool == mode::draw && next.kind == retouch_drawing::brush;
+  }
+
   void
   set_tool (mode m)
   {
@@ -394,6 +400,13 @@ struct retoucher : std::enable_shared_from_this<retoucher>
         return;
       }
     tool = m;
+    if (brushing () && context.preferences)
+      {
+        auto &tip = next.tip;
+        masks::read_brush_settings (tip, *context.preferences);
+        tip.radius = context.preferences->get (brush_size);
+        tip.hardness = context.preferences->get (brush_hardness);
+      }
     hovered.reset ();
     if (m == mode::draw)
       selected.reset ();
@@ -524,7 +537,10 @@ struct retoucher : std::enable_shared_from_this<retoucher>
   {
     if (phase == drag_phase::cancel)
       {
-        finish (true);
+        if (brushing () && claim && claim->active ())
+          set_tool (mode::edit);
+        else
+          finish (true);
         return true;
       }
     const auto shown = project_control (f, context, id);
@@ -550,13 +566,13 @@ struct retoucher : std::enable_shared_from_this<retoucher>
         finish (true);
         return true;
       }
-    // a pen reports no pressure when it leaves the tablet
-    if (shown && (phase != drag_phase::end || p.pressure > 0))
+    const bool release = phase == drag_phase::end;
+    if (shown && (!release || brushing () || p.pressure > 0))
       {
         const auto end = shown->normalize (f.map.reverse ({ p.x, p.y }));
-        if (auto v = std::visit ([&] (auto &drag)
-                                   { return drag.update (end, p.pressure); },
-                                 *motion))
+        if (auto v = std::visit (
+                [&] (auto &drag)
+                  { return drag.update (end, p.pressure, release); }, *motion))
           send (std::move (*v));
       }
     // a listener of the last change can have ended it
@@ -593,7 +609,7 @@ struct retoucher : std::enable_shared_from_this<retoucher>
   bool
   scroll (const pointer_sample &p, double dy, const canvas_frame &f)
   {
-    if (!dy || !item () || motion)
+    if (!dy || !item () || (motion && !brushing ()))
       return motion.has_value ();
     if (context.preferences && context.preferences->get (masks::scroll_down))
       dy = -dy;
@@ -607,13 +623,22 @@ struct retoucher : std::enable_shared_from_this<retoucher>
             auto &v = next.values.opacity;
             v = std::clamp (v - .05f * float (dy), 0.f, 1.f);
           }
+        else if (brushing ())
+          {
+            next.tip.adjust (shift, dy < 0);
+            if (context.preferences)
+              {
+                context.preferences->set (brush_size, next.tip.radius);
+                context.preferences->set (brush_hardness, next.tip.hardness);
+              }
+          }
         else if (!shift)
           next.radius = std::clamp (next.radius * factor, .0005f, .5f);
-        else if (next.kind == retouch_drawing::brush)
-          next.hardness
-              = std::clamp (next.hardness - .05f * float (dy), 0.f, 1.f);
         else
           next.border = std::clamp (next.border * factor, .0005f, .5f);
+        if (motion)
+          if (auto v = std::get<retouch_gesture> (*motion).adjust_brush (next))
+            send (std::move (*v));
         claim->redraw ();
         sync ();
         return true;
@@ -690,11 +715,18 @@ struct retoucher : std::enable_shared_from_this<retoucher>
         = GRAPHENE_RECT_INIT (float (top.x), float (top.y),
                               float (end.x - top.x), float (end.y - top.y));
     auto *cr = gtk_snapshot_append_cairo (snapshot, &area);
-    const auto draw = [&] (const retouch_stroke &s, double strength)
+    const auto draw
+        = [&] (const retouch_stroke &s, double strength, bool pending)
       {
         const auto &outline = s.shape;
-        trace_shape (cr, outline, *shown, f.map);
-        paint_trace (cr, strength);
+        if (pending)
+          masks::paint_brush (cr, std::get<stroke> (outline),
+                              { *shown, f.map });
+        else
+          {
+            trace_shape (cr, outline, *shown, f.map);
+            paint_trace (cr, strength);
+          }
         if (!copies (s))
           return;
         const auto source = source_shape (s, shown->bounds);
@@ -715,7 +747,9 @@ struct retoucher : std::enable_shared_from_this<retoucher>
     for (std::size_t i = 0; i < strokes.size (); ++i)
       if (strokes[i].layer == layer)
         draw (strokes[i],
-              i == selected || i == hovered || tool == mode::draw ? 1 : .5);
+              i == selected || i == hovered || tool == mode::draw ? 1 : .5,
+              brushing () && motion
+                  && i == std::get<retouch_gesture> (*motion).index ());
     if (tool == mode::edit)
       if (const auto index = chosen ())
         masks::paint_handles (cr, strokes[*index].shape, { *shown, f.map },
@@ -723,9 +757,11 @@ struct retoucher : std::enable_shared_from_this<retoucher>
     if (tool == mode::draw && !motion && pointer)
       {
         const auto at = shown->normalize (f.map.reverse (*pointer));
+        auto cursor = next;
+        cursor.tip.pressure = masks::pressure_mode::off;
         if (auto preview
-            = retouch_gesture ({}, shown->bounds, next, at).update (at))
-          draw (preview->strokes[0], 1);
+            = retouch_gesture ({}, shown->bounds, cursor, at).update (at))
+          draw (preview->strokes[0], 1, brushing ());
       }
     cairo_destroy (cr);
   }
@@ -1096,7 +1132,7 @@ retoucher::build (GtkWidget *root)
         row, _ (drawing_names[i]), add[i],
         [i] (retoucher &s, bool on)
           {
-            s.repeat = _control_held (s.drawings[i]);
+            s.repeat = masks::continuous_drawing (s.drawings[i]);
             s.next.kind = retouch_drawing (i);
             s.set_tool (on ? mode::draw : mode::edit);
           },

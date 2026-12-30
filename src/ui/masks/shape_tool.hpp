@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include "ir/masks/brush.h"
 #include "ui/gui/presenter.hpp"
 
 namespace dt::masks
@@ -41,12 +42,12 @@ std::optional<handle> locate (const drawn_shape &shape,
                               const coordinates &view, pixel_point cursor);
 void include_handles (canvas_limits &limits, const drawn_shape &shape,
                       const edit_projection &stage, pixel_rect shown);
+void paint_brush (cairo_t *cr, const stroke &line, const coordinates &view);
 void paint_handles (cairo_t *cr, const drawn_shape &shape,
                     const coordinates &view,
                     std::optional<pixel_point> cursor);
 double path_size (const stroke &path);
 void scale_path (stroke &s, float factor);
-void smooth (stroke &s, std::size_t i);
 bool erase (stroke &s, handle hit);
 handle insert (stroke &s, std::size_t segment, mask_point p);
 handle press (drawn_shape &shape, handle hit, mask_point at,

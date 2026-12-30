@@ -55,12 +55,16 @@ struct input_handlers
   std::function<bool ()> double_click_enabled{};
   // handle all mouse buttons on press, including the native click count
   std::function<bool (pointer_sample, int)> any_press{};
+  // a barrel button press can finish the active tip gesture
+  std::function<bool ()> finish_pen_stroke{};
 };
 
 // one binding per widget. callbacks capture their action target by value.
 // unbinding or hiding ends an active gesture with cancel.
 void bind_input (GtkWidget *widget, input_handlers handlers);
 void unbind_input (GtkWidget *widget);
+// the last pen motion over this binding reported non-full pressure
+bool have_pen_pressure (GtkWidget *widget);
 // bind after installing the content, then rebind to apply the preference
 void bind_sidebar_scroll (GtkScrolledWindow *sidebar, bool scroll_by_default);
 // replace a reader before its settings owner goes away

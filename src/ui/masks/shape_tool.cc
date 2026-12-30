@@ -211,6 +211,50 @@ path_size (const stroke &path)
 }
 
 void
+paint_brush (cairo_t *cr, const stroke &line, const coordinates &view)
+{
+  const auto &tip = line.knots.back ();
+  const auto center = view.project (tip.point);
+  const auto edge
+      = view.project (_offset (tip.point, tip.radius, 0, view.stage.bounds));
+  const double radius = _distance (center, edge);
+  cairo_save (cr);
+  cairo_set_line_join (cr, CAIRO_LINE_JOIN_ROUND);
+  cairo_set_line_cap (cr, CAIRO_LINE_CAP_ROUND);
+  const auto &knots = line.knots;
+  auto p = view.project (knots.front ().point);
+  cairo_move_to (cr, p.x, p.y);
+  for (std::size_t i = 1; i < knots.size (); ++i)
+    {
+      const auto &a = knots[i - 1], &b = knots[i];
+      p = view.project (b.point);
+      cairo_line_to (cr, p.x, p.y);
+      const auto solid = a.radius * a.hardness;
+      if (i + 1 == knots.size () || solid != b.radius * b.hardness
+          || a.density != b.density)
+        {
+          cairo_set_line_width (cr, 2 * radius * solid / tip.radius);
+          cairo_set_source_rgba (cr, 0, 0, 0, .6 * a.density);
+          cairo_stroke (cr);
+          cairo_move_to (cr, p.x, p.y);
+        }
+    }
+  cairo_new_sub_path (cr);
+  cairo_arc (cr, center.x, center.y, radius * tip.hardness, 0,
+             2 * std::numbers::pi);
+  cairo_set_source_rgba (cr, 1, 1, 1, .9 * tip.density);
+  cairo_fill_preserve (cr);
+  cairo_set_source_rgba (cr, .8, .8, .8, .8);
+  cairo_set_line_width (cr, 3);
+  cairo_stroke (cr);
+  constexpr std::array dash{ 4., 4. };
+  cairo_set_dash (cr, dash.data (), dash.size (), 0);
+  cairo_arc (cr, center.x, center.y, radius, 0, 2 * std::numbers::pi);
+  cairo_stroke (cr);
+  cairo_restore (cr);
+}
+
+void
 paint_handles (cairo_t *cr, const drawn_shape &shape, const coordinates &view,
                std::optional<pixel_point> cursor)
 {
@@ -308,18 +352,6 @@ scale_path (stroke &s, float factor)
       if (k.out)
         scale (*k.out);
     }
-}
-
-void
-smooth (stroke &s, std::size_t i)
-{
-  auto &k = s.knots[i];
-  const auto n = s.knots.size ();
-  const auto prev = s.knots[(i + n - 1) % n].point,
-             next = s.knots[(i + 1) % n].point;
-  const float x = (next.x - prev.x) / 6, y = (next.y - prev.y) / 6;
-  k.in = { k.point.x - x, k.point.y - y };
-  k.out = { k.point.x + x, k.point.y + y };
 }
 
 handle

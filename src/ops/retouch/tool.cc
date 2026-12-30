@@ -97,7 +97,7 @@ retouch_gesture::retouch_gesture (retouch_settings values, pixel_rect domain,
 }
 
 std::optional<retouch_settings>
-retouch_gesture::update (mask_point p, float pressure)
+retouch_gesture::update (mask_point p, float pressure, bool release)
 {
   auto result = base;
   auto &strokes = result.strokes;
@@ -150,15 +150,21 @@ retouch_gesture::update (mask_point p, float pressure)
                      dy < sample ? t.radius : dy, 0, t.border };
   else
     {
-      const bool path = t.kind == retouch_drawing::path;
-      const mask_knot knot
-          = path ? mask_knot{ p, t.border, 0, 1 }
-                 : mask_knot{ p, t.radius * std::clamp (pressure, .01f, 1.f),
-                              t.hardness, 1 };
-      if (line.knots.empty () || line.knots.back ().point != knot.point)
-        line.knots.push_back (knot);
-      line.closed = path;
-      shape = line;
+      if (t.kind == retouch_drawing::path)
+        {
+          if (line.knots.empty () || line.knots.back ().point != p)
+            line.knots.push_back ({ p, t.border, 0, 1 });
+          line.closed = true;
+          shape = line;
+        }
+      else if (release)
+        shape = t.tip.finish (line);
+      else
+        {
+          last_pressure = pressure;
+          line.knots.push_back (t.tip.sample (p, pressure));
+          shape = line;
+        }
       if (!valid_shape (shape))
         return {};
     }
@@ -175,6 +181,15 @@ retouch_gesture::update (mask_point p, float pressure)
     }
   strokes.push_back (std::move (s));
   return result;
+}
+
+std::optional<retouch_settings>
+retouch_gesture::adjust_brush (const retouch_template &next)
+{
+  drawing = next;
+  const auto point = line.knots.back ().point;
+  line.knots.pop_back ();
+  return update (point, last_pressure);
 }
 
 void

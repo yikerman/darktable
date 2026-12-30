@@ -1,7 +1,7 @@
 add_library(dt_events STATIC edit_events.cc)
 target_link_libraries(dt_events PUBLIC dt_order)
 
-add_library(dt_shape STATIC masks/shape.cc masks/path.cc)
+add_library(dt_shape STATIC masks/shape.cc masks/path.cc masks/brush.cc)
 
 add_library(dt_fields STATIC edit_binding.cc)
 target_link_libraries(dt_fields PUBLIC dt_shape)

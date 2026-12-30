@@ -36,13 +36,13 @@ _wait (auto ready,
 }
 
 static GtkWidget *
-_tool (GtkWidget *root)
+_tool (GtkWidget *root, const char *name)
 {
-  if (!std::strcmp (gtk_widget_get_name (root), "mask-brush"))
+  if (!std::strcmp (gtk_widget_get_name (root), name))
     return root;
   for (auto *w = gtk_widget_get_first_child (root); w;
        w = gtk_widget_get_next_sibling (w))
-    if (auto *tool = _tool (w))
+    if (auto *tool = _tool (w, name))
       return tool;
   return nullptr;
 }
@@ -111,15 +111,32 @@ main ()
     auto &editor = bound->document.editor;
     auto *canvas = room.canvas ();
     room.panels ()->show (panel_page::masks);
+    const auto lookup = [&] (const char *name)
+      { return _tool (GTK_WIDGET (room.window ()), name); };
+    const auto arm = [&]
+      {
+        auto *tool = lookup ("mask-brush");
+        g_signal_emit_by_name (tool, "clicked");
+        _wait ([&] { return lookup ("brush_smoothing"); });
+        gtk_test_widget_wait_for_draw (canvas);
+      };
     _wait (
         [&]
           {
-            auto *tool = _tool (GTK_WIDGET (room.window ()));
+            auto *tool = lookup ("mask-brush");
             return tool && gtk_widget_get_mapped (tool);
           });
-    g_signal_emit_by_name (_tool (GTK_WIDGET (room.window ())), "clicked");
-    gtk_test_widget_wait_for_draw (canvas);
     const auto original = editor.current ();
+    arm ();
+    auto *smoothing = lookup ("brush_smoothing");
+    if (lookup ("pressure_sensitivity")
+        || bauhaus::offered (smoothing)->selected != 1
+        || !bauhaus::choose_text (smoothing, "high"))
+      return 17;
+    bauhaus::reset (smoothing);
+    if (bauhaus::offered (smoothing)->selected != 1
+        || editor.current () != original)
+      return 18;
     const auto start = _move (canvas, { .5, 1 });
     const auto end = _move (canvas, { 1.5, 1 });
     const auto drag = "xdotool search --onlyvisible --name ^dt-masks$" + start
@@ -146,10 +163,18 @@ main ()
     const auto &points = std::get<stroke> (first->masks.at (id).value).knots;
     // the photograph is cropped after the mask producer. samples are relative
     // to the full original
-    if (points.size () < 2 || std::abs (points.front ().point.x - .4f) > .01f
+    if (points.size () != 2 || !points.front ().out || !points.back ().in
+        || points.front ().radius != .05f || points.front ().hardness != .66f
+        || points.front ().density != 1
+        || std::abs (points.front ().point.x - .4f) > .01f
         || std::abs (points.back ().point.x - .6f) > .01f
         || std::abs (points.front ().point.y - .5f) > .01f)
       return 7;
+    _wait ([&] { return !lookup ("brush_smoothing"); });
+    arm ();
+    if (!bauhaus::choose_text (lookup ("brush_smoothing"), "low")
+        || editor.current () != first)
+      return 19;
     auto *pen = _pen (canvas);
     if (!pen)
       return 8;
@@ -164,10 +189,21 @@ main ()
     if (editor.current () != first || editor.dragging ()
         || editor.revisions ().size () != 2)
       return 10;
+    _wait ([&] { return !lookup ("brush_smoothing"); });
+    // the previous stroke is immediately editable after Escape
+    g_signal_emit_by_name (pen, "down", p.x, p.y);
+    if (!editor.dragging ())
+      return 21;
+    g_signal_emit_by_name (pen, "cancel", nullptr);
+    if (editor.current () != first)
+      return 22;
     bound->actions.send (editor.id (), undo{});
     if (editor.current () != original)
       return 11;
     bound->actions.send (editor.id (), redo{});
+    arm ();
+    if (bauhaus::offered (lookup ("brush_smoothing"))->selected != 0)
+      return 20;
 
     g_signal_emit_by_name (pen, "down", p.x, p.y);
     if (!editor.dragging ())

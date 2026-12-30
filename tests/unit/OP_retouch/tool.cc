@@ -129,10 +129,27 @@ main ()
       = *retouch_gesture (v, domain, next, { .5f, .5f }).update ({ .6f, .5f });
   _check (_near (std::get<ellipse> (wide.strokes[2].shape).ry, .2f));
   next.kind = retouch_drawing::brush;
-  const auto brushed = *retouch_gesture (v, domain, next, { .5f, .5f })
-                            .update ({ .5f, .5f }, .5f);
-  _check (_near (
-      std::get<stroke> (brushed.strokes[2].shape).knots.at (0).radius, .05f));
+  retouch_gesture brush (v, domain, next, { .5f, .5f });
+  const auto pressed = brush.update ({ .5f, .5f }, .125f);
+  const auto brushed = *brush.update ({ .6f, .6f }, 0, true);
+  _check (pressed->strokes == brushed.strokes);
+  const auto &dot = std::get<stroke> (brushed.strokes[2].shape).knots;
+  _check (dot.size () == 1
+          && dot.front () == mask_knot{ { .5f, .5f }, .05f, .66f, 1 });
+  next.tip.pressure = masks::pressure_mode::size_relative;
+  retouch_gesture drag (v, domain, next, { .5f, .5f });
+  drag.update ({ .5f, .5f }, .25f);
+  drag.update ({ .6f, .5f }, .5f);
+  next.tip.adjust (false, true);
+  next.values.opacity = .75f;
+  const auto preview = drag.adjust_brush (next);
+  const auto release = drag.update ({ .6f, .5f }, 0, true);
+  const auto &taper = std::get<stroke> (release->strokes[2].shape);
+  _check (release->strokes[2].opacity == .75f
+          && std::get<stroke> (preview->strokes[2].shape).knots.back ().radius
+                 == taper.knots.back ().radius);
+  _check (taper.knots.size () == 2 && taper.knots.front ().radius == .0125f
+          && _near (taper.knots.back ().radius, .025 / .97));
 
   // a turned source is where the operation reads. (x, y) goes to c + d + R (x,
   // y)
