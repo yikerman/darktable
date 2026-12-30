@@ -9,6 +9,7 @@
 #include "tests/unit/OP_crop/labels.h"
 #include "tests/unit/RAW_INPUT_CONTROLS/fixture.h"
 #include "tests/unit/RAW_LAYOUT/fixtures.h"
+#include "tests/unit/support/gtk_x11.h"
 #include "tests/unit/support/profile.h"
 #include "ui/gui/desktop/theme.h"
 #include "ui/gui/workspace.hpp"
@@ -56,6 +57,7 @@ int
 main ()
 {
   cases::profile paths;
+  g_log_set_writer_func (cases::popup_log, nullptr, nullptr);
   auto *app = gtk_application_new ("org.darktable.test.rawprepare",
                                    G_APPLICATION_NON_UNIQUE);
   _check (g_application_register (G_APPLICATION (app), nullptr, nullptr));
@@ -147,6 +149,7 @@ main ()
     _check (room.processed_bounds (raw_version) == pixel_rect{ 0, 0, 81, 87 });
     auto *menu = room.panels ()->menu (id);
     _check (menu);
+    _wait ([&] { return !room.panels ()->loading_recipe (); });
     auto *model = gtk_popover_menu_get_menu_model (GTK_POPOVER_MENU (menu));
     g_autofree char *label = nullptr;
     _check (g_menu_model_get_item_attribute (model, 1, G_MENU_ATTRIBUTE_LABEL,
@@ -195,8 +198,10 @@ main ()
         widget = gtk_widget_get_next_sibling (widget);
       }
     _check (_get (widget) == authored.white);
-    _check (gtk_widget_activate_action (GTK_WIDGET (room.panels ()->menu (id)),
-                                        "prompt.activate", "u", 1u));
+    menu = room.panels ()->menu (id);
+    _wait ([&] { return !room.panels ()->loading_recipe (); });
+    _check (gtk_widget_activate_action (GTK_WIDGET (menu), "prompt.activate",
+                                        "u", 1u));
     _check (current () == passthrough && room.save ());
     load (room, mono_version);
     _check (current ().levels == coupled

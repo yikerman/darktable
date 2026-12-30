@@ -19,9 +19,6 @@ extern const setting<bool> builtins_first, hide_builtins, ask_delete_preset;
 
 void preset_preferences (GtkBox *box, catalog_store &store,
                          const settings_store &settings);
-void delete_preset (GtkWidget *receiver, catalog_store &store,
-                    recipe_name recipe, bool ask,
-                    std::function<void ()> changed = {});
 
 void prepare_presets (std::span<menu_action> entries, bool builtin = false);
 struct module_presets
@@ -49,7 +46,7 @@ struct preset_row
 struct preset_rows
 {
   std::vector<preset_row> choices;
-  bool personal = false;
+  preset_ids personal;
   const preset_row *selected () const;
   void select (const preset_entry *prior);
 };
@@ -60,30 +57,66 @@ preset_rows color_choices (catalog_store &store, std::string_view panel,
                            const edit &root);
 
 class work_queue;
+enum class preset_save
+{
+  idle,
+  active,
+  committed
+};
 bool reading_presets (GtkWidget *receiver);
+void resume_preset_focus (GtkWidget *receiver);
 void clear_preset_focus (GtkWidget *receiver);
 void remember_preset (GtkWidget *receiver, recipe_name choice);
-recipe_name last_preset (GtkWidget *receiver, catalog_store &store);
+recipe_name last_preset (GtkWidget *receiver);
+recipe_name preset_to_update (GtkWidget *receiver);
 void focus_preset (GtkWidget *receiver, catalog_store &store,
                    work_queue *workers,
-                   std::function<recipe_name (catalog_store &)> match);
+                   std::function<recipe_name (catalog_store &)> match,
+                   std::function<void ()> ready = {},
+                   std::function<preset_save ()> save = {});
 struct color_panel;
 using preset_target = std::variant<instance_id, const color_panel *>;
+struct personal_preset
+{
+  style_id id;
+  preset_entry entry;
+  revision_resources resources;
+  recipe_options options;
+};
+enum class preset_action
+{
+  apply,
+  preview,
+  edit,
+  update,
+  erase
+};
+struct preset_command
+{
+  preset_action action;
+  recipe_name recipe;
+  style_id id;
+};
+personal_preset read_personal_preset (catalog_store &store,
+                                      const recipe_name &recipe, style_id id);
 std::string update_preset_label (const std::string &name);
 void edit_preset (GtkWidget *receiver, catalog_store &store,
                   const valid_edit &root, preset_target target,
                   const revision_resources &resources,
-                  const std::string &name = {}, bool ask = true,
+                  std::optional<personal_preset> previous = {},
+                  bool ask = true,
                   std::function<void (const std::string &)> saved = {});
 void update_preset (GtkWidget *receiver, catalog_store &store,
                     const valid_edit &root, preset_target target,
                     const revision_resources &resources,
-                    const std::string &name, bool ask);
+                    const personal_preset &previous, bool ask);
+void delete_preset (GtkWidget *receiver, catalog_store &store,
+                    recipe_name recipe, style_id id, bool ask,
+                    std::function<void ()> changed = {});
 void manage_presets (GtkWidget *receiver, catalog_store &store,
-                     const std::string &operation,
-                     std::function<void (const std::string &)> edit,
-                     std::function<void (const std::string &)> preview,
-                     bool ask = true);
+                     const std::string &operation, const preset_ids &personal,
+                     std::function<void (preset_command)> choose,
+                     bool preview);
 void import_recipe_dialog (GtkWidget *receiver, catalog_store &store,
                            std::optional<std::string> operation,
                            std::function<void ()> changed = {});

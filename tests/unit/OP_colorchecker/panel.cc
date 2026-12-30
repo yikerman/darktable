@@ -10,6 +10,7 @@
 #include "runtime/analysis.h"
 #include "session/chart/calibration.h"
 #include "tests/unit/RECIPES/menu.h"
+#include "tests/unit/support/gtk_x11.h"
 #include "tests/unit/support/profile.h"
 #include "tests/unit/support/render.h"
 #include "ui/gtk_ffi.hpp"
@@ -70,6 +71,7 @@ int
 main ()
 {
   cases::profile paths;
+  g_log_set_writer_func (cases::popup_log, nullptr, nullptr);
   g_set_prgname ("darktable");
   g_set_application_name ("darktable");
   gtk_init ();

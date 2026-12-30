@@ -7,6 +7,7 @@
 
 #include "ops/tonecurve/settings.h"
 #include "tests/unit/INPUT/fixtures.h"
+#include "tests/unit/support/gtk_x11.h"
 #include "tests/unit/support/profile.h"
 #include "ui/gui/desktop/theme.h"
 #include "ui/gui/workspace.hpp"
@@ -54,6 +55,7 @@ int
 main ()
 {
   cases::profile paths;
+  g_log_set_writer_func (cases::popup_log, nullptr, nullptr);
   auto *app = gtk_application_new ("org.darktable.test.tonecurve",
                                    G_APPLICATION_NON_UNIQUE);
   if (!g_application_register (G_APPLICATION (app), nullptr, nullptr)
@@ -203,6 +205,7 @@ main ()
     _input ("mousemove 20 20");
     gtk_test_widget_wait_for_draw (graph);
     auto *menu = panels->menu (id);
+    _wait ([&] { return !panels->loading_recipe (); });
     auto *model = gtk_popover_menu_get_menu_model (GTK_POPOVER_MENU (menu));
     guint selected = 0;
     while (selected < guint (g_menu_model_get_n_items (model)))

@@ -96,6 +96,7 @@ _expect (GtkPopover *popup, std::initializer_list<std::string_view> commands,
          std::source_location at = std::source_location::current ())
 {
   check (popup, at);
+  wait_presets (popup);
   auto *menu = GTK_WIDGET (popup);
   gtk_test_widget_wait_for_draw (menu);
   const auto listed
@@ -130,6 +131,7 @@ _choose (panel_stack &panels, const color_panel &panel, const char *name,
 {
   auto *menu = panels.menu (panel);
   check (menu && activate_preset (menu, name), at);
+  wait ([&] { return !panels.loading_recipe (); });
 }
 
 void
@@ -293,6 +295,7 @@ _held_update (desktop &d, const color_panel &panel, version_id other)
       const auto current = room.current ()->document.editor.current ();
       auto *menu = panels.menu (panel);
       check (menu);
+      wait_presets (menu);
       sqlite3 *writer;
       check (sqlite3_open (d.store ().file ().c_str (), &writer) == SQLITE_OK);
       check (
@@ -357,7 +360,7 @@ _failed_focus (desktop &d)
   focus_preset (window, d.store (), &workers, [] (catalog_store &)
                   { return recipe_name{ output_color_panel, "rejected" }; });
   wait ([&] { return !reading_presets (window); });
-  const auto last = last_preset (window, d.store ());
+  const auto last = last_preset (window);
   check (last.operation == input_color_panel && last.name == "valid");
 }
 
@@ -374,8 +377,10 @@ _filter (desktop &d, const color_panel &panel)
   save_color_preset (store, panel.name, "local copy", { first });
   check (panels.focus (panel));
   auto *menu = panels.menu (panel);
+  wait_presets (menu);
   check (menu && !_label (GTK_WIDGET (menu), "amber"));
   check (activate_preset (menu, "local"));
+  wait ([&] { return !panels.loading_recipe (); });
   check (*editor.current () == with_colors (*before, first));
   _expect (panels.menu (panel),
            { "local", "local copy", edit_this, erase, manage }, "local",
@@ -442,6 +447,7 @@ _defaults (desktop &d, const color_panel &panel)
   _expect (panels.menu (panel),
            { "local (default)", store_new, "update preset local", manage }, {},
            "local (default)");
+  wait ([&] { return !panels.loading_recipe (); });
   check (*editor.current () == *before);
   _expect (panels.menu (panel),
            { "local (default)", edit_this, erase, manage }, "local (default)");
@@ -491,8 +497,10 @@ _stale (desktop &d, const color_panel &panel)
   check (!window ("delete preset?"));
   click (dialog, "cancel");
   auto *open = panels.menu (panel);
+  wait_presets (open);
   save_color_preset (store, panel.name, "local", { value }, hidden, "local");
   check (activate_preset (open, erase));
+  wait ([&] { return !panels.loading_recipe (); });
   check (!window ("delete preset?")
          && recipe_settings (store, panel.name, "local") == hidden);
 }
@@ -510,6 +518,7 @@ _operation (desktop &d)
   save_color_preset (store, input_color_panel, "local", { narrow });
   check (panels.focus (id));
   check (activate_preset (panels.menu (id), "local"));
+  wait ([&] { return !panels.loading_recipe (); });
   _expect (panels.menu (id),
            { "local", "local copy", edit_this, erase, manage }, "local",
            edit_this);

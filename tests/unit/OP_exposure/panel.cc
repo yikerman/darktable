@@ -11,6 +11,7 @@
 #include "session/prepare_import.h"
 #include "tests/unit/RAW_LAYOUT/fixtures.h"
 #include "tests/unit/RECIPES/menu.h"
+#include "tests/unit/support/gtk_x11.h"
 #include "tests/unit/support/profile.h"
 #include "ui/gui/settings.hpp"
 #include "ui/libs/modulegroups.hpp"
@@ -44,6 +45,7 @@ int
 main ()
 {
   const cases::profile paths;
+  g_log_set_writer_func (cases::popup_log, nullptr, nullptr);
   gtk_init ();
   settings_store preferences (paths.config / "prefs");
   catalog_store store (paths.database);

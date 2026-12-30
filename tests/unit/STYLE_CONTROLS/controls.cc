@@ -282,6 +282,7 @@ _presets (desk &d, version_id id, const std::filesystem::path &folder)
     {
       auto *popup = panels->menu (target);
       check (popup && activate_preset (popup, label));
+      wait ([&] { return !panels->loading_recipe (); });
     };
   menu ("store new preset...");
   auto *dialog = _dialog ("edit preset");

@@ -31,6 +31,7 @@ struct menu_action
 void cancel_dialog (GtkWidget *receiver);
 GtkPopover *popup_menu (GtkWidget *receiver, std::vector<menu_action> actions,
                         const GdkRectangle *point = nullptr);
+void set_menu_actions (GtkPopover *popup, std::vector<menu_action> actions);
 void ask (GtkWidget *receiver, const char *message,
           std::vector<menu_action> answers,
           std::function<void ()> dismissed = {});

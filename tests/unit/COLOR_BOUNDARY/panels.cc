@@ -376,6 +376,9 @@ _picture (const cases::profile &paths)
   for (const auto *panel : { &input_colors, &output_colors })
     {
       auto *menu = d.panels->menu (*panel);
+      cases::wait_presets (menu);
+      auto *focus = gtk_window_get_focus (d.window);
+      check (focus && gtk_widget_is_ancestor (focus, GTK_WIDGET (menu)));
       check (menu && _label (GTK_WIDGET (menu), "store new preset...")
              && !_label (GTK_WIDGET (menu), "reset")
              && !_label (GTK_WIDGET (menu), "manage presets..."));
@@ -641,6 +644,7 @@ _picture (const cases::profile &paths)
   check (cases::refuses ([&] { d.panels->preset (input_colors, "press"); })
          && d.now () == kept);
   auto *menu = d.panels->menu (output_colors);
+  cases::wait_presets (menu);
   check (menu && !_label (GTK_WIDGET (menu), "reset")
          && _label (GTK_WIDGET (menu), "manage presets...")
          && _label (GTK_WIDGET (menu), "store new preset...")
@@ -648,6 +652,7 @@ _picture (const cases::profile &paths)
          && !_label (GTK_WIDGET (menu), "scanner")
          && !_label (GTK_WIDGET (menu), "remove"));
   check (cases::activate_preset (menu, "screen"));
+  d.finish_reads ();
   check (d.chosen ("output profile") == "Display P3 RGB");
 
   check (d.panels->focus (input_colors)

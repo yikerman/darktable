@@ -7,6 +7,7 @@
 
 #include "ops/dither/settings.h"
 #include "tests/unit/INPUT/fixtures.h"
+#include "tests/unit/support/gtk_x11.h"
 #include "tests/unit/support/profile.h"
 #include "ui/gui/desktop/theme.h"
 #include "ui/gui/workspace.hpp"
@@ -43,6 +44,7 @@ int
 main ()
 {
   cases::profile paths;
+  g_log_set_writer_func (cases::popup_log, nullptr, nullptr);
   auto *app = gtk_application_new ("org.darktable.test.dither",
                                    G_APPLICATION_NON_UNIQUE);
   _check (g_application_register (G_APPLICATION (app), nullptr, nullptr));
@@ -113,6 +115,7 @@ main ()
             && !gtk_widget_get_visible (damping));
     gtk_test_widget_wait_for_draw (GTK_WIDGET (method));
     auto *preset = panels->menu (id);
+    _wait ([&] { return !panels->loading_recipe (); });
     _check (preset
             && gtk_widget_activate_action (GTK_WIDGET (preset),
                                            "prompt.activate", "u", 1u)

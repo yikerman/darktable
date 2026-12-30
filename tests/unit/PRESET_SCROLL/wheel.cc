@@ -146,6 +146,7 @@ static bool
 _marked (GtkPopover *popup, const char *label)
 {
   check (popup);
+  wait_presets (popup);
   auto *menu = GTK_WIDGET (popup);
   gtk_test_widget_wait_for_draw (menu);
   auto *row = find (menu,
@@ -311,17 +312,20 @@ _operation (desktop &d)
            });
   wait ([&] { return !d.busy (); });
   check (read ().blueness == 7);
+  gtk::owned<GtkPopover> interrupted;
   _held (
       d, button (), "click 5",
       [&]
         {
-          auto *popup = panels.menu (id);
-          check (popup && !panels.loading_recipe ());
-          gtk_popover_popdown (popup);
+          interrupted = gtk::hold (panels.menu (id));
+          check (interrupted && panels.loading_recipe ());
         },
       [&] { manual (8); });
+  check (!_marked (interrupted.get (), "Blue"));
   wait ([&] { return !d.busy (); });
   check (read ().blueness == 8);
+  gtk_popover_popdown (interrupted.get ());
+  check (!panels.loading_recipe ());
 
   // a duplicated value should still take the wheel to a different row
   d.settings ().set (hide_builtins, true);
@@ -471,6 +475,53 @@ _documents (desktop &d)
 }
 
 static void
+_layer_menu (desktop &d, source_id source, revision_id ref,
+             work_queue *workers)
+{
+  auto image = std::make_shared<bound_image> (
+      d.store (), d.editor ()->current ()->document.version ().id,
+      d.events ());
+  auto &editor = image->document.editor;
+  const auto id = editor.next_instance ().value ();
+  check (image->actions.send (
+             editor.id (), add_instance{ { id, defaults ("overlay"), false } })
+         == action_result::changed);
+  auto *window = GTK_WINDOW (gtk_window_new ());
+  auto *host = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 0));
+  gtk_window_set_child (window, GTK_WIDGET (host));
+  {
+    const auto original = d.editor ()->displayed_original ();
+    check (original && original->source == editor.current ()->source);
+    panel_stack panels (host, d.store (), image, d.events (), {}, 0,
+                        editor_panels (), {}, {}, {}, original, {}, {},
+                        workers);
+    gtk_window_present (window);
+    check (panels.focus (id));
+    const auto before = editor.current ();
+    check (!image->document.resources.originals.contains (source));
+    auto *popup = panels.menu (id);
+    check (popup && panels.loading_recipe () == bool (workers));
+    check (activate_preset (popup, "layer"));
+    const auto &resources = image->document.resources;
+    if (workers)
+      {
+        wait ([&] { return !panels.loading_recipe (); });
+        check (resources.originals.at (source).has_value ());
+        check (
+            editor.control (id)->params.as<overlay_settings> ().layer.revision
+            == ref);
+      }
+    else
+      {
+        check (editor.current () == before && !panels.loading_recipe ());
+        check (!resources.originals.contains (source)
+               && !resources.revisions.contains (ref));
+      }
+  }
+  gtk_window_destroy (window);
+}
+
+static void
 _layer (desktop &d, version_id original, const std::filesystem::path &file)
 {
   const auto source = read_document (d.store (), original);
@@ -480,6 +531,8 @@ _layer (desktop &d, version_id original, const std::filesystem::path &file)
   save_preset (d.store (), "layer",
                { overlay_settings{ { ref, {} } }, { "layer", "source" } },
                available);
+  _layer_menu (d, source.version.source, ref, nullptr);
+  _layer_menu (d, source.version.source, ref, &d.workers ());
   auto &room = *d.editor ();
   auto &panels = *room.panels ();
   auto &doc = room.current ()->document;

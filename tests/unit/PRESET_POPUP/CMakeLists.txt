@@ -1,0 +1,7 @@
+if(BUILD_DESKTOP)
+  dt_gtk_test(PRESET_POPUP popup.cc TIFF::TIFF)
+  dt_desktop(test_PRESET_POPUP)
+  dt_gtk_run(PRESET_POPUP_2X env GDK_SCALE=2 $<TARGET_FILE:test_PRESET_POPUP>)
+  set_tests_properties(PRESET_POPUP PRESET_POPUP_2X PROPERTIES TIMEOUT 60)
+  set_tests_properties(PRESET_POPUP_2X PROPERTIES ENVIRONMENT "DT_TEST_SCREEN=2880x1920")
+endif()

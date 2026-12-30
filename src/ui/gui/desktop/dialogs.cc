@@ -200,13 +200,11 @@ cancel_dialog (GtkWidget *receiver)
   _finish (*p, false);
 }
 
-GtkPopover *
-popup_menu (GtkWidget *receiver, std::vector<menu_action> actions,
-            const GdkRectangle *point)
+static void
+_populate (const owner &p, std::vector<menu_action> actions)
 {
-  const auto p = _begin (receiver);
   p->actions = std::move (actions);
-  auto *model = g_menu_new ();
+  g_autoptr (GMenu) model = g_menu_new ();
   g_autoptr (GMenu) section = nullptr;
   // each section owns its own branches, including identically named ones
   std::map<std::pair<GMenu *, std::string_view>, GMenu *> folders;
@@ -256,11 +254,36 @@ popup_menu (GtkWidget *receiver, std::vector<menu_action> actions,
       g_object_unref (item);
     }
 
-  auto *menu = gtk_popover_menu_new_from_model_full (G_MENU_MODEL (model),
+  gtk_popover_menu_set_menu_model (GTK_POPOVER_MENU (p->popup),
+                                   G_MENU_MODEL (model));
+  if (!p->actions.empty ())
+    _attach (p, choices ? g_variant_new_uint32 (selected) : nullptr);
+}
+
+void
+set_menu_actions (GtkPopover *popup, std::vector<menu_action> actions)
+{
+  auto *menu = GTK_WIDGET (popup);
+  auto *receiver = gtk_widget_get_parent (menu);
+  if (!receiver)
+    return;
+  const auto *slot = gtk::attached<owner> (receiver);
+  if (!slot || (*slot)->popup != menu || (*slot)->closing)
+    return;
+  const auto p = *slot;
+  _populate (p, std::move (actions));
+  gtk_widget_child_focus (menu, GTK_DIR_TAB_FORWARD);
+}
+
+GtkPopover *
+popup_menu (GtkWidget *receiver, std::vector<menu_action> actions,
+            const GdkRectangle *point)
+{
+  const auto p = _begin (receiver);
+  auto *menu = gtk_popover_menu_new_from_model_full (nullptr,
                                                      GTK_POPOVER_MENU_NESTED);
-  g_object_unref (model);
   p->popup = menu;
-  _attach (p, choices ? g_variant_new_uint32 (selected) : nullptr);
+  _populate (p, std::move (actions));
   p->links.push_back (gtk::connect (
       menu, "closed",
       [state = p.get ()]
@@ -270,7 +293,15 @@ popup_menu (GtkWidget *receiver, std::vector<menu_action> actions,
               [target = ticket (*gtk::attached<owner> (state->receiver))]
                 {
                   if (const auto open = target.lock ())
-                    _finish (*open, true);
+                    {
+                      // a newer popover may already own keyboard focus
+                      auto *focus = gtk_root_get_focus (
+                          gtk_widget_get_root (open->receiver));
+                      auto *menu = focus ? gtk_widget_get_ancestor (
+                                               focus, GTK_TYPE_POPOVER)
+                                         : nullptr;
+                      _finish (*open, !menu || menu == open->popup);
+                    }
                 });
         }));
   gtk_widget_set_parent (menu, receiver);

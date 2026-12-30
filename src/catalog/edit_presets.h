@@ -10,6 +10,7 @@
 #include "catalog/edit_style.h"
 
 #include <functional>
+#include <map>
 
 namespace dt
 {
@@ -33,10 +34,12 @@ bool matches_preset (std::span<const fact_condition> conditions,
 recipe_options recipe_settings (catalog_store &store,
                                 std::string_view operation,
                                 std::string_view name);
+// management also needs the identities of presets hidden by their filter
+using preset_ids = std::map<std::string, style_id>;
 std::vector<std::string> matching_presets (catalog_store &store,
                                            std::string_view operation,
                                            const metadata_fields &facts,
-                                           bool *has_presets = nullptr);
+                                           preset_ids *all = nullptr);
 partial_settings capture_preset (const valid_edit &root, instance_id target,
                                  std::vector<std::string> keys, bool blend);
 partial_settings builtin_preset (const operation_spec &spec,

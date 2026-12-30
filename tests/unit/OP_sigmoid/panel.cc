@@ -8,6 +8,7 @@
 #include "ops/sigmoid/settings.h"
 #include "tests/unit/INPUT/fixtures.h"
 #include "tests/unit/RECIPES/menu.h"
+#include "tests/unit/support/gtk_x11.h"
 #include "tests/unit/support/profile.h"
 #include "ui/gtk_ffi.hpp"
 #include "ui/gui/desktop/theme.h"
@@ -79,6 +80,7 @@ int
 main ()
 {
   cases::profile paths;
+  g_log_set_writer_func (cases::popup_log, nullptr, nullptr);
   auto *app = gtk_application_new ("org.darktable.test.sigmoid",
                                    G_APPLICATION_NON_UNIQUE);
   _check (g_application_register (G_APPLICATION (app), nullptr, nullptr));

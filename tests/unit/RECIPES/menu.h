@@ -12,12 +12,38 @@
 
 namespace dt::cases
 {
+inline void
+wait_presets (GtkPopover *popup)
+{
+  const auto deadline = g_get_monotonic_time () + 5 * G_TIME_SPAN_SECOND;
+  g_autoptr (GtkPopover) held = GTK_POPOVER (g_object_ref (popup));
+  for (;;)
+    {
+      auto *model = gtk_popover_menu_get_menu_model (GTK_POPOVER_MENU (held));
+      if (g_menu_model_get_n_items (model))
+        {
+          g_autoptr (GVariant) custom = g_menu_model_get_item_attribute_value (
+              model, 0, "custom", nullptr);
+          if (!custom)
+            return;
+        }
+      if (!gtk_widget_get_mapped (GTK_WIDGET (held))
+          || g_get_monotonic_time () > deadline)
+        g_error ("preset menu was not published");
+      if (!g_main_context_iteration (nullptr, false))
+        g_usleep (1000);
+    }
+}
+
 inline bool
 activate_preset (GtkPopover *popup, std::string_view caption,
                  GMenuModel *model = nullptr)
 {
   if (!model)
-    model = gtk_popover_menu_get_menu_model (GTK_POPOVER_MENU (popup));
+    {
+      wait_presets (popup);
+      model = gtk_popover_menu_get_menu_model (GTK_POPOVER_MENU (popup));
+    }
   for (int i = 0; i < g_menu_model_get_n_items (model); ++i)
     {
       g_autoptr (GMenuModel) section
