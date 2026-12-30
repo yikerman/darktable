@@ -1608,6 +1608,10 @@ darkroom::pick (drag_phase phase, pointer_sample p, const canvas_frame &frame)
             sampling->redraw ();
           return true;
         }
+      // a native picker can stay armed while its own edit replaces the frame
+      if (phase != drag_phase::cancel && picker && picker->prepare
+          && picker->measurement.grid == measurement_grid::native)
+        return false;
       if (selection)
         clear_sample ();
       return false;

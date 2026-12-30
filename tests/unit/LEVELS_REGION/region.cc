@@ -154,7 +154,7 @@ _run (GtkApplication *app, const cases::profile &paths)
   send (move (1, 1) + "click 3");
   check (editor.current () == second && !armed ());
 
-  // handing off to either single-reading tool releases the region
+  // handing off to whole auto or a point picker releases the region
   gtk_toggle_button_set_active (region, true);
   g_signal_emit_by_name (gtk_widget_get_first_child (automatic), "clicked");
   finish ();
@@ -165,17 +165,20 @@ _run (GtkApplication *app, const cases::profile &paths)
   finish ();
   check (editor.current () == second);
   gtk_toggle_button_set_active (region, true);
-  g_signal_emit_by_name (
-      gtk_widget_get_next_sibling (gtk_widget_get_first_child (points)),
-      "clicked");
+  auto *gray
+      = gtk_widget_get_next_sibling (gtk_widget_get_first_child (points));
+  g_signal_emit_by_name (gray, "clicked");
   finish ();
-  send (move (0, 0) + "click 1");
+  check (!gtk_toggle_button_get_active (region) && !canvas_free (canvas));
+  send (move (.5, .5) + "click 1");
   finish ();
   p.levels[0][1] = .3125f;
-  check (settings () == p && !armed ());
+  check (settings () == p && !canvas_free (canvas));
   room.history (false);
   finish ();
-  check (editor.current () == second);
+  room.history (false);
+  finish ();
+  check (editor.current () == second && !armed ());
 
   gtk_toggle_button_set_active (region, true);
   check (room.panels ()->focus (exposure));

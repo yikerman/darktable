@@ -72,6 +72,8 @@ main ()
       = [&] (const panel_content &panel) { panel.refresh (get ()); };
 
   observation_receiver receive;
+  picker_control control{};
+  prepare_sample prepare;
   measurement_request request{};
   sample_extent extent{};
   int cancellations = 0;
@@ -79,8 +81,14 @@ main ()
                                .actions = image->actions,
                                .events = events,
                                .facts = {},
-                               .sample
-                               = [&] (auto wanted, auto area, auto pass)
+                               .pick_area =
+                                   [&] (auto wanted, auto pass)
+                                 {
+                                   control = std::move (wanted);
+                                   prepare = std::move (pass);
+                                 },
+                               .sample =
+                                   [&] (auto wanted, auto area, auto pass)
                                  {
                                    request = wanted;
                                    extent = area;
@@ -90,6 +98,16 @@ main ()
                                        ++cancellations;
                                        std::exchange (receive, {}) (nullptr);
                                      };
+                                 },
+                               .cancel_pick =
+                                   [&] (auto *button)
+                                 {
+                                   if (control.button == button)
+                                     {
+                                       control.canceled ();
+                                       control = {};
+                                       prepare = {};
+                                     }
                                  } };
   const auto definitions = editor_panels ();
   const auto definition = std::ranges::find (
@@ -165,13 +183,11 @@ main ()
   const auto pick = [&] (GtkWidget *button, float red)
     {
       g_signal_emit_by_name (button, "clicked");
-      _check (receive && extent == sample_extent::point
-              && request.kind == measurement_kind::picker);
-      const observation reading{ request,
-                                 { color_model::rgb, channel_role::alpha },
-                                 {},
-                                 picker_values{ { red, .45f, .7f }, {}, {} } };
-      std::exchange (receive, {}) (&reading);
+      _check (prepare && control.button == button && control.id == id
+              && control.extent == sample_extent::point
+              && control.space == measurement_space::working
+              && control.grid == measurement_grid::native && !control.paired);
+      prepare () ({ .input = { { red, .45f, .7f }, {}, {} } });
     };
   for (const float red : { 1.3f, -.1f, .5f })
     {

@@ -54,6 +54,7 @@ struct levels_panel : std::enable_shared_from_this<levels_panel>
   GtkWidget *preserve = nullptr;
   GtkNotebook *tabs = nullptr;
   GtkToggleButton *region = nullptr;
+  std::array<GtkWidget *, 3> point_buttons{};
   gtk::connections links{};
   bool bound = true, resetting = false, hovering = false;
   levels_mode mode = levels_mode::linked;
@@ -63,6 +64,7 @@ struct levels_panel : std::enable_shared_from_this<levels_panel>
   std::optional<gesture> editing{};
   rgblevels_settings initial{};
   std::function<void ()> cancel_sample{};
+  std::shared_ptr<const valid_edit> pending_point{};
   std::optional<scope_counts> histogram{};
 
   float
@@ -91,10 +93,26 @@ struct levels_panel : std::enable_shared_from_this<levels_panel>
   }
 
   void
-  stop_sample ()
+  stop_automatic ()
   {
     cancel_request ();
     clear_region ();
+  }
+
+  void
+  stop_points ()
+  {
+    pending_point.reset ();
+    if (context.cancel_pick)
+      for (auto *button : point_buttons)
+        context.cancel_pick (button);
+  }
+
+  void
+  stop_sample ()
+  {
+    stop_automatic ();
+    stop_points ();
   }
 
   void
@@ -205,11 +223,40 @@ struct levels_panel : std::enable_shared_from_this<levels_panel>
   }
 
   void
-  sample (sample_extent extent, std::optional<unsigned> point = {})
+  pick_point (GtkWidget *button, unsigned point)
+  {
+    if (!context.find (id))
+      return;
+    stop_automatic ();
+    context.arm ({ .button = button,
+                   .id = id,
+                   .space = measurement_space::working,
+                   .extent = sample_extent::point,
+                   .canceled = [this] { pending_point.reset (); } },
+                 pending_point,
+                 [this, picked = channel, point] (const picked_colors &reading)
+                   {
+                     auto settings = context.find<rgblevels_settings> (id);
+                     if (!settings)
+                       return;
+                     auto &points = settings->levels[picked];
+                     // rgblevels.c:778 uses the first RGB lane for every tab
+                     const auto adjusted
+                         = pick_level (points, point, reading.input.mean[0]);
+                     if (adjusted == points)
+                       return;
+                     points = adjusted;
+                     submit (*settings, activation::always);
+                   });
+  }
+
+  void
+  sample (sample_extent extent)
   {
     const auto settings = context.find<rgblevels_settings> (id);
     if (!context.sample || !settings)
       return stop_sample ();
+    stop_points ();
     const bool area = extent == sample_extent::area;
     cancel_request ();
     if (!area)
@@ -217,18 +264,14 @@ struct levels_panel : std::enable_shared_from_this<levels_panel>
     auto source = rgb_range_source (settings->preserve);
     if (settings->mode == levels_mode::independent)
       source = rgb_range_source (int (rgb_range_source::red) + int (channel));
-    const measurement_request request{ point ? measurement_kind::picker
-                                             : measurement_kind::range,
-                                       measurement_space::working,
-                                       {},
-                                       id,
-                                       true,
-                                       source };
+    const measurement_request request{
+      measurement_kind::range, measurement_space::working, {}, id, true, source
+    };
     const auto ticket = sample_epoch;
     auto cancel = context.sample (
         request, extent,
         [weak = weak_from_this (), original = context.editor.current (),
-         picked = channel, point, area, ticket] (const observation *reading)
+         picked = channel, area, ticket] (const observation *reading)
           {
             auto s = weak.lock ();
             if (!s || s->sample_epoch != ticket)
@@ -236,35 +279,21 @@ struct levels_panel : std::enable_shared_from_this<levels_panel>
             if (!reading || !area)
               {
                 s->cancel_sample = {};
-                s->stop_sample ();
+                s->stop_automatic ();
                 if (!reading || s->context.editor.current () != original)
                   return;
               }
             auto settings = s->context.find<rgblevels_settings> (s->id);
             if (!settings)
               return;
-            auto &points = settings->levels[picked];
-            if (point)
-              {
-                // the point pickers in rgblevels.c:778 read the first RGB lane
-                const auto value
-                    = std::get<picker_values> (reading->values).mean[0];
-                const auto adjusted = pick_level (points, *point, value);
-                if (adjusted == points)
-                  return;
-                points = adjusted;
-              }
-            else
-              {
-                const auto &range = std::get<measured_range> (reading->values);
-                if (!range.limits)
-                  return;
-                const auto adjusted = automatic_levels (range.limits->first,
-                                                        range.limits->second);
-                if (!adjusted)
-                  return;
-                points = *adjusted;
-              }
+            const auto &range = std::get<measured_range> (reading->values);
+            if (!range.limits)
+              return;
+            const auto adjusted
+                = automatic_levels (range.limits->first, range.limits->second);
+            if (!adjusted)
+              return;
+            settings->levels[picked] = *adjusted;
             s->submit (*settings, activation::always);
           });
     if (sample_epoch == ticket)
@@ -447,10 +476,12 @@ rgblevels_panel (const panel_context &context, instance_id id)
       auto *button = bauhaus::picker_button (_ (pickers[i]), shades[i]);
       gtk_widget_set_halign (button, GTK_ALIGN_CENTER);
       gtk_box_append (GTK_BOX (points), button);
-      gtk_widget_set_sensitive (button, bool (context.sample));
-      s->links.push_back (
-          gtk::connect (button, "clicked", [self = s.get (), i]
-                          { self->sample (sample_extent::point, i); }));
+      s->point_buttons[i] = button;
+      gtk_widget_set_sensitive (button, bool (context.pick_area));
+      if (context.pick_area)
+        s->links.push_back (
+            gtk::connect (button, "clicked", [self = s.get (), button, i]
+                            { self->pick_point (button, i); }));
     }
   auto *automatic = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0);
   gtk_box_set_homogeneous (GTK_BOX (automatic), true);
@@ -505,8 +536,12 @@ rgblevels_panel (const panel_context &context, instance_id id)
     };
   panel.focus = [s] (bool focused)
     {
-      if (!focused && s->bound && gtk_toggle_button_get_active (s->region))
-        s->stop_sample ();
+      if (!focused && s->bound)
+        {
+          s->stop_points ();
+          if (gtk_toggle_button_get_active (s->region))
+            s->stop_automatic ();
+        }
     };
   panel.reset = [s]
     {
