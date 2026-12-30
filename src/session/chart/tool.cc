@@ -6,22 +6,92 @@
 */
 
 #include "session/chart/tool.h"
+#include "codecs/input.h"
+#include "dt_hl_lab_to_rgb_cpu.h"
+#include "runtime/point.h"
 
 #include <algorithm>
 #include <fstream>
 #include <glib.h>
 #include <sstream>
+#include <tuple>
 
 namespace dt::chart
 {
+namespace
+{
+image_buffer
+_pfm_rgb (const image_buffer &samples, bool lab)
+{
+  if (!lab)
+    return samples;
+  const auto &m = working_profile (DT_COLORSPACE_LIN_REC709).from_xyz;
+  auto converted
+      = image_buffer::allocate (samples.bounds (), samples.format ());
+  if (dt_hl_lab_to_rgb_cpu (samples.raw (), m[0], m[1], m[2], m[3], m[4], m[5],
+                            m[6], m[7], m[8], converted.raw ()))
+    throw std::runtime_error ("chart Lab conversion failed");
+  return converted;
+}
+
+sheet
+_read (const std::filesystem::path &path, bool lab_pfm,
+       const quad &corners = unit)
+{
+  const auto source = pinned_source::read (path);
+  if (!source)
+    throw std::runtime_error ("cannot read chart image");
+  const auto file = decode_source (*source, decode_quality::full,
+                                   DT_COLORSPACE_LIN_REC709);
+  if (!std::holds_alternative<image_buffer> (file.pixels))
+    throw std::invalid_argument ("expected an RGB chart image");
+  sheet result{ file.rgb (), corners };
+  if (file.facts.decoder == image_decoder::pfm)
+    {
+      result.pfm = file.rgb ();
+      result.rgb = _pfm_rgb (*result.pfm, lab_pfm);
+    }
+  return result;
+}
+}
+
+image_buffer
+open_image (const std::filesystem::path &path, bool lab_pfm)
+{
+  return _read (path, lab_pfm).rgb;
+}
+
+bool
+document::has_pfm () const
+{
+  return (source && source->pfm) || (reference && reference->pfm);
+}
+
+void
+document::set_lab_pfm (bool lab)
+{
+  if (lab == lab_pfm)
+    return;
+  const auto interpret = [lab] (sheet page)
+    {
+      if (page.pfm)
+        page.rgb = _pfm_rgb (*page.pfm, lab);
+      return page;
+    };
+  std::tie (source, reference) = std::pair{ source.transform (interpret),
+                                            reference.transform (interpret) };
+  lab_pfm = lab;
+}
+
 void
 load (document &doc, file slot, const std::filesystem::path &path,
       bool lab_pfm)
 {
+  doc.set_lab_pfm (lab_pfm);
   switch (slot)
     {
     case file::image:
-      doc.source = sheet{ open_image (path, lab_pfm) };
+      doc.source = _read (path, lab_pfm);
       doc.name = path.stem ().string ();
       break;
     case file::pattern:
@@ -40,8 +110,8 @@ load (document &doc, file slot, const std::filesystem::path &path,
       doc.reference.reset ();
       break;
     case file::reference:
-      doc.reference = sheet{ open_image (path, lab_pfm),
-                             doc.source ? doc.source->corners : unit };
+      doc.reference
+          = _read (path, lab_pfm, doc.source ? doc.source->corners : unit);
       doc.it8.clear ();
       break;
     }
@@ -60,8 +130,9 @@ open (std::span<const std::filesystem::path> paths, bool lab_pfm)
       auto suffix = paths[2].extension ().string ();
       std::ranges::transform (suffix, suffix.begin (),
                               [] (char c) { return g_ascii_tolower (c); });
-      const bool tabular = suffix == ".it8" || suffix == ".cie"
-                           || suffix == ".cgats" || suffix == ".txt";
+      const bool tabular = suffix == ".it8" || suffix == ".ti3"
+                           || suffix == ".cie" || suffix == ".cgats"
+                           || suffix == ".txt";
       load (result, tabular ? file::colors : file::reference, paths[2],
             lab_pfm);
     }

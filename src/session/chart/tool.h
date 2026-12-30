@@ -16,6 +16,7 @@ struct sheet
   image_buffer rgb;
   quad corners = unit;
   double shrink = 1;
+  std::optional<image_buffer> pfm{};
 };
 
 struct document
@@ -24,6 +25,10 @@ struct document
   std::optional<sheet> source{}, reference{};
   layout pattern;
   std::vector<lab> it8;
+  bool lab_pfm = false;
+
+  bool has_pfm () const;
+  void set_lab_pfm (bool lab);
 };
 
 enum class file

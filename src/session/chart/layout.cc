@@ -6,9 +6,7 @@
 */
 
 #include "session/chart/layout.h"
-#include "codecs/input.h"
 #include "dt_hl_chart_sample_cpu.h"
-#include "dt_hl_lab_to_rgb_cpu.h"
 #include "dt_hl_rgb_to_lab_cpu.h"
 #include "runtime/point.h"
 
@@ -306,29 +304,6 @@ sample_box (const cell &patch, pixel_point margin, double shrink)
   const double dx = margin.x * shrink, dy = margin.y * shrink;
   return _rect ({ patch.start.x + dx, patch.start.y + dy },
                 { patch.end.x - dx, patch.end.y - dy });
-}
-
-image_buffer
-open_image (const std::filesystem::path &path, bool lab_pfm)
-{
-  const auto source = pinned_source::read (path);
-  if (!source)
-    throw std::runtime_error ("cannot read chart image");
-  const auto file = decode_source (*source, decode_quality::full,
-                                   DT_COLORSPACE_LIN_REC709);
-  if (!std::holds_alternative<image_buffer> (file.pixels))
-    throw std::invalid_argument ("expected an RGB chart image");
-  auto rgb = file.rgb ();
-  if (lab_pfm && file.facts.decoder == image_decoder::pfm)
-    {
-      const auto &m = working_profile (DT_COLORSPACE_LIN_REC709).from_xyz;
-      auto converted = image_buffer::allocate (rgb.bounds (), rgb.format ());
-      if (dt_hl_lab_to_rgb_cpu (rgb.raw (), m[0], m[1], m[2], m[3], m[4], m[5],
-                                m[6], m[7], m[8], converted.raw ()))
-        throw std::runtime_error ("chart Lab conversion failed");
-      return converted;
-    }
-  return rgb;
 }
 
 std::vector<lab>

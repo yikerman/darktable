@@ -27,6 +27,20 @@ namespace dt::chart
 {
 namespace
 {
+constexpr quad initial{
+  { { .05, .05 }, { .95, .05 }, { .95, .95 }, { .05, .95 } }
+};
+constexpr int handle_radius = 6;
+
+void
+_reset_corners (document &doc)
+{
+  if (doc.source)
+    doc.source->corners = initial;
+  if (doc.reference)
+    doc.reference->corners = initial;
+}
+
 struct report
 {
   calibration raw;
@@ -142,7 +156,9 @@ struct pane
     const auto r = image.rgb.bounds ();
     const double w = gtk_widget_get_width (area),
                  h = gtk_widget_get_height (area);
-    const auto scale = std::min (w / r.width, h / r.height);
+    const auto scale = std::min (
+        double (gtk_widget_get_width (GTK_WIDGET (picture))) / r.width,
+        double (gtk_widget_get_height (GTK_WIDGET (picture))) / r.height);
     return {
       r, {}, { .5 * (w - scale * r.width), .5 * (h - scale * r.height) }, scale
     };
@@ -199,7 +215,7 @@ struct pane
     cairo_stroke (cr);
     for (const auto &p : corners)
       {
-        cairo_arc (cr, p.x * w, p.y * h, 6, 0, 2 * G_PI);
+        cairo_arc (cr, p.x * w, p.y * h, handle_radius, 0, 2 * G_PI);
         cairo_set_source_rgb (cr, 1, .65, .1);
         cairo_fill (cr);
       }
@@ -334,10 +350,19 @@ struct editor
     auto doc = current.doc;
     doc.name = gtk_editable_get_text (GTK_EDITABLE (name));
     doc.description = gtk_editable_get_text (GTK_EDITABLE (description));
+    submit (std::move (doc), std::move (change), calibrate);
+  }
+
+  void
+  submit (document doc, std::function<void (document &)> change,
+          bool calibrate)
+  {
+    const bool lab = gtk_check_button_get_active (lab_pfm);
     task = workers.submit (
-        [doc = std::move (doc), change = std::move (change), calibrate,
+        [doc = std::move (doc), change = std::move (change), calibrate, lab,
          limit = limit] (std::stop_token stop) mutable
           {
+            doc.set_lab_pfm (lab);
             if (change)
               change (doc);
             check_canceled (stop);
@@ -372,32 +397,43 @@ struct editor
     auto done = take_finished (task);
     if (!done)
       return;
-    gtk_widget_set_sensitive (body, true);
     try
       {
-        current = done->get ();
+        auto next = done->get ();
+        const bool lab = gtk_check_button_get_active (lab_pfm);
+        if (next.doc.lab_pfm != lab && next.doc.has_pfm ())
+          return submit (std::move (next.doc), {}, false);
+        next.doc.lab_pfm = lab;
+        current = std::move (next);
         refresh ();
       }
     catch (const std::exception &error)
       {
+        gtk_check_button_set_active (lab_pfm, current.doc.lab_pfm);
         report_message (error.what ());
       }
+    gtk_widget_set_sensitive (body, true);
   }
 
   void
   choose (file kind, const char *title)
   {
-    const bool lab = gtk_check_button_get_active (lab_pfm);
-    choose_files (
-        body, file_choice::open, title,
-        [this, kind, lab] (file_reply reply)
-          {
-            if (!reply.error.empty ())
-              report_message (reply.error.c_str ());
-            else if (!reply.paths.empty ())
-              update ([kind, path = reply.paths.front (), lab] (document &doc)
-                        { load (doc, kind, path, lab); });
-          });
+    choose_files (body, file_choice::open, title,
+                  [this, kind] (file_reply reply)
+                    {
+                      if (!reply.error.empty ())
+                        report_message (reply.error.c_str ());
+                      else if (!reply.paths.empty ())
+                        update (
+                            [kind, path = reply.paths.front ()] (document &doc)
+                              {
+                                load (doc, kind, path, doc.lab_pfm);
+                                if (kind == file::image)
+                                  doc.source->corners = initial;
+                                if (kind == file::reference && !doc.source)
+                                  doc.reference->corners = initial;
+                              });
+                    });
   }
 
   void
@@ -440,7 +476,13 @@ struct editor
   {
     gtk_picture_set_content_fit (p.picture, GTK_CONTENT_FIT_CONTAIN);
     gtk_picture_set_can_shrink (p.picture, true);
-    gtk_overlay_set_child (GTK_OVERLAY (p.overlay), GTK_WIDGET (p.picture));
+    // leave room to grab a handle at the image edge beside the splitter
+    auto *picture = GTK_WIDGET (p.picture);
+    gtk_widget_set_margin_start (picture, handle_radius);
+    gtk_widget_set_margin_end (picture, handle_radius);
+    gtk_widget_set_margin_top (picture, 2 * handle_radius);
+    gtk_widget_set_margin_bottom (picture, 2 * handle_radius);
+    gtk_overlay_set_child (GTK_OVERLAY (p.overlay), picture);
     gtk_widget_set_hexpand (p.overlay, true);
     gtk_widget_set_vexpand (p.overlay, true);
     gtk_box_append (images, p.overlay);
@@ -529,6 +571,18 @@ struct editor
     lab_pfm = GTK_CHECK_BUTTON (
         gtk_check_button_new_with_label (_ ("open PFM as Lab")));
     gtk_check_button_set_active (lab_pfm, lab);
+    current.doc.lab_pfm = lab;
+    gtk::on (lab_pfm, "toggled",
+             [this]
+               {
+                 const bool checked = gtk_check_button_get_active (lab_pfm);
+                 if (task || checked == current.doc.lab_pfm)
+                   return;
+                 if (current.doc.has_pfm ())
+                   update ();
+                 else
+                   current.doc.lab_pfm = checked;
+               });
     gtk_box_append (shell.toolbar, GTK_WIDGET (lab_pfm));
     auto *side = shell.right;
     auto entry = [&] (const char *title)
@@ -548,15 +602,7 @@ struct editor
     gtk_box_append (side, tip);
     attach (source, _ ("source image"), images, side, 0);
     attach (reference, _ ("reference image"), images, side, 1);
-    _button (side, _ ("reset corners"),
-             [this]
-               {
-                 if (current.doc.source)
-                   current.doc.source->corners = unit;
-                 if (current.doc.reference)
-                   current.doc.reference->corners = unit;
-                 update ();
-               });
+    _button (side, _ ("reset corners"), [this] { update (_reset_corners); });
     gtk_box_append (
         side, bauhaus::slider (_ ("maximum patches"), { 3, 49, 1, 24, 0 }, 24,
                                [this] (drag_phase phase, double value)
@@ -587,8 +633,12 @@ open_editor (GtkApplication *app, std::vector<std::filesystem::path> files,
   gtk::attach<std::unique_ptr<editor>> (state->window, std::move (made));
   gtk_window_present (state->window);
   if (!files.empty ())
-    state->update ([files = std::move (files), lab_pfm] (document &doc)
-                     { doc = open (files, lab_pfm); });
+    state->update (
+        [files = std::move (files)] (document &doc)
+          {
+            doc = open (files, doc.lab_pfm);
+            _reset_corners (doc);
+          });
   return state->window;
 }
 }

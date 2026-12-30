@@ -6,6 +6,7 @@
 */
 
 #include "ui/chart/editor.h"
+#include "tests/unit/CHART_SOURCE/inputs.h"
 #include "tests/unit/support/profile.h"
 
 #include <fstream>
@@ -87,7 +88,16 @@ main ()
       = G_LIST_MODEL (gtk_column_view_get_model (GTK_COLUMN_VIEW (view)));
   if (g_list_model_get_n_items (rows) != 4)
     return 3;
+  auto pfm = [&]
+    {
+      return GTK_CHECK_BUTTON (
+          _find (root, [] (GtkWidget *w) { return GTK_IS_CHECK_BUTTON (w); }));
+    };
+  auto *toggle = pfm ();
+  if (!toggle)
+    return 8;
   _click (root, "fit calibration");
+  gtk_check_button_set_active (toggle, true);
   _wait (ready);
   if (!_find (root,
               [] (GtkWidget *w)
@@ -145,6 +155,51 @@ main ()
   gtk_window_destroy (window);
   auto *pending = dt::chart::open_editor (app, { source, layout, source });
   gtk_window_destroy (pending);
+  while (g_main_context_iteration (nullptr, false))
+    {
+    }
+  const auto photo = paths.home / "photo.pfm",
+             target = paths.home / "reference.pfm";
+  dt::cases::chart_layout (layout);
+  dt::cases::chart_pfm (photo, { 50, 4, -3 });
+  dt::cases::chart_pfm (target, { 65, -8, 7 });
+  window = dt::chart::open_editor (app, { photo, layout, target });
+  root = gtk_window_get_child (window);
+  _wait (ready);
+  toggle = pfm ();
+  const auto has = [&] (std::string_view text)
+    {
+      return _find (root,
+                    [&] (GtkWidget *w)
+                      {
+                        return GTK_IS_LABEL (w)
+                               && gtk_label_get_text (GTK_LABEL (w)) == text;
+                      });
+    };
+  const auto lab = [&]
+    { return has ("50.00  4.00  -3.00") && has ("65.00  -8.00  7.00"); };
+  if (!toggle || gtk_check_button_get_active (toggle) || lab ())
+    return 9;
+  std::ofstream (photo) << "replaced";
+  std::filesystem::remove (target);
+  gtk_check_button_set_active (toggle, true);
+  _wait (ready);
+  gtk_test_widget_wait_for_draw (root);
+  if (!lab ())
+    return 10;
+  gtk_check_button_set_active (toggle, false);
+  gtk_check_button_set_active (toggle, true);
+  _wait (ready);
+  gtk_test_widget_wait_for_draw (root);
+  if (!lab ())
+    return 11;
+  gtk_check_button_set_active (toggle, false);
+  _wait (ready);
+  gtk_test_widget_wait_for_draw (root);
+  if (lab ())
+    return 12;
+  gtk_check_button_set_active (toggle, true);
+  gtk_window_destroy (window);
   while (g_main_context_iteration (nullptr, false))
     {
     }
