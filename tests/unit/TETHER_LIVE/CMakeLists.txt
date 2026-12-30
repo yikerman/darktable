@@ -1,0 +1,5 @@
+if(BUILD_DESKTOP)
+  dt_gtk_test(TETHER_LIVE live.cc)
+  dt_desktop(test_TETHER_LIVE)
+  dt_gtk_run(TETHER_LIVE_2X env GDK_SCALE=2 $<TARGET_FILE:test_TETHER_LIVE>)
+endif()

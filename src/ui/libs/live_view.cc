@@ -63,10 +63,6 @@ void
 live_view::show (const render_frame &frame)
 {
   image = { frame_texture (frame), g_object_unref };
-  histogram.reset ();
-  for (auto &reading : frame.observations)
-    if (reading.request.kind == measurement_kind::histogram)
-      histogram = std::get<scope_counts> (reading.values);
 }
 
 void
@@ -76,86 +72,98 @@ live_view::compare (const render_frame &frame)
 }
 
 void
-live_view::reset_zoom ()
+live_view::rotate_split ()
 {
-  zoom = !zoom;
-  dx = dy = 0;
+  side = (side + 1) % 4;
+  std::swap (divide, cross);
 }
 
 void
 live_view::drag (drag_phase phase, pointer_sample p)
 {
+  const double coord = side % 2 ? p.y : p.x;
+  const double other = side % 2 ? p.x : p.y;
   if (phase == drag_phase::begin)
     {
-      press = p;
       start = divide;
-      pan_x = dx;
-      pan_y = dy;
-      const double coord = side % 2 ? p.y : p.x;
-      dividing = split && reference
-                 && (!zoom || std::abs (coord - origin - divide * span) < 10);
-      return;
-    }
-  if (phase == drag_phase::cancel)
-    {
-      divide = start;
-      dx = pan_x;
-      dy = pan_y;
+      other_start = cross;
+      const auto offset = std::abs (coord - origin - divide * span);
+      dividing = split && reference && !zoom && offset < 5;
+      if (dividing && std::abs (other - other_origin - cross * other_span) < 7)
+        {
+          rotate_split ();
+          dividing = false;
+        }
     }
   else if (dividing)
-    divide = std::clamp (((side % 2 ? p.y : p.x) - origin) / span, 0., 1.);
-  else if (zoom)
     {
-      dx = pan_x + (p.x - press.x);
-      dy = pan_y + (p.y - press.y);
+      divide = phase == drag_phase::cancel
+                   ? start
+                   : std::clamp ((coord - origin) / span, 0., 1.);
+      cross = phase == drag_phase::cancel
+                  ? other_start
+                  : std::clamp ((other - other_origin) / other_span, 0., 1.);
+      dividing = phase == drag_phase::update;
     }
 }
 
 void
-live_view::paint (GtkSnapshot *snapshot, int width, int height, int density)
+live_view::paint (GtkSnapshot *snapshot, int width, int height, int density,
+                  bool live)
 {
+  const auto bounds = GRAPHENE_RECT_INIT (0, 0, float (width), float (height));
+  constexpr GdkRGBA background{ .2f, .2f, .2f, 1 };
+  gtk_snapshot_append_color (snapshot, &background, &bounds);
   if (!image)
     return;
   const double iw = gdk_texture_get_width (image.get ()),
                ih = gdk_texture_get_height (image.get ());
   double w = iw, h = ih;
-  if (rotation % 2)
+  if (live && rotation % 2)
     std::swap (w, h);
-  const double fit = std::min (width / w, height / h);
-  const double scale = zoom ? std::max (2 * fit, 1. / density) : fit;
+  const auto available = [] (int span) { return std::max (1, span - 40); };
+  const double fit = std::min (available (width) / w, available (height) / h);
+  // native zoom changes the camera's crop. each returned pixel occupies
+  // one logical pixel on either display density
+  const double scale = live && zoom ? 1. : std::min (10., fit);
   w *= scale;
   h *= scale;
-  const auto limit = [] (double size, double screen)
-    { return .5 * std::max (0., size - screen); };
-  const auto horizontal = limit (w, width), vertical = limit (h, height);
-  dx = std::clamp (dx, -horizontal, horizontal);
-  dy = std::clamp (dy, -vertical, vertical);
-  const auto cx = .5 * width + dx, cy = .5 * height + dy;
+  const auto cx = .5 * width, cy = .5 * height;
   const graphene_point_t center (cx, cy);
   const auto photo = [&] (GtkSnapshot *scene)
     {
       gtk_snapshot_save (scene);
       gtk_snapshot_translate (scene, &center);
-      if (mirror)
+      if (live && mirror)
         gtk_snapshot_scale (scene, -1, 1);
-      gtk_snapshot_rotate (scene, rotation * 90);
+      if (live)
+        gtk_snapshot_rotate (scene, rotation * 90);
       const auto rect = _center (iw * scale, ih * scale);
       gtk_snapshot_append_texture (scene, image.get (), &rect);
       gtk_snapshot_restore (scene);
     };
   const bool along_y = side % 2;
   double rw = 0, rh = 0;
+  if (!live || zoom)
+    {
+      photo (snapshot);
+      return;
+    }
   if (!reference)
     photo (snapshot);
   else
     {
       rw = gdk_texture_get_width (reference.get ());
       rh = gdk_texture_get_height (reference.get ());
-      const auto ratio = std::min (w / rw, h / rh);
+      const auto ratio
+          = std::min (std::min<double> (available (width), iw) / rw,
+                      std::min<double> (available (height), ih) / rh);
       rw *= ratio;
       rh *= ratio;
       span = along_y ? rh : rw;
       origin = (along_y ? cy : cx) - span / 2;
+      other_span = along_y ? rw : rh;
+      other_origin = (along_y ? cx : cy) - other_span / 2;
       const auto overlay = [&] (GtkSnapshot *scene)
         {
           gtk_snapshot_save (scene);
@@ -215,16 +223,15 @@ live_view::paint (GtkSnapshot *snapshot, int width, int height, int density)
     }
   if (!guide && !(reference && split))
     return;
-  const auto bounds = GRAPHENE_RECT_INIT (0, 0, float (width), float (height));
   auto *cr = gtk_snapshot_append_cairo (snapshot, &bounds);
   cairo_translate (cr, cx, cy);
   cairo_set_source_rgba (cr, .9, .9, .9, .85);
   if (reference && split)
     {
       const double edge = (divide - .5) * span;
-      cairo_move_to (cr, along_y ? -rw / 2 : edge, along_y ? edge : -rh / 2);
-      cairo_line_to (cr, along_y ? rw / 2 : edge, along_y ? edge : rh / 2);
-      cairo_set_line_width (cr, 1.5);
+      cairo_move_to (cr, along_y ? -cx : edge, along_y ? edge : -cy);
+      cairo_line_to (cr, along_y ? cx : edge, along_y ? edge : cy);
+      cairo_set_line_width (cr, .5);
       cairo_stroke (cr);
     }
   if (guide)
@@ -242,25 +249,5 @@ live_view::paint (GtkSnapshot *snapshot, int width, int height, int density)
       cairo_stroke (cr);
     }
   cairo_destroy (cr);
-}
-
-void
-live_view::scope (const paint_context &ctx) const
-{
-  if (!histogram)
-    return;
-  const auto peak = *std::ranges::max_element (histogram->values ());
-  if (!peak)
-    return;
-  cairo_set_line_width (ctx.cr, 1);
-  for (int c = 0; c < 3; ++c)
-    {
-      cairo_set_source_rgba (ctx.cr, c == 0, c == 1, c == 2, .85);
-      for (int i = 0; i < scope_counts::bins; ++i)
-        cairo_line_to (ctx.cr, i * (ctx.width - 1.) / (scope_counts::bins - 1),
-                       (ctx.height - 1.)
-                           * (1. - double (histogram->at (c, i)) / peak));
-      cairo_stroke (ctx.cr);
-    }
 }
 }

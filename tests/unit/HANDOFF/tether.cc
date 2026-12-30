@@ -64,7 +64,9 @@ main ()
     press ("detect cameras");
     press ("mount camera");
     press ("tethered shoot");
-    wait ([&] { return d.view () == "tethering" && ready ("capture"); });
+    wait ([&] { return d.view () == "tethering"; });
+    check (d.panels ().reveal ("camera"));
+    wait ([&] { return ready ("capture"); });
     check (source->opened == 1 && attempts == 2);
     auto *tools = d.view_tools ();
     check (tools && d.panels ().widget ("filmstrip"));
@@ -102,6 +104,7 @@ main ()
     wait ([&] { return d.browse ().size () == 1 && source->closed == 1; });
     check (source->clicks == 1 && source->downloaded == 1);
     check (d.show ("tethering"));
+    check (d.panels ().reveal ("session"));
     wait ([&] { return ready ("browse"); });
     auto *directory = find (gtk_widget_get_parent (button (window, "browse")),
                             [] (GtkWidget *w) { return GTK_IS_ENTRY (w); });
@@ -128,20 +131,23 @@ main ()
     check (d.show ("tethering"));
     wait ([&] { return ready ("capture"); });
     source->stall = true;
-    press ("live view");
+    check (d.run ("lib/live_view/toggle live view"));
     wait ([&] { return source->frames == 1; });
     check (source->entered.try_acquire_for (1s));
     check (d.show ("lighttable"));
-    source->proceed.release ();
-    wait ([&] { return !source->finder; });
-    check (source->frames == 1);
     check (d.show ("tethering"));
+    source->proceed.release ();
+    wait ([&] { return !source->finder || source->frames > 1; });
+    check (!source->finder && source->frames == 1);
+    wait ([&] { return !d.busy (); });
     source->lose_receipt = true;
     press ("capture");
     wait ([&] { return source->closed == 2 && !d.busy (); });
     check (source->clicks == 2
            && unresolved_handoffs (d.store ()).size () == 1);
-    check (d.show ("lighttable") && !d.show ("tethering"));
+    check (d.view () == "lighttable"
+           && posted (d, "connection with camera lost")
+           && !d.show ("tethering"));
   }
   {
     desk d (app, { paths.database, config, parts });

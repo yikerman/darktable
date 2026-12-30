@@ -20,6 +20,7 @@
 #include "ui/gui/preferences_dialogs.hpp"
 #include "ui/gui/settings.hpp"
 #include "ui/views/darkroom.hpp"
+#include "ui/views/inspection.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -572,10 +573,15 @@ _vector (cairo_t *cr, int w, int h, graph &data, scope_space type, bool linear,
 
 struct scopes::state : std::enable_shared_from_this<state>
 {
-  darkroom &room;
+  struct editing
+  {
+    darkroom &room;
+    GtkDropDown *selector;
+  };
   settings_store *prefs;
   work_queue &workers;
-  GtkDropDown *selector;
+  std::optional<editing> editor;
+  std::shared_ptr<const render_frame> preview;
   gtk::owned<GtkOverlay> overlay
       = gtk::hold (GTK_OVERLAY (gtk_overlay_new ()));
   GtkWidget *area{}, *tools{}, *scale{}, *orient{}, *color{}, *harmony{},
@@ -614,9 +620,27 @@ struct scopes::state : std::enable_shared_from_this<state>
   };
   std::optional<adjustment> drag;
 
-  state (darkroom &r, settings_store *p, work_queue &w, GtkDropDown *s)
-      : room (r), prefs (p), workers (w), selector (s)
+  state (settings_store *p, work_queue &w, std::optional<editing> e = {})
+      : prefs (p), workers (w), editor (e)
   {
+  }
+
+  std::shared_ptr<const render_frame>
+  current () const
+  {
+    return editor ? editor->room.panel_frame () : preview;
+  }
+
+  void
+  select (mode choice)
+  {
+    if (editor)
+      gtk_drop_down_set_selected (editor->selector, unsigned (choice));
+    else
+      {
+        prefs->set (inspection::mode, int (choice));
+        refresh ();
+      }
   }
 
   std::string
@@ -743,7 +767,7 @@ struct scopes::state : std::enable_shared_from_this<state>
         if (sync)
           change_space (scope_space::ryb);
         if (!sync || selected != mode::split)
-          gtk_drop_down_set_selected (selector, unsigned (mode::vectorscope));
+          select (mode::vectorscope);
       };
     service.watch_scope
         = [this] (instance_id id, std::function<void (bool)> focus,
@@ -753,8 +777,8 @@ struct scopes::state : std::enable_shared_from_this<state>
                       notify = std::move (notify),
                       previous = std::optional<bool>{}] () mutable
           {
-            const bool active
-                = room.panels () && room.panels ()->focused () == id;
+            const bool active = editor->room.panels ()
+                                && editor->room.panels ()->focused () == id;
             if (active == previous)
               return;
             previous = active;
@@ -771,8 +795,9 @@ struct scopes::state : std::enable_shared_from_this<state>
             focus (active);
           };
         apply ();
-        auto link = std::make_shared<gtk::connection> (gtk::connect (
-            room.window (), "notify::focus-widget", std::move (apply)));
+        auto link = std::make_shared<gtk::connection> (
+            gtk::connect (editor->room.window (), "notify::focus-widget",
+                          std::move (apply)));
         return [weak = weak_from_this (), id, link]
           {
             *link = {};
@@ -791,8 +816,7 @@ struct scopes::state : std::enable_shared_from_this<state>
     if (auto completed = take_finished (pending))
       {
         const auto frame = source.lock ();
-        if (frame && room.panel_frame () == frame
-            && gtk_widget_get_mapped (area))
+        if (frame && current () == frame && gtk_widget_get_mapped (area))
           {
             reading = completed->get ();
             gtk_widget_queue_draw (area);
@@ -803,21 +827,24 @@ struct scopes::state : std::enable_shared_from_this<state>
   }
 
   void
-  cancel ()
+  cancel (bool clear = true)
   {
     if (pending)
       pending->cancel ();
     pending.reset ();
     source.reset ();
-    reading.reset ();
+    if (clear)
+      reading.reset ();
   }
 
   void
   refresh (bool force = false)
   {
-    const auto frame = room.panel_frame ();
-    const auto next = mode (gtk_drop_down_get_selected (selector));
-    if (const auto image = room.current ();
+    const auto frame = current ();
+    const auto next
+        = editor ? mode (gtk_drop_down_get_selected (editor->selector))
+                 : mode (prefs->get (inspection::mode));
+    if (const auto image = editor ? editor->room.current () : nullptr;
         image && image->document.version ().id != version)
       {
         version = image->document.version ().id;
@@ -844,7 +871,8 @@ struct scopes::state : std::enable_shared_from_this<state>
       }
     if (!force && selected == next && frame && source.lock () == frame)
       return;
-    cancel ();
+    // retain the last complete scope between successive camera frames
+    cancel (editor || !frame || selected != next);
     selected = next;
     update ();
     if (!gtk_widget_get_mapped (area) || selected < mode::histogram || !frame
@@ -899,9 +927,9 @@ struct scopes::state : std::enable_shared_from_this<state>
     // step
     if (a.token)
       a.image->actions.send (a.token->session, end_drag{ *a.token, canceled });
-    else if (!canceled && room.current () == a.image
+    else if (!canceled && editor->room.current () == a.image
              && a.value != exposure_value (a.start, a.field))
-      room.add_operation (
+      editor->room.add_operation (
           present (change_exposure (a.start, a.field, float (a.value), {})));
     gtk_widget_set_cursor_from_name (area, black ? "grab" : "default");
   }
@@ -909,6 +937,7 @@ struct scopes::state : std::enable_shared_from_this<state>
   void
   begin (pointer_sample p)
   {
+    auto &room = editor->room;
     auto image = room.current ();
     const auto pick = hit (p);
     if (!image || !pick)
@@ -1106,8 +1135,7 @@ struct scopes::state : std::enable_shared_from_this<state>
       {
         const auto choice = types[i];
         button (
-            modes, _ (tips[i]), [this, choice]
-              { gtk_drop_down_set_selected (selector, unsigned (choice)); },
+            modes, _ (tips[i]), [this, choice] { select (choice); },
             [this, choice] (cairo_t *cr)
               {
                 cairo_set_source_rgba (cr, 1, 1, 1,
@@ -1275,7 +1303,6 @@ struct scopes::state : std::enable_shared_from_this<state>
   void
   init ()
   {
-    services ();
     auto *container = GTK_WIDGET (overlay.get ());
     const auto size = setting<int>{ group, "graphheight", "", 180, 100, 300 };
     if (prefs)
@@ -1317,8 +1344,6 @@ struct scopes::state : std::enable_shared_from_this<state>
 
     links.push_back (gtk::connect (area, "map", [this] { refresh (); }));
     links.push_back (gtk::connect (area, "unmap", [this] { cancel (); }));
-    links.push_back (
-        gtk::connect (selector, "notify::selected", [this] { refresh (); }));
     bind_input (container, { .motion =
                                  [this] (pointer_sample)
                                {
@@ -1335,6 +1360,11 @@ struct scopes::state : std::enable_shared_from_this<state>
                                  gtk_widget_set_visible (harmony, false);
                                  gtk_widget_queue_draw (area);
                                } });
+    if (!editor)
+      return;
+    services ();
+    links.push_back (gtk::connect (editor->selector, "notify::selected",
+                                   [this] { refresh (); }));
     bind_input (
         area,
         { .drag =
@@ -1418,9 +1448,23 @@ struct scopes::state : std::enable_shared_from_this<state>
 
 scopes::scopes (darkroom &room, settings_store *preferences,
                 work_queue &workers, GtkDropDown *mode)
-    : panel (std::make_shared<state> (room, preferences, workers, mode))
+    : panel (std::make_shared<state> (preferences, workers,
+                                      state::editing{ room, mode }))
 {
   panel->init ();
+}
+
+scopes::scopes (settings_store &preferences, work_queue &workers)
+    : panel (std::make_shared<state> (&preferences, workers))
+{
+  panel->init ();
+}
+
+void
+scopes::show (std::shared_ptr<const render_frame> frame)
+{
+  panel->preview = std::move (frame);
+  panel->refresh ();
 }
 
 scopes::~scopes ()

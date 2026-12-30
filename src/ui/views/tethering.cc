@@ -6,15 +6,16 @@
 */
 
 #include "ui/views/tethering.hpp"
+#include "ui/dtgtk/paint.hpp"
 #include "ui/gtk_ffi.hpp"
 #include "ui/gui/preferences_dialogs.hpp"
 #include "ui/gui/presenter.hpp"
 #include "ui/libs/live_view.hpp"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cmath>
-#include <cstring>
 #include <format>
 #include <glib/gi18n.h>
 #include <utility>
@@ -23,14 +24,17 @@ namespace dt
 {
 namespace
 {
+constexpr auto live_group = "plugins/lighttable/live_view";
+const setting<int> live_overlay_mode{
+  live_group, "overlay_mode", N_ ("overlay mode"), 0, 0, 18
+};
+const setting<bool> split_line{ live_group, "splitline", N_ ("split line") };
+
 struct preferences
 {
   std::string code, pattern;
   int fps = 15;
-  std::map<std::string, std::string> labels{ { "iso", "ISO" },
-                                             { "aperture", _ ("aperture") },
-                                             { "shutterspeed",
-                                               _ ("shutter") } };
+  std::map<std::string, std::string> labels;
 
   static std::filesystem::path
   path ()
@@ -151,6 +155,20 @@ _label (GtkBox *box)
   gtk_label_set_ellipsize (GTK_LABEL (label), PANGO_ELLIPSIZE_END);
   gtk_box_append (box, label);
   return GTK_LABEL (label);
+}
+
+GtkWidget *
+_icon (GtkBox *box, const char *icon, const char *label, bool toggle)
+{
+  auto *button = toggle ? gtk_toggle_button_new () : gtk_button_new ();
+  gtk_button_set_icon_name (GTK_BUTTON (button), icon);
+  gtk_widget_add_css_class (button, "flat");
+  gtk_widget_set_hexpand (button, true);
+  gtk_widget_set_tooltip_text (button, label);
+  gtk_accessible_update_property (GTK_ACCESSIBLE (button),
+                                  GTK_ACCESSIBLE_PROPERTY_LABEL, label, -1);
+  gtk_box_append (box, button);
+  return button;
 }
 
 GtkStringList *
@@ -274,6 +292,13 @@ struct camera_mount::state : std::enable_shared_from_this<state>
     again = {};
     if (r.wait)
       again = gtk::after (r.wait->count (), [this] { poll (); });
+    if (r.lost)
+      {
+        caps = {};
+        properties.clear ();
+        target.reset ();
+        r.devices.emplace ();
+      }
     if (r.devices)
       {
         cameras = *r.devices;
@@ -303,8 +328,7 @@ struct camera_mount::state : std::enable_shared_from_this<state>
   {
     visitor.reset ();
     again = {};
-    if (control.busy ())
-      control.cancel ();
+    control.leave ();
     news ();
   }
 };
@@ -479,31 +503,43 @@ struct tether_view::state : std::enable_shared_from_this<state>
   camera::controller &control;
   camera::live_view display;
   std::unique_ptr<thumb_table> strip;
+  thumb_table *observed = nullptr;
   std::optional<job<render_frame>> still;
   std::optional<version_id> anchor, outside;
   std::optional<camera::arrival> latest;
-  std::function<void (const camera::arrival &)> open_roll;
+  host callbacks;
   std::vector<camera::address> cameras;
   std::vector<camera::property> properties;
   std::vector<camera::object> objects;
   camera::capabilities caps{};
   std::map<std::string, std::string> pinned;
   pointer_sample pressed{};
+  struct position
+  {
+    int x, y;
+  };
+  std::optional<position> pan;
+  bool pending_pan = false;
+  std::array<GtkWidget *, decltype (controls ())::extent> live_controls{};
+  gtk::owned<GtkBox> session
+      = gtk::hold (GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 5)));
+  gtk::owned<GtkBox> shown
+      = gtk::hold (GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 0)));
   gtk::owned<GtkBox> side
       = gtk::hold (GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 8)));
-  GtkBox *root, *settings, *edit, *focus;
-  GtkWidget *canvas, *scope, *scan, *open, *close, *cancel, *shoot, *stream,
-      *create;
+  GtkBox *root, *settings, *edit, *quick;
+  GtkWidget *canvas, *scan, *open, *close, *cancel, *shoot, *create;
   GtkDropDown *device, *property, *overlay;
   GtkEntry *folder, *jobcode, *pattern, *label, *overlay_id;
   GtkSpinButton *delay, *count, *brackets, *step, *opacity, *fps;
   GtkCheckButton *skip, *split;
-  GtkLabel *status, *info, *pending;
+  GtkToggleButton *timer, *sequence, *bracket;
+  GtkLabel *status = nullptr, *model, *info, *battery, *pending;
   GtkSelectionModel *card;
   std::function<camera::value ()> read;
   bool attached = true, live = false;
-  bool mapped = false, creating = false;
-  gtk::connections links{};
+  bool mapped = false, creating = false, activated = false;
+  gtk::connections links{}, quick_links{};
   int progress = 0, expected = 0;
 
   state (std::filesystem::path path,
@@ -523,6 +559,8 @@ struct tether_view::state : std::enable_shared_from_this<state>
   message (const std::string &s)
   {
     const auto text = _utf8 (s);
+    if (callbacks.report)
+      return callbacks.report (text);
     gtk_label_set_text (status, text.c_str ());
     gtk_widget_set_tooltip_text (GTK_WIDGET (status), text.c_str ());
   }
@@ -599,7 +637,8 @@ struct tether_view::state : std::enable_shared_from_this<state>
     const bool available = control.available (),
                connected = control.connected (), ready = !control.busy ();
     if (!ready
-        && (gtk_widget_is_focus (shoot) || gtk_widget_is_focus (stream)))
+        && (gtk_widget_is_focus (shoot)
+            || std::ranges::any_of (live_controls, gtk_widget_is_focus)))
       gtk_widget_grab_focus (canvas);
     gtk_widget_set_sensitive (scan, available && ready && !connected);
     gtk_widget_set_sensitive (
@@ -613,11 +652,21 @@ struct tether_view::state : std::enable_shared_from_this<state>
     gtk_widget_set_sensitive (GTK_WIDGET (device), !connected && ready);
     gtk_widget_set_sensitive (GTK_WIDGET (settings), connected && ready);
     gtk_widget_set_sensitive (shoot, connected && ready && caps.capture);
-    gtk_widget_set_sensitive (stream, connected && ready && caps.preview);
-    gtk_widget_set_sensitive (GTK_WIDGET (focus), connected && ready && live);
-    const auto *text = live ? _ ("stop live view") : _ ("live view");
-    if (std::strcmp (gtk_button_get_label (GTK_BUTTON (stream)), text))
-      gtk_button_set_label (GTK_BUTTON (stream), text);
+    const bool preview = connected && ready && caps.preview;
+    const auto *manual = setting ("manualfocusdrive");
+    const auto *automatic = setting ("autofocusdrive");
+    const bool advanced = preview && (setting ("eoszoomposition") || manual);
+    for (auto *button : live_controls)
+      gtk_widget_set_sensitive (button, preview);
+    gtk_widget_set_sensitive (live_controls[1], advanced);
+    for (int i : { 5, 6, 8, 9 })
+      gtk_widget_set_sensitive (live_controls[i],
+                                advanced && manual && manual->writable);
+    gtk_widget_set_sensitive (live_controls[7],
+                              preview && automatic && automatic->writable);
+    gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (live_controls[0]), live);
+    gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (live_controls[4]),
+                                  display.mirror);
   }
 
   void
@@ -650,7 +699,24 @@ struct tether_view::state : std::enable_shared_from_this<state>
   draw ()
   {
     gtk_widget_queue_draw (canvas);
-    gtk_widget_queue_draw (scope);
+  }
+
+  void
+  show (render_frame frame)
+  {
+    display.show (frame);
+    if (callbacks.scope)
+      callbacks.scope (
+          std::make_shared<const render_frame> (std::move (frame)));
+    draw ();
+  }
+
+  void
+  clear ()
+  {
+    display.image.reset ();
+    if (callbacks.scope)
+      callbacks.scope ({});
   }
 
   void
@@ -667,24 +733,26 @@ struct tether_view::state : std::enable_shared_from_this<state>
         browse.select ({ browse.generation (), id });
       }
     else if (anchor != browse.anchor ())
-      outside.reset ();
+      {
+        outside.reset ();
+        activated = true;
+      }
     anchor = browse.anchor ();
     if (!live)
-      {
-        display.image.reset ();
-        display.histogram.reset ();
-      }
+      clear ();
     draw ();
     if (!gtk_widget_get_mapped (GTK_WIDGET (root)))
       return;
     const auto kind = files::read (overlay);
-    if (live && !kind)
+    if ((live && !kind) || (!activated && (!live || kind != 2)))
       return;
 
     auto id = outside ? outside : anchor;
     if (live && kind == 2)
       {
         const auto text = files::read (overlay_id);
+        if (text.empty ())
+          return;
         std::int64_t number;
         auto [end, ec] = std::from_chars (text.data (),
                                           text.data () + text.size (), number);
@@ -692,6 +760,8 @@ struct tether_view::state : std::enable_shared_from_this<state>
             || number <= 0)
           throw std::invalid_argument (_ ("enter a version id"));
         id = version_id{ number };
+        if (callbacks.settings)
+          callbacks.settings->set_text (live_group, "overlay_imgid", text);
       }
     if (!id)
       return;
@@ -699,8 +769,8 @@ struct tether_view::state : std::enable_shared_from_this<state>
     if (auto index = browse.position (*id))
       page = browse.page (*index, 1);
     still = workers.submit (
-        [path = database, page = std::move (page), id = *id,
-         load = load] (std::stop_token stop) mutable
+        [path = database, page = std::move (page), id = *id, load = load,
+         scope = !live && callbacks.scope] (std::stop_token stop) mutable
           {
             if (page.rows.empty ())
               {
@@ -713,15 +783,9 @@ struct tether_view::state : std::enable_shared_from_this<state>
               }
             auto frame = load (page, 1600, stop).frame;
             check_canceled (stop);
-            auto codes = encode_frame (frame);
-            frame.observations.push_back (on_host (
-                [&] (device_chain &chain)
-                  {
-                    return measure (chain, codes,
-                                    { measurement_kind::histogram,
-                                      measurement_space::delivery,
-                                      codes.bounds () });
-                  }));
+            if (scope)
+              frame.scope
+                  = scope_image{ encode_frame (frame), frame.target () };
             return frame;
           },
         news.remote ());
@@ -740,12 +804,15 @@ struct tether_view::state : std::enable_shared_from_this<state>
     live = false;
     caps = {};
     properties.clear ();
+    properties_panel ();
     objects.clear ();
     expected = 0;
-    display.image.reset ();
-    display.reference.reset ();
-    display.histogram.reset ();
-    gtk_label_set_text (info, "");
+    clear ();
+    display = {};
+    pan.reset ();
+    pending_pan = false;
+    for (auto *label : { model, info, battery })
+      gtk_label_set_text (label, "");
     gtk_multi_selection_set_model (GTK_MULTI_SELECTION (card), nullptr);
     _replace (property, properties, [] (const auto &p) { return p.label; });
   }
@@ -770,12 +837,16 @@ struct tether_view::state : std::enable_shared_from_this<state>
   bar ()
   {
     const auto i = files::read (device);
-    std::string text = i < cameras.size () ? cameras[i].model : "";
+    gtk_label_set_text (
+        model, i < cameras.size () ? _utf8 (cameras[i].model).c_str () : "");
+    std::string text;
     for (const auto &[key, name] : pinned)
       if (auto *p = setting (key))
-        text += "     " + name + " " + _text (p->current);
-    if (auto *p = setting ("batterylevel"))
-      text += std::string ("     ") + _ ("battery") + " " + _text (p->current);
+        text += "     " + name + ": " + _text (p->current);
+    const auto *level = setting ("batterylevel");
+    const auto charge = std::string (_ ("battery")) + ": "
+                        + (level ? _text (level->current) : _ ("n/a"));
+    gtk_label_set_text (battery, _utf8 (charge).c_str ());
     text = _utf8 (text);
     gtk_label_set_text (info, text.c_str ());
     gtk_widget_set_tooltip_text (GTK_WIDGET (info), text.c_str ());
@@ -856,37 +927,173 @@ struct tether_view::state : std::enable_shared_from_this<state>
   }
 
   void
+  properties_panel ()
+  {
+    quick_links.clear ();
+    while (auto *first = gtk_widget_get_first_child (GTK_WIDGET (quick)))
+      gtk_box_remove (quick, first);
+    const auto add = [this] (const char *name, const char *key,
+                             const char *fallback = nullptr)
+      {
+        auto *p = setting (key);
+        if ((!p || p->choices.empty ()) && fallback)
+          p = setting (fallback);
+        if (!p || p->choices.empty ())
+          return;
+        auto *row = _box (quick);
+        auto *value = files::choice (row, name, {}, GTK_INVALID_LIST_POSITION);
+        _replace (value, p->choices, [] (const auto &x) { return x; });
+        const auto index = std::ranges::find (
+            p->choices, std::get<std::string> (p->current));
+        gtk_drop_down_set_selected (value,
+                                    index == p->choices.end ()
+                                        ? GTK_INVALID_LIST_POSITION
+                                        : guint (index - p->choices.begin ()));
+        gtk_widget_set_sensitive (GTK_WIDGET (value), p->writable);
+        const std::function<void ()> change = run (
+            [key = p->key, value] (state &s)
+              {
+                const auto *value_list = s.setting (key);
+                const auto &next
+                    = value_list->choices.at (files::read (value));
+                if (next != std::get<std::string> (value_list->current))
+                  {
+                    gtk_widget_grab_focus (s.canvas);
+                    s.control.change (key, next);
+                  }
+              });
+        quick_links.push_back (
+            gtk::connect (value, "notify::selected", change));
+        auto *eye = GTK_TOGGLE_BUTTON (
+            _icon (row, "view-reveal-symbolic",
+                   _ ("toggle view property in center view"), true));
+        gtk_widget_set_hexpand (GTK_WIDGET (eye), false);
+        gtk_toggle_button_set_active (eye, pinned.contains (p->key));
+        const std::function<void ()> toggle = run (
+            [key = p->key, name, eye] (state &s)
+              {
+                if (gtk_toggle_button_get_active (eye))
+                  s.pinned[key] = name;
+                else
+                  s.pinned.erase (key);
+                s.bar ();
+              });
+        quick_links.push_back (gtk::connect (eye, "toggled", toggle));
+      };
+    add (_ ("program"), "expprogram");
+    add (_ ("focus mode"), "focusmode", "drivemode");
+    add (_ ("aperture"), "f-number", "aperture");
+    add (_ ("focal length"), "focallength");
+    add (_ ("shutterspeed"), "shutterspeed2", "shutterspeed");
+    add (_ ("ISO"), "iso");
+    add (_ ("WB"), "whitebalance");
+    add (_ ("quality"), "imagequality");
+    add (_ ("size"), "imagesize");
+  }
+
+  void
   configure (std::vector<camera::property> values)
   {
     const auto index = files::read (property);
     const auto key
         = index < properties.size () ? properties[index].key : "shutterspeed";
+    const bool changed
+        = !std::ranges::equal (properties, values,
+                               [] (const auto &a, const auto &b)
+                                 {
+                                   return a.key == b.key && a.label == b.label
+                                          && a.choices == b.choices
+                                          && a.writable == b.writable;
+                                 });
+    const bool edit_changed
+        = changed
+          || (index < properties.size ()
+              && (properties[index].current != values[index].current
+                  || properties[index].minimum != values[index].minimum
+                  || properties[index].maximum != values[index].maximum
+                  || properties[index].step != values[index].step));
+    const bool choices_changed
+        = changed
+          || !std::ranges::equal (
+              properties, values, [] (const auto &a, const auto &b)
+                { return a.choices.empty () || a.current == b.current; });
     properties = std::move (values);
-    _replace (property, properties, [] (const auto &p) { return p.label; });
-    const auto selected
-        = std::ranges::find (properties, key, &camera::property::key);
-    if (selected != properties.end ())
-      gtk_drop_down_set_selected (property, selected - properties.begin ());
-    edit_value ();
+    if (changed)
+      {
+        _replace (property, properties,
+                  [] (const auto &p) { return p.label; });
+        const auto selected
+            = std::ranges::find (properties, key, &camera::property::key);
+        if (selected != properties.end ())
+          gtk_drop_down_set_selected (property,
+                                      selected - properties.begin ());
+      }
+    if (edit_changed)
+      edit_value ();
+    if (choices_changed)
+      properties_panel ();
     bar ();
+    if (const auto *p = zoom_control ())
+      {
+        display.zoom = std::get<std::string> (p->current) != "1";
+        draw ();
+      }
+  }
+
+  const camera::property *
+  zoom_control () const
+  {
+    const auto *p = setting ("eoszoom");
+    if (p && p->writable && std::holds_alternative<std::string> (p->current)
+        && (p->choices.empty ()
+            || (std::ranges::contains (p->choices, "1")
+                && std::ranges::contains (p->choices, "5"))))
+      return p;
+    return nullptr;
   }
 
   void
   zoom ()
   {
-    const auto *p = setting ("eoszoom");
-    if (live && p && p->writable
-        && std::holds_alternative<std::string> (p->current)
-        && (p->choices.empty ()
-            || (std::ranges::find (p->choices, "5") != p->choices.end ()
-                && std::ranges::find (p->choices, "1") != p->choices.end ())))
-      control.change (
-          p->key,
-          std::string (std::get<std::string> (p->current) == "1" ? "5" : "1"));
+    if (!live || control.busy ())
+      return;
+    if (const auto *p = zoom_control ())
+      control.change (p->key, std::string (display.zoom ? "1" : "5"));
     else
       {
-        display.reset_zoom ();
+        display.zoom = !display.zoom;
         draw ();
+      }
+  }
+
+  std::optional<position>
+  camera_position () const
+  {
+    const auto *p = setting ("eoszoomposition");
+    if (!p || !p->writable)
+      return {};
+    const auto *text = std::get_if<std::string> (&p->current);
+    if (!text)
+      return {};
+    const auto end = text->data () + text->size ();
+    position result;
+    const auto [comma, error] = std::from_chars (text->data (), end, result.x);
+    if (error != std::errc{} || comma == end || *comma != ',')
+      return {};
+    const auto [last, ec] = std::from_chars (comma + 1, end, result.y);
+    if (ec != std::errc{} || last != end)
+      return {};
+    return result;
+  }
+
+  void
+  send_pan ()
+  {
+    if (pending_pan && !control.busy ())
+      {
+        pending_pan = false;
+        control.change ("eoszoomposition",
+                        std::format ("{},{}", pan->x, pan->y));
       }
   }
 
@@ -897,34 +1104,50 @@ struct tether_view::state : std::enable_shared_from_this<state>
       {
         gtk_widget_grab_focus (canvas);
         pressed = point;
+        if (live && display.zoom)
+          {
+            if (!pan || !control.busy ())
+              pan = camera_position ();
+            if (pan)
+              gtk_widget_set_cursor_from_name (canvas, "pointer");
+          }
       }
-    display.drag (phase, point);
+    if (live && !display.zoom)
+      {
+        display.drag (phase, point);
+        draw ();
+      }
+    if (live && display.zoom && pan && phase != drag_phase::cancel)
+      {
+        // camera coordinates follow the rotation even on a mirrored display
+        auto u = pressed.x - point.x, v = pressed.y - point.y;
+        for (unsigned turn = 0; turn < display.rotation; ++turn)
+          u = std::exchange (v, -u);
+        pressed = point;
+        if (u || v)
+          {
+            pan->x = int (
+                std::clamp (pan->x + std::trunc (u), 0., double (INT_MAX)));
+            pan->y = int (
+                std::clamp (pan->y + std::trunc (v), 0., double (INT_MAX)));
+            pending_pan = true;
+            send_pan ();
+          }
+      }
+    if (phase == drag_phase::cancel)
+      {
+        pan.reset ();
+        pending_pan = false;
+      }
+    if (phase == drag_phase::cancel || phase == drag_phase::end)
+      gtk_widget_set_cursor_from_name (canvas, "default");
+  }
+
+  void
+  turn (unsigned quarters)
+  {
+    display.rotation = (display.rotation + quarters) % 4;
     draw ();
-    if (!live || display.split || phase != drag_phase::end || control.busy ())
-      return;
-    const auto *z = setting ("eoszoom"), *p = setting ("eoszoomposition");
-    if (!p || !z || !p->writable
-        || !std::holds_alternative<std::string> (z->current)
-        || std::get<std::string> (z->current) == "1")
-      return;
-    const auto *position = std::get_if<std::string> (&p->current);
-    if (!position)
-      return;
-    const auto end = position->data () + position->size ();
-    int x, y;
-    auto [comma, error] = std::from_chars (position->data (), end, x);
-    if (error != std::errc{} || comma == end || *comma != ',')
-      return;
-    auto [last, ec] = std::from_chars (comma + 1, end, y);
-    if (ec != std::errc{} || last != end)
-      return;
-    auto u = (pressed.x - point.x) * (display.mirror ? -1 : 1);
-    auto v = pressed.y - point.y;
-    for (unsigned turn = 0; turn < display.rotation; ++turn)
-      u = std::exchange (v, -u);
-    control.change (p->key,
-                    std::format ("{},{}", std::max (0L, x + std::lround (u)),
-                                 std::max (0L, y + std::lround (v))));
   }
 
   void
@@ -953,9 +1176,13 @@ struct tether_view::state : std::enable_shared_from_this<state>
     if (!control.connected () || control.busy () || !caps.capture)
       return;
     g_autofree char *key = g_uuid_string_random ();
-    const camera::sequence plan{ key, files::read (count),
-                                 std::chrono::seconds (files::read (delay)),
-                                 files::read (brackets), files::read (step) };
+    const camera::sequence plan{
+      key, gtk_toggle_button_get_active (sequence) ? files::read (count) : 1,
+      std::chrono::seconds (
+          gtk_toggle_button_get_active (timer) ? files::read (delay) : 0),
+      gtk_toggle_button_get_active (bracket) ? files::read (brackets) : 0,
+      files::read (step)
+    };
     control.capture (plan);
     progress = 0;
     expected = plan.total ();
@@ -984,17 +1211,19 @@ struct tether_view::state : std::enable_shared_from_this<state>
     auto ready = take_finished (still);
     if (!ready)
       return;
-    const auto frame = ready->get ();
+    auto frame = ready->get ();
     if (live)
       display.compare (frame);
     else
-      display.show (frame);
+      return show (std::move (frame));
     draw ();
   }
 
   void
   from_camera (camera::report r)
   {
+    if (r.lost && callbacks.lost)
+      return callbacks.lost ();
     if (r.devices)
       {
         cameras = std::move (*r.devices);
@@ -1002,8 +1231,9 @@ struct tether_view::state : std::enable_shared_from_this<state>
                   [] (const auto &d) { return d.model + " - " + d.port; });
         if (!cameras.empty ())
           gtk_drop_down_set_selected (device, mounted->selected);
-        message (cameras.empty () ? _ ("no camera detected")
-                                  : _ ("select a camera to connect"));
+        if (!r.opened)
+          message (cameras.empty () ? _ ("no camera detected")
+                                    : _ ("select a camera to connect"));
       }
     if (r.opened)
       caps = *r.opened;
@@ -1012,14 +1242,13 @@ struct tether_view::state : std::enable_shared_from_this<state>
         const auto label
             = r.opened ? _ ("camera connected") : _ ("new session initiated");
         message (std::string (label) + "   " + show_target ());
-        if (!r.opened && latest && open_roll)
-          open_roll (*latest);
+        if (!r.opened && latest && callbacks.open_roll)
+          callbacks.open_roll (*latest);
       }
     if (r.streaming)
       {
         live = *r.streaming;
-        display.image.reset ();
-        display.histogram.reset ();
+        clear ();
         reference ();
       }
     if (r.properties)
@@ -1034,10 +1263,7 @@ struct tether_view::state : std::enable_shared_from_this<state>
         g_object_unref (list);
       }
     if (r.image)
-      {
-        display.show (*r.image);
-        draw ();
-      }
+      show (std::move (*r.image));
     if (anchor != browse.anchor ())
       reference ();
     bool received = false;
@@ -1063,6 +1289,13 @@ struct tether_view::state : std::enable_shared_from_this<state>
       expected = 0;
     if (r.lost)
       disconnect ();
+    if (!live || !display.zoom || r.canceled || !r.error.empty ())
+      {
+        pan.reset ();
+        pending_pan = false;
+      }
+    else
+      send_pan ();
     if (!r.error.empty ())
       message (r.error);
     else if (r.canceled)
@@ -1070,6 +1303,7 @@ struct tether_view::state : std::enable_shared_from_this<state>
     sensitivity ();
     if (received && latest)
       {
+        activated = true;
         outside = latest->version;
         refresh ();
       }
@@ -1081,13 +1315,39 @@ struct tether_view::state : std::enable_shared_from_this<state>
     auto *center = _box (root);
     auto *picture = _box (center, GTK_ORIENTATION_VERTICAL);
     gtk_widget_set_hexpand (GTK_WIDGET (picture), true);
-    info = _label (picture);
+    gtk_box_set_spacing (picture, 0);
+    auto *bar = GTK_OVERLAY (gtk_overlay_new ());
+    gtk_overlay_set_child (bar, drawing_area (nullptr, 0, 18,
+                                              [] (const paint_context &ctx)
+                                                {
+                                                  cairo_set_source_rgb (
+                                                      ctx.cr, 0, 0, 0);
+                                                  cairo_paint (ctx.cr);
+                                                }));
+    auto *line = GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 5));
+    gtk_widget_set_margin_start (GTK_WIDGET (line), 5);
+    gtk_widget_set_margin_end (GTK_WIDGET (line), 5);
+    gtk_overlay_add_overlay (bar, GTK_WIDGET (line));
+    model = _label (line);
+    info = _label (line);
+    battery = _label (line);
+    gtk_widget_set_hexpand (GTK_WIDGET (info), true);
+    gtk_label_set_xalign (info, .5f);
+    gtk_label_set_xalign (battery, 1);
+    g_autoptr (PangoAttrList) style = pango_attr_list_new ();
+    pango_attr_list_insert (style, pango_attr_weight_new (PANGO_WEIGHT_BOLD));
+    pango_attr_list_insert (style,
+                            pango_attr_size_new_absolute (11 * PANGO_SCALE));
+    for (auto *label : { model, info, battery })
+      gtk_label_set_attributes (label, style);
+    gtk_box_append (picture, GTK_WIDGET (bar));
     canvas = snapshot_area (_ ("tethered photograph"), 180, 130,
                             [weak = weak_from_this ()] (
                                 GtkSnapshot *snapshot, int w, int h, int scale)
                               {
                                 if (auto s = weak.lock ())
-                                  s->display.paint (snapshot, w, h, scale);
+                                  s->display.paint (snapshot, w, h, scale,
+                                                    s->live);
                               });
     gtk_widget_set_vexpand (canvas, true);
     gtk_widget_set_hexpand (canvas, true);
@@ -1095,12 +1355,13 @@ struct tether_view::state : std::enable_shared_from_this<state>
     gtk_box_append (picture, canvas);
     pending = _label (picture);
     gtk_widget_set_visible (GTK_WIDGET (pending), false);
-    status = _label (picture);
     auto *panel = side.get ();
-    if (hosted)
-      files::compact (panel);
-    else
+    files::compact (panel, true);
+    files::compact (session.get (), true);
+    files::compact (shown.get (), true);
+    if (!hosted)
       {
+        status = _label (picture);
         auto *scroll = gtk_scrolled_window_new ();
         gtk_scrolled_window_set_policy (GTK_SCROLLED_WINDOW (scroll),
                                         GTK_POLICY_NEVER,
@@ -1110,10 +1371,163 @@ struct tether_view::state : std::enable_shared_from_this<state>
         gtk_scrolled_window_set_child (GTK_SCROLLED_WINDOW (scroll),
                                        GTK_WIDGET (panel));
       }
-    device
-        = files::choice (panel, _ ("camera"), {}, GTK_INVALID_LIST_POSITION);
-    auto *connection = _box (panel, hosted ? GTK_ORIENTATION_VERTICAL
-                                           : GTK_ORIENTATION_HORIZONTAL);
+    if (!hosted)
+      {
+        gtk_box_append (panel, GTK_WIDGET (session.get ()));
+        gtk_box_append (panel, GTK_WIDGET (shown.get ()));
+      }
+    preferences saved;
+    try
+      {
+        saved = preferences::load ();
+      }
+    catch (const std::exception &e)
+      {
+        message (e.what ());
+      }
+    pinned = std::move (saved.labels);
+    auto initial = control.connected () ? *mounted->target
+                                        : saved.initial (std::move (defaults));
+    defaults = std::move (initial.defaults);
+    jobcode = files::text (session.get (), _ ("jobcode"), initial.jobcode);
+    folder = files::path (session.get (), _ ("directory"), file_choice::folder,
+                          initial.directory);
+    pattern = files::text (session.get (), _ ("filename"), initial.pattern);
+    gtk_widget_set_tooltip_text (
+        GTK_WIDGET (pattern),
+        _ ("use $(JOBCODE), $(SEQUENCE), $(FILE_NAME) and $(FILE_EXTENSION)"));
+    skip = files::toggle (session.get (), _ ("skip JPEG files"),
+                          defaults.ignore_jpeg);
+    for (auto *entry : { folder, jobcode, pattern })
+      links.push_back (gtk::connect (entry, "changed", [this] { draft (); }));
+    links.push_back (gtk::connect (skip, "toggled", [this] { draft (); }));
+    create = files::button (session.get (), _ ("create session"),
+                            run (
+                                [] (state &s)
+                                  {
+                                    s.creating = true;
+                                    s.control.start (s.destination ());
+                                  }));
+    gtk_box_reorder_child_after (session.get (), create,
+                                 gtk_widget_get_parent (GTK_WIDGET (jobcode)));
+    fps = files::number (session.get (), _ ("live view fps"), 1, 60,
+                         saved.fps);
+    control.frame_rate (saved.fps);
+    files::button (session.get (), _ ("apply camera preferences"),
+                   run (
+                       [] (state &s)
+                         {
+                           preferences{ files::read (s.jobcode),
+                                        files::read (s.pattern),
+                                        files::read (s.fps), s.pinned }
+                               .save ();
+                           if (s.mounted->remember)
+                             s.mounted->remember (files::read (s.jobcode));
+                           s.control.frame_rate (files::read (s.fps));
+                           s.message (_ ("camera preferences saved"));
+                         }));
+
+    auto *sequence_panel = files::section (panel, _ ("camera control"));
+    gtk_box_set_spacing (sequence_panel, 2);
+    auto *modes = _box (sequence_panel);
+    gtk_label_set_text (_label (modes), _ ("modes"));
+    timer = GTK_TOGGLE_BUTTON (_icon (
+        modes, "alarm-symbolic", _ ("toggle delayed capture mode"), true));
+    sequence = GTK_TOGGLE_BUTTON (_icon (modes, "view-grid-symbolic",
+                                         _ ("toggle sequenced capture mode"),
+                                         true));
+    bracket = GTK_TOGGLE_BUTTON (_icon (modes, "camera-photo-symbolic",
+                                        _ ("toggle bracketed capture mode"),
+                                        true));
+    auto field = [sequence_panel] (GtkToggleButton *enabled, const char *text,
+                                   int limit)
+      {
+        auto *input = files::number (sequence_panel, text, 1, limit, 1);
+        g_object_bind_property (enabled, "active", input, "sensitive",
+                                G_BINDING_SYNC_CREATE);
+        return input;
+      };
+    delay = field (timer, _ ("timer (s)"), 60);
+    count = field (sequence, _ ("count"), 9999);
+    brackets = field (bracket, _ ("brackets"), 5);
+    step = field (bracket, _ ("bkt. steps"), 9);
+    auto *capture_row = _box (panel);
+    shoot = files::button (capture_row, _ ("capture"),
+                           run ([] (state &s) { s.capture (); }));
+    gtk_widget_set_hexpand (shoot, true);
+    cancel = files::button (capture_row, _ ("cancel"),
+                            run (
+                                [] (state &s)
+                                  {
+                                    s.move (drag_phase::cancel, {});
+                                    s.control.cancel ();
+                                    s.message (
+                                        s.control.busy ()
+                                            ? _ ("canceling camera job")
+                                            : _ ("camera job canceled"));
+                                  }));
+    settings = _box (panel, GTK_ORIENTATION_VERTICAL);
+    quick = _box (files::section (settings, _ ("properties")),
+                  GTK_ORIENTATION_VERTICAL);
+    gtk_box_set_spacing (quick, 2);
+    auto *controls = files::group (settings, _ ("additional properties"));
+    property = files::choice (controls, _ ("property"), {},
+                              GTK_INVALID_LIST_POSITION);
+    edit = _box (controls, GTK_ORIENTATION_VERTICAL);
+    label = files::text (controls, _ ("display label"), "");
+    files::changed (property,
+                    run ([] (state &s, unsigned) { s.edit_value (); }));
+    auto *actions = _box (controls);
+    files::button (
+        actions, _ ("pin label"),
+        run (
+            [] (state &s)
+              {
+                s.pinned[s.properties.at (files::read (s.property)).key]
+                    = files::read (s.label);
+                s.properties_panel ();
+                s.bar ();
+              }));
+    files::button (actions, _ ("unpin"),
+                   run (
+                       [] (state &s)
+                         {
+                           s.pinned.erase (
+                               s.properties.at (files::read (s.property)).key);
+                           s.properties_panel ();
+                           s.bar ();
+                         }));
+    files::button (actions, _ ("refresh"),
+                   run ([] (state &s) { s.control.read_settings (); }));
+
+    auto *storage = files::group (settings, _ ("camera storage"));
+    card = _card (storage);
+    auto *media = _box (storage);
+    gtk_box_set_homogeneous (media, true);
+    files::button (media, _ ("list files"),
+                   run ([] (state &s) { s.control.list (); }));
+    files::button (media, _ ("preview"),
+                   run (
+                       [] (state &s)
+                         {
+                           if (s.live)
+                             throw std::invalid_argument (
+                                 _ ("stop live view before previewing files"));
+                           s.control.thumbnail (
+                               _selected (s.card, s.objects).front ());
+                           if (s.still)
+                             s.still->cancel ();
+                           s.still.reset ();
+                         }));
+    files::button (
+        media, _ ("import selected"),
+        run ([] (state &s)
+               { s.control.download (_selected (s.card, s.objects)); }));
+
+    auto *connection_panel = files::group (panel, _ ("connection"));
+    device = files::choice (connection_panel, _ ("camera"), {},
+                            GTK_INVALID_LIST_POSITION);
+    auto *connection = _box (connection_panel, GTK_ORIENTATION_VERTICAL);
     scan = files::button (connection, _ ("detect cameras"),
                           run (
                               [] (state &s)
@@ -1137,206 +1551,58 @@ struct tether_view::state : std::enable_shared_from_this<state>
                                    s.disconnect ();
                                    s.message (_ ("camera disconnected"));
                                  }));
-    auto *session = files::group (panel, _ ("session"), true);
-    preferences saved;
-    try
+
+    auto *row = _box (shown.get ());
+    gtk_box_set_homogeneous (row, true);
+    for (std::size_t i = 0; i < live_controls.size (); ++i)
       {
-        saved = preferences::load ();
-      }
-    catch (const std::exception &e)
-      {
-        message (e.what ());
-      }
-    pinned = std::move (saved.labels);
-    auto initial = control.connected () ? *mounted->target
-                                        : saved.initial (std::move (defaults));
-    defaults = std::move (initial.defaults);
-    folder = files::path (session, _ ("directory"), file_choice::folder,
-                          initial.directory);
-    jobcode = files::text (session, _ ("jobcode"), initial.jobcode);
-    pattern = files::text (session, _ ("filename"), initial.pattern);
-    gtk_widget_set_tooltip_text (
-        GTK_WIDGET (pattern),
-        _ ("use $(JOBCODE), $(SEQUENCE), $(FILE_NAME) and $(FILE_EXTENSION)"));
-    skip
-        = files::toggle (session, _ ("skip JPEG files"), defaults.ignore_jpeg);
-    for (auto *entry : { folder, jobcode, pattern })
-      links.push_back (gtk::connect (entry, "changed", [this] { draft (); }));
-    links.push_back (gtk::connect (skip, "toggled", [this] { draft (); }));
-    create = files::button (session, _ ("create session"),
-                            run (
-                                [] (state &s)
-                                  {
-                                    s.creating = true;
-                                    s.control.start (s.destination ());
-                                  }));
-    fps = files::number (session, _ ("live view fps"), 1, 60, saved.fps);
-    control.frame_rate (saved.fps);
-    files::button (session, _ ("apply camera preferences"),
-                   run (
-                       [] (state &s)
-                         {
-                           preferences{ files::read (s.jobcode),
-                                        files::read (s.pattern),
-                                        files::read (s.fps), s.pinned }
-                               .save ();
-                           if (s.mounted->remember)
-                             s.mounted->remember (files::read (s.jobcode));
-                           s.control.frame_rate (files::read (s.fps));
-                           s.message (_ ("camera preferences saved"));
-                         }));
-
-    auto *capture_row = _box (panel);
-    shoot = files::button (capture_row, _ ("capture"),
-                           run ([] (state &s) { s.capture (); }));
-    stream = files::button (capture_row, _ ("live view"),
-                            run ([] (state &s) { s.control.live (!s.live); }));
-    cancel = files::button (capture_row, _ ("cancel"),
-                            run (
-                                [] (state &s)
-                                  {
-                                    s.control.cancel ();
-                                    s.message (
-                                        s.control.busy ()
-                                            ? _ ("canceling camera job")
-                                            : _ ("camera job canceled"));
-                                  }));
-    auto *sequence = files::group (panel, _ ("sequence"));
-    delay = files::number (sequence, _ ("delay (s)"), 0, 60, 0);
-    count = files::number (sequence, _ ("count"), 1, 9999, 1);
-    brackets = files::number (sequence, _ ("brackets on each side"), 0, 5, 0);
-    step = files::number (sequence, _ ("shutter steps"), 1, 9, 1);
-    settings = _box (panel, GTK_ORIENTATION_VERTICAL);
-    auto *controls = files::group (settings, _ ("camera properties"));
-    property = files::choice (controls, _ ("property"), {},
-                              GTK_INVALID_LIST_POSITION);
-    edit = _box (controls, GTK_ORIENTATION_VERTICAL);
-    label = files::text (controls, _ ("display label"), "");
-    files::changed (property,
-                    run ([] (state &s, unsigned) { s.edit_value (); }));
-    auto *actions = _box (controls);
-    files::button (
-        actions, _ ("pin label"),
-        run (
-            [] (state &s)
-              {
-                s.pinned[s.properties.at (files::read (s.property)).key]
-                    = files::read (s.label);
-                s.bar ();
-              }));
-    files::button (actions, _ ("unpin"),
-                   run (
-                       [] (state &s)
-                         {
-                           s.pinned.erase (
-                               s.properties.at (files::read (s.property)).key);
-                           s.bar ();
-                         }));
-    files::button (actions, _ ("refresh"),
-                   run ([] (state &s) { s.control.read_settings (); }));
-
-    auto *storage = files::group (settings, _ ("camera storage"));
-    card = _card (storage);
-    auto *media = _box (storage);
-    files::button (media, _ ("list files"),
-                   run ([] (state &s) { s.control.list (); }));
-    files::button (media, _ ("preview"),
-                   run (
-                       [] (state &s)
-                         {
-                           if (s.live)
-                             throw std::invalid_argument (
-                                 _ ("stop live view before previewing files"));
-                           s.control.thumbnail (
-                               _selected (s.card, s.objects).front ());
-                           if (s.still)
-                             s.still->cancel ();
-                           s.still.reset ();
-                         }));
-    files::button (
-        media, _ ("import selected"),
-        run ([] (state &s)
-               { s.control.download (_selected (s.card, s.objects)); }));
-
-    scope = snapshot_area (
-        _ ("RGB histogram"), 180, 95,
-        [weak = weak_from_this ()] (GtkSnapshot *snapshot, int w, int h,
-                                    int scale)
+        if (i == 5)
           {
-            if (auto s = weak.lock ())
-              snapshot_raster (
-                  snapshot, w, h, scale, [&] (cairo_t *cr)
-                    { s->display.scope ({ cr, w, h, scale, {}, {} }); });
-          });
-    auto *shown = files::group (panel, _ ("live view settings"));
-    focus = _box (shown, hosted ? GTK_ORIENTATION_VERTICAL
-                                : GTK_ORIENTATION_HORIZONTAL);
-    for (const auto &[name, step] :
-         std::initializer_list<std::pair<const char *, int>>{
-             { N_ ("near +"), -3 },
-             { N_ ("near"), -1 },
-             { N_ ("autofocus"), 0 },
-             { N_ ("far"), 1 },
-             { N_ ("far +"), 3 } })
-      files::button (focus, _ (name),
-                     run ([amount = step] (state &s) { s.drive (amount); }));
-
-    auto *orientation = _box (shown);
-    files::button (orientation, _ ("left"),
-                   run (
-                       [] (state &s)
-                         {
-                           s.display.rotation = (s.display.rotation + 3) % 4;
-                           s.draw ();
-                         }));
-    files::button (orientation, _ ("right"),
-                   run (
-                       [] (state &s)
-                         {
-                           s.display.rotation = (s.display.rotation + 1) % 4;
-                           s.draw ();
-                         }));
-    files::button (orientation, _ ("mirror"),
-                   run (
-                       [] (state &s)
-                         {
-                           s.display.mirror = !s.display.mirror;
-                           s.draw ();
-                         }));
-    files::button (orientation, _ ("zoom"),
-                   run ([] (state &s) { s.zoom (); }));
-    auto *grid = files::choice (
-        shown, _ ("guide"),
-        { _ ("none"), _ ("thirds"), _ ("center"), _ ("grid") }, 0);
-    files::changed (grid, run (
-                              [] (state &s, unsigned value)
-                                {
-                                  s.display.guide = value;
-                                  s.draw ();
-                                }));
-    overlay = files::choice (
-        shown, _ ("overlay"),
-        { _ ("none"), _ ("selected image"), _ ("version id") }, 0);
-    overlay_id = files::text (shown, _ ("version id"), "");
-    files::changed (overlay, run (
-                                 [] (state &s, unsigned mode)
-                                   {
-                                     gtk_widget_set_sensitive (
-                                         GTK_WIDGET (s.overlay_id), mode == 2);
-                                     if (s.live)
-                                       s.reference ();
-                                   }));
-    files::button (shown, _ ("load reference"),
-                   run ([] (state &s) { s.reference (); }));
-    auto *mode = files::choice (shown, _ ("overlay mode"),
-                                camera::live_view::operators (), 0);
+            row = _box (shown.get ());
+            gtk_box_set_homogeneous (row, true);
+          }
+        const auto &command = tether_view::controls ()[i];
+        auto *button
+            = _icon (row, command.icon, _ (command.label), command.toggle);
+        live_controls[i] = button;
+        files::clicked (button, run (command.invoke));
+      }
+    overlay
+        = files::choice (shown.get (), _ ("overlay"),
+                         { _ ("none"), _ ("selected image"), _ ("id") }, 0);
+    auto *by_id = _box (shown.get (), GTK_ORIENTATION_VERTICAL);
+    auto *store = callbacks.settings;
+    overlay_id
+        = files::text (by_id, _ ("image id"),
+                       store ? store->text (live_group, "overlay_imgid") : "");
+    const std::function<void ()> load_reference
+        = run ([] (state &s) { s.reference (); });
+    links.push_back (gtk::connect (overlay_id, "activate", load_reference));
+    files::button (by_id, _ ("load reference"), load_reference);
+    auto *comparison = _box (shown.get (), GTK_ORIENTATION_VERTICAL);
+    files::changed (
+        overlay,
+        run (
+            [comparison, by_id] (state &s, unsigned mode)
+              {
+                gtk_widget_set_visible (GTK_WIDGET (by_id), mode == 2);
+                gtk_widget_set_visible (GTK_WIDGET (comparison), mode != 0);
+                if (s.live)
+                  s.reference ();
+              }));
+    auto *mode = files::choice (comparison, _ ("overlay mode"),
+                                camera::live_view::operators (),
+                                store ? store->get (live_overlay_mode) : 0);
     files::changed (mode, run (
                               [] (state &s, unsigned index)
                                 {
                                   s.display.mode = index;
+                                  if (s.callbacks.settings)
+                                    s.callbacks.settings->set (
+                                        live_overlay_mode, int (index));
                                   s.draw ();
                                 }));
-    opacity = files::number (shown, _ ("opacity (%)"), 0, 100, 100);
+    opacity = files::number (comparison, _ ("opacity (%)"), 0, 100, 100);
     links.push_back (gtk::connect (opacity, "value-changed",
                                    [this] (GtkSpinButton *spin)
                                      {
@@ -1345,27 +1611,40 @@ struct tether_view::state : std::enable_shared_from_this<state>
                                              / 100.;
                                        draw ();
                                      }));
-    split = files::toggle (shown, _ ("split line"), false);
+    display.split = store && store->get (split_line);
+    split = files::toggle (comparison, _ ("split line"), display.split);
     links.push_back (
         gtk::connect (split, "toggled",
                       [this] (GtkCheckButton *button)
                         {
                           display.split = gtk_check_button_get_active (button);
+                          if (callbacks.settings)
+                            callbacks.settings->set (split_line,
+                                                     display.split);
                           draw ();
                         }));
-    files::button (shown, _ ("rotate split"),
+    files::button (comparison, _ ("rotate split"),
                    run (
                        [] (state &s)
                          {
-                           s.display.side = (s.display.side + 1) % 4;
+                           s.display.rotate_split ();
                            s.draw ();
                          }));
-    gtk_box_append (panel, scope);
+    auto *grid = files::choice (
+        shown.get (), _ ("guide"),
+        { _ ("none"), _ ("thirds"), _ ("center"), _ ("grid") }, 0);
+    files::changed (grid, run (
+                              [] (state &s, unsigned value)
+                                {
+                                  s.display.guide = value;
+                                  s.draw ();
+                                }));
     bind_input (
         canvas,
         { .drag = run ([] (state &s, drag_phase phase, pointer_sample point)
                          { s.move (phase, point); }),
-          .secondary = run ([] (state &s, pointer_sample) { s.zoom (); }) });
+          .secondary = run ([] (state &s, pointer_sample) { s.zoom (); }),
+          .middle = run ([] (state &s, pointer_sample) { s.zoom (); }) });
     bind_input (
         GTK_WIDGET (root),
         { .key
@@ -1374,17 +1653,11 @@ struct tether_view::state : std::enable_shared_from_this<state>
               auto s = weak.lock ();
               if (!s || !s->attached || modifiers)
                 return false;
-              if (key == GDK_KEY_space && gtk_widget_is_sensitive (s->shoot))
-                g_signal_emit_by_name (s->shoot, "clicked");
-              else if (key == GDK_KEY_Left || key == GDK_KEY_Right)
-                {
-                  const int delta = key == GDK_KEY_Left ? -1 : 1;
-                  return s->strip ? s->strip->step (delta)
-                                  : s->browse.step (delta);
-                }
-              else
+              if (key != GDK_KEY_Left && key != GDK_KEY_Right)
                 return false;
-              return true;
+              const int delta = key == GDK_KEY_Left ? -1 : 1;
+              return s->strip ? s->strip->step (delta)
+                              : s->browse.step (delta);
             } });
     links.push_back (gtk::connect (
         root, "map",
@@ -1420,6 +1693,9 @@ struct tether_view::state : std::enable_shared_from_this<state>
       return;
     visitor.reset ();
     mounted->leave ();
+    live = false;
+    pan.reset ();
+    pending_pan = false;
     if (still)
       still->cancel ();
     still.reset ();
@@ -1431,12 +1707,67 @@ struct tether_view::state : std::enable_shared_from_this<state>
     attached = false;
     stop ();
     links.clear ();
+    quick_links.clear ();
     unbind_input (canvas);
     unbind_input (GTK_WIDGET (root));
     strip.reset ();
     g_object_unref (root);
   }
 };
+
+std::span<const tether_view::command, 10>
+tether_view::controls ()
+{
+  static constexpr std::array commands{
+    command{ "lib/live_view/toggle live view", N_ ("toggle live view"),
+             "view-reveal-symbolic",
+             [] (state &s) { s.control.live (!s.live); }, GDK_KEY_v, true },
+    command{ "lib/live_view/zoom live view", N_ ("zoom live view"),
+             "zoom-in-symbolic", [] (state &s) { s.zoom (); }, GDK_KEY_w },
+    command{ "lib/live_view/rotate 90 degrees CCW",
+             N_ ("rotate 90 degrees CCW"), "object-rotate-left-symbolic",
+             [] (state &s) { s.turn (3); } },
+    command{ "lib/live_view/rotate 90 degrees CW", N_ ("rotate 90 degrees CW"),
+             "object-rotate-right-symbolic", [] (state &s) { s.turn (1); } },
+    command{ "lib/live_view/flip live view horizontally",
+             N_ ("flip live view horizontally"),
+             "object-flip-horizontal-symbolic",
+             [] (state &s)
+               {
+                 s.display.mirror = !s.display.mirror;
+                 s.draw ();
+               },
+             0, true },
+    command{ "lib/live_view/move focus point in (big steps)",
+             N_ ("move focus point in (big steps)"), "pan-start-symbolic",
+             [] (state &s) { s.drive (-3); } },
+    command{ "lib/live_view/move focus point in (small steps)",
+             N_ ("move focus point in (small steps)"), "go-previous-symbolic",
+             [] (state &s) { s.drive (-1); } },
+    command{ "lib/live_view/run autofocus", N_ ("run autofocus"),
+             "changes-prevent-symbolic", [] (state &s) { s.drive (0); } },
+    command{ "lib/live_view/move focus point out (small steps)",
+             N_ ("move focus point out (small steps)"), "go-next-symbolic",
+             [] (state &s) { s.drive (1); } },
+    command{ "lib/live_view/move focus point out (big steps)",
+             N_ ("move focus point out (big steps)"), "pan-end-symbolic",
+             [] (state &s) { s.drive (3); } }
+  };
+  return commands;
+}
+
+void
+tether_view::activate (std::size_t index)
+{
+  if (gtk_widget_is_sensitive (data->live_controls.at (index)))
+    data->run (controls ()[index].invoke) ();
+}
+
+void
+tether_view::capture ()
+{
+  data->run ([] (state &s) { s.capture (); }) ();
+}
 
 tether_view::tether_view (std::filesystem::path database, edit_events &events,
                           browse_session &browse, work_queue &workers,
@@ -1451,17 +1782,18 @@ tether_view::tether_view (std::filesystem::path database, edit_events &events,
   data->build (false);
 }
 
-tether_view::tether_view (
-    std::filesystem::path database, browse_session &browse,
-    work_queue &workers, thumb_table::loader load, bound_target monitor,
-    import_options defaults, const camera_mount &mounted,
-    std::function<void (const camera::arrival &)> open_roll)
+tether_view::tether_view (std::filesystem::path database,
+                          browse_session &browse, work_queue &workers,
+                          thumb_table::loader load, bound_target monitor,
+                          import_options defaults, const camera_mount &mounted,
+                          host callbacks)
     : data (std::make_shared<state> (
           std::move (database), mounted.data, browse, workers,
           std::move (load), std::move (monitor), std::move (defaults)))
 {
   data->control.restart_sequence ();
-  data->open_roll = std::move (open_roll);
+  data->callbacks = std::move (callbacks);
+  data->anchor = browse.anchor ();
   data->build (true);
 }
 
@@ -1482,6 +1814,17 @@ tether_view::tools () const
   return GTK_WIDGET (data->side.get ());
 }
 
+GtkWidget *
+tether_view::session_panel () const
+{
+  return GTK_WIDGET (data->session.get ());
+}
+GtkWidget *
+tether_view::live_panel () const
+{
+  return GTK_WIDGET (data->shown.get ());
+}
+
 bool
 tether_view::busy () const
 {
@@ -1493,6 +1836,21 @@ tether_view::connected () const
 {
   return data->control.connected ();
 }
+void
+tether_view::watch (thumb_table &table)
+{
+  if (data->observed == &table)
+    return;
+  data->observed = &table;
+  table.observe (data->run (
+      [] (state &s)
+        {
+          s.activated = true;
+          s.outside.reset ();
+          s.reference ();
+        }));
+}
+
 void
 tether_view::refresh ()
 {

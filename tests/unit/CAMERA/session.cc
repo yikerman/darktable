@@ -5,6 +5,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "runtime/device.h"
 #include "session/camera.hpp"
 #include "tests/unit/CAMERA/device.h"
 #include "tests/unit/support/profile.h"
@@ -82,9 +83,13 @@ _frames (const cases::profile &paths)
         return false;
       _require (r.image->pixels (0, 0, 0) == 0.f
                 && r.image->pixels (0, 0, 3) == 1.f);
-      const auto &histogram
-          = std::get<scope_counts> (r.image->observations.at (0).values);
-      // the display transfer can round just below one before binning
+      _require (r.image->scope
+                && r.image->scope->codes.bounds ()
+                       == r.image->pixels.bounds ());
+      device_stats stats{ backend::cpu };
+      device_chain chain (stats, memory_budget{ 1 << 20 }, {});
+      const auto histogram = input_histogram (chain, r.image->scope->codes);
+      // the delivery transfer can round just below one before binning
       _require (histogram.at (0, 0) == 2
                 && histogram.at (1, 254) + histogram.at (1, 255) == 1);
       return true;
@@ -93,6 +98,20 @@ _frames (const cases::profile &paths)
   data->proceed.release ();
   wait (new_frame);
   _require (data->closed == 1);
+  data->stall = true;
+  wait ([&] (const report &) { return data->entered.try_acquire (); });
+  link.leave ();
+  data->proceed.release ();
+  // immediately poll as a new visitor while the old preview is in flight
+  wait (
+      [&] (const report &r)
+        {
+          _require (!r.image && !r.streaming);
+          return !link.busy () && !data->finder;
+        });
+  _require (link.connected ());
+  link.live (true);
+  wait (new_frame);
   link.live (false);
   wait ([] (const report &r) { return r.streaming && !*r.streaming; });
   link.list ();

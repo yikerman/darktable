@@ -21,7 +21,7 @@ namespace
 GtkWidget *
 _field (desk &d, std::string_view name)
 {
-  auto *label = find (d.view_tools (),
+  auto *label = find (d.panels ().widget ("session"),
                       [=] (GtkWidget *w)
                         {
                           return GTK_IS_LABEL (w)
@@ -48,7 +48,7 @@ _set (desk &d, std::string_view name, const char *value)
 GtkCheckButton *
 _skip (desk &d)
 {
-  auto *box = find (d.view_tools (),
+  auto *box = find (d.panels ().widget ("session"),
                     [] (GtkWidget *w)
                       {
                         return GTK_IS_CHECK_BUTTON (w)
@@ -96,6 +96,7 @@ _mount (desk &d)
   _press (d, "mount camera");
   _press (d, "tethered shoot");
   wait ([&] { return d.view () == "tethering" && !d.busy (); });
+  check (d.panels ().reveal ("session") && d.panels ().reveal ("camera"));
 }
 
 void
@@ -117,11 +118,17 @@ _photo (desk &d, int number, const std::filesystem::path &path,
         std::string_view job)
 {
   const auto id = camera::test::swatch (number).id ();
-  wait (
-      [&]
-        { return !source_versions (d.store (), id).empty () && !d.busy (); });
+  std::vector<version_id> published;
+  auto listener = d.events ().subscribe (
+      [&] (const edit_event &event)
+        {
+          if (const auto *change = std::get_if<catalog_change> (&event))
+            published.append_range (change->versions);
+        });
+  wait ([&] { return !published.empty () && !d.busy (); });
   const auto versions = source_versions (d.store (), id);
-  check (versions.size () == 1);
+  check (versions.size () == 1
+         && std::ranges::contains (published, versions.front ()));
   const auto item = read_item (d.store (), versions.front ());
   check (item.facts.metadata.at ("jobcode") == job);
   check (version_location (d.store (), versions.front ()) == path);
@@ -205,7 +212,7 @@ main ()
 
     // hold a background read so the change is still queued on cancellation
     source->stall = true;
-    _press (d, "live view");
+    check (d.run ("lib/live_view/toggle live view"));
     wait ([&] { return source->frames == 1; });
     check (source->entered.try_acquire_for (1s));
     _set (d, "jobcode", "canceled");

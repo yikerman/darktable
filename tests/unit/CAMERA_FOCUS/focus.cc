@@ -90,8 +90,10 @@ _replay (GtkApplication *app, const profile &paths, const char *scenario,
   if (tether)
     {
       send ("key t");
-      wait ([&] { return d.view () == "tethering" && ready ("capture"); });
-      auto *editor = find (d.view_tools (),
+      wait ([&] { return d.view () == "tethering"; });
+      check (d.panels ().reveal ("camera") && d.panels ().reveal ("session"));
+      wait ([&] { return ready ("capture"); });
+      auto *editor = find (d.panels ().widget ("session"),
                            [] (GtkWidget *w)
                              {
                                return GTK_IS_ENTRY (w)
@@ -101,18 +103,18 @@ _replay (GtkApplication *app, const profile &paths, const char *scenario,
       check (editor && gtk_widget_grab_focus (editor));
       gtk_editable_set_text (GTK_EDITABLE (editor), "");
       auto *focus = gtk_window_get_focus (d.window ());
-      send ("key t");
+      send ("key t v w");
       wait (
           [&]
             {
               return std::string_view (
                          gtk_editable_get_text (GTK_EDITABLE (editor)))
-                     == "t";
+                     == "tvw";
             });
       send ("key ctrl+q F8");
       run_for (0.1);
       check (d.window () && gtk_window_get_focus (d.window ()) == focus
-             && activations == 1);
+             && activations == 1 && !source->finder && source->zoom == 1);
 
       auto *capture = button (window, "capture");
       check (capture && gtk_widget_grab_focus (capture));

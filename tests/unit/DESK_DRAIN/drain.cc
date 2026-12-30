@@ -416,13 +416,19 @@ _camera (GtkApplication *app, const profile &paths)
       click (root, name);
     }
   wait ([&] { return d.view () == "tethering" && source->opened == 1; });
+  source->stall = true;
+  check (d.run ("lib/live_view/toggle live view"));
+  wait ([&] { return source->frames == 1; });
+  check (source->entered.try_acquire_for (std::chrono::seconds (1)));
   bool done = false;
   d.leave (
       [&]
         {
-          check (source->closed == 1);
+          check (source->closed == 1 && !source->finder);
           done = true;
         });
+  check (!done);
+  source->proceed.release ();
   wait ([&] { return done; });
 }
 }

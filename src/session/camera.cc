@@ -27,8 +27,7 @@ _preview (const pinned_source &source, const bound_target &monitor,
   const auto bounds = photo_bounds (*root, decoded);
   render_options options{ bounds };
   options.display = display_targets{ monitor, {} };
-  options.measurements.push_back (
-      { measurement_kind::histogram, measurement_space::delivery, bounds });
+  options.scope = true;
   const auto request = capture_request (root, resources, options);
   check_canceled (stop);
   auto result = make_frame (*request, evaluate_photo (request, decoded));
@@ -82,6 +81,7 @@ struct controller::state
   std::optional<job<report>> pending{};
   command next{};
   bool foreground = false, online = false, live = false, restart = false;
+  bool leaving = false;
   clock::time_point due{};
   std::chrono::milliseconds period{ 67 };
   std::uint64_t generation = 0, requested = 0;
@@ -129,7 +129,7 @@ struct controller::state
   {
     if (!online)
       throw std::logic_error ("no camera connected");
-    if (next || (pending && foreground))
+    if (leaving || next || (pending && foreground))
       throw std::logic_error ("camera busy");
     if (pending)
       next = std::move (op);
@@ -160,7 +160,7 @@ controller::connected () const
 bool
 controller::busy () const
 {
-  return impl->next || (impl->foreground && impl->pending);
+  return impl->leaving || impl->next || (impl->foreground && impl->pending);
 }
 
 void
@@ -171,7 +171,7 @@ controller::disconnect ()
   s.next = {};
   if (s.pending)
     s.pending->cancel ();
-  s.online = s.live = s.restart = false;
+  s.online = s.live = s.restart = s.leaving = false;
   s.due = s.next_frame = {};
   s.pending.reset ();
   // idle devices also need an off-UI-thread close. an in-flight task
@@ -184,6 +184,8 @@ controller::disconnect ()
 void
 controller::cancel ()
 {
+  if (impl->leaving)
+    return;
   if (!impl->online)
     {
       disconnect ();
@@ -193,6 +195,14 @@ controller::cancel ()
   impl->next = {};
   if (impl->pending)
     impl->pending->cancel ();
+}
+
+void
+controller::leave ()
+{
+  if (busy ())
+    cancel ();
+  impl->leaving = impl->online;
 }
 
 void
@@ -399,11 +409,21 @@ controller::poll (bool monitor)
       disconnect ();
       return r;
     }
+  if (s.leaving)
+    {
+      // keep durable changes and current device state, never an old preview,
+      // progress report or stream acknowledgement
+      r = { .target = std::move (r.target),
+            .properties = std::move (r.properties),
+            .imported = std::move (r.imported) };
+      if (!s.pending && !s.live)
+        s.leaving = false;
+    }
   if (!s.online || s.pending)
     return r;
   if (s.next)
     s.submit (std::exchange (s.next, {}), true);
-  else if (!monitor)
+  else if (s.leaving || !monitor)
     {
       if (s.live)
         {

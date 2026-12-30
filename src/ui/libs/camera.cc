@@ -9,12 +9,14 @@
 #include "ui/gui/import_metadata.hpp"
 #include "ui/gui/preferences.hpp"
 #include "ui/libs/collect.hpp"
+#include "ui/libs/scopes.hpp"
 #include "ui/views/darkroom.hpp"
 #include "ui/views/print.hpp"
 #include "ui/views/tethering.hpp"
 
 #include <algorithm>
 #include <glib/gi18n.h>
+#include <ranges>
 
 namespace dt
 {
@@ -127,6 +129,18 @@ _capture_defaults (desk &d)
   return options;
 }
 
+struct tether_panels
+{
+  std::weak_ptr<tether_view> view;
+  std::weak_ptr<scopes> graph;
+};
+
+const tether_panels &
+_active (desk &d)
+{
+  return present (gtk::attached<tether_panels> (d.view_tools ()));
+}
+
 bool
 _tether (desk &owner, view_spec::enter enter)
 {
@@ -143,18 +157,44 @@ _tether (desk &owner, view_spec::enter enter)
         {
           if (!service->ready ())
             throw std::invalid_argument (_ ("camera disconnected"));
+          auto graph = std::make_shared<scopes> (d.settings (), d.workers ());
           auto view = std::make_shared<tether_view> (
               d.opened ().catalog, d.browse (), d.workers (), d.thumbnails (),
               d.output ().device, _capture_defaults (d), *service,
-              [&d] (const camera::arrival &file)
-                {
-                  auto collection = collections::session (d);
-                  auto next = collection->current ();
-                  next.rules = { { collection_test{
-                      collection_property::film_roll, comparison::equal,
-                      file.path.parent_path ().string () } } };
-                  collection->apply (std::move (next), file.version);
-                });
+              tether_view::host{
+                  .open_roll =
+                      [&d] (const camera::arrival &file)
+                    {
+                      auto collection = collections::session (d);
+                      auto next = collection->current ();
+                      next.rules = { { collection_test{
+                          collection_property::film_roll, comparison::equal,
+                          file.path.parent_path ().string () } } };
+                      collection->apply (std::move (next), file.version);
+                    },
+                  .lost =
+                      [&d]
+                    {
+                      d.show ("lighttable");
+                      // let lighttable.cc:118-122 announce the count first
+                      auto *grid = d.table ()->widget ();
+                      gtk::attach<gtk::source> (
+                          grid, gtk::idle (
+                                    [&d, grid]
+                                      {
+                                        if (gtk_widget_get_root (grid))
+                                          d.report (_ ("connection with "
+                                                       "camera lost, exiting "
+                                                       "tethering mode"),
+                                                    severity::warning);
+                                      }));
+                    },
+                  .report
+                  = [&d] (std::string text) { d.report (std::move (text)); },
+                  .scope = [graph] (std::shared_ptr<const render_frame> frame)
+                    { graph->show (std::move (frame)); },
+                  .settings = &d.settings () });
+          gtk::attach<tether_panels> (view->tools (), view, graph);
           return view_instance{
             .widget = view->widget (),
             .owner = view,
@@ -162,6 +202,8 @@ _tether (desk &owner, view_spec::enter enter)
                 [&d, v = view.get (), generation = d.browse ().generation (),
                  anchor = d.browse ().anchor ()] () mutable
               {
+                if (auto *strip = d.table ())
+                  v->watch (*strip);
                 if (d.browse ().generation () != generation
                     || d.browse ().anchor () != anchor)
                   {
@@ -219,8 +261,39 @@ attach_cameras (desk &d, GtkBox *panel)
 part
 handoff_part (printing::service printers, camera::provider cameras)
 {
-  const auto tools
-      = [] (desk &d) { return panel_instance{ d.view_tools () }; };
+  std::vector<action_spec> actions;
+  for (const auto &[index, control] :
+       std::views::enumerate (tether_view::controls ()))
+    {
+      action_spec action{
+        control.name,
+        control.label,
+        [index] (const action_call &call)
+          { _active (call.host).view.lock ()->activate (index); },
+        { "tethering" }
+      };
+      if (control.key)
+        action.keys.push_back ({ control.key });
+      actions.push_back (std::move (action));
+    }
+  actions.push_back ({ "lib/camera/capture image(s)",
+                       N_ ("capture image(s)"),
+                       [] (const action_call &call)
+                         { _active (call.host).view.lock ()->capture (); },
+                       { "tethering" } });
+  actions.push_back (
+      { "tethering/hide histogram",
+        N_ ("hide histogram"),
+        [] (const action_call &call)
+          {
+            auto &panels = call.host.panels ();
+            for (const auto &panel : panels.entries ())
+              if (std::string_view (panel.spec->name) == "camera_scope")
+                panels.show ("camera_scope", !panel.shown);
+          },
+        { "tethering" },
+        { { GDK_KEY_h,
+            GdkModifierType (GDK_CONTROL_MASK | GDK_SHIFT_MASK) } } });
   return {
     .panels
     = { { .name = "print_settings",
@@ -233,12 +306,47 @@ handoff_part (printing::service printers, camera::provider cameras)
           .expanded = false,
           .resettable = true,
           .help = "module-reference/utility-modules/print/print-settings/" },
+        { .name = "camera_scope",
+          .label = N_ ("scopes"),
+          .views = { "tethering" },
+          .side = panel_side::right,
+          .position = 0,
+          .build = [] (desk &d)
+            { return panel_instance{ _active (d).graph.lock ()->widget () }; },
+          .heading = false,
+          .slot = panel_slot::start,
+          .help = "module-reference/utility-modules/shared/scopes/" },
+        { .name = "session",
+          .label = N_ ("session"),
+          .views = { "tethering" },
+          .side = panel_side::right,
+          .position = 10,
+          .build =
+              [] (desk &d)
+            {
+              return panel_instance{
+                _active (d).view.lock ()->session_panel ()
+              };
+            },
+          .expanded = false },
+        { .name = "live_view",
+          .label = N_ ("live view"),
+          .views = { "tethering" },
+          .side = panel_side::right,
+          .position = 20,
+          .build =
+              [] (desk &d)
+            {
+              return panel_instance{ _active (d).view.lock ()->live_panel () };
+            },
+          .expanded = false },
         { .name = "camera",
           .label = N_ ("camera settings"),
           .views = { "tethering" },
           .side = panel_side::right,
-          .position = 10,
-          .build = tools } },
+          .position = 25,
+          .build = [] (desk &d) { return panel_instance{ d.view_tools () }; },
+          .expanded = false } },
     .views
     = { { "print",
           N_ ("print"),
@@ -255,6 +363,7 @@ handoff_part (printing::service printers, camera::provider cameras)
           { { GDK_KEY_t } },
           false,
           "tethering/overview/" } },
+    .actions = std::move (actions),
     .start = [cameras = std::move (cameras)] (desk &d) -> std::shared_ptr<void>
       {
         _review (d);

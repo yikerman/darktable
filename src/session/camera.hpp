@@ -48,6 +48,8 @@ public:
   void connect (address id, destination settings);
   void disconnect ();
   void cancel ();
+  // drain the old visit even if another starts before the next poll
+  void leave ();
   void start (destination settings);
   void restart_sequence ();
   void change (std::string key, value setting);

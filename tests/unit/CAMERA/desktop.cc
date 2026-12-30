@@ -44,7 +44,8 @@ _find (GtkWidget *parent, const char *label)
   if (GTK_IS_EXPANDER (parent))
     gtk_expander_set_expanded (GTK_EXPANDER (parent), true);
   if (GTK_IS_BUTTON (parent)
-      && !g_strcmp0 (gtk_button_get_label (GTK_BUTTON (parent)), label))
+      && (!g_strcmp0 (gtk_button_get_label (GTK_BUTTON (parent)), label)
+          || !g_strcmp0 (gtk_widget_get_tooltip_text (parent), label)))
     return parent;
   for (auto *w = gtk_widget_get_first_child (parent); w;
        w = gtk_widget_get_next_sibling (w))
@@ -81,11 +82,15 @@ _display (const bound_target &monitor)
   auto picture = [&] (float r, float g, float b, float alpha)
     {
       auto pixel = image_buffer::allocate (
-          { 0, 0, 1, 1 }, { color_model::rgb, channel_role::alpha });
-      pixel (0, 0, 0) = r;
-      pixel (0, 0, 1) = g;
-      pixel (0, 0, 2) = b;
-      pixel (0, 0, 3) = alpha;
+          { 0, 0, 100, 100 }, { color_model::rgb, channel_role::alpha });
+      for (int y = 0; y < 100; ++y)
+        for (int x = 0; x < 100; ++x)
+          {
+            pixel (x, y, 0) = r;
+            pixel (x, y, 1) = g;
+            pixel (x, y, 2) = b;
+            pixel (x, y, 3) = alpha;
+          }
       return render_frame{ pixel, monitor, {}, DT_COLORSPACE_LIN_REC709 };
     };
   const auto image = picture (1, 0, 0, 1);
@@ -98,7 +103,7 @@ _display (const bound_target &monitor)
   const auto paint = [&]
     {
       auto *snapshot = gtk_snapshot_new ();
-      live.paint (snapshot, 100, 100, 1);
+      live.paint (snapshot, 100, 100, 1, true);
       g_autoptr (GskRenderNode) node = gtk_snapshot_free_to_node (snapshot);
       _require (node);
       gsk_render_node_draw (node, cr);
@@ -115,20 +120,26 @@ _display (const bound_target &monitor)
       return color;
     };
   paint ();
-  auto pixel = at (10);
+  auto pixel = at (30);
   const int red = (pixel >> 16) & 255, blue = pixel & 255;
   _require ((pixel >> 24) == 255 && !((pixel >> 8) & 255)
             && std::abs (red - 127.5) <= .5 && std::abs (blue - 127.5) <= .5);
   live.split = true;
   paint ();
-  _require ((at (80) & 0xfffeffff) == 0xfffe0000 && at (20) == pixel);
+  _require ((at (70) & 0xfffeffff) == 0xfffe0000 && at (30) == pixel);
   live.drag (drag_phase::begin, { 50, 30 });
   live.drag (drag_phase::update, { 90, 30 });
   paint ();
-  _require (at (80) == pixel);
+  _require (at (70) == pixel);
   live.drag (drag_phase::cancel, {});
   paint ();
-  _require ((at (80) & 0xfffeffff) == 0xfffe0000 && live.divide == .5);
+  _require ((at (70) & 0xfffeffff) == 0xfffe0000 && live.divide == .5);
+  _require (at (10) == 0xff333333);
+  live.zoom = true;
+  paint ();
+  _require ((at (10) & 0xfffeffff) == 0xfffe0000
+            && (at (30) & 0xfffeffff) == 0xfffe0000);
+  live.zoom = false;
   const auto ops = live_view::operators ();
   _require (ops.size () == 19);
   for (unsigned i = 0; i < ops.size (); ++i)
@@ -228,31 +239,34 @@ main ()
   _require (source->clicks == 1 && browse.size () == 2);
 
   source->stall = true;
-  _press (root, "live view");
+  _press (root, "toggle live view");
   _wait ([&] { return source->frames == 1; });
   _require (source->entered.try_acquire_for (std::chrono::seconds (1)));
   _press (root, "disconnect");
   _require (!view->connected ());
   _press (root, "connect");
   _wait ([&] { return view->connected (); });
-  _press (root, "live view");
+  _press (root, "toggle live view");
   _wait ([&] { return source->frames >= 3; });
   source->proceed.release ();
   _wait ([&] { return source->closed == 1 && source->frames >= 4; });
   _require (view->connected ());
-  _press (root, "mirror");
-  _press (root, "left");
-  _press (root, "right");
-  _press (root, "zoom");
+  _press (root, "flip live view horizontally");
+  _press (root, "rotate 90 degrees CCW");
+  _press (root, "rotate 90 degrees CW");
+  _press (root, "zoom live view");
   _wait ([&] { return source->zoom == 5 && !view->busy (); });
-  _press (root, "zoom");
+  _press (root, "zoom live view");
   _wait ([&] { return source->zoom == 1 && !view->busy (); });
-  _press (root, "autofocus");
+  _press (root, "run autofocus");
   _wait ([&] { return !view->busy (); });
   view->set_monitor (monitor, load);
   source->lost = true;
   _wait ([&] { return !view->connected () && source->closed == 2; });
   source->lost = false;
+  _require (!gtk_widget_is_sensitive (_find (root, "connect")));
+  _press (root, "detect cameras");
+  _wait ([&] { return !view->busy (); });
   _press (root, "connect");
   _wait ([&] { return view->connected (); });
   source->block_file = true;

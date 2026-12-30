@@ -18,6 +18,7 @@
 namespace dt
 {
 class darkroom;
+struct render_frame;
 class settings_store;
 class work_queue;
 namespace ops
@@ -47,10 +48,12 @@ class scopes
 public:
   scopes (darkroom &room, settings_store *preferences, work_queue &workers,
           GtkDropDown *mode);
+  scopes (settings_store &preferences, work_queue &workers);
   ~scopes ();
   scopes (const scopes &) = delete;
   GtkWidget *widget () const;
   void refresh ();
+  void show (std::shared_ptr<const render_frame> frame);
   void samples (std::vector<scope_point> values);
   const ops::harmony_panel_services *services () const;
 

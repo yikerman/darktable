@@ -12,6 +12,8 @@
 
 namespace dt
 {
+class settings_store;
+
 // one mount belongs to the open catalog. import and tethering subscribe
 // only while visible and never retain a callback into the other view
 class camera_mount
@@ -35,7 +37,29 @@ private:
 
 class tether_view
 {
+  struct state;
+
 public:
+  struct host
+  {
+    std::function<void (const camera::arrival &)> open_roll;
+    std::function<void ()> lost;
+    std::function<void (std::string)> report;
+    std::function<void (std::shared_ptr<const render_frame>)> scope;
+    settings_store *settings = nullptr;
+  };
+
+  struct command
+  {
+    const char *name, *label, *icon;
+    void (*invoke) (state &);
+    guint key = 0;
+    bool toggle = false;
+  };
+  static std::span<const command, 10> controls ();
+  void activate (std::size_t index);
+  void capture ();
+
   tether_view (std::filesystem::path database, edit_events &events,
                browse_session &browse, work_queue &workers,
                thumb_table::loader load, bound_target monitor,
@@ -44,21 +68,22 @@ public:
   tether_view (std::filesystem::path database, browse_session &browse,
                work_queue &workers, thumb_table::loader load,
                bound_target monitor, import_options defaults,
-               const camera_mount &mounted,
-               std::function<void (const camera::arrival &)> open_roll = {});
+               const camera_mount &mounted, host callbacks);
   ~tether_view ();
   tether_view (const tether_view &) = delete;
 
   GtkWidget *widget () const;
   GtkWidget *canvas () const;
   GtkWidget *tools () const;
+  GtkWidget *session_panel () const;
+  GtkWidget *live_panel () const;
   bool busy () const;
   bool connected () const;
+  void watch (thumb_table &table);
   void refresh ();
   void set_monitor (bound_target monitor, thumb_table::loader load);
 
 private:
-  struct state;
   std::shared_ptr<state> data;
 };
 }
