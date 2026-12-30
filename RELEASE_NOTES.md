@@ -89,6 +89,10 @@ changes (where available).
 
 ## Other Changes
 
+- Lighttable remembers selected photographs when you reopen a
+  catalog. Opening a folder shows that film roll, and opening one
+  photo takes you to darkroom even if a filter hides it.
+
 - Choose how pen pressure and smoothing affect brushes in drawn
   masks and Retouch. Pressure is off by default.
 
