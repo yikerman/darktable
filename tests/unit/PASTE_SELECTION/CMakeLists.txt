@@ -1,0 +1,5 @@
+if(BUILD_DESKTOP)
+  dt_gtk_test(PASTE_SELECTION paste.cc TIFF::TIFF)
+  dt_desktop(test_PASTE_SELECTION)
+  dt_gtk_run(PASTE_SELECTION_2X env GDK_SCALE=2 $<TARGET_FILE:test_PASTE_SELECTION>)
+endif()

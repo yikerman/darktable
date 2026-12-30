@@ -243,8 +243,6 @@ select_parts (GtkWidget *parent, const edit_style &source,
               const part_selection &selection, bool paste,
               std::function<void (const part_selection &, paste_mode)> accept)
 {
-  if (source.fragment->stack.empty ())
-    throw std::invalid_argument (_ ("no edits to copy"));
   auto *box = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 6));
   const auto entries = _list (box, source, selection, list_mode::history);
   menu_action overwrite;

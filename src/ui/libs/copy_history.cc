@@ -15,6 +15,7 @@
 
 #include <format>
 #include <glib/gi18n.h>
+#include <optional>
 
 namespace dt
 {
@@ -24,29 +25,55 @@ struct clipboard
 {
   version_id origin;
   edit_style source;
-  part_selection selection;
+  std::optional<part_selection> selection{};
+
+  part_selection
+  parts (bool selective) const
+  {
+    if (selection)
+      return *selection;
+    part_selection chosen{ .order = true };
+    for (const auto &item : source.fragment->stack)
+      if (selective || !operation (item.params.name).unsafe_copy)
+        chosen.include.insert (item.id);
+    return chosen;
+  }
 };
+
+void
+_clear (desk &d)
+{
+  gtk::detach<clipboard> (d.window ());
+  d.changed ();
+}
 
 void
 _copy (const action_call &call, bool selective)
 {
-  auto *window = call.host.window ();
-  auto source = source_parts (call.host, call.photos);
-  auto done = [&d = call.host, id = call.photos.versions.front (),
-               source] (const part_selection &chosen, paste_mode)
+  auto &d = call.host;
+  try
     {
-      select_style (source, chosen);
-      gtk::attach<clipboard> (d.window (), id, source, chosen);
+      auto source = source_parts (d, call.photos);
+      if (source.fragment->stack.empty ())
+        throw std::invalid_argument (_ ("no edits to copy"));
+      const auto id = call.photos.versions.front ();
+      if (selective)
+        return select_parts (
+            GTK_WIDGET (d.window ()), source, { .order = true }, false,
+            [&d, id, source] (const part_selection &chosen, paste_mode)
+              {
+                select_style (source, chosen);
+                gtk::attach<clipboard> (d.window (), id, source, chosen);
+                d.changed ();
+              });
+      gtk::attach<clipboard> (d.window (), id, std::move (source));
       d.changed ();
-    };
-  if (selective)
-    return select_parts (GTK_WIDGET (window), source, { .order = true }, false,
-                         done);
-  part_selection chosen{ .order = true };
-  for (const auto &item : source.fragment->stack)
-    if (!operation (item.params.name).unsafe_copy)
-      chosen.include.insert (item.id);
-  done (chosen, paste_mode::append);
+    }
+  catch (...)
+    {
+      _clear (d);
+      throw;
+    }
 }
 
 void
@@ -54,11 +81,14 @@ _paste (const action_call &call, bool selective)
 {
   auto &d = call.host;
   const auto &copy = present (gtk::attached<clipboard> (d.window ()));
+  const auto selection = copy.parts (selective);
+  if (selection.include.empty ())
+    return;
   auto photos = call.photos;
   std::erase (photos.versions, copy.origin);
   const auto targets = freeze_style_targets (d.store (), photos);
   if (selective)
-    select_parts (GTK_WIDGET (d.window ()), copy.source, copy.selection, true,
+    select_parts (GTK_WIDGET (d.window ()), copy.source, selection, true,
                   [&d, targets, copy] (const auto &chosen, paste_mode mode)
                     {
                       apply_parts (
@@ -70,7 +100,7 @@ _paste (const action_call &call, bool selective)
                     });
   else
     apply_parts (d, targets,
-                 std::array{ select_style (copy.source, copy.selection) },
+                 std::array{ select_style (copy.source, selection) },
                  paste_mode::append);
 }
 
@@ -339,11 +369,7 @@ _build (desk &d)
                for (const auto &[button, action] : buttons)
                  gtk_widget_set_sensitive (button, action->enabled (call));
              },
-           [&d]
-             {
-               gtk::detach<clipboard> (d.window ());
-               d.changed ();
-             } };
+           [&d] { _clear (d); } };
 }
 }
 namespace parts
