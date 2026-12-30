@@ -49,21 +49,36 @@ struct preset_row
 struct preset_rows
 {
   std::vector<preset_row> choices;
-  std::vector<std::string> names;
-  std::string active;
   bool personal = false;
+  const preset_row *selected () const;
+  void select (const preset_entry *prior);
 };
 
 preset_rows module_choices (catalog_store &store, const module_presets &input,
                             const revision_resources &resources, bool wheel);
-std::vector<preset_row>
-color_choices (catalog_store &store, std::string_view panel, const edit &root);
+preset_rows color_choices (catalog_store &store, std::string_view panel,
+                           const edit &root);
 
+class work_queue;
+bool reading_presets (GtkWidget *receiver);
+void clear_preset_focus (GtkWidget *receiver);
+void remember_preset (GtkWidget *receiver, recipe_name choice);
+recipe_name last_preset (GtkWidget *receiver, catalog_store &store);
+void focus_preset (GtkWidget *receiver, catalog_store &store,
+                   work_queue *workers,
+                   std::function<recipe_name (catalog_store &)> match);
+struct color_panel;
+using preset_target = std::variant<instance_id, const color_panel *>;
 std::string update_preset_label (const std::string &name);
 void edit_preset (GtkWidget *receiver, catalog_store &store,
-                  const valid_edit &root, instance_id target,
+                  const valid_edit &root, preset_target target,
                   const revision_resources &resources,
-                  const std::string &name = {}, bool ask = true);
+                  const std::string &name = {}, bool ask = true,
+                  std::function<void (const std::string &)> saved = {});
+void update_preset (GtkWidget *receiver, catalog_store &store,
+                    const valid_edit &root, preset_target target,
+                    const revision_resources &resources,
+                    const std::string &name, bool ask);
 void manage_presets (GtkWidget *receiver, catalog_store &store,
                      const std::string &operation,
                      std::function<void (const std::string &)> edit,

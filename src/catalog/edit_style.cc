@@ -110,6 +110,16 @@ save_color_preset (catalog_store &store, std::string_view panel,
                    std::string_view name, const color_preset &preset,
                    const recipe_options &options, std::string_view replace)
 {
+  catalog_write tx (store);
+  save_color_preset (tx, panel, name, preset, options, replace);
+  tx.commit ();
+}
+
+void
+save_color_preset (catalog_write &tx, std::string_view panel,
+                   std::string_view name, const color_preset &preset,
+                   const recipe_options &options, std::string_view replace)
+{
   _check_panel (panel, preset.colors);
   const auto &[input, working, output] = preset.colors;
   revision_resources used;
@@ -122,10 +132,8 @@ save_color_preset (catalog_store &store, std::string_view panel,
           throw std::invalid_argument ("missing color profile");
         used.assets.insert (*asset);
       }
-  catalog_write tx (store);
   catalog_detail::store_recipe (tx, panel, name, encode_colors (preset.colors),
                                 used, options, replace);
-  tx.commit ();
 }
 
 color_preset

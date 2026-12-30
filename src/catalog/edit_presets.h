@@ -13,6 +13,20 @@
 
 namespace dt
 {
+std::optional<style_id> preset_id (catalog_store &store,
+                                   std::string_view operation,
+                                   std::string_view name);
+[[nodiscard]] bool remove_preset (catalog_write &tx,
+                                  std::string_view operation, style_id id);
+void save_preset (catalog_write &tx, std::string_view name,
+                  const partial_settings &preset,
+                  const revision_resources &resources,
+                  const recipe_options &options,
+                  std::string_view replace = {});
+void save_color_preset (catalog_write &tx, std::string_view panel,
+                        std::string_view name, const color_preset &preset,
+                        const recipe_options &options,
+                        std::string_view replace = {});
 void check_preset_condition (const fact_condition &condition);
 bool matches_preset (std::span<const fact_condition> conditions,
                      const metadata_fields &facts);

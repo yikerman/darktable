@@ -7,8 +7,11 @@
 
 #include "ui/gui/presets.hpp"
 #include "catalog/catalog_facts.h"
+#include "core/work_queue.h"
+#include "runtime/photo.h"
 #include "ui/gtk_ffi.hpp"
 #include "ui/gui/desktop/input.h"
+#include "ui/panels/color_boundary.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -110,14 +113,15 @@ module_choices (catalog_store &store, const module_presets &input,
                 const revision_resources &resources, bool wheel)
 {
   preset_rows rows;
-  auto &[choices, names, active, has_personal] = rows;
+  auto &choices = rows.choices;
   const auto &root = input.root;
   const auto id = input.id;
   const auto &initial = input.initial;
   const auto *item = find_instance (*root, id);
   const auto facts = read_metadata (store, root->source);
 
-  names = matching_presets (store, item->params.name, facts, &has_personal);
+  const auto names
+      = matching_presets (store, item->params.name, facts, &rows.personal);
   const auto &spec = operation (item->params.name);
   const auto chosen = workflow (store);
 
@@ -178,8 +182,6 @@ module_choices (catalog_store &store, const module_presets &input,
       auto current = load_preset (store, spec.name, name);
       const auto after = apply_preset (*root, id, current);
       const bool selected = match && after && **after == *root;
-      if (selected)
-        active = name;
       choices.push_back ({ { caption (name, current), {}, selected },
                            { name, std::move (current) } });
     }
@@ -187,36 +189,190 @@ module_choices (catalog_store &store, const module_presets &input,
   const auto commands = choices.size ();
   auto separator = choices.begin () + personal;
   if (!input.first)
-    {
-      separator = std::rotate (choices.begin (), separator, choices.end ());
-      // the last matching radio item owns the menu's edit actions
-      if (std::ranges::any_of (
-              separator, choices.end (), [] (const preset_row &entry)
-                { return entry.menu.selected.value_or (false); }))
-        active.clear ();
-    }
+    separator = std::rotate (choices.begin (), separator, choices.end ());
   if (personal && commands > personal)
     separator->menu.section = true;
 
   return rows;
 }
 
-std::vector<preset_row>
+const preset_row *
+preset_rows::selected () const
+{
+  const auto it
+      = std::ranges::find_last_if (choices, [] (const preset_row &row)
+                                     { return row.menu.selected == true; })
+            .begin ();
+  return it == choices.end () ? nullptr : &*it;
+}
+
+void
+preset_rows::select (const preset_entry *prior)
+{
+  if (!prior)
+    return;
+  const auto it = std::ranges::find (choices, *prior, &preset_row::entry);
+  if (it != choices.end ())
+    for (auto &row : choices)
+      row.menu.selected = &row == &*it;
+}
+
+preset_rows
 color_choices (catalog_store &store, std::string_view panel, const edit &root)
 {
-  std::vector<preset_row> choices;
-  for (const auto &[name, colors] : color_presets (store, panel))
+  preset_rows rows;
+  const auto names = matching_presets (
+      store, panel, read_metadata (store, root.source), &rows.personal);
+  const auto initial = initial_color (root.input);
+  const auto defaults = resolve_color_preset (panel, {}, initial);
+  for (const auto &[name, saved] : color_presets (store, panel))
     {
+      if (!std::ranges::binary_search (names, name))
+        continue;
+      const auto colors = resolve_color_preset (panel, saved, initial);
       const bool selected
           = (!colors.input || colors.input == root.color)
             && (!colors.working || colors.working == root.working)
             && (!colors.output
                 || colors.output
                        == output_color{ root.output, root.output_profile });
-      choices.push_back ({ { name, {}, selected }, { name, colors } });
+      auto label = name;
+      if (colors == defaults)
+        label += std::string (" ") + _ ("(default)");
+      rows.choices.push_back (
+          { { std::move (label), {}, selected }, { name, saved } });
     }
-  _prepare (std::span (choices), false, &preset_row::menu);
-  return choices;
+  _prepare (std::span (rows.choices), false, &preset_row::menu);
+  return rows;
+}
+
+namespace
+{
+// focus captures the edit before a possible reset. the newest successful
+// match wins, independently of the order in which the readers finish
+struct recent_presets
+{
+  struct observation
+  {
+    std::function<recipe_name (catalog_store &)> match;
+    job<recipe_name> reading;
+    bool
+    busy () const
+    {
+      const auto status = reading.status ();
+      return status == job_status::accepted || status == job_status::running;
+    }
+  };
+
+  recipe_name last{};
+  std::vector<observation> pending{};
+  gtk::wakeup ready{ [this] { resolve (nullptr); } };
+
+  void
+  clear ()
+  {
+    for (auto &item : pending)
+      item.reading.cancel ();
+    pending.clear ();
+  }
+  ~recent_presets () { clear (); }
+
+  void
+  resolve (catalog_store *menu)
+  {
+    while (!pending.empty ())
+      {
+        const auto status = pending.back ().reading.status ();
+        if (status == job_status::failed || status == job_status::canceled)
+          {
+            pending.pop_back ();
+            continue;
+          }
+        // a menu already needs a catalog read. never wait on a focus job
+        if (status != job_status::completed && !menu)
+          return;
+        auto item = std::move (pending.back ());
+        pending.pop_back ();
+        if (status != job_status::completed)
+          item.reading.cancel ();
+        auto choice = status == job_status::completed ? item.reading.get ()
+                                                      : item.match (*menu);
+        if (!choice.name.empty ())
+          {
+            last = std::move (choice);
+            clear ();
+          }
+      }
+  }
+};
+
+recent_presets &
+_recent (GtkWidget *receiver)
+{
+  auto *window = GTK_WINDOW (gtk_widget_get_root (receiver));
+  while (auto *parent = gtk_window_get_transient_for (window))
+    window = parent;
+  if (auto *recent = gtk::attached<recent_presets> (window))
+    return *recent;
+  return gtk::attach<recent_presets> (window);
+}
+}
+
+bool
+reading_presets (GtkWidget *receiver)
+{
+  if (!gtk_widget_get_root (receiver))
+    return false;
+  return std::ranges::any_of (_recent (receiver).pending,
+                              &recent_presets::observation::busy);
+}
+
+void
+clear_preset_focus (GtkWidget *receiver)
+{
+  if (gtk_widget_get_root (receiver))
+    _recent (receiver).clear ();
+}
+
+void
+remember_preset (GtkWidget *receiver, recipe_name choice)
+{
+  auto &recent = _recent (receiver);
+  recent.clear ();
+  recent.last = std::move (choice);
+}
+
+recipe_name
+last_preset (GtkWidget *receiver, catalog_store &store)
+{
+  auto &recent = _recent (receiver);
+  recent.resolve (&store);
+  return recent.last;
+}
+
+void
+focus_preset (GtkWidget *receiver, catalog_store &store, work_queue *workers,
+              std::function<recipe_name (catalog_store &)> match)
+{
+  if (!workers || store.file ().empty ())
+    {
+      auto choice = match (store);
+      if (!choice.name.empty ())
+        remember_preset (receiver, std::move (choice));
+      return;
+    }
+  auto &recent = _recent (receiver);
+  auto reading = workers->submit (
+      [path = store.file (), match] (std::stop_token stop)
+        {
+          check_canceled (stop);
+          auto reader = catalog_store::read_only (path);
+          check_canceled (stop);
+          return match (reader);
+        },
+      recent.ready.remote ());
+  if (reading)
+    recent.pending.push_back ({ std::move (match), std::move (*reading) });
 }
 
 std::string
@@ -253,10 +409,18 @@ recipe_check (GtkBox *box, const char *label, bool active)
   return button;
 }
 
+namespace
+{
+struct submission
+{
+  std::string overwrite;
+  std::function<void ()> write;
+};
+
 GtkWidget *
-recipe_dialog (GtkWidget *receiver, const char *title, GtkBox *content,
-               const char *accept, std::function<void ()> submit,
-               menu_action alternative)
+_dialog (GtkWidget *receiver, const char *title, GtkBox *content,
+         const char *accept, std::function<submission ()> submit,
+         menu_action alternative = {})
 {
   auto *window = GTK_WINDOW (gtk_window_new ());
   gtk_window_set_transient_for (window,
@@ -289,29 +453,47 @@ recipe_dialog (GtkWidget *receiver, const char *title, GtkBox *content,
   gtk_box_append (GTK_BOX (buttons), cancel);
   links.push_back (gtk::connect (cancel, "clicked",
                                  [window] { gtk_window_destroy (window); }));
-  const auto add = [&] (const char *label, std::function<void ()> run)
+  const auto add
+      = [&] (const char *label, std::function<submission ()> prepare)
     {
       auto *button = gtk_button_new_with_label (label);
       gtk_box_append (GTK_BOX (buttons), button);
-      links.push_back (gtk::connect (button, "clicked",
-                                     [window, feedback, run = std::move (run)]
-                                       {
-                                         const auto hold = gtk::hold (window);
-                                         try
-                                           {
-                                             run ();
-                                             gtk_window_destroy (window);
-                                           }
-                                         catch (const std::exception &e)
-                                           {
-                                             gtk_label_set_text (feedback,
-                                                                 e.what ());
-                                           }
-                                       }));
+      links.push_back (gtk::connect (
+          button, "clicked",
+          [window, feedback, prepare = std::move (prepare)]
+            {
+              try
+                {
+                  auto [collision, write] = prepare ();
+                  auto save = [window, feedback, write = std::move (write)]
+                    {
+                      const auto hold = gtk::hold (window);
+                      try
+                        {
+                          write ();
+                          gtk_window_destroy (window);
+                        }
+                      catch (const std::exception &e)
+                        {
+                          gtk_label_set_text (feedback, e.what ());
+                        }
+                    };
+                  if (collision.empty ())
+                    save ();
+                  else
+                    confirm (GTK_WIDGET (window), _ ("overwrite preset?"),
+                             collision.c_str (), std::move (save));
+                }
+              catch (const std::exception &e)
+                {
+                  gtk_label_set_text (feedback, e.what ());
+                }
+            }));
       return button;
     };
   if (alternative.activate)
-    add (alternative.label.c_str (), std::move (alternative.activate));
+    add (alternative.label.c_str (), [run = std::move (alternative.activate)]
+           { return submission{ {}, run }; });
   gtk_window_set_default_widget (window, add (accept, std::move (submit)));
   bind_input (GTK_WIDGET (window), { .key =
                                          [window] (guint key, GdkModifierType)
@@ -324,6 +506,17 @@ recipe_dialog (GtkWidget *receiver, const char *title, GtkBox *content,
                                      .capture = true });
   gtk_window_present (window);
   return GTK_WIDGET (window);
+}
+}
+
+GtkWidget *
+recipe_dialog (GtkWidget *receiver, const char *title, GtkBox *content,
+               const char *accept, std::function<void ()> submit,
+               menu_action alternative)
+{
+  return _dialog (
+      receiver, title, content, accept, [submit = std::move (submit)]
+        { return submission{ {}, submit }; }, std::move (alternative));
 }
 
 namespace
@@ -413,13 +606,59 @@ recipe_criteria (GtkBox *box, const std::vector<fact_condition> &conditions)
     };
 }
 
-void
-delete_preset (GtkWidget *receiver, catalog_store &store, recipe_name recipe,
-               bool ask, std::function<void ()> changed)
+static std::string
+_operation (const valid_edit &root, preset_target target)
 {
-  auto erase = [&store, recipe, changed]
+  if (auto *id = std::get_if<instance_id> (&target))
+    return present (find_instance (*root, *id)).params.name;
+  return std::get<const color_panel *> (target)->name;
+}
+
+static color_change
+_capture (std::string_view panel, const edit &root)
+{
+  if (panel == input_color_panel)
+    return { .input = root.color, .working = root.working };
+  return { .output = output_color{ root.output, root.output_profile } };
+}
+
+static void
+_save (GtkWidget *receiver, catalog_store &store, const std::string &operation,
+       const preset_entry &entry, const revision_resources &owned,
+       const recipe_options &options, std::optional<style_id> source,
+       std::optional<style_id> overwritten = {})
+{
+  catalog_write tx (store);
+  for (auto id : { source, overwritten })
+    if (id && !remove_preset (tx, operation, *id))
+      throw std::invalid_argument (_ ("preset has changed"));
+  if (const auto *colors = std::get_if<color_change> (&entry.value))
+    save_color_preset (tx, operation, entry.name, { *colors, owned.assets },
+                       options);
+  else
+    save_preset (tx, entry.name, std::get<partial_settings> (entry.value),
+                 owned, options);
+  tx.commit ();
+  remember_preset (receiver, { operation, entry.name });
+}
+
+static void
+_delete_preset (GtkWidget *receiver, catalog_store &store, recipe_name recipe,
+                std::optional<style_id> source, bool ask,
+                std::function<void ()> changed)
+{
+  const auto id = preset_id (store, recipe.operation, recipe.name);
+  if (!id || (source && id->value != source->value))
+    return;
+  auto erase = [&store, receiver, recipe, id = *id, changed]
     {
-      remove_style (store, recipe.name, recipe.operation);
+      catalog_write tx (store);
+      const bool removed = remove_preset (tx, recipe.operation, id);
+      tx.commit ();
+      auto &last = _recent (receiver).last;
+      if (removed && last.operation == recipe.operation
+          && last.name == recipe.name)
+        last = {};
       if (changed)
         changed ();
     };
@@ -429,31 +668,102 @@ delete_preset (GtkWidget *receiver, catalog_store &store, recipe_name recipe,
     erase ();
 }
 
+void
+delete_preset (GtkWidget *receiver, catalog_store &store, recipe_name recipe,
+               bool ask, std::function<void ()> changed)
+{
+  _delete_preset (receiver, store, std::move (recipe), {}, ask,
+                  std::move (changed));
+}
+
+void
+update_preset (GtkWidget *receiver, catalog_store &store,
+               const valid_edit &root, preset_target target,
+               const revision_resources &resources, const std::string &name,
+               bool ask)
+{
+  const auto operation = _operation (root, target);
+  const auto id = preset_id (store, operation, name);
+  if (!id)
+    return;
+  preset_entry entry{ name, color_change{} };
+  if (const auto *instance = std::get_if<instance_id> (&target))
+    {
+      const auto previous = load_preset (store, operation, name);
+      entry.value = capture_preset (root, *instance, previous.keys,
+                                    previous.blend.has_value ());
+    }
+  else
+    {
+      auto colors = _capture (operation, *root);
+      const auto old = load_color_preset (store, operation, name).colors;
+      if (old != color_change{})
+        {
+          if (!old.input)
+            colors.input.reset ();
+          if (!old.working)
+            colors.working.reset ();
+        }
+      entry.value = colors;
+    }
+  auto save = [=, &store, entry = std::move (entry),
+               options = recipe_settings (store, operation, name)]
+    { _save (receiver, store, operation, entry, resources, options, id); };
+  if (ask)
+    confirm (receiver, _ ("update preset?"), name.c_str (), save);
+  else
+    save ();
+}
+
 static void
 _edit (GtkWidget *receiver, catalog_store &store, recipe_name recipe, bool ask,
        std::function<void ()> changed, std::optional<valid_edit> root = {},
-       instance_id target = {}, const revision_resources &resources = {})
+       instance_id target = {}, const revision_resources &resources = {},
+       std::function<void (const std::string &)> saved = {})
 {
-  const auto &spec = operation (recipe.operation);
   const auto &name = recipe.name;
-  const auto options = name.empty ()
-                           ? recipe_options{}
-                           : recipe_settings (store, spec.name, name);
+  const auto &op = recipe.operation;
+  const auto source
+      = name.empty () ? std::nullopt : preset_id (store, op, name);
+  const auto options
+      = name.empty () ? recipe_options{} : recipe_settings (store, op, name);
   revision_resources owned;
-  const auto old
-      = name.empty ()
-            ? std::nullopt
-            : std::optional (load_preset (store, spec.name, name, &owned));
+  std::optional<partial_settings> old;
+  color_change colors;
+  const bool color = color_panel_name (op);
+  if (source)
+    {
+      if (color)
+        {
+          auto previous = load_color_preset (store, op, name);
+          colors = previous.colors;
+          owned.assets = std::move (previous.profiles);
+        }
+      else
+        old = load_preset (store, op, name, &owned);
+    }
   owned.assets.insert_range (resources.assets);
-  owned.revisions.insert_range (resources.revisions);
-  owned.originals.insert_range (resources.originals);
+  if (!color)
+    {
+      owned.revisions.insert_range (resources.revisions);
+      owned.originals.insert_range (resources.originals);
+    }
   auto *box = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 5));
   auto *title = recipe_entry (box, _ ("preset name"), name);
   auto *description
       = recipe_entry (box, _ ("description"), options.description);
-  auto *enabled = recipe_check (
-      box, _ ("module enabled"),
-      old ? old->enabled : present (find_instance (**root, target)).enabled);
+  GtkCheckButton *reset = nullptr, *enabled = nullptr;
+  if (color)
+    {
+      reset = recipe_check (
+          box, _ ("reset all module parameters to their default values"),
+          source && colors == color_change{});
+      gtk_widget_set_sensitive (GTK_WIDGET (reset), root.has_value ());
+    }
+  else
+    enabled = recipe_check (
+        box, _ ("module enabled"),
+        old ? old->enabled : present (find_instance (**root, target)).enabled);
   auto *automatic = recipe_check (
       box, _ ("auto apply this preset to matching images"), options.automatic);
   auto *filter
@@ -469,17 +779,22 @@ _edit (GtkWidget *receiver, catalog_store &store, recipe_name recipe, bool ask,
                              options.automatic || options.matching_only);
   gtk_box_append (box, conditions);
   GtkCheckButton *blend = nullptr;
-  if (root ? spec.formats ((*root)->input.kind).reads == picture::rgb
-                 && spec.preserves_frame ()
-           : old->blend.has_value ())
-    blend = recipe_check (box, _ ("blending and masks"),
-                          !old || old->blend.has_value ());
   std::vector<std::pair<std::string, GtkCheckButton *>> fields;
-  for (const auto &field : spec.fields)
-    fields.emplace_back (
-        field.key,
-        recipe_check (box, _ (field.label),
-                      !old || std::ranges::contains (old->keys, field.key)));
+  if (!color)
+    {
+      const auto &spec = operation (op);
+      if (root ? spec.formats ((*root)->input.kind).reads == picture::rgb
+                     && spec.preserves_frame ()
+               : old->blend.has_value ())
+        blend = recipe_check (box, _ ("blending and masks"),
+                              !old || old->blend.has_value ());
+      for (const auto &field : spec.fields)
+        fields.emplace_back (
+            field.key,
+            recipe_check (
+                box, _ (field.label),
+                !old || std::ranges::contains (old->keys, field.key)));
+    }
   auto &links = gtk::attach<gtk::connections> (box);
   for (auto *toggle : { automatic, filter })
     links.push_back (
@@ -491,7 +806,7 @@ _edit (GtkWidget *receiver, catalog_store &store, recipe_name recipe, bool ask,
                               gtk_check_button_get_active (automatic)
                                   || gtk_check_button_get_active (filter));
                         }));
-  if (old)
+  if (source)
     {
       auto *bar = GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6));
       gtk_box_append (box, GTK_WIDGET (bar));
@@ -504,21 +819,21 @@ _edit (GtkWidget *receiver, catalog_store &store, recipe_name recipe, bool ask,
             { export_recipes_dialog (send, store, { recipe }); }));
       links.push_back (gtk::connect (
           remove, "clicked",
-          [remove, &store, recipe, ask, changed]
+          [remove, &store, recipe, source, ask, changed]
             {
-              delete_preset (remove, store, recipe, ask,
-                             [remove, changed]
-                               {
-                                 gtk_window_destroy (GTK_WINDOW (
-                                     gtk_widget_get_root (remove)));
-                                 if (changed)
-                                   changed ();
-                               });
+              _delete_preset (remove, store, recipe, source, ask,
+                              [remove, changed]
+                                {
+                                  gtk_window_destroy (GTK_WINDOW (
+                                      gtk_widget_get_root (remove)));
+                                  if (changed)
+                                    changed ();
+                                });
             }));
     }
   auto *duplicate
-      = old ? recipe_check (box, _ ("create duplicate"), false) : nullptr;
-  recipe_dialog (
+      = source ? recipe_check (box, _ ("create duplicate"), false) : nullptr;
+  _dialog (
       receiver, _ ("edit preset"), box, _ ("save"),
       [=, &store, owned = std::move (owned)]
         {
@@ -532,37 +847,64 @@ _edit (GtkWidget *receiver, catalog_store &store, recipe_name recipe, bool ask,
             throw std::invalid_argument (_ ("enter an integer priority"));
           next.rank = std::int64_t (*rank);
           next.conditions = criteria ();
-          std::vector<std::string> keys;
-          for (const auto &[key, button] : fields)
-            if (gtk_check_button_get_active (button))
-              keys.push_back (key);
-          const bool masks = blend && gtk_check_button_get_active (blend);
-          auto choice
-              = old ? *old : capture_preset (*root, target, keys, masks);
-          choice.enabled = gtk_check_button_get_active (enabled);
-          choice.keys = std::move (keys);
-          if (!masks)
-            choice.blend.reset ();
-          else if (!choice.blend)
-            choice.blend
-                = capture_preset (*root, target, choice.keys, true).blend;
-          save_preset (
-              store, gtk_editable_get_text (title), choice, owned, next,
-              duplicate && gtk_check_button_get_active (duplicate) ? ""
-                                                                   : name);
-          if (changed)
-            changed ();
+          const std::string label = gtk_editable_get_text (title);
+          if (label.empty () || label == _ ("new preset"))
+            throw std::invalid_argument (_ ("please give preset a name"));
+          const auto replace
+              = duplicate && gtk_check_button_get_active (duplicate)
+                    ? std::nullopt
+                    : source;
+          const auto conflict = replace && name == label
+                                    ? std::nullopt
+                                    : preset_id (store, op, label);
+          preset_entry entry{ label, colors };
+          if (reset)
+            {
+              if (gtk_check_button_get_active (reset))
+                entry.value = color_change{};
+              else if (colors == color_change{})
+                entry.value = _capture (op, **root);
+            }
+          else
+            {
+              std::vector<std::string> keys;
+              for (const auto &[key, button] : fields)
+                if (gtk_check_button_get_active (button))
+                  keys.push_back (key);
+              const bool masks = blend && gtk_check_button_get_active (blend);
+              auto choice
+                  = old ? *old : capture_preset (*root, target, keys, masks);
+              choice.enabled = gtk_check_button_get_active (enabled);
+              choice.keys = std::move (keys);
+              if (!masks)
+                choice.blend.reset ();
+              else if (!choice.blend)
+                choice.blend
+                    = capture_preset (*root, target, choice.keys, true).blend;
+              entry.value = std::move (choice);
+            }
+          return submission{ conflict ? label : "",
+                             [=, &store, entry = std::move (entry)]
+                               {
+                                 _save (receiver, store, op, entry, owned,
+                                        next, replace, conflict);
+                                 if (saved)
+                                   saved (entry.name);
+                                 if (changed)
+                                   changed ();
+                               } };
         });
 }
 
 void
 edit_preset (GtkWidget *receiver, catalog_store &store, const valid_edit &root,
-             instance_id target, const revision_resources &resources,
-             const std::string &name, bool ask)
+             preset_target target, const revision_resources &resources,
+             const std::string &name, bool ask,
+             std::function<void (const std::string &)> saved)
 {
-  const auto &item = present (find_instance (*root, target));
-  _edit (receiver, store, { item.params.name, name }, ask, {}, root, target,
-         resources);
+  const auto *id = std::get_if<instance_id> (&target);
+  _edit (receiver, store, { _operation (root, target), name }, ask, {}, root,
+         id ? *id : instance_id{}, resources, std::move (saved));
 }
 
 namespace
@@ -729,9 +1071,7 @@ struct preset_list
   show ()
   {
     const auto *key = selected ();
-    gtk_widget_set_sensitive (edit,
-                              key && key->operation != input_color_panel
-                                  && key->operation != output_color_panel);
+    gtk_widget_set_sensitive (edit, key != nullptr);
     gtk_widget_set_sensitive (remove, key != nullptr);
     gtk_widget_set_sensitive (send, !personal.empty ());
   }

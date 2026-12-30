@@ -26,6 +26,26 @@ _value (const auto &value)
 
 }
 
+std::optional<style_id>
+preset_id (catalog_store &store, std::string_view operation,
+           std::string_view name)
+{
+  statement row (store, "SELECT id FROM styles WHERE operation=? AND name=?",
+                 operation, name);
+  if (!row.step ())
+    return {};
+  return style_id{ row.integer (0) };
+}
+
+bool
+remove_preset (catalog_write &tx, std::string_view operation, style_id id)
+{
+  return statement (tx, "DELETE FROM styles WHERE operation=? AND id=?",
+                    operation, id.value)
+             .run ()
+         != 0;
+}
+
 void
 check_preset_condition (const fact_condition &c)
 {
@@ -139,12 +159,21 @@ save_preset (catalog_store &store, std::string_view name,
              const revision_resources &resources,
              const recipe_options &options, std::string_view replace)
 {
+  catalog_write tx (store);
+  save_preset (tx, name, preset, resources, options, replace);
+  tx.commit ();
+}
+
+void
+save_preset (catalog_write &tx, std::string_view name,
+             const partial_settings &preset,
+             const revision_resources &resources,
+             const recipe_options &options, std::string_view replace)
+{
   const auto bytes = encode_settings (preset);
   const auto owned = resolve_preset (preset, resources);
-  catalog_write tx (store);
   catalog_detail::store_recipe (tx, preset.values.name, name, bytes, owned,
                                 options, replace);
-  tx.commit ();
 }
 
 partial_settings

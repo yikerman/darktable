@@ -147,7 +147,8 @@ struct panel_desk
                  [] (GtkWidget *w)
                    {
                      return !g_strcmp0 (gtk_widget_get_tooltip_text (w),
-                                        "reset parameters");
+                                        "reset parameters\nctrl+click to "
+                                        "reapply any automatic presets");
                    });
     check (reset && gtk_widget_get_mapped (reset)
            && gtk_widget_get_focusable (reset));
@@ -670,6 +671,12 @@ _sensors (const cases::profile &paths)
     d.choose ("input profile", "linear ProPhoto RGB");
     d.choose ("working profile", "linear Rec709 RGB");
     check (d.panels->reset (input_colors));
+    check (d.now ().color.profile == DT_COLORSPACE_LIN_REC709
+           && d.now ().working == DT_COLORSPACE_LIN_REC2020);
+    save_color_preset (d.store, input_color_panel, "target defaults", {});
+    d.choose ("input profile", "linear ProPhoto RGB");
+    d.choose ("working profile", "linear Rec709 RGB");
+    d.panels->preset (input_colors, "target defaults");
     check (d.now ().color.profile == DT_COLORSPACE_LIN_REC709
            && d.now ().working == DT_COLORSPACE_LIN_REC2020);
   }

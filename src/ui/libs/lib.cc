@@ -7,6 +7,7 @@
 
 #include "ir/prepare.h"
 #include "runtime/analysis.h"
+#include "runtime/photo.h"
 #include "ui/dtgtk/paint.hpp"
 #include "ui/gtk_ffi.hpp"
 #include "ui/gui/desktop/curve.h"
@@ -240,7 +241,6 @@ struct panel_stack::state : std::enable_shared_from_this<state>
   std::optional<history_panel> timeline;
   std::vector<row> rows;
   slider_profile sliders;
-  recipe_name last_preset;
   std::optional<color_document> document;
   std::vector<color_row> colors;
   GtkBox *page = nullptr;
@@ -256,6 +256,7 @@ struct panel_stack::state : std::enable_shared_from_this<state>
     apply_revision change;
     revision_resources resources;
     std::function<void (edit_session::snapshot)> preview;
+    std::optional<std::pair<instance_id, preset_entry>> selection{};
   };
   std::optional<job<application>> loading;
   gtk::wakeup loaded{ [this]
@@ -442,6 +443,7 @@ struct panel_stack::state : std::enable_shared_from_this<state>
   unbind ()
   {
     cancel_steps ();
+    clear_preset_focus (root);
     ++generation;
     publish ({});
     for (auto &r : rows)
@@ -645,7 +647,7 @@ struct panel_stack::state : std::enable_shared_from_this<state>
   cancel_recipe ()
   {
     cursor.reset ();
-    if (navigating || parked)
+    if (navigating || parked || deferred)
       cancel_steps ();
     if (loading)
       loading->cancel ();
@@ -676,6 +678,15 @@ struct panel_stack::state : std::enable_shared_from_this<state>
       }
     const auto result
         = context.actions.send (context.editor.id (), std::move (item.change));
+    if (attached && result != action_result::rejected && item.selection)
+      {
+        auto &[id, entry] = *item.selection;
+        if (!entry.builtin)
+          remember_preset (
+              root, { std::get<partial_settings> (entry.value).values.name,
+                      entry.name });
+        cursor.emplace (id, context.editor.current (), std::move (entry));
+      }
     return result == action_result::changed
            || (accept_unchanged && result == action_result::unchanged);
   }
@@ -709,13 +720,16 @@ struct panel_stack::state : std::enable_shared_from_this<state>
 
   bool
   apply_recipe (valid_edit next, revision_resources resources,
-                std::function<void (edit_session::snapshot)> preview = {})
+                std::function<void (edit_session::snapshot)> preview = {},
+                std::optional<std::pair<instance_id, preset_entry>> selection
+                = {})
   {
     cancel_recipe ();
     omit_pinned (resources, image->document.resources);
     application item{ { context.editor.current (), std::move (next) },
                       std::move (resources),
-                      std::move (preview) };
+                      std::move (preview),
+                      std::move (selection) };
     if (std::ranges::all_of (item.resources.originals, [] (const auto &entry)
                                { return entry.second.has_value (); }))
       return install (std::move (item));
@@ -755,10 +769,13 @@ struct panel_stack::state : std::enable_shared_from_this<state>
 
   bool
   preset (instance_id id, const partial_settings &choice, std::string name,
-          revision_resources resources = {}, bool preview = false)
+          revision_resources resources = {}, bool preview = false,
+          bool builtin = false)
   {
-    return apply_recipe (configured (id, choice, std::move (name)),
-                         std::move (resources), preview ? compare : nullptr);
+    return apply_recipe (
+        configured (id, choice, name), std::move (resources),
+        preview ? compare : nullptr,
+        std::pair{ id, preset_entry{ name, choice, builtin } });
   }
 
   bool
@@ -770,12 +787,7 @@ struct panel_stack::state : std::enable_shared_from_this<state>
     revision_resources resources;
     const auto choice
         = load_preset (store, item->params.name, name, &resources);
-    const auto operation = item->params.name;
-    const bool applied
-        = preset (id, choice, name, std::move (resources), preview);
-    if (applied && !preview)
-      last_preset = { operation, name };
-    return applied;
+    return preset (id, choice, name, std::move (resources), preview);
   }
 
   bool
@@ -841,36 +853,6 @@ struct panel_stack::state : std::enable_shared_from_this<state>
                                : option.initial;
   }
 
-  void
-  edit_personal (instance_id id, const std::string &name = {})
-  {
-    edit_preset (
-        find (id)->menu, store, checked (context.editor.with_instance (id)),
-        id, image->document.resources, name, preference (ask_delete_preset));
-  }
-
-  void
-  update_personal (instance_id id, const std::string &name)
-  {
-    const auto operation = context.find (id)->params.name;
-    const auto previous = load_preset (store, operation, name);
-    const auto next
-        = capture_preset (checked (context.editor.with_instance (id)), id,
-                          previous.keys, previous.blend.has_value ());
-    auto save = run (
-        [operation, name, next] (state &s)
-          {
-            save_preset (s.store, name, next, s.image->document.resources,
-                         recipe_settings (s.store, operation, name), name);
-          });
-    if (preference (ask_delete_preset))
-      confirm (find (id)->menu, _ ("update preset?"), name.c_str (), save);
-    else
-      save ();
-  }
-
-  using preset_target = std::variant<instance_id, const color_panel *>;
-
   struct movement
   {
     preset_target target;
@@ -904,19 +886,6 @@ struct panel_stack::state : std::enable_shared_from_this<state>
                : nullptr;
   }
 
-  static const preset_entry *
-  mark (std::span<preset_row> rows, const preset_entry *prior)
-  {
-    if (!prior)
-      return nullptr;
-    const auto it = std::ranges::find (rows, *prior, &preset_row::entry);
-    if (it == rows.end ())
-      return nullptr;
-    for (auto &row : rows)
-      row.menu.selected = &row == &*it;
-    return &it->entry;
-  }
-
   struct navigation
   {
     movement step;
@@ -925,6 +894,7 @@ struct panel_stack::state : std::enable_shared_from_this<state>
   };
   std::optional<navigation> navigating;
   std::optional<valid_edit> parked;
+  action deferred;
   std::deque<movement> pending;
   gtk::wakeup navigated{ [this] { shared_from_this ()->finish_step (); } };
 
@@ -935,6 +905,7 @@ struct panel_stack::state : std::enable_shared_from_this<state>
       task->read.cancel ();
     parked.reset ();
     pending.clear ();
+    deferred = {};
   }
 
   std::optional<module_presets>
@@ -958,6 +929,45 @@ struct panel_stack::state : std::enable_shared_from_this<state>
                            preference (builtins_first) };
   }
 
+  void
+  remember_focus (preset_target target)
+  {
+    std::optional<module_presets> input;
+    revision_resources resources;
+    if (const auto *id = std::get_if<instance_id> (&target))
+      {
+        input = inputs (*id);
+        if (!input || !find_instance (*input->root, *id)->enabled)
+          return;
+        resources = image->document.resources;
+      }
+    std::optional<preset_entry> prior;
+    if (const auto *entry = remembered (target))
+      prior = *entry;
+    focus_preset (
+        root, store, context.workers,
+        [target, before = context.editor.current (), input = std::move (input),
+         resources = std::move (resources),
+         prior = std::move (prior)] (catalog_store &reader)
+          {
+            auto rows = input
+                            ? module_choices (reader, *input, resources, false)
+                            : color_choices (
+                                  reader,
+                                  std::get<const color_panel *> (target)->name,
+                                  *before);
+            rows.select (prior ? &*prior : nullptr);
+            const auto *row = rows.selected ();
+            if (!row || row->entry.builtin)
+              return recipe_name{};
+            const auto name
+                = input ? std::get<partial_settings> (row->entry.value)
+                              .values.name
+                        : std::get<const color_panel *> (target)->name;
+            return recipe_name{ name, row->entry.name };
+          });
+  }
+
   static neighbor
   read_step (catalog_store &reader, const movement &move,
              const valid_edit &before,
@@ -965,26 +975,22 @@ struct panel_stack::state : std::enable_shared_from_this<state>
              const revision_resources &resources,
              const std::optional<preset_entry> &prior, std::stop_token stop)
   {
-    auto rows
-        = input
-              ? module_choices (reader, *input, resources, true).choices
-              : color_choices (
-                    reader, std::get<const color_panel *> (move.target)->name,
-                    *before);
-    const auto count = std::ssize (rows);
+    auto rows = input ? module_choices (reader, *input, resources, true)
+                      : color_choices (
+                            reader,
+                            std::get<const color_panel *> (move.target)->name,
+                            *before);
+    const auto count = std::ssize (rows.choices);
     neighbor result{ {}, move.delta > 0 ? _ ("(last)") : _ ("(first)") };
     if (!count)
       return result;
-    mark (rows, prior ? &*prior : nullptr);
-    const auto active
-        = std::ranges::find_last_if (rows, [] (const preset_row &row)
-                                       { return row.menu.selected == true; })
-              .begin ();
-    const auto index = active == rows.end () ? (move.delta > 0 ? -1 : count)
-                                             : active - rows.begin ();
+    rows.select (prior ? &*prior : nullptr);
+    const auto *active = rows.selected ();
+    const auto index = active ? active - rows.choices.data ()
+                              : (move.delta > 0 ? -1 : count);
     const auto next
         = std::clamp<std::ptrdiff_t> (index + move.delta, 0, count - 1);
-    auto &[menu, entry] = rows[next];
+    auto &[menu, entry] = rows.choices[next];
     for (const auto &part : menu.path)
       result.caption += part + " | ";
     result.caption += menu.label;
@@ -1077,6 +1083,7 @@ struct panel_stack::state : std::enable_shared_from_this<state>
       {
         if (loading)
           cancel_recipe ();
+        deferred = {};
         pending.push_back (move);
         next_step ();
       }
@@ -1127,7 +1134,8 @@ struct panel_stack::state : std::enable_shared_from_this<state>
                               true))
                   return cancel_steps ();
                 if (!choice->builtin)
-                  last_preset = { settings.values.name, choice->name };
+                  remember_preset (root,
+                                   { settings.values.name, choice->name });
               }
             const auto *item = context.find (*id);
             if (!attached || !item)
@@ -1141,9 +1149,7 @@ struct panel_stack::state : std::enable_shared_from_this<state>
             if (!find (*panel))
               return cancel_steps ();
             if (result.choice)
-              present (document).change (
-                  std::get<color_change> (result.choice->value),
-                  result.resources.assets);
+              apply_color (*panel, *result.choice, result.resources.assets);
             if (!attached)
               return cancel_steps ();
             heading = _ (panel->label);
@@ -1171,6 +1177,150 @@ struct panel_stack::state : std::enable_shared_from_this<state>
       }
   }
 
+  void
+  edit_personal (preset_target target, GtkWidget *button,
+                 const std::string &name, bool update = false)
+  {
+    const auto *id = std::get_if<instance_id> (&target);
+    const auto current = id ? checked (context.editor.with_instance (*id))
+                            : context.editor.current ();
+    const auto ask = preference (ask_delete_preset);
+    if (update)
+      return update_preset (button, store, current, target,
+                            image->document.resources, name, ask);
+    edit_preset (
+        button, store, current, target, image->document.resources, name, ask,
+        run<const std::string &> (
+            [target, name] (state &s, const std::string &label)
+              {
+                if (const auto *previous = s.remembered (target);
+                    previous && !previous->builtin && previous->name == name)
+                  s.cursor->choice.name = label;
+              }));
+  }
+
+  action
+  preset_command (GtkWidget *button, auto fn)
+  {
+    return run (
+        [owner = gtk::weak (button), fn = std::move (fn)] (state &s)
+          {
+            if (!s.hooks.saving || !s.hooks.saving ())
+              return fn (s);
+            // the save can take an exclusive lock after this menu opened
+            s.deferred = s.run (
+                [owner, fn,
+                 before = s.context.editor.current ()] (state &bound)
+                  {
+                    if (owner && gtk_widget_get_mapped (owner.get ())
+                        && before == bound.context.editor.current ())
+                      fn (bound);
+                  });
+          });
+  }
+
+  std::vector<menu_action>
+  preset_menu (preset_target target, GtkWidget *button,
+               const std::string &operation, preset_rows entries)
+  {
+    const auto *selected = entries.selected ();
+    const auto active = selected && !selected->entry.builtin
+                            ? selected->entry.name
+                            : std::string{};
+    const auto last = last_preset (button, store);
+    const bool update
+        = last.operation == operation
+          && std::ranges::any_of (
+              entries.choices, [&] (const preset_row &row)
+                { return !row.entry.builtin && row.entry.name == last.name; });
+    const auto key = active.empty () && update ? last.name : active;
+    const auto expected
+        = key.empty () ? std::nullopt : preset_id (store, operation, key);
+    const auto on_row = [this, button, expected, operation, key] (auto action)
+      {
+        return preset_command (
+            button,
+            [=] (state &s)
+              {
+                const auto current = preset_id (s.store, operation, key);
+                if (current && expected && current->value == expected->value)
+                  action (s, key);
+              });
+      };
+    std::vector<menu_action> choices;
+    for (auto &[menu, entry] : entries.choices)
+      {
+        menu.activate = run (
+            [target, choice = std::move (entry)] (state &s)
+              {
+                if (const auto *id = std::get_if<instance_id> (&target))
+                  {
+                    if (choice.builtin)
+                      s.preset (*id, std::get<partial_settings> (choice.value),
+                                choice.name, {}, false, true);
+                    else
+                      s.preset (*id, choice.name);
+                  }
+                else
+                  s.preset (*std::get<const color_panel *> (target),
+                            choice.name);
+              });
+        choices.push_back (std::move (menu));
+      }
+    const auto commands = choices.size ();
+    if (!active.empty ())
+      {
+        choices.push_back (
+            { _ ("edit this preset..."),
+              on_row ([target, button] (state &s, const auto &name)
+                        { s.edit_personal (target, button, name); }) });
+        choices.push_back (
+            { _ ("delete this preset"),
+              on_row (
+                  [button, operation] (state &s, const auto &name)
+                    {
+                      delete_preset (button, s.store, { operation, name },
+                                     s.preference (ask_delete_preset));
+                    }) });
+      }
+    else
+      {
+        choices.push_back (
+            { _ ("store new preset..."),
+              run ([target, button] (state &s)
+                     { s.edit_personal (target, button, {}); }) });
+        if (update)
+          choices.push_back (
+              { update_preset_label (last.name),
+                on_row (
+                    [target, button] (state &s, const auto &name)
+                      { s.edit_personal (target, button, name, true); }) });
+      }
+    if (entries.personal)
+      choices.push_back (
+          { _ ("manage presets..."),
+            run (
+                [target, button, operation] (state &s)
+                  {
+                    std::function<void (const std::string &)> preview;
+                    if (const auto *id = std::get_if<instance_id> (&target);
+                        id && s.compare)
+                      preview = s.run<const std::string &> (
+                          [id = *id] (state &bound, const std::string &name)
+                            { bound.preset (id, name, true); });
+                    manage_presets (
+                        button, s.store, operation,
+                        s.run<const std::string &> (
+                            [target, button] (state &bound,
+                                              const std::string &name)
+                              { bound.edit_personal (target, button, name); }),
+                        std::move (preview), s.preference (ask_delete_preset));
+                  }) });
+    if (commands)
+      choices[commands].section = true;
+    return choices;
+  }
+
   GtkPopover *
   menu (instance_id id, int delta = 0)
   {
@@ -1186,81 +1336,11 @@ struct panel_stack::state : std::enable_shared_from_this<state>
     const auto *r = find (id);
     const auto &item = present (find_instance (*input->root, id));
     const auto &spec = operation (item.params.name);
-    auto [entries, names, active, has_personal]
+    auto entries
         = module_choices (store, *input, image->document.resources, false);
     if (item.enabled)
-      if (const auto *last = mark (entries, remembered (id)))
-        active = last->builtin ? "" : last->name;
-    std::vector<menu_action> choices;
-    for (auto &[menu, entry] : entries)
-      {
-        if (entry.builtin)
-          menu.activate = run (
-              [id, choice = std::move (entry)] (state &s)
-                {
-                  s.preset (id, std::get<partial_settings> (choice.value),
-                            choice.name);
-                });
-        else
-          menu.activate = run ([id, name = std::move (entry.name)] (state &s)
-                                 { s.preset (id, name); });
-        choices.push_back (std::move (menu));
-      }
-    const auto commands = choices.size ();
-    if (!active.empty ())
-      {
-        choices.push_back ({ _ ("edit this preset..."),
-                             run ([id, active] (state &s)
-                                    { s.edit_personal (id, active); }) });
-        choices.push_back (
-            { _ ("delete this preset"),
-              run (
-                  [id, active] (state &s)
-                    {
-                      delete_preset (
-                          s.find (id)->menu, s.store,
-                          { s.context.find (id)->params.name, active },
-                          s.preference (ask_delete_preset));
-                    }) });
-      }
-    else
-      {
-        choices.push_back (
-            { _ ("store new preset..."),
-              run ([id] (state &s) { s.edit_personal (id); }) });
-        if (last_preset.operation == spec.name
-            && std::ranges::contains (names, last_preset.name))
-          choices.push_back ({ update_preset_label (last_preset.name),
-                               run ([id, name = last_preset.name] (state &s)
-                                      { s.update_personal (id, name); }) });
-      }
-    if (has_personal)
-      choices.push_back (
-          { _ ("manage presets..."),
-            run (
-                [id] (state &s)
-                  {
-                    auto weak = s.weak_from_this ();
-                    std::function<void (const std::string &)> preview;
-                    if (s.compare)
-                      preview = [weak, id] (const auto &name)
-                        {
-                          if (auto p = weak.lock (); p && p->attached)
-                            p->preset (id, name, true);
-                        };
-                    manage_presets (
-                        s.find (id)->menu, s.store,
-                        s.context.find (id)->params.name,
-                        [weak, id] (const auto &name)
-                          {
-                            if (auto p = weak.lock ();
-                                p && p->attached && p->find (id))
-                              p->edit_personal (id, name);
-                          },
-                        std::move (preview), s.preference (ask_delete_preset));
-                  }) });
-    if (commands)
-      choices[commands].section = true;
+      entries.select (remembered (id));
+    auto choices = preset_menu (id, r->menu, spec.name, std::move (entries));
     if (!r->header && r->definition && r->definition->defaults)
       choices.insert (
           choices.begin (),
@@ -1529,12 +1609,44 @@ struct panel_stack::state : std::enable_shared_from_this<state>
   }
 
   void
+  apply_color (const color_panel &panel, const preset_entry &entry,
+               const std::map<asset_id, pinned_asset> &profiles)
+  {
+    const auto colors = resolve_color_preset (
+        panel.name, std::get<color_change> (entry.value),
+        initial_color (context.editor.current ()->input));
+    present (document).change (colors, profiles);
+    if (auto *r = find (panel))
+      {
+        r->content.refresh (true);
+        remember_preset (r->menu, { panel.name, entry.name });
+      }
+  }
+
+  void
+  preset (const color_panel &panel, std::string name, color_preset choice)
+  {
+    cancel_recipe ();
+    preset_entry entry{ std::move (name), choice.colors };
+    apply_color (panel, entry, choice.profiles);
+    cursor.emplace (&panel, context.editor.current (), std::move (entry));
+  }
+
+  void
   preset (const color_panel &panel, const std::string &name)
   {
-    const auto [colors, profiles]
-        = load_color_preset (store, panel.name, name);
-    cancel_recipe ();
-    present (document).change (colors, profiles);
+    preset (panel, name, load_color_preset (store, panel.name, name));
+  }
+
+  void
+  automatic (const color_panel &panel)
+  {
+    if (auto choice = automatic_color_preset (
+            store, panel.name,
+            read_metadata (store, context.editor.current ()->source)))
+      preset (panel, std::move (choice->first), std::move (choice->second));
+    else
+      reset (panel);
   }
 
   GtkPopover *
@@ -1551,57 +1663,9 @@ struct panel_stack::state : std::enable_shared_from_this<state>
     cancel_steps ();
     auto entries
         = color_choices (store, panel.name, *context.editor.current ());
-    mark (entries, remembered (&panel));
-    std::vector<menu_action> choices;
-    for (auto &[menu, entry] : entries)
-      {
-        menu.activate = run ([&panel, name = std::move (entry.name)] (state &s)
-                               { s.preset (panel, name); });
-        choices.push_back (std::move (menu));
-      }
-    const bool has_personal = !choices.empty ();
-    choices.push_back (
-        { .label = _ ("store new preset..."),
-          .activate = run (
-              [&panel] (state &s)
-                {
-                  auto *box
-                      = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 6));
-                  auto *entry = recipe_entry (box, _ ("preset name"));
-                  const auto &root = *s.context.editor.current ();
-                  color_change change;
-                  if (&panel == &input_colors)
-                    {
-                      change.input = root.color;
-                      change.working = root.working;
-                    }
-                  else
-                    change.output
-                        = output_color{ root.output, root.output_profile };
-                  recipe_dialog (
-                      s.find (panel)->menu, _ ("store new preset"), box,
-                      _ ("save"),
-                      [entry, change, &panel, weak = s.weak_from_this ()]
-                        {
-                          if (auto current = weak.lock ();
-                              current && current->attached)
-                            save_color_preset (
-                                current->store, panel.name,
-                                gtk_editable_get_text (entry),
-                                { change,
-                                  current->image->document.resources.assets });
-                        });
-                }),
-          .section = has_personal });
-    if (has_personal)
-      choices.push_back (
-          { _ ("manage presets..."),
-            run (
-                [&panel] (state &s)
-                  {
-                    manage_presets (s.find (panel)->menu, s.store, panel.name,
-                                    {}, {}, s.preference (ask_delete_preset));
-                  }) });
+    entries.select (remembered (&panel));
+    auto choices
+        = preset_menu (&panel, r->menu, panel.name, std::move (entries));
     return open_menu (r->menu, std::move (choices),
                       [&panel] (state &s) { return s.reset (panel); });
   }
@@ -1612,14 +1676,27 @@ struct panel_stack::state : std::enable_shared_from_this<state>
     const auto menu
         = run<int> ([&panel] (state &s, int step) { s.menu (panel, step); });
     const frame f (_ (panel.label), nullptr, panel.name, menu);
-    add_module_header_buttons (f.heading, f.menu,
-                               run ([&panel] (state &s) { s.reset (panel); }));
+    add_module_header_buttons (
+        f.heading, f.menu, run ([&panel] (state &s) { s.reset (panel); }),
+        nullptr, run ([&panel] (state &s) { s.automatic (panel); }));
     bind_input (f.heading,
                 { .secondary = [menu] (pointer_sample) { menu (0); } });
     auto content = panel.build (*document);
     // most photographs need no other colors, so it is the user who opens it
     f.fill (content.widget, false);
     gtk::on (f.heading, "toggled", run ([] (state &s) { s.select ({}); }));
+    auto *focus = gtk_event_controller_focus_new ();
+    gtk::on (focus, "enter",
+             run (
+                 [&panel, module = f.module] (state &s)
+                   {
+                     s.select ({});
+                     gtk_widget_add_css_class (module, "focused");
+                     s.remember_focus (&panel);
+                   }));
+    gtk::on (focus, "leave", [module = f.module]
+               { gtk_widget_remove_css_class (module, "focused"); });
+    gtk_widget_add_controller (f.module, focus);
     gtk_box_append (modules, f.module);
     colors.push_back ({ &panel, f.heading, f.menu, std::move (content) });
   }
@@ -1717,6 +1794,7 @@ struct panel_stack::state : std::enable_shared_from_this<state>
                    {
                      if (s.find (id))
                        s.select (id);
+                     s.remember_focus (id);
                    }));
     gtk_widget_add_controller (f.module, focus);
     gtk::on (
@@ -2384,13 +2462,16 @@ panel_stack::apply_recipe (
 bool
 panel_stack::loading_recipe () const
 {
-  return binding->loading || binding->navigating || binding->parked;
+  return binding->loading || binding->navigating || binding->parked
+         || binding->deferred || reading_presets (binding->root);
 }
 
 void
 panel_stack::resume_presets ()
 {
-  if (binding->parked)
+  if (auto command = std::exchange (binding->deferred, {}))
+    command ();
+  else if (binding->parked)
     binding->next_step ();
 }
 void
