@@ -100,19 +100,30 @@ struct preset_command
 personal_preset read_personal_preset (catalog_store &store,
                                       const recipe_name &recipe, style_id id);
 std::string update_preset_label (const std::string &name);
+struct preset_writer
+{
+  work_queue *workers = nullptr;
+  std::function<bool ()> saving{};
+  std::function<void (std::function<void ()>)> after_save{};
+  std::function<std::optional<revision_id> ()> head{};
+};
+bool writing_presets (GtkWidget *receiver, std::function<void ()> ready = {});
 void edit_preset (GtkWidget *receiver, catalog_store &store,
                   const valid_edit &root, preset_target target,
                   const revision_resources &resources,
                   std::optional<personal_preset> previous = {},
                   bool ask = true,
-                  std::function<void (const std::string &)> saved = {});
+                  std::function<void (const std::string &)> saved = {},
+                  preset_writer writer = {});
 void update_preset (GtkWidget *receiver, catalog_store &store,
                     const valid_edit &root, preset_target target,
                     const revision_resources &resources,
-                    const personal_preset &previous, bool ask);
+                    const personal_preset &previous, bool ask,
+                    preset_writer writer = {});
 void delete_preset (GtkWidget *receiver, catalog_store &store,
                     recipe_name recipe, style_id id, bool ask,
-                    std::function<void ()> changed = {});
+                    std::function<void ()> changed = {},
+                    preset_writer writer = {});
 void manage_presets (GtkWidget *receiver, catalog_store &store,
                      const std::string &operation, const preset_ids &personal,
                      std::function<void (preset_command)> choose,

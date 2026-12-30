@@ -293,6 +293,7 @@ _presets (desk &d, version_id id, const std::filesystem::path &folder)
          && preset_names (d.store (), "exposure").empty ());
   gtk_editable_set_text (_entry (dialog, "priority"), "2");
   click (dialog, "save");
+  wait ([&] { return !panels->loading_recipe (); });
   check (recipe_settings (d.store (), "exposure", "light").rank == 2);
   menu ("edit this preset...");
   dialog = _dialog ("edit preset");
@@ -324,9 +325,11 @@ _presets (desk &d, version_id id, const std::filesystem::path &folder)
          && doc.editor.current () == changed);
   menu ("update preset light");
   click (_dialog ("update preset?"), "yes");
+  wait ([&] { return !panels->loading_recipe (); });
   check (load_preset (d.store (), "exposure", "light").values.get ("ev") == 3);
   menu ("delete this preset");
   click (_dialog ("delete preset?"), "yes");
+  wait ([&] { return !panels->loading_recipe (); });
   check (preset_names (d.store (), "exposure").empty ());
   check (image->actions.send (doc.editor.id (), undo{})
              == action_result::changed

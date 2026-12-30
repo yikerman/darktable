@@ -231,6 +231,7 @@ struct module_hooks
   std::function<void (const std::string &)> report{};
   std::function<void (const std::string &)> toast{};
   std::function<bool ()> saving{};
+  std::function<void (std::function<void ()>)> after_save{};
   std::function<void ()> create_style{};
   std::function<void (GtkBox *)> history_layout{};
   std::function<GtkToggleButton *(GtkBox *, const valid_edit &)>

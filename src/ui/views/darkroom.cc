@@ -13,6 +13,7 @@
 #include "runtime/photo.h"
 #include "ui/dtgtk/paint.hpp"
 #include "ui/gui/guides.hpp"
+#include "ui/gui/presets.hpp"
 #include "ui/gui/settings.hpp"
 #include "ui/gui/workspace.hpp"
 #include "ui/libs/scopes.hpp"
@@ -257,7 +258,8 @@ darkroom::arrange ()
                     [this]
                       {
                         finish_controls ();
-                        if (images.durable () && !events.publishing ())
+                        if (images.durable () && !events.publishing ()
+                            && !writing_presets (widget ()))
                           {
                             disconnect ();
                             return false;
@@ -476,7 +478,7 @@ darkroom::leave (std::function<void (std::string)> done)
       restore (target);
     }
   begin_save ();
-  if (images.durable ())
+  if (images.durable () && !writing_presets (widget (), progress.remote ()))
     {
       // a continuation can stay in this editor. the save wakeup may have
       // carried a frame completion that poll has not consumed yet
@@ -771,7 +773,11 @@ darkroom::bind_panels ()
                 request (primary);
             });
     };
-  hooks.saving = [this] { return images.saving (); };
+  // navigation unbinds the panels before the photograph's save is settled
+  hooks.saving = [this, photo = std::weak_ptr (shown)]
+    { return !photo.expired () && images.saving (); };
+  hooks.after_save = [this] (std::function<void ()> ready)
+    { observe_save (std::move (ready)); };
   hooks.analyze = [this] (instance_id id, measurement_grid grid,
                           input_analysis reduce, analysis_receiver receive)
     { return analyze (id, grid, std::move (reduce), std::move (receive)); };

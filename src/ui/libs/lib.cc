@@ -1107,6 +1107,7 @@ struct panel_stack::state : std::enable_shared_from_this<state>
     if (parked && *parked != before)
       return cancel_steps ();
     if ((hooks.saving && hooks.saving ())
+        || writing_presets (root, run ([] (state &s) { s.next_step (); }))
         || (std::holds_alternative<menu_query> (pending.front ().action)
             && reading_presets (root)))
       {
@@ -1313,6 +1314,13 @@ struct panel_stack::state : std::enable_shared_from_this<state>
     return widget && gtk_widget_get_mapped (widget) ? widget : nullptr;
   }
 
+  preset_writer
+  writer ()
+  {
+    return { context.workers, hooks.saving, hooks.after_save,
+             [image = image] { return image->document.version ().head; } };
+  }
+
   void
   edit_personal (preset_target target,
                  std::optional<personal_preset> previous = {},
@@ -1324,7 +1332,8 @@ struct panel_stack::state : std::enable_shared_from_this<state>
     const auto ask = preference (ask_delete_preset);
     if (update)
       return update_preset (button (target), store, current, target,
-                            image->document.resources, *previous, ask);
+                            image->document.resources, *previous, ask,
+                            writer ());
     const auto name = previous ? previous->entry.name : std::string{};
     edit_preset (button (target), store, current, target,
                  image->document.resources, std::move (previous), ask,
@@ -1334,7 +1343,8 @@ struct panel_stack::state : std::enable_shared_from_this<state>
                          if (const auto *prior = s.remembered (target);
                              prior && !prior->builtin && prior->name == name)
                            s.cursor->choice.name = label;
-                       }));
+                       }),
+                 writer ());
   }
 
   void
@@ -1346,7 +1356,7 @@ struct panel_stack::state : std::enable_shared_from_this<state>
       case preset_action::erase:
         return delete_preset (button (target), store, command.recipe,
                               std::get<style_id> (reply),
-                              preference (ask_delete_preset));
+                              preference (ask_delete_preset), {}, writer ());
       case preset_action::edit:
       case preset_action::update:
         return edit_personal (target,
@@ -2634,7 +2644,7 @@ bool
 panel_stack::loading_recipe () const
 {
   return binding->loading || binding->navigating || binding->parked
-         || reading_presets (binding->root);
+         || writing_presets (binding->root) || reading_presets (binding->root);
 }
 
 void

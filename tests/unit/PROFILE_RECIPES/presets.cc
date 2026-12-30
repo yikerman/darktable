@@ -194,6 +194,7 @@ _commands (desktop &d, const color_panel &panel)
   gtk_editable_set_text (_entry (dialog, "preset name"), "local");
   gtk_check_button_set_active (_option (dialog, auto_label), true);
   click (dialog, "save");
+  wait ([&] { return !panels.loading_recipe (); });
   check (recipe_settings (store, panel.name, "local") == automatic);
   _expect (panels.menu (panel), { "local", edit_this, erase, manage }, "local",
            edit_this);
@@ -201,6 +202,7 @@ _commands (desktop &d, const color_panel &panel)
   gtk_editable_set_text (_entry (dialog, "preset name"), "amber");
   gtk_editable_set_text (_entry (dialog, "description"), "personal");
   click (dialog, "save");
+  wait ([&] { return !panels.loading_recipe (); });
   check (editor.current () == changed && panels.reset (panel)
          && *editor.current () == *original);
   _expect (panels.menu (panel),
@@ -213,6 +215,7 @@ _commands (desktop &d, const color_panel &panel)
   check (panels.focus (panel));
   _choose (panels, panel, "update preset amber");
   click (_dialog ("update preset?"), "yes");
+  wait ([&] { return !panels.loading_recipe (); });
   check (recipe_settings (store, panel.name, "amber")
          == recipe_options{ "personal", true });
   _expect (panels.menu (panel),
@@ -273,6 +276,7 @@ _focus (desktop &d)
   check (panels.focus (input_colors) && panels.reset (input_colors));
   _choose (panels, input_colors, "update preset local");
   click (_dialog ("update preset?"), "yes");
+  wait ([&] { return !panels.loading_recipe (); });
   check (load_color_preset (d.store (), input_color_panel, "local").colors
          == color_change{ .working = DT_COLORSPACE_LIN_REC2020 });
 }
@@ -331,6 +335,7 @@ _held_update (desktop &d, const color_panel &panel, version_id other)
           continue;
         }
       click (_dialog ("update preset?"), "yes");
+      wait ([&] { return !panels.loading_recipe (); });
       check (room.current ()->document.editor.current () == current);
       const bool input = &panel == &input_colors;
       const auto saved = load_color_preset (d.store (), panel.name, "source");
@@ -439,6 +444,7 @@ _defaults (desktop &d, const color_panel &panel)
   check (GTK_IS_ENTRY (pattern));
   gtk_editable_set_text (GTK_EDITABLE (pattern), "Al*");
   click (dialog, "save");
+  wait ([&] { return !panels.loading_recipe (); });
   check (editor.current () == changed
          && load_color_preset (store, panel.name, "local").colors
                 == color_change{});
@@ -479,7 +485,8 @@ _stale (desktop &d, const color_panel &panel)
   save_color_preset (store, panel.name, "target", {}, { "replacement" },
                      "target");
   click (question, "yes");
-  check (window ("edit preset")
+  wait ([&] { return !panels.loading_recipe (); });
+  check (window ("edit preset") && _label (dialog, "preset has changed")
          && recipe_settings (store, panel.name, "target").description
                 == "replacement");
   check (load_color_preset (store, panel.name, "local").colors == value);
@@ -489,11 +496,13 @@ _stale (desktop &d, const color_panel &panel)
   save_color_preset (store, panel.name, "local", { value }, { "new" },
                      "local");
   click (question, "yes");
+  wait ([&] { return !panels.loading_recipe (); });
   check (recipe_settings (store, panel.name, "local").description == "new");
   _choose (panels, panel, edit_this);
   dialog = _dialog ();
   save_color_preset (store, panel.name, "local", { value }, {}, "local");
   click (dialog, "delete");
+  wait ([&] { return !panels.loading_recipe (); });
   check (!window ("delete preset?"));
   click (dialog, "cancel");
   auto *open = panels.menu (panel);
@@ -594,6 +603,7 @@ _preferences (desktop &d, const profile &paths, const color_panel &panel)
   check (GTK_IS_ENTRY (pattern));
   gtk_editable_set_text (GTK_EDITABLE (pattern), "other");
   click (create, "save");
+  wait ([&] { return !stack.loading_recipe (); });
   _expect (stack.menu (panel), { store_new, manage });
   check (stack.reset (panel));
   save_color_preset (store, panel.name, "amber", {});

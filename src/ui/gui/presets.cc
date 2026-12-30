@@ -15,7 +15,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <exception>
 #include <glib/gi18n.h>
+#include <map>
 #include <ranges>
 #include <utility>
 
@@ -248,6 +250,37 @@ color_choices (catalog_store &store, std::string_view panel, const edit &root)
 
 namespace
 {
+struct preset_change
+{
+  // a matching row may require confirmation before the change is made
+  using result = std::optional<style_id>;
+  using action = std::function<result (catalog_store &)>;
+
+  std::filesystem::path file;
+  preset_writer writer;
+  action work;
+  bool accepted;
+  std::function<void (result, std::exception_ptr)> finish;
+  // the panel and the departing darkroom can each be waiting for this write
+  std::map<GtkWidget *, std::function<void ()>> resume{};
+  gtk::connection hidden{};
+  std::optional<job<result>> running{};
+  std::exception_ptr failure{};
+  std::optional<revision_id> submitted{};
+
+  bool
+  saving () const
+  {
+    return writer.saving && writer.saving ();
+  }
+
+  bool
+  canceled () const
+  {
+    return !accepted && !finish;
+  }
+};
+
 // focus captures the edit before a possible reset. the newest successful
 // match wins, independently of the order in which the readers finish
 struct recent_presets
@@ -289,11 +322,14 @@ struct recent_presets
     }
   };
 
+  std::shared_ptr<preset_change> writing{};
+  std::uint64_t sequence = 0;
   recipe_name last{};
   bool certain = true;
   std::vector<observation> pending{};
   std::function<void ()> settled{};
   gtk::wakeup ready{ [this] { resolve (); } };
+  gtk::wakeup written{ [this] { finish_write (); } };
 
   void
   clear ()
@@ -316,8 +352,97 @@ struct recent_presets
   }
 
   void
+  record (recipe_name name)
+  {
+    last = std::move (name);
+    certain = true;
+    ++sequence;
+  }
+
+  void
+  start_write ()
+  {
+    // the save observer hands accepted work to the desk queue even if the
+    // photograph has been unbound by the time this save finishes
+    auto submit = [next = writing, wake = written.remote ()]
+      {
+        if (next->canceled ())
+          return;
+        try
+          {
+            next->submitted = next->writer.head ();
+            next->running = next->writer.workers->submit (
+                [file = next->file, work = next->work,
+                 accepted = next->accepted] (std::stop_token stop)
+                  {
+                    check_canceled (stop);
+                    auto catalog = accepted ? catalog_store::existing (file)
+                                            : catalog_store::read_only (file);
+                    check_canceled (stop);
+                    return work (catalog);
+                  },
+                wake);
+            if (!next->running)
+              throw std::runtime_error (_ ("job queue closed"));
+          }
+        catch (...)
+          {
+            next->failure = std::current_exception ();
+            wake ();
+          }
+      };
+    if (writing->saving ())
+      writing->writer.after_save (std::move (submit));
+    else
+      submit ();
+  }
+
+  void
+  finish_write ()
+  {
+    auto task = take_finished (writing->running);
+    if (!task && !writing->failure && !writing->canceled ())
+      return;
+    preset_change::result result;
+    try
+      {
+        if (task && !writing->canceled ())
+          result = task->get ();
+      }
+    catch (const catalog_error &error)
+      {
+        // every retry requires a local save since this attempt was submitted
+        if (error.busy ()
+            && (writing->saving ()
+                || writing->submitted != writing->writer.head ()))
+          return start_write ();
+        writing->failure = std::current_exception ();
+      }
+    catch (...)
+      {
+        writing->failure = std::current_exception ();
+      }
+    const auto done = std::exchange (writing, {});
+    done->hidden = {};
+    gtk::guard ("preset",
+                [&]
+                  {
+                    if (done->finish)
+                      done->finish (result, done->failure);
+                    else if (done->failure)
+                      std::rethrow_exception (done->failure);
+                  });
+    if (!pending.empty ())
+      resolve ();
+    for (const auto &[receiver, wake] : done->resume)
+      wake ();
+  }
+
+  void
   resolve ()
   {
+    if (writing)
+      return;
     while (!pending.empty ())
       {
         auto &item = pending.back ();
@@ -377,6 +502,17 @@ _recent (GtkWidget *receiver)
 }
 
 bool
+writing_presets (GtkWidget *receiver, std::function<void ()> ready)
+{
+  if (!gtk_widget_get_root (receiver))
+    return false;
+  auto &change = _recent (receiver).writing;
+  if (change && ready)
+    change->resume.insert_or_assign (receiver, std::move (ready));
+  return bool (change);
+}
+
+bool
 reading_presets (GtkWidget *receiver)
 {
   if (!gtk_widget_get_root (receiver))
@@ -402,8 +538,7 @@ void
 remember_preset (GtkWidget *receiver, recipe_name choice)
 {
   auto &recent = _recent (receiver);
-  recent.last = std::move (choice);
-  recent.certain = true;
+  recent.record (std::move (choice));
   recent.finish ();
 }
 
@@ -476,16 +611,55 @@ recipe_check (GtkBox *box, const char *label, bool active)
 
 namespace
 {
-struct submission
+struct recipe_form
 {
-  std::string overwrite;
-  std::function<void ()> write;
+  GtkWindow *window = nullptr;
+  GtkLabel *feedback = nullptr;
+  GtkWidget *content = nullptr;
+  GtkWidget *cancel = nullptr;
+
+  void
+  pending (bool busy, bool accepted = false) const
+  {
+    if (!window)
+      return;
+    gtk_widget_set_sensitive (content, !busy);
+    gtk_widget_set_sensitive (gtk_window_get_default_widget (window), !busy);
+    gtk_widget_set_sensitive (cancel, !accepted);
+  }
+
+  void
+  run (const std::function<void ()> &action) const
+  {
+    const auto held = gtk::hold (window);
+    try
+      {
+        action ();
+      }
+    catch (const std::exception &error)
+      {
+        if (!feedback)
+          throw;
+        gtk_label_set_text (feedback, error.what ());
+      }
+  }
 };
 
-GtkWidget *
+using submission = std::function<void (recipe_form)>;
+
+submission
+_accept (std::function<void ()> action)
+{
+  return [action = std::move (action)] (recipe_form form)
+    {
+      action ();
+      gtk_window_destroy (form.window);
+    };
+}
+
+recipe_form
 _dialog (GtkWidget *receiver, const char *title, GtkBox *content,
-         const char *accept, std::function<submission ()> submit,
-         menu_action alternative = {})
+         const char *accept, submission submit, menu_action alternative = {})
 {
   auto *window = GTK_WINDOW (gtk_window_new ());
   gtk_window_set_transient_for (window,
@@ -518,59 +692,37 @@ _dialog (GtkWidget *receiver, const char *title, GtkBox *content,
   gtk_box_append (GTK_BOX (buttons), cancel);
   links.push_back (gtk::connect (cancel, "clicked",
                                  [window] { gtk_window_destroy (window); }));
-  const auto add
-      = [&] (const char *label, std::function<submission ()> prepare)
+  const recipe_form form{ window, feedback, GTK_WIDGET (content), cancel };
+  const auto add = [&] (const char *label, submission prepare)
     {
       auto *button = gtk_button_new_with_label (label);
       gtk_box_append (GTK_BOX (buttons), button);
-      links.push_back (gtk::connect (
-          button, "clicked",
-          [window, feedback, prepare = std::move (prepare)]
-            {
-              try
-                {
-                  auto [collision, write] = prepare ();
-                  auto save = [window, feedback, write = std::move (write)]
-                    {
-                      const auto hold = gtk::hold (window);
-                      try
-                        {
-                          write ();
-                          gtk_window_destroy (window);
-                        }
-                      catch (const std::exception &e)
-                        {
-                          gtk_label_set_text (feedback, e.what ());
-                        }
-                    };
-                  if (collision.empty ())
-                    save ();
-                  else
-                    confirm (GTK_WIDGET (window), _ ("overwrite preset?"),
-                             collision.c_str (), std::move (save));
-                }
-              catch (const std::exception &e)
-                {
-                  gtk_label_set_text (feedback, e.what ());
-                }
-            }));
+      links.push_back (
+          gtk::connect (button, "clicked",
+                        [form, prepare = std::move (prepare)]
+                          {
+                            if (gtk_widget_get_sensitive (form.content))
+                              form.run ([&] { prepare (form); });
+                          }));
       return button;
     };
   if (alternative.activate)
-    add (alternative.label.c_str (), [run = std::move (alternative.activate)]
-           { return submission{ {}, run }; });
+    add (alternative.label.c_str (),
+         _accept (std::move (alternative.activate)));
   gtk_window_set_default_widget (window, add (accept, std::move (submit)));
-  bind_input (GTK_WIDGET (window), { .key =
-                                         [window] (guint key, GdkModifierType)
-                                       {
-                                         if (key != GDK_KEY_Escape)
-                                           return false;
-                                         gtk_window_destroy (window);
-                                         return true;
-                                       },
-                                     .capture = true });
+  bind_input (GTK_WIDGET (window),
+              { .key =
+                    [window, cancel] (guint key, GdkModifierType)
+                  {
+                    if (key != GDK_KEY_Escape)
+                      return false;
+                    if (gtk_widget_get_sensitive (cancel))
+                      gtk_window_destroy (window);
+                    return true;
+                  },
+                .capture = true });
   gtk_window_present (window);
-  return GTK_WIDGET (window);
+  return form;
 }
 }
 
@@ -579,9 +731,10 @@ recipe_dialog (GtkWidget *receiver, const char *title, GtkBox *content,
                const char *accept, std::function<void ()> submit,
                menu_action alternative)
 {
-  return _dialog (
-      receiver, title, content, accept, [submit = std::move (submit)]
-        { return submission{ {}, submit }; }, std::move (alternative));
+  return GTK_WIDGET (_dialog (receiver, title, content, accept,
+                              _accept (std::move (submit)),
+                              std::move (alternative))
+                         .window);
 }
 
 namespace
@@ -687,53 +840,199 @@ _capture (std::string_view panel, const edit &root)
   return { .output = output_color{ root.output, root.output_profile } };
 }
 
-static void
-_save (GtkWidget *receiver, catalog_store &store, const std::string &operation,
-       const preset_entry &entry, const revision_resources &owned,
-       const recipe_options &options, std::optional<style_id> source,
-       std::optional<style_id> overwritten = {})
+namespace
 {
-  catalog_write tx (store);
-  for (auto id : { source, overwritten })
-    if (id && !remove_preset (tx, operation, *id))
-      throw std::invalid_argument (_ ("preset has changed"));
-  if (const auto *colors = std::get_if<color_change> (&entry.value))
-    save_color_preset (tx, operation, entry.name, { *colors, owned.assets },
-                       options);
-  else
-    save_preset (tx, entry.name, std::get<partial_settings> (entry.value),
-                 owned, options);
-  tx.commit ();
-  remember_preset (receiver, { operation, entry.name });
+struct preset_dialog
+{
+  GtkWidget *receiver;
+  catalog_store &store;
+  preset_writer writer;
+  recipe_form form{};
+
+  void
+  run (preset_change::action work,
+       std::function<void (preset_change::result)> done,
+       bool accepted = true) const
+  {
+    if (!writer.workers || store.file ().empty ())
+      return form.run ([&] { done (work (store)); });
+    auto *owner = form.window ? GTK_WIDGET (form.window) : receiver;
+    if (form.window && !gtk_widget_get_sensitive (form.content))
+      return;
+    // GtkText needs its focus-out event before its parent becomes insensitive
+    const gtk::weak focus (form.window ? gtk_window_get_focus (form.window)
+                                       : nullptr);
+    if (focus)
+      gtk_window_set_focus (form.window, nullptr);
+    form.pending (true, accepted);
+    auto &recent = _recent (owner);
+    pre (!recent.writing);
+    recent.writing = std::make_shared<preset_change> (
+        store.file (), writer, std::move (work), accepted,
+        [form = form, focus, done = std::move (done)] (
+            preset_change::result result, std::exception_ptr failure)
+          {
+            form.run (
+                [&]
+                  {
+                    form.pending (false);
+                    if (focus)
+                      gtk_window_set_focus (form.window, focus.get ());
+                    if (failure)
+                      std::rethrow_exception (failure);
+                    done (result);
+                  });
+          });
+    recent.writing->hidden
+        = gtk::connect (owner, "unmap",
+                        [change = recent.writing.get (), &recent]
+                          {
+                            change->finish = {};
+                            if (!change->accepted)
+                              {
+                                if (change->running)
+                                  change->running->cancel ();
+                                else
+                                  recent.written ();
+                              }
+                          });
+    recent.start_write ();
+  }
+
+  void
+  close () const
+  {
+    if (form.window)
+      gtk_window_destroy (form.window);
+  }
+};
+
+struct preset_value
+{
+  recipe_name previous;
+  std::optional<style_id> source;
+  preset_entry entry;
+  revision_resources owned;
+  recipe_options options;
+  bool duplicate = false;
+
+  std::optional<style_id>
+  write (catalog_store &store, std::optional<style_id> overwrite) const
+  {
+    const auto &op = previous.operation;
+    catalog_write tx (store);
+    if (source)
+      {
+        const auto current = preset_id (store, op, previous.name);
+        if (!current || current->value != source->value)
+          throw std::invalid_argument (_ ("preset has changed"));
+      }
+    if (!overwrite && (duplicate || previous.name != entry.name))
+      if (const auto conflict = preset_id (store, op, entry.name))
+        return conflict;
+    for (auto id : { duplicate ? std::nullopt : source, overwrite })
+      if (id && !remove_preset (tx, op, *id))
+        throw std::invalid_argument (_ ("preset has changed"));
+    if (const auto *colors = std::get_if<color_change> (&entry.value))
+      save_color_preset (tx, op, entry.name, { *colors, owned.assets },
+                         options);
+    else
+      save_preset (tx, entry.name, std::get<partial_settings> (entry.value),
+                   owned, options);
+    tx.commit ();
+    return {};
+  }
+};
+
+void
+_save (preset_dialog dialog, std::shared_ptr<const preset_value> value,
+       std::function<void ()> saved = {},
+       std::optional<style_id> overwrite = {})
+{
+  const auto before = _recent (dialog.receiver).sequence;
+  dialog.run ([value, overwrite] (catalog_store &store)
+                { return value->write (store, overwrite); },
+              [=] (std::optional<style_id> conflict)
+                {
+                  const auto &name = value->entry.name;
+                  if (conflict)
+                    return confirm (
+                        GTK_WIDGET (dialog.form.window),
+                        _ ("overwrite preset?"), name.c_str (),
+                        [=] { _save (dialog, value, saved, conflict); });
+                  auto &recent = _recent (dialog.receiver);
+                  if (recent.sequence == before)
+                    {
+                      recent.record ({ value->previous.operation, name });
+                      if (saved)
+                        saved ();
+                    }
+                  dialog.close ();
+                });
+}
+
+void
+_erase (preset_dialog dialog, recipe_name recipe, style_id id, bool ask,
+        std::function<void ()> changed)
+{
+  auto erase = [=]
+    {
+      dialog.run (
+          [recipe, id] (catalog_store &store)
+            {
+              catalog_write tx (store);
+              if (!remove_preset (tx, recipe.operation, id))
+                throw std::invalid_argument (_ ("preset has changed"));
+              tx.commit ();
+              return std::nullopt;
+            },
+          [=] (preset_change::result)
+            {
+              auto &recent = _recent (dialog.receiver);
+              if (recent.last.operation == recipe.operation
+                  && recent.last.name == recipe.name)
+                recent.record ({});
+              dialog.close ();
+              if (changed)
+                changed ();
+            });
+    };
+  if (!ask)
+    return erase ();
+  auto prompt = [=]
+    {
+      confirm (dialog.receiver, _ ("delete preset?"), recipe.name.c_str (),
+               erase);
+    };
+  if (!dialog.form.window)
+    return prompt ();
+  // a personal editor can outlive its original row
+  dialog.run ([recipe] (catalog_store &store)
+                { return preset_id (store, recipe.operation, recipe.name); },
+              [=] (preset_change::result current)
+                {
+                  if (!current || current->value != id.value)
+                    throw std::invalid_argument (_ ("preset has changed"));
+                  prompt ();
+                },
+              false);
+}
 }
 
 void
 delete_preset (GtkWidget *receiver, catalog_store &store, recipe_name recipe,
-               style_id id, bool ask, std::function<void ()> changed)
+               style_id id, bool ask, std::function<void ()> changed,
+               preset_writer writer)
 {
-  auto erase = [&store, receiver, recipe, id, changed]
-    {
-      catalog_write tx (store);
-      const bool removed = remove_preset (tx, recipe.operation, id);
-      tx.commit ();
-      auto &last = _recent (receiver).last;
-      if (removed && last.operation == recipe.operation
-          && last.name == recipe.name)
-        last = {};
-      if (changed)
-        changed ();
-    };
-  if (ask)
-    confirm (receiver, _ ("delete preset?"), recipe.name.c_str (), erase);
-  else
-    erase ();
+  _erase ({ receiver, store, std::move (writer) }, std::move (recipe), id, ask,
+          std::move (changed));
 }
 
 void
 update_preset (GtkWidget *receiver, catalog_store &store,
                const valid_edit &root, preset_target target,
                const revision_resources &resources,
-               const personal_preset &previous, bool ask)
+               const personal_preset &previous, bool ask, preset_writer writer)
 {
   const auto operation = _operation (root, target);
   const auto &name = previous.entry.name;
@@ -757,9 +1056,11 @@ update_preset (GtkWidget *receiver, catalog_store &store,
         }
       entry.value = colors;
     }
-  auto save = [=, &store, entry = std::move (entry), id = previous.id,
-               options = previous.options]
-    { _save (receiver, store, operation, entry, resources, options, id); };
+  const auto value = std::make_shared<const preset_value> (
+      recipe_name{ operation, name }, previous.id, std::move (entry),
+      resources, previous.options);
+  auto save = [dialog = preset_dialog{ receiver, store, std::move (writer) },
+               value] { _save (dialog, value); };
   if (ask)
     confirm (receiver, _ ("update preset?"), name.c_str (), save);
   else
@@ -790,7 +1091,8 @@ _edit (GtkWidget *receiver, catalog_store &store, std::string op,
        std::optional<personal_preset> previous, bool ask,
        std::function<void ()> changed, std::optional<valid_edit> root = {},
        instance_id target = {}, const revision_resources &resources = {},
-       std::function<void (const std::string &)> saved = {})
+       std::function<void (const std::string &)> saved = {},
+       preset_writer writer = {})
 {
   const auto name = previous ? previous->entry.name : std::string{};
   const recipe_name recipe{ op, name };
@@ -873,39 +1175,24 @@ _edit (GtkWidget *receiver, catalog_store &store, std::string op,
                               gtk_check_button_get_active (automatic)
                                   || gtk_check_button_get_active (filter));
                         }));
+  GtkWidget *remove = nullptr;
   if (source)
     {
       auto *bar = GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6));
       gtk_box_append (box, GTK_WIDGET (bar));
       auto *send = gtk_button_new_with_label (_ ("export..."));
-      auto *remove = gtk_button_new_with_label (_ ("delete"));
+      remove = gtk_button_new_with_label (_ ("delete"));
       gtk_box_append (bar, send);
       gtk_box_append (bar, remove);
       links.push_back (gtk::connect (
           send, "clicked", [send, &store, recipe]
             { export_recipes_dialog (send, store, { recipe }); }));
-      links.push_back (gtk::connect (
-          remove, "clicked",
-          [remove, &store, recipe, source, ask, changed]
-            {
-              const auto id = preset_id (store, recipe.operation, recipe.name);
-              if (!id || id->value != source->value)
-                return;
-              delete_preset (remove, store, recipe, *id, ask,
-                             [remove, changed]
-                               {
-                                 gtk_window_destroy (GTK_WINDOW (
-                                     gtk_widget_get_root (remove)));
-                                 if (changed)
-                                   changed ();
-                               });
-            }));
     }
   auto *duplicate
       = source ? recipe_check (box, _ ("create duplicate"), false) : nullptr;
-  _dialog (
+  const auto form = _dialog (
       receiver, _ ("edit preset"), box, _ ("save"),
-      [=, &store, owned = std::move (owned)]
+      [=, &store, owned = std::move (owned)] (recipe_form editor)
         {
           recipe_options next;
           next.description = gtk_editable_get_text (description);
@@ -920,13 +1207,6 @@ _edit (GtkWidget *receiver, catalog_store &store, std::string op,
           const std::string label = gtk_editable_get_text (title);
           if (label.empty () || label == _ ("new preset"))
             throw std::invalid_argument (_ ("please give preset a name"));
-          const auto replace
-              = duplicate && gtk_check_button_get_active (duplicate)
-                    ? std::nullopt
-                    : source;
-          const auto conflict = replace && name == label
-                                    ? std::nullopt
-                                    : preset_id (store, op, label);
           preset_entry entry{ label, colors };
           if (reset)
             {
@@ -953,28 +1233,38 @@ _edit (GtkWidget *receiver, catalog_store &store, std::string op,
                     = capture_preset (*root, target, choice.keys, true).blend;
               entry.value = std::move (choice);
             }
-          return submission{ conflict ? label : "",
-                             [=, &store, entry = std::move (entry)]
-                               {
-                                 _save (receiver, store, op, entry, owned,
-                                        next, replace, conflict);
-                                 if (saved)
-                                   saved (entry.name);
-                                 if (changed)
-                                   changed ();
-                               } };
+          auto value = std::make_shared<const preset_value> (
+              recipe, source, std::move (entry), owned, std::move (next),
+              duplicate && gtk_check_button_get_active (duplicate));
+          _save ({ receiver, store, writer, editor }, std::move (value),
+                 [saved, label, changed]
+                   {
+                     if (saved)
+                       saved (label);
+                     if (changed)
+                       changed ();
+                   });
         });
+  if (remove)
+    links.push_back (gtk::connect (remove, "clicked",
+                                   [=, &store]
+                                     {
+                                       _erase ({ remove, store, writer, form },
+                                               recipe, *source, ask, changed);
+                                     }));
 }
 
 void
 edit_preset (GtkWidget *receiver, catalog_store &store, const valid_edit &root,
              preset_target target, const revision_resources &resources,
              std::optional<personal_preset> previous, bool ask,
-             std::function<void (const std::string &)> saved)
+             std::function<void (const std::string &)> saved,
+             preset_writer writer)
 {
   const auto *id = std::get_if<instance_id> (&target);
   _edit (receiver, store, _operation (root, target), std::move (previous), ask,
-         {}, root, id ? *id : instance_id{}, resources, std::move (saved));
+         {}, root, id ? *id : instance_id{}, resources, std::move (saved),
+         std::move (writer));
 }
 
 namespace
