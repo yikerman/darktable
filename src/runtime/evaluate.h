@@ -9,11 +9,26 @@
 
 #include "ir/prepare.h"
 #include "runtime/analysis.h"
+#include "runtime/coverage.h"
 #include "runtime/device.h"
 #include "runtime/operation.h"
 
 namespace dt
 {
+// the live values at an RGB step, after any grid and color changes
+struct stage_pixels
+{
+  image_buffer current;
+  operation_readings results;
+  std::optional<image_buffer> detail{};
+  coverage_planes planes{};
+  std::map<instance_id, image_buffer> masks{};
+  std::optional<image_buffer> channel{};
+  std::optional<image_buffer> selection{};
+  std::optional<bound_target> output{};
+  std::optional<image_buffer> gamut{};
+};
+
 // the samples that a stage starts with
 struct render_input
 {
@@ -24,6 +39,8 @@ struct render_input
   std::vector<pixel_rect> windows{};
   bool observe = true;
   const guide_lookup *guides = nullptr;
+  // devices borrow the state for replay. the final host attempt consumes it
+  stage_pixels *resume = nullptr;
 };
 
 struct evaluated_image
@@ -65,6 +82,11 @@ device_result<image_buffer> evaluate_prefix (const prepared_render &plan,
                                              bool working, backend target,
                                              const memory_budget &budget);
 
+device_result<stage_pixels> evaluate_band (const prepared_render &plan,
+                                           const render_input &input,
+                                           std::size_t end,
+                                           const memory_budget &budget);
+
 // all stages in one chain on the device of the plan, the root last. a tile has
 // one stage, with the windows that it needs. the caller owns decoding, and the
 // samples outlive the call. the evaluation has no live catalog or session.
@@ -73,5 +95,6 @@ device_result<evaluated_image>
 evaluate (const prepared_render &plan,
           const std::function<render_input (const prepared_stage &)> &load,
           pixel_rect region,
-          const memory_budget &budget = memory_budget (SIZE_MAX));
+          const memory_budget &budget = memory_budget (SIZE_MAX),
+          std::size_t workspace = 0);
 }

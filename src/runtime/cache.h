@@ -33,8 +33,8 @@ class cache_key
   {
   }
   friend class render_cache;
-  cache_key guide (instance_id id, const operation_values &settings,
-                   pixel_rect window) const;
+  cache_key guide (const operation_context &context,
+                   const operation_values &settings) const;
   friend cache_key make_cache_key (const render_request &,
                                    const decoded_image &, cache_stage, backend,
                                    std::uint64_t);

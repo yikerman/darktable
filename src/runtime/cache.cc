@@ -71,6 +71,7 @@ struct cache_key::inputs
   std::optional<output_variables> variables;
   std::set<instance_id> readings;
   std::optional<pixel_rect> guide_window;
+  bool before_scan = false;
   std::optional<channel_view> channel;
   bool show_mask = false, false_color = false;
   float mask_mix = 0;
@@ -265,11 +266,14 @@ make_cache_key (const render_request &request, const decoded_image &original,
 }
 
 cache_key
-cache_key::guide (instance_id id, const operation_values &settings,
-                  pixel_rect window) const
+cache_key::guide (const operation_context &context,
+                  const operation_values &settings) const
 {
+  const auto id = context.instance;
   auto key = std::make_shared<inputs> (*data);
-  key->guide_window = window;
+  key->guide_window = context.window;
+  // the same guide window can have a different upstream rounding policy
+  key->before_scan = context.frame.before_scan;
   key->readings.clear ();
   auto &stack = key->upstream.back ().stack;
   auto it = std::ranges::find (stack, id, &instance::id);
@@ -461,7 +465,7 @@ render_cache::guides::operator() (
     if (const auto it = complete.find (id); it != complete.end ())
       return { it->second->crop (window), it->second };
 
-  const auto key = frame.guide (id, settings, window);
+  const auto key = frame.guide (context, settings);
   if (same_device)
     if (auto hit = cache.find (key))
       return saved (hit->pixels, hit);

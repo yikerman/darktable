@@ -138,22 +138,13 @@ struct layer_picture
 using layer_pictures = std::map<std::size_t, layer_picture>;
 
 // the pictures of one stage while its steps run
-struct stage_run
+struct stage_run : stage_pixels
 {
   device_chain &chain;
   const prepared_render &plan;
   const prepared_stage &stage;
   const layer_pictures &layers;
-  image_buffer current;
   std::vector<observation> readings{}; // of the root
-  operation_readings results = stage.readings;
-  std::optional<image_buffer> detail{};
-  coverage_planes planes{};
-  std::map<instance_id, image_buffer> masks{};
-  std::optional<image_buffer> channel{};
-  std::optional<image_buffer> selection{};
-  std::optional<bound_target> output{};
-  std::optional<image_buffer> gamut{};
 
   const render_request &request = *plan.request;
   const std::vector<measurement_request> &wanted
@@ -439,9 +430,9 @@ struct stage_run
   }
 
   void
-  steps (const render_input &input)
+  steps (const render_input &input, std::size_t end = SIZE_MAX)
   {
-    if (stage.retained)
+    if (!input.resume && stage.retained)
       {
         for (const auto &[id, mask] : stage.retained->masks)
           masks.emplace (id, mask.crop (current.bounds ()));
@@ -450,12 +441,13 @@ struct stage_run
               id, plane ? std::optional{ plane->crop (current.bounds ()) }
                         : std::nullopt);
       }
-    if (image.input.kind == input_kind::rgb)
+    if (!input.resume && image.input.kind == input_kind::rgb)
       current = clip_gamut (chain, current, image.color.gamut, image.working);
     for (std::size_t i = input.first_step;; ++i)
       {
         check_canceled (plan.stop);
-        if (stage.resize && i == stage.resize->before)
+        const bool resumed = input.resume && i == input.first_step;
+        if (!resumed && stage.resize && i == stage.resize->before)
           resize (stage.resize->map, input.windows.empty ()
                                          ? stage.resize->map.bounds ()
                                          : input.windows.back ());
@@ -465,13 +457,15 @@ struct stage_run
         const auto &step = stage.steps[i];
         if (camera && step.index >= working_start)
           enter_working ();
-        if (i == stage.output)
+        if (!resumed && i == stage.output)
           {
             chain.read_host (current);
             gamut = output_gamut (request, current);
             current = output_rgb (request, current);
             output = request.delivery;
           }
+        if (i == end)
+          break;
         take (step,
               !step.moves () ? tag<space::output> (current.bounds ())
               : input.windows.empty ()
@@ -530,7 +524,9 @@ retain_sensor (const prepared_render &plan, prepared_stage &stage,
   device_stats stats{ backend::cpu };
   device_chain chain (stats, memory_budget (SIZE_MAX), plan.stop);
   const layer_pictures layers;
-  stage_run run{ chain, plan, stage, layers, std::move (pixels) };
+  stage_run run{
+    { std::move (pixels), stage.readings }, chain, plan, stage, layers
+  };
   std::size_t i = 0;
   for (; i < end; ++i)
     {
@@ -563,12 +559,48 @@ evaluate_prefix (const prepared_render &plan, const prepared_stage &prefix,
                      [&] (device_chain &chain)
                        {
                          const layer_pictures layers;
-                         stage_run run{ chain, plan, prefix, layers,
-                                        input.pixels };
+                         stage_run run{ { input.pixels, prefix.readings },
+                                        chain,
+                                        plan,
+                                        prefix,
+                                        layers };
                          run.steps (input);
                          if (working && run.camera)
                            run.enter_working ();
                          return run.current;
+                       });
+}
+
+static void
+complete (device_chain &chain, const stage_pixels &result)
+{
+  chain.complete (result.current);
+  complete (chain, result.detail);
+  complete (chain, result.channel);
+  complete (chain, result.selection);
+  complete (chain, result.gamut);
+  for (const auto &[id, mask] : result.masks)
+    chain.complete (mask);
+  for (const auto &[id, plane] : result.planes)
+    complete (chain, plane);
+}
+
+device_result<stage_pixels>
+evaluate_band (const prepared_render &plan, const render_input &input,
+               std::size_t end, const memory_budget &budget)
+{
+  return run_device (plan.device, budget, plan.stop,
+                     [&] (device_chain &chain) -> stage_pixels
+                       {
+                         const layer_pictures layers;
+                         const auto &stage = plan.stages.back ();
+                         stage_run run{ { input.pixels, stage.readings },
+                                        chain,
+                                        plan,
+                                        stage,
+                                        layers };
+                         run.steps (input, end);
+                         return run;
                        });
 }
 
@@ -587,20 +619,35 @@ complete (device_chain &chain, const evaluated_image &result)
 device_result<evaluated_image>
 evaluate (const prepared_render &plan,
           const std::function<render_input (const prepared_stage &)> &load,
-          pixel_rect region, const memory_budget &budget)
+          pixel_rect region, const memory_budget &budget,
+          std::size_t workspace)
 {
   // dependency order makes a local self-view an earlier evaluation of the same
   // original. no recursive renderer or lookup of a live version is needed.
+  memory_budget::claim held;
   auto result = run_device (
       plan.device, budget, plan.stop,
       [&] (device_chain &chain)
         {
+          // keep unmanaged scratch through device completion, then release it
+          // before a CPU replay
+          if (workspace)
+            {
+              held.reset ();
+              const auto copies = chain.target () == backend::cpu ? 1 : 2;
+              held = budget.reserve (
+                  operation_memory{ workspace }.bytes (copies), plan.stop);
+            }
           layer_pictures layers;
           const auto run = [&] (const prepared_stage &stage)
             {
               auto input = load (stage);
-              stage_run now{ chain, plan, stage, layers,
-                             std::move (input.pixels) };
+              stage_pixels pixels{ std::move (input.pixels), stage.readings };
+              if (input.resume)
+                pixels = chain.target () == backend::cpu
+                             ? std::move (*input.resume)
+                             : *input.resume;
+              stage_run now{ std::move (pixels), chain, plan, stage, layers };
               if (input.observe && &stage == &plan.stages.back ())
                 now.readings.resize (now.wanted.size ());
               now.steps (input);

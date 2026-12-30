@@ -205,13 +205,36 @@ _needs (const demosaic_settings &p, const operation_frame &frame,
   if (p.measures (kind, frame.monitor_codes))
     return frame.bounds;
   const auto reach = _reach (p, frame);
-  if (frame.facts->fuji_rotation_pos)
-    return source_area (_geometry (p, frame), frame.bounds, window,
-                        reach.radius + 2);
-  return tag<space::input> (
-      grid_map (frame.bounds, frame.facts->exif_orientation)
-          .required (window, reach.radius)
-          .value ());
+  auto area = frame.facts->fuji_rotation_pos
+                  ? source_area (_geometry (p, frame), frame.bounds, window,
+                                 reach.radius + 2)
+                  : tag<space::input> (
+                        grid_map (frame.bounds, frame.facts->exif_orientation)
+                            .required (window, reach.radius)
+                            .value ());
+  if (frame.before_scan
+      && (p.method == reconstruction::rcd
+          || p.method == reconstruction::rcd_dual))
+    {
+      // the CPU schedule specializes the blocks touching an edge. preserve
+      // their phase and keep artificial edges one block away
+      // (kernels/demosaic.cc:192)
+      const auto align
+          = [] (int &begin, int &extent, int origin, int size, int block)
+        {
+          const auto first = std::int64_t (begin) - origin;
+          const auto past = first + extent;
+          const auto low
+              = std::max<std::int64_t> (0, first / block - 1) * block;
+          const auto high = std::min<std::int64_t> (
+              size, ((past - 1) / block + 2) * block);
+          begin = int (origin + low);
+          extent = int (high - low);
+        };
+      align (area.x, area.width, frame.bounds.x, frame.bounds.width, 128);
+      align (area.y, area.height, frame.bounds.y, frame.bounds.height, 64);
+    }
+  return area;
 }
 
 using s = demosaic_settings;

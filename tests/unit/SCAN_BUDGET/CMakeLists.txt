@@ -1,0 +1,5 @@
+dt_test(SCAN_BUDGET scan.cc dt_dispatch dt_input_image dt_operations)
+dt_device_tests(SCAN_BUDGET)
+if((DT_RAWSPEED OR DT_LIBRAW) AND EXISTS "${DT_RAW_FIXTURES}/hlrecovery.arw")
+  add_test(NAME SCAN_BUDGET_camera COMMAND test_SCAN_BUDGET camera "${DT_RAW_FIXTURES}/hlrecovery.arw")
+endif()

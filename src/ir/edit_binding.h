@@ -182,6 +182,8 @@ struct operation_frame
   bool uncropped = false;
   const typed_settings *view = nullptr; // requested of this operation
   bool monitor_codes = false; // the input is already a diagnostic picture
+  bool before_scan
+      = false; // a rounding difference can change all later samples
 };
 
 // what the samples between two operations are. a stack starts with what the

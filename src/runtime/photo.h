@@ -60,6 +60,15 @@ struct prepared_photo
   const decoded_image &source (const prepared_stage &stage) const;
 };
 
+// drawing() copies the knots, then masks/draw.cc:52-57 holds the outline
+// beside its Halide table
+inline std::size_t
+stroke_scratch (const stroke &path, pixel_rect domain)
+{
+  return sizeof (mask_knot) * path.knots.size ()
+         + 2 * sizeof (stroke_vertex) * stroke_vertices (path, domain);
+}
+
 // resolve nested originals and everything that is measured in complete ones
 // once, before selecting windows
 prepared_photo prepare_photo (request_ptr request,

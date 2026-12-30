@@ -56,14 +56,19 @@ struct footprint
 {
   const prepared_stage &stage;
   const std::size_t start; // the step that tiles begin with
+  const bool shared_pool;
   std::vector<int> mask_radius;
   bool whole = false;
+  std::optional<std::size_t> ordered{};
   std::size_t planes = 0, reframed = 0;
   std::size_t mask_scratch = 0, mask_tables = 0;
+  std::size_t external = 0;
 
-  explicit footprint (const prepared_stage &stage)
-      : stage (stage), start (stage.retained ? stage.retained->step : 0),
-        mask_radius (stage.steps.size ()),
+  explicit footprint (const prepared_stage &stage,
+                      std::optional<std::size_t> resume = {})
+      : stage (stage),
+        start (resume.value_or (stage.retained ? stage.retained->step : 0)),
+        shared_pool (resume.has_value ()), mask_radius (stage.steps.size ()),
         planes (stage.retained ? stage.retained->planes.size ()
                                      + stage.retained->masks.size ()
                                : 0)
@@ -73,10 +78,17 @@ struct footprint
         const auto &step = stage.steps[i];
         const pixel_rect frame = step.change.bounds;
         planes += step.produce.size () + step.publish_mask;
+        if (stage.output && i >= *stage.output && !step.op.spec->output_effect)
+          external = std::max<std::size_t> (external, 8);
         whole |= step.frame.view
                  && step.op.spec->view_kind == view_result::whole_picture;
-        whole |= step.candidate && !step.op.spec->analysis
-                 && step.needs_everything ();
+        if (step.candidate && !step.op.spec->analysis
+            && step.needs_everything ())
+          {
+            if (!whole && step.op.spec->output_effect)
+              ordered = i;
+            whole = true;
+          }
         reframed += step.moves ();
         for (const auto id : step.produce)
           {
@@ -118,13 +130,18 @@ struct footprint
                 if (member.enabled)
                   refine (member.refine);
             if (auto *s = std::get_if<stroke> (&part.value))
-              mask_tables += 5 * sizeof (float) * stroke_vertices (*s, frame);
+              mask_tables += stroke_scratch (*s, frame);
             if (auto *band = std::get_if<parametric> (&part.value))
               {
                 mask_tables += DEVELOP_BLENDIF_PARAMETER_ITEMS
                                * DEVELOP_BLENDIF_SIZE * sizeof (float);
-                if (band->component >= mask_channel::lab_l)
+                if (!shared_pool && band->component >= mask_channel::lab_l)
                   mask_scratch = std::max (mask_scratch, 4 * sizeof (float));
+                // decoding both guides can hold the first while the other
+                // still has its linear intermediate (frame_output.cc:186)
+                if (stage.output && i >= *stage.output
+                    && band->component >= mask_channel::jz)
+                  external = 12;
               }
           }
       }
@@ -183,13 +200,68 @@ struct footprint
         if (stage.detail && step.input.model != step.output.model)
           radius += 2;
         wanted = grown (wanted, radius, pixel_rect (step.change.bounds));
+        // even a one-ulp difference at a vector tail can invert an entire scan
+        if (stage.frame.before_scan && step.output.model == color_model::rgb)
+          {
+            wanted.x = step.change.bounds.x;
+            wanted.width = step.change.bounds.width;
+          }
         result[i] = wanted;
         if (step.candidate && (step.apply || step.op.spec->preserves_frame ()))
           wanted = step.op.needs (step.frame, tag<space::output> (wanted));
         before_resize (i - 1);
       }
+    if (stage.frame.before_scan && stage.image->input.kind == input_kind::rgb
+        && stage.image->color.gamut != color_gamut::unlimited)
+      {
+        wanted.x = result[start].x;
+        wanted.width = result[start].width;
+      }
     result[start] = wanted;
     return result;
+  }
+
+  std::size_t
+  workspace (std::size_t count, std::size_t lanes) const
+  {
+    constexpr auto limit = std::numeric_limits<std::size_t>::max ();
+    auto bytes = operation_memory{ lanes * sizeof (float) }.bytes (count);
+    if (mask_tables > limit - bytes
+        || mask_scratch > (limit - bytes - mask_tables) / count)
+      throw std::bad_alloc ();
+    bytes += mask_tables + count * mask_scratch;
+    std::size_t peak = 0;
+    for (const auto &step : std::span (stage.steps).subspan (start))
+      if (step.candidate)
+        {
+          auto cost = step.op.memory (step.frame);
+          if (shared_pool)
+            cost.managed_bytes_per_pixel = 0;
+          peak = std::max (peak, cost.bytes (count));
+        }
+    if (peak > limit - bytes)
+      throw std::bad_alloc ();
+    return bytes + peak;
+  }
+
+  // after assembly the chain charges each live image directly. only external
+  // conversions, kernel scratch and a possible final resize remain
+  std::size_t
+  remaining (const render_options &options) const
+  {
+    std::size_t count
+        = std::max (_pixels (stage.frame.bounds), _pixels (options.region));
+    for (const auto &step : std::span (stage.steps).subspan (start))
+      count = std::max (count, _pixels (step.frame.bounds));
+    const bool decode_channel
+        = stage.output && options.channel
+          && options.channel->component >= mask_channel::jz;
+    auto bytes = workspace (
+        count, std::max<std::size_t> (external, decode_channel ? 8 : 0));
+    if (!stage.resize && options.grid != grid ())
+      bytes = _resample_scratch (stage.frame.bounds, options.region, options,
+                                 bytes);
+    return bytes;
   }
 
   std::size_t
@@ -204,22 +276,13 @@ struct footprint
     const auto scalar = planes + 2
                         + int (options.channel || options.mask_view ())
                         + int (stage.output && options.gamut);
-    const auto lanes = 5 * 4 + 2 * scalar;
-    constexpr auto limit = std::numeric_limits<std::size_t>::max ();
-    if (count > limit / sizeof (float) / lanes)
-      throw std::bad_alloc ();
-    auto bytes = count * sizeof (float) * lanes;
-    if (mask_tables > limit - bytes
-        || mask_scratch > (limit - bytes - mask_tables) / count)
-      throw std::bad_alloc ();
-    bytes += mask_tables + count * mask_scratch;
-    std::size_t peak = 0;
-    for (const auto &step : std::span (stage.steps).subspan (start))
-      if (step.candidate)
-        peak = std::max (peak, step.op.scratch (count, step.frame));
-    if (peak > limit - bytes)
-      throw std::bad_alloc ();
-    bytes += peak;
+    // an RGB prefix borrows the original. until delivery the peak is a
+    // round trip through Lab, or just clipping and encoding for an empty one
+    const bool borrowed
+        = stage.frame.before_scan && stage.image->input.kind == input_kind::rgb
+          && (!stage.output || *stage.output == stage.steps.size ());
+    const auto pictures = borrowed ? (stage.steps.empty () ? 3 : 4) : 5;
+    auto bytes = workspace (count, pictures * 4 + 2 * scalar);
     if (stage.resize || options.grid != grid ())
       {
         const auto source
@@ -296,6 +359,7 @@ struct tile_job
          const auto &consume) const
   {
     const auto region = settings.region;
+    const bool bands = support.stage.frame.before_scan;
     const auto render = [&] (auto &self, pixel_rect tile) -> void
       {
         check_canceled (stop);
@@ -308,13 +372,20 @@ struct tile_job
         try
           {
             scratch = budget.reserve (bytes, stop);
+            // the first band also allocates the live values at the cut
+            if (bands)
+              {
+                consume (tile, windows, memory_budget (bytes));
+                return;
+              }
           }
         catch (const std::bad_alloc &)
           {
-            if (tile.width == 1 && tile.height == 1)
+            scratch.reset ();
+            if ((bands || tile.width == 1) && tile.height == 1)
               throw;
             auto a = tile, b = tile;
-            if (tile.width >= tile.height)
+            if (!bands && tile.width >= tile.height)
               {
                 a.width /= 2;
                 b.x += a.width;
@@ -332,12 +403,21 @@ struct tile_job
           }
         consume (tile, windows, memory_budget (bytes));
       };
+    const int rows
+        = bands && support.stage.resize
+              ? std::max (
+                    1, int (options.height
+                            * std::min (1.,
+                                        support.stage.resize->map.grid.scale)))
+              : options.height;
     for (int y = 0; y < region.height;)
       {
-        const auto height = std::min (options.height, region.height - y);
+        const auto height = std::min (rows, region.height - y);
         for (int x = 0; x < region.width;)
           {
-            const auto width = std::min (options.width, region.width - x);
+            const auto width
+                = bands ? region.width
+                        : std::min (options.width, region.width - x);
             render (render, { region.x + x, region.y + y, width, height });
             x += width;
           }
@@ -388,6 +468,128 @@ struct tile_job
                _copy (result.pixels.crop (tile), pixels);
              });
     return pixels;
+  }
+
+  stage_pixels
+  bands (const prepared_render &plan, std::size_t end)
+  {
+    const auto &stage = plan.stages.back ();
+    const auto &step = stage.steps[end];
+    const pixel_rect frame = step.frame.bounds;
+    auto prefix = stage;
+    prefix.frame = step.frame;
+    prefix.frame.before_scan = true;
+    prefix.steps.erase (prefix.steps.begin () + end, prefix.steps.end ());
+    const footprint support (prefix);
+    auto local = plan.request->options;
+    local.region = frame;
+    local.grid = support.grid ();
+    std::optional<stage_pixels> assembled;
+    const auto allocate = [&] (const image_buffer &part)
+      { return budget.allocate (frame, part.format (), part.grid (), stop); };
+    tiles (support, local,
+           [&] (pixel_rect band, const auto &windows,
+                const memory_budget &scratch)
+             {
+               auto in = prepare_input (stage, original, windows);
+               in.guides = options.guides;
+               auto [part, device] = evaluate_band (plan, in, end, scratch);
+               count (device, false);
+               if (device.retry_code)
+                 throw device_chain::failure{ device.retry_code };
+               if (!assembled)
+                 {
+                   stage_pixels values{ allocate (part.current),
+                                        std::move (part.results) };
+                   values.output = part.output;
+                   for (const auto &[id, mask] : part.masks)
+                     values.masks.emplace (id, allocate (mask));
+                   assembled = std::move (values);
+                 }
+               _copy (part.current.crop (band), assembled->current);
+               for (const auto &[id, mask] : part.masks)
+                 _copy (mask.crop (band), assembled->masks.at (id));
+               const auto append = [&] (auto &target, const auto &source)
+                 {
+                   if (source)
+                     {
+                       if (!target)
+                         target = allocate (*source);
+                       _copy (source->crop (band), *target);
+                     }
+                 };
+               for (const auto &[id, plane] : part.planes)
+                 append (assembled->planes[id], plane);
+               append (assembled->detail, part.detail);
+               append (assembled->selection, part.selection);
+               append (assembled->channel, part.channel);
+               append (assembled->gamut, part.gamut);
+               stats.max_input_pixels = std::max (
+                   stats.max_input_pixels, _pixels (windows[support.start]));
+             });
+    return std::move (*assembled);
+  }
+
+  evaluated_image
+  ordered (prepared_render &plan, std::size_t first,
+           const decode_admission &admit)
+  {
+    auto &stage = plan.stages.back ();
+    const auto &settings = plan.request->options;
+    for (auto &step : std::span (stage.steps).first (first))
+      step.frame.before_scan = true;
+    // a cropped raster can retain its native allocation. after the cut,
+    // even a pinned plane may survive through final collection
+    for (std::size_t i = stage.retained ? stage.retained->step : 0;
+         i < stage.steps.size (); ++i)
+      {
+        const auto &step = stage.steps[i];
+        if (step.frame.raster)
+          admit (_pixels (step.frame.bounds) * sizeof (float));
+        if (i >= first)
+          for (auto id : step.produce)
+            {
+              const auto &mask = stage.image->masks.at (id);
+              if (mask.enabled
+                  && std::holds_alternative<asset_id> (mask.value))
+                admit (std::max (_pixels (step.frame.bounds),
+                                 _pixels (step.change.bounds))
+                       * sizeof (float));
+            }
+      }
+    const auto assemble = [&]
+      {
+        if (options.device != backend::cpu)
+          {
+            plan.device = options.device;
+            try
+              {
+                return bands (plan, first);
+              }
+            catch (const std::bad_alloc &)
+              {
+                stats.retry_code = halide_error_code_out_of_memory;
+              }
+            catch (const device_chain::failure &failure)
+              {
+                stats.retry_code = failure.code;
+              }
+            // never diffuse across a mixture of host and device prefixes
+            plan.device = options.device = backend::cpu;
+          }
+        return bands (plan, first);
+      };
+    auto assembled = assemble ();
+    const footprint suffix (stage, first);
+    const auto bytes = suffix.remaining (settings);
+    const auto input = [&] (const prepared_stage &)
+      {
+        return render_input{ assembled.current, first,     {}, true,
+                             options.guides,    &assembled };
+      };
+    auto rendered = evaluate (plan, input, settings.region, budget, bytes);
+    count (rendered.stats);
+    return std::move (rendered.pixels);
   }
 
   // check the peak before allocating the temporary RGB domain. the prefix
@@ -582,6 +784,23 @@ _render (prepared_photo &photo, const decoded_image &original,
                 || !std::ranges::all_of (settings.measurements, local)));
   if (!whole)
     job.resolve (photo.plan, support.start, admit);
+  std::optional<evaluated_image> scanned;
+  const auto needs_frame = [] (const prepared_step &step)
+    {
+      return step.measures_input ()
+             || (step.candidate && step.op.spec->analysis);
+    };
+  if (!options.serial && support.ordered && photo.plan.stages.size () == 1
+      && !probe && settings.measurements.empty ()
+      && (!stage.output || *stage.output <= *support.ordered)
+      && (!stage.resize || stage.resize->before <= *support.ordered)
+      && stage.steps[*support.ordered].index >= stage.image.working_start ()
+      && std::ranges::none_of (std::span (stage.steps).subspan (support.start),
+                               needs_frame)
+      && std::ranges::none_of (
+          std::span (stage.steps).subspan (*support.ordered),
+          [] (const auto &s) { return s.raster_grid.has_value (); }))
+    scanned = job.ordered (photo.plan, *support.ordered, admit);
   const bool mask = settings.format.role == channel_role::coverage;
   const auto format
       = sensor ? probe->input
@@ -638,7 +857,12 @@ _render (prepared_photo &photo, const decoded_image &original,
           = std::max (stats.max_input_pixels, _pixels (source));
     };
 
-  if (whole)
+  if (scanned)
+    {
+      stats.whole_frame = true;
+      collect (*scanned, stage.steps[*support.ordered].frame.bounds);
+    }
+  else if (whole)
     {
       // scan-ordered operators, secondary renders and offscreen sampling must
       // complete in their original order. never restart a scan at a tile

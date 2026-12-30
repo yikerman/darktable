@@ -343,7 +343,7 @@ _retain (prepared_render &plan, prepared_stage &stage,
                                          [] (const mask_member &m)
                                            { return m.refine.blur > 0; });
           if (const auto *s = std::get_if<stroke> (&part.value))
-            tables += 5 * sizeof (float) * stroke_vertices (*s, r);
+            tables += stroke_scratch (*s, r);
         }
       // the last one only measures its input if it can
       if (i + 1 < end || !resolver (step))
