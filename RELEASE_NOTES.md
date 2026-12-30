@@ -89,6 +89,9 @@ changes (where available).
 
 ## Other Changes
 
+- Keep crop guides responsive during export and align liquify handles
+  with the displayed photo while a new preview is loading.
+
 - On color-managed Wayland displays, darktable can respond to
   input while preparing a new view of the photo. The preview
   may briefly change tone as the compositor takes over.
