@@ -29,6 +29,8 @@ import_files (desk &owner, std::vector<std::filesystem::path> files,
   if (files.empty ())
     return;
   const bool open = edit_single && files.size () == 1;
+  const bool launch
+      = open && settings.selected.empty () && owner.loading_original ();
   struct imported
   {
     std::vector<version_id> ids;
@@ -53,9 +55,27 @@ import_files (desk &owner, std::vector<std::filesystem::path> files,
           result.ids = import_photos (catalog, events, result.batch.photos);
           return result;
         },
-      [&owner, open, browser = !settings.selected.empty ()] (
+      [&owner, open, launch, browser = !settings.selected.empty ()] (
           std::optional<imported> result, bool canceled) -> job_report
         {
+          if (!owner.window ())
+            return {};
+          bool edit = open && !canceled && result && result->ids.size () == 1;
+          if (launch)
+            {
+              auto collection = collections::session (owner);
+              if (!owner.loading_original () || owner.view () != "lighttable"
+                  || collection->loading)
+                edit = false;
+              else
+                {
+                  std::optional<desk::opening> accepted;
+                  if (edit)
+                    accepted = desk::opening{ owner.opened ().initial->roll };
+                  collection->restore (accepted);
+                  owner.restore_selection ();
+                }
+            }
           if (!result)
             return { _ ("import canceled - completed copies are kept") };
           const auto &ids = result->ids;
@@ -100,10 +120,25 @@ import_files (desk &owner, std::vector<std::filesystem::path> files,
               report.summary
                   = ids.empty () ? _ ("no photographs found") : text;
             }
-          if (!canceled && open && ids.size () == 1)
-            owner.open (ids.front ());
+          if (edit)
+            {
+              const auto id = ids.front ();
+              auto &browse = owner.browse ();
+              if (!launch || browse.position (id))
+                owner.open (id);
+              else
+                {
+                  // a named original can be outside the restored filter
+                  browse.focus_edit (
+                      id,
+                      batch->photos.front ().location.filename ().string ());
+                  if (!owner.show ("darkroom"))
+                    browse.leave_editor ();
+                }
+            }
           return report;
-        });
+        },
+      launch ? job_scope::catalog : job_scope::window);
 }
 
 void

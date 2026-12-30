@@ -14,6 +14,7 @@
 #include <clocale>
 #include <cstdio>
 #include <glib/gi18n.h>
+#include <system_error>
 
 namespace fs = std::filesystem;
 
@@ -23,6 +24,7 @@ struct desktop
   std::optional<dt::settings_store> settings{};
   fs::path catalog{};
   std::vector<fs::path> photos{};
+  std::optional<dt::desk::opening> initial{};
   std::unique_ptr<dt::desk> desk{};
   bool failed = false;
   bool starting = true, preparing = false;
@@ -95,16 +97,17 @@ desktop::prepare (const fs::path &path)
             {
               desk = std::make_unique<dt::desk> (
                   app,
-                  dt::desk::options{ path, *settings, dt::desktop_parts (),
-                                     [this] (fs::path next)
-                                       { reopen (std::move (next)); },
-                                     std::move (notice), startup,
-                                     g_application_get_dbus_connection (
-                                         G_APPLICATION (app)) });
+                  dt::desk::options{
+                      path, *settings, dt::desktop_parts (),
+                      [this] (fs::path next) { reopen (std::move (next)); },
+                      std::move (notice), startup,
+                      g_application_get_dbus_connection (G_APPLICATION (app)),
+                      std::exchange (initial, {}) });
               remember_catalog (*settings, path);
               settings->save ();
               if (!photos.empty ())
-                import_files (*desk, std::exchange (photos, {}), true);
+                import_files (*desk, std::exchange (photos, {}),
+                              desk->loading_original ());
             }
           catch (const std::exception &error)
             {
@@ -193,6 +196,19 @@ main (int argc, char **argv)
             }
           state.photos.emplace_back (path);
         }
+    }
+  if (!state.photos.empty ())
+    {
+      const auto &first = state.photos.front ();
+      std::error_code error;
+      const bool folder = fs::is_directory (first, error);
+      auto roll = fs::weakly_canonical (folder ? first : first.parent_path (),
+                                        error);
+      if (!folder && state.photos.size () == 1)
+        state.initial = dt::desk::opening{ std::move (roll),
+                                           dt::desk::opening::darkroom };
+      else if (!error)
+        state.initial = dt::desk::opening{ std::move (roll) };
     }
   state.settings.emplace (config / "desktop-gtk4.ini");
   try

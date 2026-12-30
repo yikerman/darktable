@@ -1003,7 +1003,7 @@ extern const part collect{
       [] (desk &d)
     {
       auto s = session (d);
-      s->restore ();
+      s->restore (d.opened ().initial);
       d.on_refresh (
           [weak = std::weak_ptr (s)] (bool saved)
             {

@@ -72,7 +72,7 @@ struct controller
   void go (std::size_t index, bool next = false);
   void history (GtkWidget *anchor,
                 history_part part = history_part::collection);
-  void restore ();
+  void restore (const std::optional<desk::opening> &initial);
   void remember (const browse_query &before);
   void keep_history ();
   bool refresh (bool saved);

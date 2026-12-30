@@ -637,7 +637,7 @@ struct editing : std::enable_shared_from_this<editing>
 view_instance
 _build (desk &d)
 {
-  if (!d.browse ().anchor ())
+  if (!d.browse ().edit_target ())
     throw std::invalid_argument (_ ("select a photograph"));
   auto view = std::make_shared<editing> (d);
   auto *e = view.get ();

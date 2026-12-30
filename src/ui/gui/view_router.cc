@@ -300,6 +300,10 @@ desk::desk (GtkApplication *app, options options)
         {
           report (error.what (), severity::error);
         }
+  if (setup.initial && setup.initial->view == opening::darkroom)
+    provisional = collection.generation ();
+  if (requery)
+    restore_selection ();
   if (setup.bus)
     try
       {
@@ -309,6 +313,24 @@ desk::desk (GtkApplication *app, options options)
       {
         report (error.what (), severity::error);
       }
+}
+
+void
+desk::restore_selection ()
+{
+  try
+    {
+      if (!selection)
+        selection.emplace (database);
+      if (!loading_original ())
+        selection->restore (collection);
+    }
+  catch (const std::exception &error)
+    {
+      report (std::string (_ ("cannot restore selection")) + " - "
+                  + error.what (),
+              severity::warning);
+    }
 }
 
 desk::~desk ()
@@ -386,6 +408,21 @@ desk::finish ()
   utilities.reset ();
   let_go ();
   gtk_window_destroy (window);
+  if (selection && !loading_original ())
+    (void)queue.submit (
+        [saved = std::move (*selection),
+         selected = collection.selection ()] (std::stop_token)
+          {
+            try
+              {
+                saved.save (selected);
+              }
+            catch (const std::exception &error)
+              {
+                g_printerr ("darktable: %s - %s\n",
+                            _ ("cannot save selection"), error.what ());
+              }
+          });
   (void)queue.submit (
       [write = settings ().final_save ()] (std::stop_token)
         {

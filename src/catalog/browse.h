@@ -10,6 +10,7 @@
 #include "catalog/collection_query.h"
 
 #include <functional>
+#include <utility>
 
 namespace dt
 {
@@ -58,6 +59,24 @@ struct browse_targets
   std::vector<version_id> versions;
 };
 
+class browse_session;
+
+namespace catalog_detail
+{
+class saved_selection
+{
+public:
+  explicit saved_selection (catalog_store &store);
+  void restore (browse_session &browse) const;
+  void save (const std::set<version_id> &selected) const;
+
+private:
+  std::filesystem::path file;
+  std::pair<std::uintmax_t, std::uintmax_t> identity;
+  std::string original;
+};
+}
+
 // pages and queued targets own their values. a recycled widget must compare
 // its current binding with the completion's browse_cell, even within a page.
 class browse_session
@@ -72,11 +91,7 @@ public:
   void accept (browse_query next, std::vector<browse_row> rows,
                std::optional<version_id> anchor = {},
                browse_mode mode = browse_mode::collection);
-  std::optional<version_id>
-  edit_target () const
-  {
-    return filtered ? std::optional (filtered->id) : active;
-  }
+  std::optional<version_id> edit_target () const;
   void
   leave_editor ()
   {
@@ -133,7 +148,7 @@ public:
   std::string filename (version_id id) const;
   bool focus (browse_cell cell);
   // a known catalog version, even if the current collection hides it
-  void focus_edit (version_id id);
+  void focus_edit (version_id id, std::string filename = {});
   bool step (int delta, browse_mode mode = browse_mode::collection);
   bool activate (browse_cell cell);
   bool hover (std::optional<browse_cell> cell);
@@ -175,6 +190,7 @@ public:
                          bool use_hover = true) const;
 
 private:
+  friend class catalog_detail::saved_selection;
   browse_targets targets (std::optional<version_id> single,
                           bool include_group) const;
   void project (std::vector<browse_row> rows, bool grouped,
@@ -186,6 +202,7 @@ private:
   {
     version_id id;
     std::size_t slot;
+    std::string name;
   };
   std::optional<former_row> filtered;
 

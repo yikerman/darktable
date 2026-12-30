@@ -9,10 +9,89 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
+#include <charconv>
+#include <stdexcept>
+#include <sys/stat.h>
+#include <system_error>
 #include <utility>
 
 namespace dt
 {
+namespace catalog_detail
+{
+static std::pair<std::uintmax_t, std::uintmax_t>
+_identity (const std::filesystem::path &path)
+{
+  struct stat info{};
+  if (lstat (path.c_str (), &info))
+    throw std::system_error (errno, std::generic_category ());
+  return { info.st_dev, info.st_ino };
+}
+
+saved_selection::saved_selection (catalog_store &store)
+    : file (store.file ()), identity (_identity (file)),
+      original (saved_settings (store, "browse")["selection"])
+{
+}
+
+void
+saved_selection::restore (browse_session &browse) const
+{
+  std::set<version_id> selected;
+  const auto end = original.data () + original.size ();
+  version_id previous{};
+  for (auto cursor = original.data (); cursor != end;)
+    {
+      version_id id{};
+      const auto [next, error] = std::from_chars (cursor, end, id.value);
+      if (error != std::errc{} || next == end || *next != ' '
+          || id <= previous)
+        throw std::invalid_argument ("invalid saved selection");
+      if (browse.position (id))
+        selected.insert (selected.end (), id);
+      previous = id;
+      cursor = next + 1;
+    }
+
+  if (selected.empty ())
+    return;
+  // the first visible selection is active, without a Shift pivot
+  browse.active = std::ranges::min (selected, {}, [&] (version_id id)
+                                      { return browse.positions.at (id); });
+  browse.selected = std::move (selected);
+  if (browse.notify)
+    browse.notify ();
+}
+
+void
+saved_selection::save (const std::set<version_id> &selected) const
+{
+  std::string text;
+  for (const auto id : selected)
+    text += std::to_string (id.value) + ' ';
+  if (text == original)
+    return;
+
+  // the file may have been replaced or another window may have saved
+  if (_identity (file) != identity)
+    throw std::runtime_error ("catalog replaced");
+  auto store = catalog_store::existing (file);
+  catalog_write tx (store);
+  const saved_selection current (store);
+  if (current.identity != identity)
+    throw std::runtime_error ("catalog replaced");
+  if (current.original == text)
+    return;
+  if (current.original != original)
+    throw std::runtime_error ("catalog selection changed");
+  save_setting (tx, "browse", "selection",
+                text.empty () ? std::nullopt
+                              : std::optional (std::move (text)));
+  tx.commit ();
+}
+}
+
 void
 browse_session::refresh (catalog_store &store, browse_query next)
 {
@@ -108,7 +187,8 @@ browse_session::project (std::vector<browse_row> rows, bool grouped,
               || rows[display[index.at (*edit)]].id != *edit))
         {
           if (!filtered)
-            filtered = former_row{ *edit, positions.at (*edit) };
+            filtered
+                = former_row{ *edit, positions.at (*edit), filename (*edit) };
         }
       else if (filtered)
         {
@@ -188,13 +268,21 @@ browse_session::position (version_id id) const
   return it->second;
 }
 
+std::optional<version_id>
+browse_session::edit_target () const
+{
+  return filtered ? std::optional (filtered->id) : active;
+}
+
 std::string
 browse_session::filename (version_id id) const
 {
   if (const auto i = position (id))
     return ordered[visible[*i]].filename;
   const auto row = std::ranges::find (ordered, id, &browse_row::id);
-  return row == ordered.end () ? std::string{} : row->filename;
+  if (row != ordered.end ())
+    return row->filename;
+  return filtered && filtered->id == id ? filtered->name : std::string{};
 }
 
 bool
@@ -218,7 +306,7 @@ browse_session::focus (browse_cell cell)
 }
 
 void
-browse_session::focus_edit (version_id id)
+browse_session::focus_edit (version_id id, std::string name)
 {
   if (edit_target () == id || focus ({ serial, id }))
     return;
@@ -226,7 +314,7 @@ browse_session::focus_edit (version_id id)
   const auto slot = filtered ? filtered->slot
                     : active ? positions.at (*active)
                              : 0;
-  filtered = former_row{ id, slot };
+  filtered = former_row{ id, slot, std::move (name) };
   if (notify)
     notify ();
 }

@@ -83,6 +83,15 @@ std::span<const part *const> desktop_parts ();
 class desk
 {
 public:
+  struct opening
+  {
+    std::filesystem::path roll;
+    enum destination
+    {
+      lighttable,
+      darkroom
+    } view = lighttable;
+  };
   struct options
   {
     std::filesystem::path catalog;
@@ -94,6 +103,7 @@ public:
     std::string notice{}; // from prepare_catalog
     bool startup = true;
     GDBusConnection *bus = nullptr;
+    std::optional<opening> initial{};
   };
 
   desk (GtkApplication *app, options setup);
@@ -169,6 +179,12 @@ public:
   // false if the present view has to stay for now. it then asks the user
   bool show (std::string_view name);
   bool open (version_id photo); // in the darkroom
+  bool
+  loading_original () const
+  {
+    return provisional == collection.generation ();
+  }
+  void restore_selection ();
   darkroom *
   editor () const
   {
@@ -297,6 +313,8 @@ private:
                             { report (text, severity::error); } };
   work_queue queue{ 3 };
   browse_session collection;
+  std::optional<catalog_detail::saved_selection> selection;
+  std::optional<std::uint64_t> provisional;
   std::function<bool (bool)> requery;
   job_board board{ queue, log };
   action_list commands;

@@ -125,12 +125,22 @@ _decode (const std::string &text, std::size_t maximum = 10)
 }
 
 void
-controller::restore ()
+controller::restore (const std::optional<desk::opening> &initial)
 {
   const auto read = [&] (const char *name)
     { return owner.settings ().text (name, catalog_key); };
   const auto saved = read ("collections");
-  owner.filter (saved.empty () ? defaults () : decode_collection (saved));
+  const auto before = saved.empty () ? defaults () : decode_collection (saved);
+  auto next = before;
+  if (initial)
+    next.rules = { { collection_test{ property::film_roll, comparison::equal,
+                                      initial->roll.string () } } };
+  // a single file may fail. keep the saved roll and expose no action targets
+  const bool pending = initial && initial->view == desk::opening::darkroom;
+  if (pending)
+    owner.filter (next, {}, {});
+  else
+    owner.filter (before);
   owner.browse ().restore_history (
       _decode (read ("collections/history"), history_depth.maximum));
   if (owner.browse ().history ().size ()
@@ -138,6 +148,11 @@ controller::restore ()
     keep_history ();
   prior_filters = _decode (read ("collections/filters"));
   prior_sorts = _decode (read ("collections/sorts"));
+  if (!pending && next != before)
+    {
+      owner.filter (std::move (next));
+      remember (before);
+    }
 }
 
 void
