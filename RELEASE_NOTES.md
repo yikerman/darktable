@@ -89,6 +89,9 @@ changes (where available).
 
 ## Other Changes
 
+- Include custom metadata fields in variable suggestions for
+  watermarks, import, export and neural restoration.
+
 - Lighttable remembers selected photographs when you reopen a
   catalog. Opening a folder shows that film roll, and opening one
   photo takes you to darkroom even if a filter hides it.
