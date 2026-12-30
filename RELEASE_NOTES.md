@@ -89,6 +89,10 @@ changes (where available).
 
 ## Other Changes
 
+- Closing the proof options returns keyboard navigation to the
+  photo when you opened them from the canvas. Space advances to
+  the next photo without turning proof off.
+
 - Move a selected location in Map by dragging inside it, even
   over a photograph. Scroll to resize it. Hold Shift for width or
   Ctrl for height. New locations can start at the map center.
