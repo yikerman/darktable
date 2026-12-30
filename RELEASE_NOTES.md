@@ -89,6 +89,9 @@ changes (where available).
 
 ## Other Changes
 
+- Edit, update and delete personal presets for the input and output
+  color profiles. Ctrl+reset applies a matching automatic preset.
+
 - View and change slideshow shortcuts in the shortcut editor. Hold
   H during a slideshow to see the active keys and mouse controls.
 
