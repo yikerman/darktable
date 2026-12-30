@@ -89,6 +89,9 @@ changes (where available).
 
 ## Other Changes
 
+- The second preview reopens when you return to darkroom in the
+  same session. A new session starts with that window closed.
+
 - Arrow keys move through photos immediately after you enter
   culling or full preview. When you enter fixed culling with one
   photo selected, the selection follows the displayed photos.
