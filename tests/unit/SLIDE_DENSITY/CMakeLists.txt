@@ -1,0 +1,5 @@
+if(BUILD_DESKTOP)
+  dt_gtk_test(SLIDE_DENSITY slides.cc)
+  dt_desktop(test_SLIDE_DENSITY)
+  dt_gtk_run(SLIDE_DENSITY_2X env GDK_SCALE=2 $<TARGET_FILE:test_SLIDE_DENSITY>)
+endif()

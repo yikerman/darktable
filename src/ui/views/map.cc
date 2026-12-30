@@ -28,9 +28,10 @@ namespace
 using geo::point;
 using geo::screen_point;
 using texture = gtk::owned<GdkTexture>;
+constexpr int marker_size = 56;
 
 texture
-_decode (const std::string &bytes)
+_decode (geo::tile_id, const std::string &bytes)
 {
   g_autoptr (GBytes) data = g_bytes_new (bytes.data (), bytes.size ());
   g_autoptr (GError) error = nullptr;
@@ -115,7 +116,7 @@ template <typename Key, typename Result> struct pictures
         auto &result = images[pending.key ()];
         try
           {
-            result = convert (pending.mapped ().get ());
+            result = convert (pending.key (), pending.mapped ().get ());
           }
         catch (const job_canceled &)
           {
@@ -319,9 +320,13 @@ struct map_view::state : std::enable_shared_from_this<state>
     auto fail = [this] (const char *error) { message (error); };
     tiles.collect (_decode, fail);
     thumbs.collect (
-        [&] (const thumbnail_result &result)
+        [&] (version_id id, const thumbnail_result &result)
           {
-            if (!browse.current (result.ticket->cell))
+            const auto &ticket = *result.ticket;
+            if (ticket.cell.id != id || !browse.current (ticket.cell)
+                || ticket.version.id != id
+                || ticket.kind != thumbnail_kind::edited
+                || ticket.extent < marker_size)
               return texture{};
             return texture (frame_texture (result.frame));
           },
@@ -371,10 +376,9 @@ struct map_view::state : std::enable_shared_from_this<state>
                    {
                      auto row = browse.page (*browse.position (id), 1);
                      return workers.submit (
-                         [row = std::move (row), load = loader,
-                          size = 56 * gtk_widget_get_scale_factor (canvas)] (
-                             std::stop_token stop)
-                           { return load (row, size, stop); },
+                         [row = std::move (row),
+                          load = loader] (std::stop_token stop)
+                           { return load (row, marker_size, stop); },
                          arrived.remote ());
                    });
   }
@@ -1283,8 +1287,8 @@ struct map_view::state : std::enable_shared_from_this<state>
     for (const auto &marker : markers)
       if (const auto it = thumbs.images.find (marker.versions.front ());
           it != thumbs.images.end () && it->second)
-        _draw (snapshot, it->second, marker.position.x - 28,
-               marker.position.y - 64, 56);
+        _draw (snapshot, it->second, marker.position.x - marker_size * .5,
+               marker.position.y - marker_size - 8, marker_size);
     cr = gtk_snapshot_append_cairo (snapshot, &area);
     for (const auto &marker : markers)
       {

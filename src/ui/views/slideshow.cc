@@ -10,7 +10,6 @@
 #include "ui/gui/presenter.hpp"
 
 #include <algorithm>
-#include <cmath>
 #include <glib/gi18n.h>
 #include <map>
 #include <stdexcept>
@@ -31,12 +30,13 @@ struct slideshow::state
   GtkPicture *picture;
   GtkLabel *message;
   GdkSurface *surface = nullptr;
-  int extent = 0;
+  int logical_extent = 0;
   // between frames, so that a burst of events makes one request
   gtk::source next{};
   gtk::source timer{}, hide{};
   gtk::wakeup rendered{ [this] { update (); } };
-  gtk::connections links{}, surface_links{};
+  gtk::connections links{};
+  gtk::connection layout{};
   struct pending
   {
     std::size_t index;
@@ -86,12 +86,16 @@ struct slideshow::state
         [this]
           {
             surface = gtk_native_get_surface (gtk_widget_get_native (root));
-            for (const char *signal : { "layout", "notify::scale" })
-              surface_links.push_back (
-                  gtk::connect (surface, signal, [this] { resize (); }));
+            layout = gtk::connect (surface, "layout",
+                                   [this] (GdkSurface *, int width, int height)
+                                     {
+                                       if (std::max (width, height)
+                                           > logical_extent)
+                                         reset ();
+                                     });
             gtk_widget_grab_focus (root);
             gtk_widget_set_cursor_from_name (root, "none");
-            resize ();
+            reset ();
           }));
     links.push_back (gtk::connect (root, "unmap", [this] { stop (); }));
     auto *click = gtk_gesture_click_new ();
@@ -160,9 +164,8 @@ struct slideshow::state
   {
     playing = false;
     hide = {};
-    surface_links.clear ();
+    layout = {};
     surface = nullptr;
-    extent = 0;
     reset ();
   }
 
@@ -180,19 +183,10 @@ struct slideshow::state
   {
     cancel ();
     frames.clear ();
+    logical_extent = surface ? std::max (gdk_surface_get_width (surface),
+                                         gdk_surface_get_height (surface))
+                             : 0;
     present ();
-  }
-
-  void
-  resize ()
-  {
-    const auto size = std::max (gdk_surface_get_width (surface),
-                                gdk_surface_get_height (surface));
-    const int pixels = std::ceil (size * gdk_surface_get_scale (surface));
-    if (pixels <= extent)
-      return;
-    extent = pixels;
-    reset ();
   }
 
   void
@@ -302,6 +296,8 @@ struct slideshow::state
   void
   update ()
   {
+    if (!surface)
+      return;
     if (auto ready = take_finished (work, &pending::render))
       {
         auto &frame = frames[ready->index];
@@ -315,7 +311,7 @@ struct slideshow::state
                 && ticket.version.head == row.head
                 && ticket.version.source == row.source
                 && ticket.kind == thumbnail_kind::edited
-                && ticket.extent == extent)
+                && ticket.extent >= logical_extent)
               frame.reset (frame_texture (result.frame), g_object_unref);
           }
         catch (const std::exception &)
@@ -335,7 +331,7 @@ struct slideshow::state
         const auto i = std::size_t (slot);
         auto task = queue.submit (
             [row = browse_page{ sequence.generation, i, { sequence.rows[i] } },
-             load = load, size = extent] (std::stop_token stop)
+             load = load, size = logical_extent] (std::stop_token stop)
               {
                 check_canceled (stop);
                 return load (row, size, stop);

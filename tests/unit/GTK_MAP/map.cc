@@ -12,6 +12,7 @@
 #include "tests/unit/support/profile.h"
 #include "ui/libs/geotagging.hpp"
 
+#include <atomic>
 #include <cmath>
 #include <fstream>
 #include <source_location>
@@ -137,6 +138,28 @@ _green (GtkWidget *canvas)
   g_object_unref (paintable);
 }
 
+static bool
+_marker (GtkWidget *canvas)
+{
+  auto *snapshot = gtk_snapshot_new ();
+  GTK_WIDGET_GET_CLASS (canvas)->snapshot (canvas, snapshot);
+  g_autoptr (GskRenderNode) node = gtk_snapshot_free_to_node (snapshot);
+  _check (node && gsk_render_node_get_node_type (node) == GSK_CONTAINER_NODE);
+  // the offline grid has no tile textures
+  for (guint i = 0; i < gsk_container_node_get_n_children (node); ++i)
+    {
+      auto *child = gsk_container_node_get_child (node, i);
+      if (gsk_render_node_get_node_type (child) == GSK_TEXTURE_NODE)
+        {
+          graphene_rect_t bounds;
+          gsk_render_node_get_bounds (child, &bounds);
+          _check (bounds.size.width == 56);
+          return true;
+        }
+    }
+  return false;
+}
+
 int
 main ()
 {
@@ -155,8 +178,11 @@ main ()
   browse_session browse;
   browse.refresh (store);
   work_queue workers;
+  std::atomic<int> markers = 0;
   auto loader = [&] (const browse_page &row, int size, std::stop_token stop)
     {
+      if (size == 56 && row.cell (0).id == ids[0])
+        ++markers;
       auto reader = catalog_store::read_only (home.database);
       auto ticket
           = capture_thumbnail (reader, row, 0, thumbnail_kind::edited, size,
@@ -275,8 +301,20 @@ main ()
             == std::vector{ ids[0] });
     gtk_drop_down_set_selected (mode, 0);
     auto *style = GTK_DROP_DOWN (_field (map.widget (), "photo markers"));
+    _wait ([&] { return !map.busy (); });
+    markers = 0;
     gtk_drop_down_set_selected (style, 1);
     _wait ([&] { return !map.busy (); });
+    _check (markers == 1 && _marker (canvas));
+    // a different photograph can still be current in the same collection
+    const auto other = browse.page (*browse.position (ids[1]), 1);
+    map.set_loader ([=] (const browse_page &, int size, std::stop_token stop)
+                      { return loader (other, size, stop); });
+    _wait ([&] { return !map.busy (); });
+    _check (!_marker (canvas));
+    map.set_loader (loader);
+    _wait ([&] { return !map.busy (); });
+    _check (markers == 2 && _marker (canvas));
     gtk_drop_down_set_selected (style, 0);
 
     const auto red = home.home / "red", green = home.home / "green";

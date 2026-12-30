@@ -113,6 +113,7 @@ main ()
     {
       return [=] (const browse_page &row, int extent, std::stop_token stop)
         {
+          _check (extent > 0);
           auto reader = catalog_store::read_only (path);
           auto ticket = capture_thumbnail (
               reader, row, 0, thumbnail_kind::edited, extent, profile);
@@ -121,8 +122,9 @@ main ()
               // a noninterruptible decode can succeed after its requester has
               // closed
               gate->release.acquire ();
+              auto result = render_thumbnail (std::move (ticket), {}, engine);
               gate->canceled = stop.stop_requested ();
-              return render_thumbnail (std::move (ticket), {}, engine);
+              return result;
             }
           return render_thumbnail (std::move (ticket), stop, engine);
         };
@@ -186,6 +188,7 @@ main ()
   _wait (ready);
   stale->release.release ();
   _wait ([&] { return stale->canceled.load (); });
+  gtk_test_widget_wait_for_draw (show->widget ());
   auto *color = gdk_color_state_get_rec2100_linear ();
   _check (gdk_color_state_equal (
       gdk_texture_get_color_state (GDK_TEXTURE (visible ())), color));
@@ -201,6 +204,11 @@ main ()
           ++row.generation;
           return wrong (row, size, stop);
         });
+  _wait ([&] { return !show->busy (); });
+  _check (!visible ());
+  show->set_loader ([small = load (narrow)] (const browse_page &row, int size,
+                                             std::stop_token stop)
+                      { return small (row, size - 1, stop); });
   _wait ([&] { return !show->busy (); });
   _check (!visible ());
   show->set_loader (load (narrow));
@@ -235,7 +243,14 @@ main ()
         });
   _wait ([&] { return show->current () == ids[4] && visible (); });
   _check (!show->step (1) && !show->playing ());
+  auto hidden = std::make_shared<stall> ();
+  show->set_loader (load (narrow, hidden));
+  _wait ([&] { return hidden->entered.load (); });
   gtk_widget_set_visible (show->widget (), false);
+  _check (!show->busy () && !visible ());
+  hidden->release.release ();
+  _wait ([&] { return hidden->canceled.load (); });
+  gtk_test_widget_wait_for_draw (GTK_WIDGET (window));
   _check (!show->busy () && !visible ());
   gtk_widget_set_visible (show->widget (), true);
   _wait (ready);
