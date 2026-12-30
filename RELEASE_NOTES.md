@@ -89,6 +89,9 @@ changes (where available).
 
 ## Other Changes
 
+- Keep Retouch strokes, clone sources and mask paths aligned with
+  the photo when switching tools while a preview is loading.
+
 - Choose the destination, job name and filename pattern when importing
   from a camera card. Keep RAW and JPEG companions together when a
   filename is taken. Tethered captures keep their own numbering.
