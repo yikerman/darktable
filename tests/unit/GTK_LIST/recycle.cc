@@ -80,8 +80,10 @@ main ()
   table.cull (2);
   if (table.rows ().size () != 2 || table.rows ()[0].id != ids[2])
     return 4;
-  if (!table.step (1) || table.step (1) || session.anchor () != ids[3]
-      || table.rows ()[1].id != ids[3])
+  if (table.step (1) || session.anchor () != ids[2]
+      || table.rows ()[1].id != ids[3] || !table.step (-1) || table.step (-1)
+      || session.anchor () != ids[1] || table.rows ()[0].id != ids[1]
+      || table.rows ()[1].id != ids[2])
     return 5;
   if (frozen.versions != std::vector{ ids[1], ids[2] }
       || session.current (original.cell (1)))

@@ -131,6 +131,9 @@ struct thumb_table::state
   std::map<GtkWidget *, tile> bound;
   std::size_t culling = 0, strip_start = 0;
   std::optional<version_id> chosen{};
+  std::optional<version_id> comparison_anchor{};
+  std::set<version_id> comparison_selection{};
+  std::optional<pointer_sample> cursor{};
   controls actions{};
   board_view view{};
   thumbnail_options options{};
@@ -149,7 +152,17 @@ struct thumb_table::state
   {
     gtk_viewport_set_child (GTK_VIEWPORT (viewport.get ()),
                             GTK_WIDGET (comparison));
+    gtk_widget_set_focusable (GTK_WIDGET (comparison), true);
     gtk_overlay_set_child (comparison, gtk_drawing_area_new ());
+    const auto point_at = [this] (std::optional<pointer_sample> point)
+      {
+        cursor = point;
+        refocus ();
+      };
+    bind_input (GTK_WIDGET (comparison),
+                { .motion = point_at,
+                  .leave = [point_at] { point_at ({}); },
+                  .capture = true });
     links.push_back (gtk::connect (
         comparison, "get-child-position",
         [this] (GtkOverlay *, GtkWidget *child, GdkRectangle *bounds)
@@ -167,7 +180,7 @@ struct thumb_table::state
         gtk::connect (factory, "setup",
                       [this] (GtkListItemFactory *, GtkListItem *item)
                         {
-                          gtk_list_item_set_child (item, setup ());
+                          gtk_list_item_set_child (item, setup (true));
                           gtk_list_item_set_activatable (item, false);
                           gtk_list_item_set_selectable (item, false);
                         }));
@@ -230,7 +243,8 @@ struct thumb_table::state
           {
             if (mods & (GDK_CONTROL_MASK | GDK_ALT_MASK))
               return false;
-            if (key == GDK_KEY_Left || key == GDK_KEY_Right)
+            if (!view.comparing ()
+                && (key == GDK_KEY_Left || key == GDK_KEY_Right))
               return step (key == GDK_KEY_Left ? -1 : 1);
             const auto anchor = this->session.anchor ();
             if (key == GDK_KEY_Return && anchor)
@@ -312,6 +326,7 @@ struct thumb_table::state
 
   ~state ()
   {
+    unbind_input (GTK_WIDGET (comparison));
     unbind_input (scroller.get ());
     unbind_input (GTK_WIDGET (grid));
     links.clear ();
@@ -417,6 +432,24 @@ struct thumb_table::state
               render (t);
             }
         }
+  }
+
+  void
+  refocus ()
+  {
+    // loading an aspect ratio can move a tile under a stationary pointer
+    if (!view.comparing ())
+      return;
+    const auto point = cursor.value_or (pointer_sample{});
+    for (const auto &[item, t] : bound)
+      {
+        const auto &p = placement[t.index];
+        const double x = point.x - p.x, y = point.y - p.y;
+        const bool inside
+            = cursor && x >= 0 && x < p.width && y >= 0 && y < p.height;
+        if (inside || t.inside)
+          motion (item, x, y, inside);
+      }
   }
 
   void
@@ -527,7 +560,7 @@ struct thumb_table::state
   }
 
   GtkWidget *
-  setup ()
+  setup (bool grid_item)
   {
     auto *box = gtk_overlay_new ();
     gtk_widget_add_css_class (box, "thumbnail");
@@ -611,6 +644,8 @@ struct thumb_table::state
         [this, item] (GtkGestureClick *gesture, int presses, double x,
                       double y)
           {
+            if (view.comparing ())
+              gtk_widget_grab_focus (GTK_WIDGET (comparison));
             const auto it = bound.find (item);
             if (it == bound.end ())
               return;
@@ -680,15 +715,23 @@ struct thumb_table::state
     }
     gtk_widget_add_controller (box, GTK_EVENT_CONTROLLER (click));
 
-    auto *pointer = gtk_event_controller_motion_new ();
-    for (const char *event : { "enter", "motion" })
-      events.push_back (gtk::connect (
-          pointer, event,
-          [this, item] (GtkEventControllerMotion *, double x, double y)
-            { motion (item, x, y, true); }));
-    events.push_back (gtk::connect (pointer, "leave", [this, item]
-                                      { motion (item, 0, 0, false); }));
-    gtk_widget_add_controller (box, pointer);
+    if (grid_item)
+      {
+        auto *pointer = gtk_event_controller_motion_new ();
+        for (const char *event : { "enter", "motion" })
+          events.push_back (gtk::connect (
+              pointer, event,
+              [this, item] (GtkEventControllerMotion *, double x, double y)
+                {
+                  // GTK can pick a recycled tile before allocation
+                  if (gtk_widget_get_width (item)
+                      && gtk_widget_get_height (item))
+                    motion (item, x, y, true);
+                }));
+        events.push_back (gtk::connect (pointer, "leave", [this, item]
+                                          { motion (item, 0, 0, false); }));
+        gtk_widget_add_controller (box, pointer);
+      }
     auto *drag = gtk_gesture_drag_new ();
     events.push_back (gtk::connect (
         drag, "drag-update",
@@ -763,9 +806,22 @@ struct thumb_table::state
          : gtk_widget_remove_css_class) (item, "chosen");
   }
 
+  bool
+  comparison_changed () const
+  {
+    return view.comparing ()
+           && (comparison_anchor != session.anchor ()
+               || comparison_selection != session.selection ());
+  }
+
   void
   mark ()
   {
+    if (comparison_changed ())
+      {
+        refresh ();
+        return;
+      }
     for (auto &[item, t] : bound)
       mark (item, t);
   }
@@ -930,6 +986,7 @@ struct thumb_table::state
               {
                 aspects[t.index] = double (area.width) / area.height;
                 placement = pack_comparison (aspects, width, height);
+                refocus ();
                 gtk_widget_queue_allocate (GTK_WIDGET (comparison));
               }
             gtk_widget_set_tooltip_markup (
@@ -947,7 +1004,40 @@ struct thumb_table::state
   }
 
   void
-  refresh ()
+  synchronize (const browse_page &next, bool moved)
+  {
+    if (comparison_selection != session.selection ())
+      view.follow = false;
+    if (next.rows.empty ())
+      view.first.reset ();
+    else
+      {
+        const auto head = next.cell (0);
+        view.first = head.id;
+        const auto &selected = session.selection ();
+        const bool replace
+            = view.follow
+              && (next.rows.size () != selected.size ()
+                  || !std::ranges::all_of (
+                      next.rows, [&] (const browse_row &row)
+                        { return selected.contains (row.id); }));
+        if (replace)
+          {
+            // the last displayed photo is the pivot for a subsequent Shift
+            // range
+            session.select (head);
+            for (std::size_t i = 1; i < next.rows.size (); ++i)
+              session.select (next.cell (i), selection_mode::toggle);
+          }
+        if (moved || replace)
+          session.focus (head);
+      }
+    comparison_anchor = session.anchor ();
+    comparison_selection = session.selection ();
+  }
+
+  bool
+  refresh (int delta = 0)
   {
     if (session.generation () != page.generation)
       single = {};
@@ -959,6 +1049,8 @@ struct thumb_table::state
       start = std::min (*at,
                         session.size () - std::min (session.size (), culling));
     auto actual = view;
+    if (comparison_anchor != session.anchor ())
+      actual.first.reset ();
     if (view.layout == board_layout::dynamic
         && session.selection ().size () > 1)
       actual.size = std::min<int> (session.selection ().size (), 25);
@@ -966,8 +1058,15 @@ struct thumb_table::state
       culling = actual.size;
     auto next
         = view.comparing ()
-              ? comparison_page (session, actual)
+              ? comparison_page (session, actual, delta)
               : session.page (start, culling ? culling : session.size ());
+    if (delta
+        && (next.rows.empty ()
+            || (delta < 0 ? next.offset >= page.offset
+                          : next.offset <= page.offset)))
+      return false;
+    if (view.comparing ())
+      synchronize (next, delta != 0);
     // updating facts revokes render tickets, not the comparison geometry
     if (view.comparing () && next.generation != page.generation
         && std::ranges::equal (page.rows, next.rows, {}, &browse_row::id,
@@ -986,7 +1085,7 @@ struct thumb_table::state
             t.redraw ();
             render (t);
           }
-        return;
+        return true;
       }
     // GTK may keep the old list items until its next layout. invalidate
     // their tickets immediately when the collection changes.
@@ -1015,7 +1114,7 @@ struct thumb_table::state
         placement = pack_comparison (aspects, width, height);
         while (slots.size () < page.rows.size ())
           {
-            auto *box = setup ();
+            auto *box = setup (false);
             gtk_overlay_add_overlay (comparison, box);
             slots.push_back (box);
           }
@@ -1026,8 +1125,11 @@ struct thumb_table::state
             if (visible)
               bind (slots[i], i);
           }
+        if (delta)
+          session.hover (page.cell (0));
+        refocus ();
         gtk_widget_queue_allocate (GTK_WIDGET (comparison));
-        return;
+        return true;
       }
     if (gtk_scrolled_window_get_child (window) != GTK_WIDGET (grid))
       {
@@ -1064,21 +1166,22 @@ struct thumb_table::state
     if (at && *at >= start && *at < start + page.rows.size ())
       gtk_grid_view_scroll_to (grid, *at - start, GTK_LIST_SCROLL_NONE,
                                nullptr);
+    return true;
   }
 
   bool
   step (int delta)
   {
-    if (view.restricted && !session.selection ().empty ())
+    if (view.comparing ())
       {
-        auto ids = session.freeze (false, false).versions;
-        auto current = std::ranges::find (ids, session.anchor ());
-        const auto next = current - ids.begin () + delta;
-        if (next < 0 || std::size_t (next) >= ids.size ())
+        if (comparison_changed ())
+          refresh ();
+        if (!refresh (delta))
           return false;
-        session.focus ({ session.generation (), ids[next] });
+        notify ();
+        return true;
       }
-    else if (!session.step (delta, mode))
+    if (!session.step (delta, mode))
       return false;
     if (culling)
       refresh ();
@@ -1214,11 +1317,31 @@ thumb_table::show (board_view view, loader load)
   if (load)
     data->load = std::move (load);
   data->force_info = false;
+  if (data->view.comparing ())
+    data->session.hover ({});
   if (!view.comparing ())
-    data->chosen.reset ();
+    {
+      data->chosen.reset ();
+      data->cursor.reset ();
+    }
+  if (view.layout != data->view.layout)
+    {
+      data->comparison_anchor = data->session.anchor ();
+      data->comparison_selection = view.comparing ()
+                                       ? data->session.selection ()
+                                       : std::set<version_id>{};
+    }
   data->view = view;
   data->culling = view.comparing () ? view.size : 0;
   data->refresh ();
+}
+void
+thumb_table::toggle_restriction ()
+{
+  auto &view = data->view;
+  if (view.layout == board_layout::fixed
+      || view.layout == board_layout::preview)
+    view.restricted = !view.restricted;
 }
 void
 thumb_table::resize (int width, int height)

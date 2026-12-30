@@ -36,6 +36,7 @@ public:
   void cull (std::size_t count);
   board_view view () const;
   void show (board_view view, loader load = {});
+  void toggle_restriction ();
   void resize (int width, int height);
   int edge () const;
   void configure (thumbnail_options options);

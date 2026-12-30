@@ -1,0 +1,5 @@
+if(BUILD_DESKTOP)
+  dt_gtk_test(CULLING_KEYS navigation.cc TIFF::TIFF)
+  dt_desktop(test_CULLING_KEYS)
+  dt_gtk_run(CULLING_KEYS_2X env GDK_SCALE=2 $<TARGET_FILE:test_CULLING_KEYS>)
+endif()

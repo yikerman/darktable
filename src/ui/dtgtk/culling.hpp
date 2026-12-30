@@ -26,6 +26,9 @@ struct board_view
   int size = 5;
   bool restricted = false;
   bool detect = false;
+  bool follow = false;
+  // a full preview can activate a different photograph over this page
+  std::optional<version_id> first{};
   bool operator== (const board_view &) const = default;
   bool
   comparing () const
@@ -42,7 +45,8 @@ struct tile_view
               double maximum);
 };
 
-browse_page comparison_page (const browse_session &browse, board_view view);
+browse_page comparison_page (const browse_session &browse, board_view view,
+                             int delta = 0);
 struct tile_placement
 {
   int x, y, width, height;

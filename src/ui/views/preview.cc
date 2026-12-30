@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <charconv>
 #include <format>
+#include <limits>
 #include <ranges>
 
 namespace dt
@@ -74,12 +75,18 @@ struct thumbnail_patterns
   bool operator== (const thumbnail_patterns &) const = default;
 };
 
+struct suspended_preview
+{
+  board_view current, previous;
+  std::set<version_id> followed;
+};
+
 struct board_state
 {
-  bool held = false, restore = false, follow = false, followed = false;
+  bool held = false, restore = false;
+  std::optional<board_layout> resume{};
   std::optional<board_view> previous{};
-  std::optional<version_id> anchor{};
-  std::set<version_id> selection{};
+  std::set<version_id> followed{};
   std::optional<thumbnail_patterns> patterns{};
   gtk::owned<GSubprocess> audio{};
   std::filesystem::path playing{};
@@ -271,35 +278,92 @@ _size (desk &d, int number)
 }
 
 void
+_display (desk &d, thumb_table &t, board_layout next,
+          bool unrestricted = false, bool detect = false)
+{
+  auto &b = d.browse ();
+  const auto &s = d.settings ();
+  const auto count
+      = next == board_layout::preview
+            ? 1
+            : s.get (next >= board_layout::fixed ? fixed_count : columns);
+  bool follow = false;
+  bool restricted = next == board_layout::dynamic;
+  if (restricted && b.selection ().empty ())
+    d.report (_ ("no image selected!"));
+  if (next >= board_layout::fixed && b.size ())
+    {
+      const auto &selection = b.selection ();
+      const auto selected = b.freeze (false, false).versions;
+      const auto first = selected.front ();
+      const auto active = s.get (prefer_hover) && b.hovering ()
+                              ? *b.hovering ()
+                              : t.view ().first.value_or (first);
+      b.focus ({ b.generation (), active });
+      if (!restricted && selection.contains (active))
+        {
+          follow
+              = selection.size () == 1
+                || (selection.size () == std::size_t (count)
+                    && *b.position (selected.back ()) - *b.position (first) + 1
+                           == selected.size ());
+          restricted = !unrestricted && !follow;
+        }
+    }
+  t.show ({ .layout = next,
+            .size = count,
+            .restricted = restricted,
+            .detect = detect,
+            .follow = follow },
+          detect ? d.thumbnails (true) : thumb_table::loader{});
+}
+
+void
+_dismiss_preview (desk &d)
+{
+  auto &t = *d.table ();
+  auto &state = _state (t);
+  if (auto previous = std::exchange (state.previous, {}))
+    {
+      if (state.restore)
+        d.hide_all (false);
+      state.held = false;
+      if (previous->follow && state.followed != d.browse ().selection ())
+        previous->follow = false;
+      t.show (*previous,
+              t.view ().detect ? d.thumbnails () : thumb_table::loader{});
+      d.changed ();
+    }
+}
+
+void
 _show (desk &d, board_layout next, bool unrestricted = false,
        bool hold = false, bool detect = false)
 {
   auto &b = d.browse ();
   auto &t = *d.table ();
   auto &state = _state (t);
+  if (std::exchange (state.resume, {}))
+    gtk::detach<suspended_preview> (d.window ());
   auto &s = d.settings ();
-  const auto old = t.view ();
-  if (next == board_layout::dynamic && b.selection ().empty ()
-      && old.layout != next)
-    return d.report (_ ("no image selected!"));
   if (next == board_layout::preview && !b.size ())
     return;
   if (next == board_layout::preview && state.previous)
     {
       if (!state.held)
-        leave_preview (d);
+        _dismiss_preview (d);
       return;
     }
   if (state.previous)
-    leave_preview (d);
+    _dismiss_preview (d);
+  const auto old = t.view ();
   if (next == board_layout::preview)
     {
       state.previous = old;
-      state.followed = state.follow;
+      if (old.follow)
+        state.followed = b.selection ();
       state.held = hold;
       state.restore = !d.alone_shown ();
-      if (s.get (prefer_hover) && b.hovering ())
-        b.focus ({ b.generation (), *b.hovering () });
       d.hide_all (true);
     }
   else
@@ -310,37 +374,17 @@ _show (desk &d, board_layout next, bool unrestricted = false,
         s.set (base, int (next));
       s.set (layout, int (next));
     }
-  const auto count
-      = next == board_layout::preview
-            ? 1
-            : s.get (next >= board_layout::fixed ? fixed_count : columns);
-  state.follow = false;
-  bool restricted = next == board_layout::dynamic;
-  if (next >= board_layout::fixed && b.size ())
-    {
-      const auto &selection = b.selection ();
-      const auto selected = b.freeze (false, false).versions;
-      const auto first = selected.front ();
-      const auto active = s.get (prefer_hover) && b.hovering () && !restricted
-                              ? *b.hovering ()
-                              : first;
-      b.focus ({ b.generation (), active });
-      if (!restricted && selection.contains (active))
-        {
-          // common selection follows a continuous comparison window. Other
-          // selections define the set through which the window can move
-          state.follow
-              = selection.size () == 1
-                || (selection.size () == std::size_t (count)
-                    && *b.position (selected.back ()) - *b.position (first) + 1
-                           == selected.size ());
-          restricted = !unrestricted && !state.follow;
-        }
-      state.selection = selection;
-    }
-  t.show ({ next, count, restricted, detect },
-          detect ? d.thumbnails (true) : thumb_table::loader{});
+  _display (d, t, next, unrestricted, detect);
   d.changed ();
+}
+
+void
+_toggle_culling (desk &d, board_layout mode, bool unrestricted = false)
+{
+  auto &table = *d.table ();
+  const auto old = _state (table).previous.value_or (table.view ());
+  _show (d, old.comparing () ? board_layout (d.settings ().get (base)) : mode,
+         unrestricted);
 }
 
 GtkWidget *
@@ -523,11 +567,62 @@ _actions ()
   add (board_layout::grid, "layout/grid", N_ ("file manager"), 38);
   add (board_layout::zoomable, "layout/zoomable", N_ ("zoomable lighttable"),
        39);
-  add (board_layout::fixed, "culling", N_ ("culling"), 40, { { GDK_KEY_x } });
-  add (board_layout::dynamic, "culling/dynamic", N_ ("dynamic culling"), 41,
-       { { GDK_KEY_x, GDK_CONTROL_MASK } });
+  add (board_layout::fixed, "layout/fixed", N_ ("fixed culling layout"), 40);
+  add (board_layout::dynamic, "layout/dynamic", N_ ("dynamic culling layout"),
+       41);
   add (board_layout::preview, "preview", N_ ("full preview"), 42,
        { { GDK_KEY_f } });
+  const auto move = [&] (const char *name, const char *label, int delta,
+                         std::initializer_list<guint> keys, bool page = false)
+    {
+      auto &action = list.emplace_back (action_spec{
+          .name = name,
+          .label = label,
+          .run =
+              [delta, page] (const action_call &c)
+            {
+              auto &table = *c.host.table ();
+              if (!table.step (page ? delta * table.view ().size : delta))
+                {
+                  if (table.view ().restricted)
+                    c.host.report (delta < 0 ? _ ("you have reached the start "
+                                                  "of your selection")
+                                             : _ ("you have reached the end "
+                                                  "of your selection"));
+                  else
+                    c.host.report (delta < 0 ? _ ("you have reached the start "
+                                                  "of your collection")
+                                             : _ ("you have reached the end "
+                                                  "of your collection"));
+                }
+            },
+          .views = { "lighttable" },
+          .enabled =
+              [] (const action_call &c)
+            {
+              const auto &table = *c.host.table ();
+              auto *focus = gtk_window_get_focus (c.host.window ());
+              return table.view ().comparing ()
+                     && (!focus || focus == table.widget ()
+                         || gtk_widget_is_ancestor (table.widget (), focus)
+                         || gtk_widget_is_ancestor (focus, table.widget ()));
+            } });
+      for (const auto key : keys)
+        {
+          action.keys.push_back ({ key });
+          action.keys.push_back ({ key, GDK_SHIFT_MASK });
+        }
+    };
+  move ("culling/previous", N_ ("previous image"), -1,
+        { GDK_KEY_Left, GDK_KEY_Up });
+  move ("culling/next", N_ ("next image"), 1, { GDK_KEY_Right, GDK_KEY_Down });
+  move ("culling/page_up", N_ ("previous page"), -1, { GDK_KEY_Page_Up },
+        true);
+  move ("culling/page_down", N_ ("next page"), 1, { GDK_KEY_Page_Down }, true);
+  move ("culling/start", N_ ("first image"), -std::numeric_limits<int>::max (),
+        { GDK_KEY_Home });
+  move ("culling/end", N_ ("last image"), std::numeric_limits<int>::max (),
+        { GDK_KEY_End });
   const auto key = [&] (const char *name, const char *label, guint key,
                         GdkModifierType mods, std::function<void (desk &)> run,
                         std::function<void (desk &)> release = {})
@@ -554,30 +649,30 @@ _actions ()
   key ("preview/unrestricted", N_ ("preview without restriction"), GDK_KEY_f,
        GDK_SHIFT_MASK,
        [] (desk &d) { _show (d, board_layout::preview, true); });
-  key ("culling/unrestricted", N_ ("culling without restriction"), GDK_KEY_x,
-       GDK_SHIFT_MASK, [] (desk &d) { _show (d, board_layout::fixed, true); });
-  key ("culling/restrict", N_ ("toggle culling restricted"), GDK_KEY_r,
+  key ("culling", N_ ("toggle culling mode"), GDK_KEY_x, {},
+       [] (desk &d) { _toggle_culling (d, board_layout::fixed); });
+  key ("culling/dynamic", N_ ("toggle culling dynamic mode"), GDK_KEY_x,
        GDK_CONTROL_MASK,
-       [] (desk &d)
-         {
-           auto view = d.table ()->view ();
-           if (view.comparing ())
-             {
-               view.restricted = !view.restricted;
-               d.table ()->show (view);
-             }
-         });
+       [] (desk &d) { _toggle_culling (d, board_layout::dynamic); });
+  key ("culling/unrestricted", N_ ("culling without restriction"), GDK_KEY_x,
+       GDK_SHIFT_MASK,
+       [] (desk &d) { _toggle_culling (d, board_layout::fixed, true); });
+  key ("culling/restrict", N_ ("toggle culling restricted"), GDK_KEY_r,
+       GDK_CONTROL_MASK, [] (desk &d) { d.table ()->toggle_restriction (); });
   key ("culling/zoom", N_ ("toggle culling zoom mode"), GDK_KEY_less, {},
        [] (desk &d)
          {
-           if (d.table ()->view ().comparing ())
-             d.table ()->zoom (0);
+           const auto mode = d.table ()->view ().layout;
+           if (mode == board_layout::fixed)
+             _show (d, board_layout::dynamic);
+           else if (mode == board_layout::dynamic)
+             _show (d, board_layout::fixed);
          });
   key ("layout/exit", N_ ("exit current layout"), GDK_KEY_Escape, {},
        [] (desk &d)
          {
            if (d.table ()->view ().layout == board_layout::preview)
-             leave_preview (d);
+             _dismiss_preview (d);
            else
              _show (d, board_layout (d.settings ().get (base)));
          });
@@ -640,37 +735,40 @@ _actions ()
 void
 leave_preview (desk &d)
 {
-  auto &t = *d.table ();
-  auto &state = _state (t);
-  if (const auto previous = std::exchange (state.previous, {}))
-    {
-      if (state.restore)
-        d.hide_all (false);
-      state.held = false;
-      state.follow = state.followed;
-      t.show (*previous,
-              t.view ().detect ? d.thumbnails () : thumb_table::loader{});
-      d.changed ();
-    }
+  auto &table = *d.table ();
+  auto &state = _state (table);
+  if (!state.previous)
+    return;
+  if (!state.held)
+    gtk::attach<suspended_preview> (d.window (), table.view (),
+                                    *state.previous,
+                                    std::move (state.followed));
+  if (state.restore)
+    d.hide_all (false);
 }
+
 void
 release_preview (desk &d)
 {
   if (d.view () == "lighttable" && d.table () && _state (*d.table ()).held)
-    leave_preview (d);
+    _dismiss_preview (d);
 }
 
 void
 bind_board (desk &d, thumb_table &table, bool strip)
 {
-  gtk::attach<board_state> (table.widget ());
+  auto &state = gtk::attach<board_state> (table.widget ());
   if (!strip)
     {
-      auto &s = d.settings ();
-      const auto mode = board_layout (s.get (layout));
-      table.show (
-          { mode, s.get (mode >= board_layout::fixed ? fixed_count : columns),
-            mode == board_layout::dynamic });
+      const auto mode = board_layout (d.settings ().get (layout));
+      if (mode >= board_layout::fixed
+          || gtk::attached<suspended_preview> (d.window ()))
+        {
+          // the desk restores the saved selection after mounting the view
+          state.resume = mode;
+          return;
+        }
+      _display (d, table, mode);
     }
   update_board (d, table, strip);
 }
@@ -679,6 +777,27 @@ void
 update_board (desk &d, thumb_table &table, bool strip)
 {
   auto &state = _state (table);
+  if (const auto resume = std::exchange (state.resume, {}))
+    {
+      auto saved = gtk::detach<suspended_preview> (d.window ());
+      auto &b = d.browse ();
+      if (saved && saved->current.first && b.position (*saved->current.first)
+          && (!saved->current.restricted
+              || b.selection ().contains (*saved->current.first)))
+        {
+          state.previous = saved->previous;
+          state.followed = std::move (saved->followed);
+          state.restore = !d.alone_shown ();
+          d.hide_all (true);
+          if (b.selection ().size () != 1
+              || !b.selection ().contains (*b.anchor ()))
+            saved->current.follow = false;
+          b.focus ({ b.generation (), *saved->current.first });
+          table.show (saved->current);
+        }
+      else
+        _display (d, table, *resume);
+    }
   const auto &settings = d.settings ();
   const thumbnail_patterns patterns{ settings.get (pattern),
                                      settings.get (tooltip),
@@ -720,35 +839,6 @@ update_board (desk &d, thumb_table &table, bool strip)
               { _size (d, d.table ()->view ().size + delta); } });
     }
   table.configure (_options (d, table, strip));
-  auto &b = d.browse ();
-  if (!strip && table.view ().comparing ())
-    {
-      if (state.selection != b.selection ())
-        state.follow = false;
-      if (state.anchor != b.anchor () || state.selection != b.selection ())
-        table.refresh ();
-      if (state.follow && !table.rows ().empty ())
-        {
-          auto rows = table.rows ();
-          if (rows.size () != b.selection ().size ()
-              || !std::ranges::all_of (
-                  rows, [&] (const browse_row &r)
-                    { return b.selection ().contains (r.id); }))
-            {
-              const auto head
-                  = browse_cell{ b.generation (), rows.front ().id };
-              b.select (head);
-              if (rows.size () > 1)
-                {
-                  b.select ({ b.generation (), rows.back ().id },
-                            selection_mode::extend);
-                  b.focus (head);
-                }
-            }
-        }
-      state.anchor = b.anchor ();
-      state.selection = b.selection ();
-    }
 }
 
 namespace parts

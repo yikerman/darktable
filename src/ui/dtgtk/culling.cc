@@ -32,34 +32,37 @@ tile_view::scale (double change, double u, double v, int width, int height,
 }
 
 browse_page
-comparison_page (const browse_session &browse, board_view view)
+comparison_page (const browse_session &browse, board_view view, int delta)
 {
-  const auto count = std::min (browse.size (), std::size_t (view.size));
-  const auto active = browse.anchor ();
-  if (view.layout == board_layout::dynamic && browse.selection ().empty ())
+  const auto size
+      = view.restricted ? browse.selection ().size () : browse.size ();
+  if (!size)
     return browse.page (0, 0);
-  if (view.restricted && !browse.selection ().empty ())
+  const auto count = std::min (size, std::size_t (view.size));
+  const auto first = view.first ? browse.position (*view.first) : std::nullopt;
+  const auto offset = first.value_or (*browse.position (*browse.anchor ()));
+  const auto start = [&] (std::ptrdiff_t index)
+    { return std::clamp<std::ptrdiff_t> (index + delta, 0, size - count); };
+  if (!view.restricted)
+    return browse.page (start (offset), count);
+
+  // the current row can lie in a gap after switching to the selection
+  const auto ids = browse.freeze (false, false).versions;
+  const auto position = [&] (version_id id) { return *browse.position (id); };
+  const auto i = delta < 0
+                     ? std::ranges::upper_bound (ids, offset, {}, position)
+                           - ids.begin () - 1
+                     : std::ranges::lower_bound (ids, offset, {}, position)
+                           - ids.begin ();
+  const auto window = std::span (ids).subspan (start (i), count);
+  browse_page page{ browse.generation (), position (window.front ()), {} };
+  page.rows.reserve (count);
+  for (const auto id : window)
     {
-      auto page = browse.page (0, browse.size ());
-      std::erase_if (page.rows, [&] (const browse_row &row)
-                       { return !browse.selection ().contains (row.id); });
-      if (page.rows.size () > count)
-        {
-          const auto start
-              = std::ranges::find (page.rows, active, &browse_row::id);
-          if (start != page.rows.end ())
-            page.rows.erase (
-                page.rows.begin (),
-                std::min (start, page.rows.end () - std::ptrdiff_t (count)));
-          page.rows.resize (count);
-        }
-      page.offset = *browse.position (page.rows.front ().id);
-      return page;
+      auto row = browse.page (position (id), 1);
+      page.rows.push_back (std::move (row.rows.front ()));
     }
-  return browse.page (
-      active ? std::min (*browse.position (*active), browse.size () - count)
-             : 0,
-      count);
+  return page;
 }
 
 std::vector<tile_placement>
