@@ -334,6 +334,12 @@ private:
     std::function<void ()> cancel_input{};
     bool switching = false;
     std::optional<sample_drag> drag{};
+    bool
+    region () const
+    {
+      return extent == sample_extent::area
+             && measurement.kind == measurement_kind::range;
+    }
     void cancel ();
   };
   std::shared_ptr<sample_target> picker;

@@ -66,7 +66,8 @@ using sample_receiver = std::function<void (const picked_colors &)>;
 // each selection has a new receiver bound to the edit at release
 using prepare_sample = std::function<sample_receiver ()>;
 using observation_receiver = std::function<void (const observation *)>;
-// one reading before an instance, or null on cancellation
+// one reading before an instance, or null on cancellation. area ranges
+// stay armed and read the current edit at each release until canceled
 // the returned function cancels only this request
 using module_sample = std::function<std::function<void ()> (
     measurement_request, sample_extent, observation_receiver)>;

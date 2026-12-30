@@ -57,6 +57,8 @@ struct levels_panel : std::enable_shared_from_this<levels_panel>
   gtk::connections links{};
   bool bound = true, resetting = false, hovering = false;
   levels_mode mode = levels_mode::linked;
+  preserve_colors colors = preserve_colors::luminance;
+  unsigned sample_epoch = 0;
   unsigned channel = 0, selected = 0;
   std::optional<gesture> editing{};
   rgblevels_settings initial{};
@@ -73,29 +75,40 @@ struct levels_panel : std::enable_shared_from_this<levels_panel>
   }
 
   void
-  show_region (bool active)
+  clear_region ()
   {
     resetting = true;
-    gtk_toggle_button_set_active (region, active);
+    gtk_toggle_button_set_active (region, false);
     resetting = false;
+  }
+
+  void
+  cancel_request ()
+  {
+    ++sample_epoch;
+    if (auto cancel = std::exchange (cancel_sample, {}))
+      cancel ();
   }
 
   void
   stop_sample ()
   {
-    if (auto cancel = std::exchange (cancel_sample, {}))
-      cancel ();
-    show_region (false);
+    cancel_request ();
+    clear_region ();
   }
 
   void
   refresh (const instance &item)
   {
-    const auto next = item.params.as<rgblevels_settings> ().mode;
-    if (mode != next)
+    const auto next = item.params.as<rgblevels_settings> ();
+    if (mode != next.mode || colors != next.preserve)
       {
         stop_sample ();
-        mode = next;
+        colors = next.preserve;
+      }
+    if (mode != next.mode)
+      {
+        mode = next.mode;
         channel = 0;
         gtk_notebook_set_current_page (tabs, 0);
       }
@@ -194,10 +207,13 @@ struct levels_panel : std::enable_shared_from_this<levels_panel>
   void
   sample (sample_extent extent, std::optional<unsigned> point = {})
   {
-    stop_sample ();
     const auto settings = context.find<rgblevels_settings> (id);
     if (!context.sample || !settings)
-      return;
+      return stop_sample ();
+    const bool area = extent == sample_extent::area;
+    cancel_request ();
+    if (!area)
+      clear_region ();
     auto source = rgb_range_source (settings->preserve);
     if (settings->mode == levels_mode::independent)
       source = rgb_range_source (int (rgb_range_source::red) + int (channel));
@@ -208,20 +224,22 @@ struct levels_panel : std::enable_shared_from_this<levels_panel>
                                        id,
                                        true,
                                        source };
-    show_region (extent == sample_extent::area);
-    cancel_sample = context.sample (
+    const auto ticket = sample_epoch;
+    auto cancel = context.sample (
         request, extent,
         [weak = weak_from_this (), original = context.editor.current (),
-         picked = channel, point] (const observation *reading)
+         picked = channel, point, area, ticket] (const observation *reading)
           {
             auto s = weak.lock ();
-            if (!s || !s->bound)
+            if (!s || s->sample_epoch != ticket)
               return;
-            s->cancel_sample = {};
-            s->show_region (false);
-            if (!reading || s->context.editor.current () != original
-                || s->channel != picked)
-              return;
+            if (!reading || !area)
+              {
+                s->cancel_sample = {};
+                s->stop_sample ();
+                if (!reading || s->context.editor.current () != original)
+                  return;
+              }
             auto settings = s->context.find<rgblevels_settings> (s->id);
             if (!settings)
               return;
@@ -249,6 +267,8 @@ struct levels_panel : std::enable_shared_from_this<levels_panel>
               }
             s->submit (*settings, activation::always);
           });
+    if (sample_epoch == ticket)
+      cancel_sample = std::move (cancel);
   }
 
   void
@@ -360,9 +380,12 @@ rgblevels_panel (const panel_context &context, instance_id id)
           if (self->mode == levels_mode::independent && self->channel != page
               && self->context.find (self->id))
             {
-              self->stop_sample ();
               self->finish (true);
               self->channel = page;
+              if (gtk_toggle_button_get_active (self->region))
+                self->sample (sample_extent::area);
+              else
+                self->stop_sample ();
               gtk_widget_queue_draw (self->area);
             }
         }));
@@ -479,6 +502,11 @@ rgblevels_panel (const panel_context &context, instance_id id)
     {
       s->unbind ();
       unbind ();
+    };
+  panel.focus = [s] (bool focused)
+    {
+      if (!focused && s->bound && gtk_toggle_button_get_active (s->region))
+        s->stop_sample ();
     };
   panel.reset = [s]
     {

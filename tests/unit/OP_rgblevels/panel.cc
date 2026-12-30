@@ -120,12 +120,36 @@ main ()
                             { color_model::rgb, channel_role::alpha },
                             {},
                             measured_range{ std::pair{ .25f, .75f } } };
-  std::exchange (receive, {}) (&result);
+  receive (&result);
   p.levels[1] = { .25f, .5f, .75f };
-  _check (get ().params == p && get ().enabled
-          && !gtk_toggle_button_get_active (region));
+  _check (get ().params == p && get ().enabled && receive
+          && gtk_toggle_button_get_active (region));
   const auto adjusted = editor.current ();
   refresh (panel);
+
+  const auto green = receive;
+  gtk_notebook_set_current_page (tabs, 2);
+  _check (receive && request.range == rgb_range_source::blue
+          && gtk_toggle_button_get_active (region));
+  const auto blue = receive;
+  gtk_notebook_set_current_page (tabs, 1);
+  _check (receive && request.range == rgb_range_source::green);
+  const observation other{ request,
+                           { color_model::rgb, channel_role::alpha },
+                           {},
+                           measured_range{ std::pair{ .125f, .625f } } };
+  green (&other);
+  blue (nullptr);
+  _check (editor.current () == adjusted
+          && gtk_toggle_button_get_active (region));
+  receive (&other);
+  auto second = p;
+  second.levels[1] = { .125f, .375f, .625f };
+  _check (get ().params == second && gtk_toggle_button_get_active (region));
+  gtk_toggle_button_set_active (region, false);
+  _check (!receive && cancellations == 3);
+  _check (send (undo{}) == action_result::changed
+          && editor.current () == adjusted);
   _check (send (undo{}) == action_result::changed
           && editor.current () == before);
   _check (!get ().enabled);
@@ -154,18 +178,28 @@ main ()
       pick (point, red);
       _check (editor.current () == before && !get ().enabled);
     }
+  gtk_toggle_button_set_active (region, true);
   for (const auto &empty :
        { measured_range{}, measured_range{ std::pair{ .25f, .25f } },
          measured_range{ std::pair{ 1.5f, 2.f } } })
     {
-      gtk_toggle_button_set_active (region, true);
       const observation flat{
         request, { color_model::rgb, channel_role::alpha }, {}, empty
       };
-      std::exchange (receive, {}) (&flat);
-      _check (editor.current () == before
-              && !gtk_toggle_button_get_active (region));
+      receive (&flat);
+      _check (editor.current () == before && receive
+              && gtk_toggle_button_get_active (region));
     }
+  panel.focus (false);
+  _check (!receive && !gtk_toggle_button_get_active (region));
+  panel.focus (true);
+  auto *whole = gtk_widget_get_prev_sibling (GTK_WIDGET (region));
+  g_signal_emit_by_name (whole, "clicked");
+  _check (receive && extent == sample_extent::whole
+          && request.kind == measurement_kind::range);
+  std::exchange (receive, {}) (nullptr);
+  _check (!receive && editor.current () == before);
+  cancellations = 0;
   _check (send (redo{}) == action_result::changed
           && editor.current () == adjusted);
   _check (image->document.save (store, events));

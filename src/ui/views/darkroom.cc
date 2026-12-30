@@ -200,7 +200,13 @@ darkroom::darkroom (editor_host place, catalog_store &store,
           const auto *change = std::get_if<live_edit> (&event);
           if (!change || change->session != document.editor.id ())
             return;
-          if (picker)
+          if (picker && picker->region ())
+            {
+              picker->cancel ();
+              selection.reset ();
+              sampling->redraw ();
+            }
+          else if (picker)
             clear_sample ();
           request (primary);
           if (!second.reference)
@@ -797,7 +803,8 @@ darkroom::bind_panels ()
   hooks.editing_mask = [this] (instance_id id)
     {
       return masks->displaying (id) || masks->editing (id)
-             || (picker && picker->measurement.through == id);
+             || (picker && !picker->region ()
+                 && picker->measurement.through == id);
     };
   hooks.blur = [this] (instance_id id) { masks->blur (id); };
   hooks.blend = [this] (GtkBox *header, GtkBox *body, instance_id id)
@@ -1181,6 +1188,7 @@ darkroom::finish_analyses ()
 void
 darkroom::sample_target::cancel ()
 {
+  waiting = false;
   if (auto old = std::exchange (pending, {}))
     old->cancel ();
   if (auto cancel = std::exchange (cancel_input, {}))
@@ -1191,8 +1199,11 @@ void
 darkroom::clear_sample ()
 {
   auto abandoned = std::exchange (picker, {});
+  selection.reset ();
   if (abandoned)
     abandoned->cancel ();
+  if (abandoned && abandoned->region ())
+    sampling.reset ();
   if (abandoned && (abandoned->prepare || abandoned->reduce))
     {
       if (abandoned->button)
@@ -1201,7 +1212,6 @@ darkroom::clear_sample ()
       if (gtk_drop_down_get_selected (mode) != 1)
         sampling.reset ();
     }
-  selection.reset ();
   if (sampling)
     sampling->redraw ();
   if (abandoned && abandoned->receive)
@@ -1217,6 +1227,9 @@ darkroom::take_canvas ()
 {
   if (sampling && sampling->active ())
     return;
+  std::function<void ()> double_click;
+  if (picker && picker->region ())
+    double_click = [this] { sampling->end (); };
   sampling = claim_canvas (
       primary.canvas.get (),
       { .drag = [this] (drag_phase phase, pointer_sample p,
@@ -1251,16 +1264,20 @@ darkroom::take_canvas ()
           {
             return key == tool_key::cancel && picker
                    && picker->extent == sample_extent::area
-                   && picker->measurement.grid == measurement_grid::preview;
+                   && (picker->region ()
+                       || picker->measurement.grid
+                              == measurement_grid::preview);
           },
         .ended =
             [this]
           {
-            if (picker && (picker->prepare || picker->reduce))
+            if (picker
+                && (picker->region () || picker->prepare || picker->reduce))
               clear_sample ();
             else
               gtk_drop_down_set_selected (mode, 0);
-          } });
+          },
+        .double_click = std::move (double_click) });
   sampling->set_cursor ("crosshair");
 }
 
@@ -1269,12 +1286,31 @@ darkroom::draw_selection (GtkSnapshot *snapshot, const canvas_frame &frame)
 {
   if (!selection || !picker)
     return;
+  if (picker->region ()
+      && (picker->waiting || selection->start == selection->end))
+    return;
   const auto area = GRAPHENE_RECT_INIT (
       0, 0, float (gtk_widget_get_width (primary.canvas.get ())),
       float (gtk_widget_get_height (primary.canvas.get ())));
   auto *cr = gtk_snapshot_append_cairo (snapshot, &area);
-  draw_sample (cr, frame.map, *selection,
-               picker->extent == sample_extent::area, true);
+  if (picker->region ())
+    {
+      const auto &map = frame.map;
+      const auto a
+          = map.forward (selection->position (selection->start, map.bounds));
+      const auto b
+          = map.forward (selection->position (selection->end, map.bounds));
+      cairo_set_line_width (cr, 1);
+      cairo_set_source_rgb (cr, .2, .2, .2);
+      cairo_rectangle (cr, a.x, a.y, b.x - a.x, b.y - a.y);
+      cairo_stroke (cr);
+      cairo_set_source_rgb (cr, .8, .8, .8);
+      cairo_rectangle (cr, a.x + 2, a.y + 1, b.x - a.x - 3, b.y - a.y - 2);
+      cairo_stroke (cr);
+    }
+  else
+    draw_sample (cr, frame.map, *selection,
+                 picker->extent == sample_extent::area, true);
   cairo_destroy (cr);
 }
 
@@ -1372,6 +1408,8 @@ darkroom::measure_sample (GdkModifierType modifiers)
         }
       const auto region
           = selection->region (projection.map, projection.bounds);
+      if (current->region ())
+        selection.reset ();
       if (!region
           || (measurement.kind == measurement_kind::range
               && (region->width <= 1 || region->height <= 1)))
@@ -1449,6 +1487,8 @@ darkroom::finish_sample ()
       clear_sample ();
       return report (error.what ());
     }
+  if (target->region ())
+    return target->receive (&readings.front ());
   if (target->receive)
     {
       auto receive = std::move (target->receive);
@@ -1486,26 +1526,28 @@ darkroom::start_sample (measurement_request measurement, sample_extent extent,
   pre (extent != sample_extent::whole
        || measurement.kind == measurement_kind::range);
   const auto previous = gtk_drop_down_get_selected (mode);
-  const auto return_mode
-      = restore_mode
-            ? std::optional (picker ? picker->return_mode.value_or (previous)
-                                    : previous)
-            : std::nullopt;
-  clear_sample ();
-  if (extent != sample_extent::whole)
-    gtk_drop_down_set_selected (mode, 1);
   const auto target = std::make_shared<sample_target> (
-      sample_target{ measurement, extent, std::move (receive), return_mode });
+      sample_target{ measurement, extent, std::move (receive), {} });
+  if (restore_mode && (!target->region () || previous == 1))
+    target->return_mode
+        = picker ? picker->return_mode.value_or (previous) : previous;
+  clear_sample ();
+  // range selection leaves the scopes in place and has its own double click
+  if (target->region ())
+    sampling.reset ();
+  else if (extent != sample_extent::whole)
+    gtk_drop_down_set_selected (mode, 1);
   picker = target;
   if (extent == sample_extent::whole)
     measure_sample ();
   else
     {
       take_canvas ();
-      gtk_label_set_text (sample,
-                          extent == sample_extent::area
-                              ? _ ("drag on the image to sample an area")
-                              : _ ("click the image to pick a color"));
+      if (!target->region ())
+        gtk_label_set_text (sample,
+                            extent == sample_extent::area
+                                ? _ ("drag on the image to sample an area")
+                                : _ ("click the image to pick a color"));
     }
   return [this, weak = std::weak_ptr (target)]
     {
@@ -1559,6 +1601,13 @@ darkroom::pick (drag_phase phase, pointer_sample p, const canvas_frame &frame)
       || frame.image->request->closure.root
              != shown->edit->document.editor.current ())
     {
+      if (picker && picker->region ())
+        {
+          selection.reset ();
+          if (sampling)
+            sampling->redraw ();
+          return true;
+        }
       if (selection)
         clear_sample ();
       return false;
@@ -1600,8 +1649,9 @@ darkroom::pick (drag_phase phase, pointer_sample p, const canvas_frame &frame)
               = picker->measurement.grid == measurement_grid::preview
                     ? frame.map.grid.scale * frame.map.scale
                     : 0.;
-          picker->drag.emplace (selection ? &*selection : nullptr, point,
-                                frame.map.extent (), margin);
+          picker->drag.emplace (selection && !picker->region () ? &*selection
+                                                                : nullptr,
+                                point, frame.map.extent (), margin);
         }
     }
   else if (!selection)
