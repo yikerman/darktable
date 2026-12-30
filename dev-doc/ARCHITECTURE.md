@@ -1,6 +1,6 @@
 # Architecture
 
-darktable is a desktop application, a command line program and an automation server over the same code.
+darktable provides a desktop application, a command line program and a color chart tool over the same code.
 Read this first, then the guide for your work:
 
 - [IR_AND_CONTRACTS.md](IR_AND_CONTRACTS.md): edits, saving, catalogs, errors.
@@ -24,7 +24,7 @@ every `#include`.
 | `catalog` | the SQLite store: versions, revisions, facts, styles, files | core, ir, codecs |
 | `session` | open documents, undo, saving, jobs, export, print, capture, automation, Lua | all above |
 | `ui` | GTK4 | all above |
-| `app` | `darktable`, `darktable-cli`, `darktable-mcp`, `darktable-chart` | everything |
+| `app` | `darktable`, `darktable-cli`, `darktable-chart` | everything |
 
 - GTK and GDK are only for `ui` and `app`. `sqlite3.h` and what includes it are only for `catalog`.
 - `src/ops/NAME/panel.*` belongs to `ui`, although it lies beside its operation.

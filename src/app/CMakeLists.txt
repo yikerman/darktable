@@ -1,9 +1,6 @@
 add_executable(darktable-cli cli_main.cc)
 target_link_libraries(darktable-cli PRIVATE dt_revision dt_file dt_commands dt_scripts PkgConfig::GLIB)
 
-add_executable(darktable-mcp mcp_main.cc)
-target_link_libraries(darktable-mcp PRIVATE dt_mcp)
-
 add_executable(darktable-chart chart_main.cc)
 target_link_libraries(darktable-chart PRIVATE dt_chart dt_operations PkgConfig::GLIB)
 

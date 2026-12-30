@@ -1,7 +1,4 @@
 dt_test(AUTOMATE commands.cc dt_commands TIFF::TIFF)
-dt_test(AUTOMATE_MCP mcp.cc dt_commands TIFF::TIFF)
-add_dependencies(test_AUTOMATE_MCP darktable-mcp)
-target_compile_definitions(test_AUTOMATE_MCP PRIVATE DT_MCP_PATH="$<TARGET_FILE:darktable-mcp>")
 dt_test(AUTOMATE_DBUS dbus.cc dt_dbus dt_scripts TIFF::TIFF PkgConfig::GIO)
 if(USE_LUA)
   dt_test(AUTOMATE_LUA lua.cc dt_lua TIFF::TIFF)

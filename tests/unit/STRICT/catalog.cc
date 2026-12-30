@@ -167,7 +167,6 @@ _existing (const cases::profile &paths)
       return WIFEXITED (status) ? WEXITSTATUS (status) : -1;
     };
   check (run ({ DT_CLI_PATH, "--command", wrong, "list_styles" }) == 1);
-  check (run ({ DT_MCP_PATH, "--catalog", wrong }) == 1);
   check (fs::is_empty (folder));
 
   const auto right = folder / "catalog.db";
@@ -175,8 +174,6 @@ _existing (const cases::profile &paths)
     catalog_store store (right);
   }
   check (run ({ DT_CLI_PATH, "--command", right, "list_styles" }) == 0);
-  check (run ({ DT_MCP_PATH, "--catalog", right }) == 0
-         && run ({ DT_MCP_PATH }) == 0);
 }
 
 // whether each connection still checked references when it was closed
