@@ -89,6 +89,10 @@ changes (where available).
 
 ## Other Changes
 
+- Imports now wait for a running catalog backup to finish. A slow
+  backup could previously cause an import to fail on startup or
+  when using Add to Library.
+
 - New brush strokes in drawn masks and Retouch fade linearly at
   the edges. Existing strokes keep their appearance. Older builds
   of this fork cannot read edits saved in the new format.
