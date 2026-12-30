@@ -12,6 +12,7 @@
 #include "ui/gui/desktop/transfer.h"
 #include "ui/gui/settings.hpp"
 #include <glib/gi18n.h>
+#include <utility>
 
 namespace dt
 {
@@ -57,9 +58,9 @@ inline const setting<std::string> filename{
 void apply_parameters (const settings_store &settings,
                        import_options &options);
 
-GtkWidget *import_places (settings_store &settings,
-                          const std::filesystem::path &selected,
-                          std::function<void (std::filesystem::path)> browse);
+std::pair<GtkWidget *, std::filesystem::path>
+import_places (settings_store &settings, std::filesystem::path selected,
+               std::function<void (std::filesystem::path)> browse);
 void browser (desk &owner, bool copy, local_files preselected);
 }
 

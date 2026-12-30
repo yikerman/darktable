@@ -6,6 +6,7 @@
 */
 
 #include "ui/gtk_ffi.hpp"
+#include "ui/gui/import_metadata.hpp"
 #include "ui/gui/preferences_dialogs.hpp"
 
 #include <algorithm>
@@ -71,6 +72,13 @@ _path (GtkTreeListRow *row)
   return path;
 }
 
+bool
+_directory_exists (const fs::path &path)
+{
+  std::error_code error;
+  return fs::is_directory (path, error);
+}
+
 struct locations
 {
   settings_store &settings;
@@ -86,6 +94,8 @@ struct locations
   void
   reveal ()
   {
+    if (current.empty ())
+      return;
     auto *tree = GTK_TREE_LIST_MODEL (
         gtk_single_selection_get_model (folders.get ()));
     for (guint i = 0; i < g_list_model_get_n_items (G_LIST_MODEL (tree)); ++i)
@@ -110,6 +120,8 @@ struct locations
   void
   display (const fs::path &parent, const fs::path &selected)
   {
+    loading = {};
+    pending = {};
     root = parent;
     current = selected;
     settings.set_text ("ui_last", "import_last_place", root.string ());
@@ -144,11 +156,11 @@ struct locations
   void
   select (const fs::path &path)
   {
-    display (path, path);
-    open (path);
+    display (path, {});
+    open ({});
   }
 
-  void
+  fs::path
   rebuild ()
   {
     gtk_list_box_remove_all (places);
@@ -173,6 +185,9 @@ struct locations
     place ("import_dialog_show_home", _ ("home"), g_get_home_dir ());
     place ("import_dialog_show_pictures", _ ("pictures"),
            g_get_user_special_dir (G_USER_DIRECTORY_PICTURES));
+    auto system_places = defaults | std::views::reverse;
+    auto usable = std::ranges::find_if (system_places, _directory_exists);
+    auto fallback = usable == system_places.end () ? fs::path{} : *usable;
     g_autoptr (GVolumeMonitor) volumes = g_volume_monitor_get ();
     GList *mounts = g_volume_monitor_get_mounts (volumes);
     for (auto *it = mounts; it; it = it->next)
@@ -189,6 +204,7 @@ struct locations
         g_autofree char *name = g_filename_display_basename (path.c_str ());
         add (path, name);
       }
+    return fallback;
   }
 
   void
@@ -207,8 +223,8 @@ struct locations
 };
 }
 
-GtkWidget *
-import_places (settings_store &settings, const fs::path &selected,
+std::pair<GtkWidget *, fs::path>
+import_places (settings_store &settings, fs::path selected,
                std::function<void (fs::path)> browse)
 {
   auto *split = GTK_PANED (gtk_paned_new (GTK_ORIENTATION_VERTICAL));
@@ -254,7 +270,7 @@ import_places (settings_store &settings, const fs::path &selected,
       while (g_variant_iter_next (&it, "&s", &path))
         state->custom.emplace_back (path);
     }
-  state->rebuild ();
+  const auto fallback = state->rebuild ();
   gtk::on (list, "row-activated",
            [state] (GtkListBox *, GtkListBoxRow *row)
              {
@@ -336,7 +352,8 @@ import_places (settings_store &settings, const fs::path &selected,
                state->settings.set_text ("ui_last",
                                          "import_last_folder_descending",
                                          state->descending ? "1" : "0");
-               state->display (state->root, state->current);
+               if (!state->root.empty ())
+                 state->display (state->root, state->current);
              });
   auto *factory = gtk_signal_list_item_factory_new ();
   gtk::on (factory, "bind",
@@ -355,6 +372,7 @@ import_places (settings_store &settings, const fs::path &selected,
                gtk_tree_expander_set_child (expand, GTK_WIDGET (label));
                gtk_list_item_set_child (item, GTK_WIDGET (expand));
              });
+  gtk_single_selection_set_autoselect (state->folders.get (), false);
   auto *folders = gtk_list_view_new (
       GTK_SELECTION_MODEL (g_object_ref (state->folders.get ())), factory);
   gtk_list_view_set_single_click_activate (GTK_LIST_VIEW (folders), true);
@@ -367,17 +385,31 @@ import_places (settings_store &settings, const fs::path &selected,
                    = GTK_TREE_LIST_ROW (g_list_model_get_item (
                        G_LIST_MODEL (state->folders.get ()), n));
                state->current = _path (row);
+               gtk_single_selection_set_selected (state->folders.get (), n);
                state->open (state->current);
              });
-  fs::path root
-      = settings.text ("ui_last", "import_last_place", g_get_home_dir ());
-  if (root.empty () || !std::ranges::starts_with (selected, root))
-    root = selected.parent_path ();
-  state->display (root, selected);
+  fs::path root = settings.text ("ui_last", "import_last_place");
+  if ((!std::ranges::contains (state->defaults, root)
+       && !std::ranges::contains (state->custom, root))
+      || !_directory_exists (root))
+    root = fallback;
+  if (selected.empty ())
+    {
+      const auto *home = g_get_home_dir ();
+      fs::path remembered = settings.text ("ui_last", "import_last_directory",
+                                           root == home ? home : "");
+      if (_directory_exists (remembered))
+        selected = std::move (remembered);
+    }
+  if (root.empty ()
+      || (!selected.empty () && !std::ranges::starts_with (selected, root)))
+    root = selected;
+  if (!root.empty ())
+    state->display (root, selected);
   scroll = gtk_scrolled_window_new ();
   gtk_widget_set_vexpand (scroll, true);
   gtk_scrolled_window_set_child (GTK_SCROLLED_WINDOW (scroll), folders);
   gtk_box_append (lower, scroll);
-  return GTK_WIDGET (split);
+  return { GTK_WIDGET (split), std::move (selected) };
 }
 }

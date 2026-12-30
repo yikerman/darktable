@@ -224,16 +224,19 @@ struct browser_window
   {
     if (pending)
       pending->cancel ();
+    pending.reset ();
     directory = path;
     files.clear ();
     populate ();
     count ();
     gtk_widget_set_visible (GTK_WIDGET (dialog.feedback), false);
-    gtk_label_set_text (summary, _ ("loading images..."));
     settings.set_text ("ui_last", "import_last_directory",
                        directory.string ());
     settings.set (recursive, read (recursive_check));
     settings.set (raw_only, read (raw));
+    if (directory.empty () && initial.empty ())
+      return;
+    gtk_label_set_text (summary, _ ("loading images..."));
     pending = d.workers ().submit (
         [database = d.store ().file (), path,
          options = import_defaults (settings),
@@ -432,17 +435,14 @@ struct browser_window
     gtk_box_append (dialog.body, GTK_WIDGET (paned));
     auto *box = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 5));
     gtk_paned_set_end_child (paned, GTK_WIDGET (box));
-    directory
-        = initial.empty ()
-              ? fs::path (settings.text ("ui_last", "import_last_directory",
-                                         g_get_home_dir ()))
-              : initial.front ().parent_path ();
-    auto *left = import_places (settings, directory,
-                                [this] (const fs::path &path)
-                                  {
-                                    initial.clear ();
-                                    open (path);
-                                  });
+    auto [left, selected] = import_places (
+        settings,
+        initial.empty () ? fs::path{} : initial.front ().parent_path (),
+        [this] (const fs::path &path)
+          {
+            initial.clear ();
+            open (path);
+          });
     gtk_paned_set_start_child (paned, left);
     gtk_paned_set_position (paned, settings.get (split));
     gtk_paned_set_resize_start_child (paned, false);
@@ -503,7 +503,10 @@ struct browser_window
                 && gtk_widget_get_mapped (GTK_WIDGET (dialog.window)))
               open (directory);
           });
-    open (directory);
+    if (!selected.empty () || !initial.empty ())
+      open (selected);
+    else
+      count ();
     gtk_window_present (dialog.window);
   }
 };

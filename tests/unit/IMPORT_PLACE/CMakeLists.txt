@@ -1,0 +1,8 @@
+if(BUILD_DESKTOP)
+  dt_gtk_test(IMPORT_PLACE browser.cc TIFF::TIFF)
+  dt_desktop(test_IMPORT_PLACE)
+  dt_gtk_run(IMPORT_PLACE_2X env GDK_SCALE=2 $<TARGET_FILE:test_IMPORT_PLACE>)
+  dt_gtk_run(IMPORT_PLACE_NO_PICTURES $<TARGET_FILE:test_IMPORT_PLACE> unconfigured)
+  dt_gtk_run(IMPORT_PLACE_MISSING_PICTURES $<TARGET_FILE:test_IMPORT_PLACE> missing)
+  dt_gtk_run(IMPORT_PLACE_HIDDEN_PICTURES $<TARGET_FILE:test_IMPORT_PLACE> hidden)
+endif()
