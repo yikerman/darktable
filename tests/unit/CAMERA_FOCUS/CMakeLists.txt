@@ -1,0 +1,5 @@
+dt_gtk_test(CAMERA_FOCUS focus.cc)
+if(BUILD_DESKTOP)
+  dt_desktop(test_CAMERA_FOCUS)
+  dt_gtk_run(CAMERA_FOCUS_2X env GDK_SCALE=2 $<TARGET_FILE:test_CAMERA_FOCUS>)
+endif()

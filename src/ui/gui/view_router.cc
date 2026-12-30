@@ -259,8 +259,9 @@ desk::desk (GtkApplication *app, options options)
                     [this] (guint key, GdkModifierType modifiers)
                   {
                     auto *focus = gtk_window_get_focus (host.get ());
-                    return (key == GDK_KEY_Tab
-                            || (focus && table ()
+                    // with no focus widget GTK targets keys at the window
+                    return (!focus || key == GDK_KEY_Tab
+                            || (table ()
                                 && gtk_widget_is_ancestor (
                                     focus, table ()->widget ())))
                            && this->key (key, modifiers);
