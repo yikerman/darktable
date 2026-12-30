@@ -89,6 +89,10 @@ changes (where available).
 
 ## Other Changes
 
+- Recognize renamed IT8 reference tables in darktable-chart.
+  Show the loaded file names and keep the image and layout when
+  a reference fails to load.
+
 - Preview files before importing them from a camera, including cameras
   without remote shutter control. Press Escape to cancel or Return to
   import the selection. You can enter tethering again once the transfer
