@@ -1,0 +1,6 @@
+if(BUILD_DESKTOP)
+  dt_gtk_test(VARIABLE_FIELDS fields.cc TIFF::TIFF)
+  dt_desktop(test_VARIABLE_FIELDS)
+  target_compile_definitions(test_VARIABLE_FIELDS PRIVATE DT_BLUR_MODEL="${PROJECT_SOURCE_DIR}/tests/unit/NEURAL/blur.onnx")
+  dt_gtk_run(VARIABLE_FIELDS_2X env GDK_SCALE=2 $<TARGET_FILE:test_VARIABLE_FIELDS>)
+endif()

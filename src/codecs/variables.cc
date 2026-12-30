@@ -7,6 +7,7 @@
 
 #include "core/variables.h"
 #include "codecs/camera_facts.h"
+#include "codecs/variable_fields.h"
 #include "core/geo.h"
 
 #include <algorithm>
@@ -460,29 +461,7 @@ _value (const output_variables &v, view name, view first, view second,
       || name == "ELEVATION")
     return _location (v, name, info);
 
-  struct field
-  {
-    view name, alias;
-    const char *key;
-  };
-  static constexpr std::array fields{
-    field{ "EXIF.MAKER", "MAKER", "make" },
-    field{ "EXIF.MODEL", "MODEL", "model" },
-    field{ "EXIF.LENS", "LENS", "lens" },
-    field{ "EXIF.METERING", "", "metering_mode" },
-    field{ "EXIF.WHITEBALANCE", "", "white_balance" },
-    field{ "EXIF.EXPOSURE.PROGRAM", "", "exposure_program" },
-    field{ "VERSION.NAME", "VERSION_NAME", "version_name" },
-    field{ "Xmp.darktable.version_name", "", "version_name" },
-    field{ "Xmp.xmpMM.PreservedFileName", "", "preserved_filename" },
-    field{ "Xmp.acdsee.notes", "", "notes" },
-    field{ "Xmp.dc.title", "TITLE", "title" },
-    field{ "Xmp.dc.description", "DESCRIPTION", "description" },
-    field{ "Xmp.dc.publisher", "PUBLISHER", "publisher" },
-    field{ "Xmp.dc.creator", "CREATOR", "creator" },
-    field{ "Xmp.dc.rights", "RIGHTS", "rights" }
-  };
-  for (const auto &field : fields)
+  for (const auto &field : variable_fields)
     if (name == field.name || (!field.alias.empty () && name == field.alias))
       return _field (v, field.key);
   if (name.starts_with ("Xmp."))
@@ -582,10 +561,7 @@ _start (expression &e, view &input, const output_variables &v,
         variable_context context, axes *lists)
 {
   auto s = input.substr (2);
-  auto name = _take (
-      s,
-      s.find_first_not_of (
-          "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._"));
+  auto name = _take (s, s.find_first_not_of (variable_name_chars));
   view first, second;
   if (name.size () == 9 && g_ascii_isdigit (name.back ())
       && (name.starts_with ("SEQUENCE") || name.starts_with ("CATEGORY")))

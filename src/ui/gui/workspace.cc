@@ -284,7 +284,9 @@ show_workspace (GtkWindow *window, GtkWidget *center, bool desktop)
       gtk_grid_attach (grid, left.border, 0, 0, 1, 2);
       gtk_grid_attach (grid, right.border, 2, 0, 1, 2);
     }
-  gtk_grid_attach (grid, row, 1, 1, 1, 1);
+  auto *overlay = gtk_overlay_new ();
+  gtk_overlay_set_child (GTK_OVERLAY (overlay), row);
+  gtk_grid_attach (grid, overlay, 1, 1, 1, 1);
   gtk_widget_set_hexpand (row, true);
   gtk_widget_set_vexpand (row, true);
   gtk_widget_set_parent (left.widget, row);

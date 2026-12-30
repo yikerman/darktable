@@ -24,6 +24,7 @@ metadata_fields decode_metadata (const std::string &value);
 std::vector<std::string> split_tags (std::string_view input);
 std::string join_tags (const std::set<std::string> &words);
 field_list editor_fields (desk &d);
+void update_variables (desk &d, const field_list &fields);
 std::map<std::string, metadata_fields> metadata_presets (catalog_store &store);
 std::map<std::string, std::vector<std::string>>
 tag_presets (catalog_store &store);

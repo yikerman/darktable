@@ -11,5 +11,7 @@
 
 namespace dt
 {
+GtkStringList *metadata_variables (GtkWindow *window);
+// mount the entry inside a GtkOverlay in its GtkWindow
 void complete_variables (GtkEntry *entry);
 }

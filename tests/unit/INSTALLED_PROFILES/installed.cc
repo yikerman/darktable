@@ -189,7 +189,9 @@ _typing (const cases::profile &paths)
              sizeof initial.target.filename);
   auto *window = GTK_WINDOW (gtk_window_new ());
   auto *box = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 0));
-  gtk_window_set_child (window, GTK_WIDGET (box));
+  auto *overlay = gtk_overlay_new ();
+  gtk_overlay_set_child (GTK_OVERLAY (overlay), GTK_WIDGET (box));
+  gtk_window_set_child (window, overlay);
   const auto read
       = export_controls (box, initial, false, {}, workers, library);
   gtk_window_present (window);
@@ -198,6 +200,13 @@ _typing (const cases::profile &paths)
   auto *intent = GTK_WIDGET (_list (window, "intent"));
   auto *peak = _field (window, GTK_TYPE_SPIN_BUTTON, "peak (nits)");
   wait ([&] { return gtk_widget_get_mapped (intent); });
+  auto *filename = _field (window, GTK_TYPE_ENTRY, "filename");
+  cases::send ("windowfocus --sync");
+  check (gtk_widget_grab_focus (filename));
+  gtk_editable_set_text (GTK_EDITABLE (filename), "$(Xmp.dc.ti");
+  gtk_editable_set_position (GTK_EDITABLE (filename), -1);
+  cases::send ("key Down Return");
+  wait ([&] { return read ().pattern == "$(Xmp.dc.title)"; });
   gtk_editable_set_text (entry, path.c_str ());
   library->publish (files::discover_profiles (config, {}));
   check (_selected (profile) == "ICC file");

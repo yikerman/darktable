@@ -148,6 +148,7 @@ struct editor : std::enable_shared_from_this<editor>
     if (auto order = editor_fields (d); order != layout)
       {
         layout = std::move (order);
+        update_variables (d, layout);
         auto *manager = gtk_widget_get_layout_manager (GTK_WIDGET (grid));
         int row = 0;
         for (const auto &item : layout)

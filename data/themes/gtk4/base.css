@@ -79,6 +79,24 @@ textview {
   color: var(--dt-text);
 }
 
+#variable-completion, #variable-completion > row {
+  background: var(--dt-bar);
+  color: var(--dt-text);
+}
+
+#variable-completion > row {
+  min-height: 26px;
+  padding: 0 .25em;
+}
+
+#variable-completion > row:hover {
+  background: var(--dt-hover);
+}
+
+#variable-completion > row:selected {
+  background: var(--dt-selected);
+}
+
 button, entry, spinbutton {
   border: var(--dt-edge) solid var(--dt-line);
   border-radius: .25em;

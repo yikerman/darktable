@@ -192,7 +192,8 @@ main (int argc, char **)
                                       "model verified");
                          });
         });
-  click (dialog, "cancel");
+  gtk_window_close (GTK_WINDOW (dialog));
+  wait ([] { return !window ("preferences"); });
   const auto profile = paths.home / "custom.icc";
   const auto bytes = builtin_icc (DT_COLORSPACE_ADOBERGB);
   {
@@ -260,17 +261,52 @@ main (int argc, char **)
                                       "_denoise");
         });
   check (pattern);
-  auto *popup
-      = find (pattern, [] (GtkWidget *w) { return GTK_IS_POPOVER (w); });
-  check (popup);
-  auto *choices = gtk_popover_get_child (GTK_POPOVER (popup));
+  send ("windowfocus --sync");
+  check (gtk_widget_grab_focus (pattern));
+  wait (
+      [&]
+        {
+          return gtk_widget_has_focus (
+              GTK_WIDGET (gtk_editable_get_delegate (GTK_EDITABLE (pattern))));
+        });
+  gtk_test_widget_wait_for_draw (pattern);
+  auto *scroll = gtk_widget_get_ancestor (pattern, GTK_TYPE_SCROLLED_WINDOW);
+  auto *adjustment
+      = gtk_scrolled_window_get_vadjustment (GTK_SCROLLED_WINDOW (scroll));
+  graphene_rect_t area;
+  check (gtk_widget_compute_bounds (pattern, scroll, &area));
+  gtk_adjustment_set_value (
+      adjustment,
+      gtk_adjustment_get_value (adjustment) + area.origin.y
+          + (area.size.height - gtk_adjustment_get_page_size (adjustment))
+                / 2);
+  gtk_test_widget_wait_for_draw (pattern);
+  gtk_editable_set_text (GTK_EDITABLE (pattern), "$(SEQU");
+  gtk_editable_set_position (GTK_EDITABLE (pattern), -1);
   g_autoptr (PangoLayout) name
       = gtk_widget_create_pango_layout (pattern, "$(SEQUENCE[n,m])");
-  int width, minimum;
+  int width;
   pango_layout_get_pixel_size (name, &width, nullptr);
-  gtk_widget_measure (choices, GTK_ORIENTATION_HORIZONTAL, -1, &minimum,
-                      nullptr, nullptr, nullptr);
-  check (minimum >= width);
+  wait (
+      [&]
+        {
+          return find (GTK_WIDGET (d.window ()),
+                       [width] (GtkWidget *w)
+                         {
+                           return GTK_IS_LABEL (w) && gtk_widget_get_mapped (w)
+                                  && g_str_has_prefix (
+                                      gtk_label_get_text (GTK_LABEL (w)),
+                                      "$(SEQUENCE[n,m])")
+                                  && gtk_widget_get_width (w) >= width;
+                         });
+        });
+  send ("key Down Return");
+  wait (
+      [&]
+        {
+          return !g_strcmp0 (gtk_editable_get_text (GTK_EDITABLE (pattern)),
+                             "$(SEQUENCE[4,1])");
+        });
   gtk_editable_set_text (GTK_EDITABLE (pattern),
                          "$(FILE_FOLDER)/$(FILE.NAME)_$(SEQUENCE)");
   wait ([&] { return gtk_widget_is_sensitive (button (panel, "process")); },

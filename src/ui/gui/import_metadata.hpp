@@ -64,6 +64,7 @@ void browser (desk &owner, bool copy, local_files preselected);
 }
 
 using export_reader = std::function<export_settings ()>;
+// the filename chooser needs an enclosing GtkOverlay in its GtkWindow
 export_reader
 export_controls (GtkBox *parent, const export_settings &defaults,
                  bool allow_xyz, const std::vector<std::string> &styles,

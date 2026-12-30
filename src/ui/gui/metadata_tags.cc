@@ -6,9 +6,11 @@
 */
 
 #include "ui/gui/metadata_tags.hpp"
+#include "codecs/variable_fields.h"
 #include "session/jobs/export_batch.h"
 #include "ui/gui/preferences_dialogs.hpp"
 #include "ui/gui/view_router.hpp"
+#include "ui/panels/variables.hpp"
 
 #include <glib/gi18n.h>
 
@@ -93,6 +95,8 @@ _save (desk &d, bool editor, const field_list &fields)
   d.change_settings (
       [&] (settings_store &settings)
         { settings.set_text (_group (editor), "fields", _encode (fields)); });
+  if (editor)
+    update_variables (d, editor_fields (d));
 }
 
 field_list
@@ -146,6 +150,34 @@ field_list
 editor_fields (desk &d)
 {
   return ordered_fields (d.settings (), true, _defaults (d));
+}
+
+void
+update_variables (desk &d, const field_list &fields)
+{
+  std::vector<const char *> names;
+  for (const auto &field : fields)
+    {
+      const char *name = field.key.c_str ();
+      for (const auto &v : variable_fields)
+        if (v.xmp () && v.key == field.key)
+          {
+            name = v.name;
+            break;
+          }
+      // image_id is internal even if a user registers its key (568e41788a
+      // src/common/database.c:3245,3262)
+      const std::string_view key = name;
+      if (key.starts_with ("Xmp.") && key.size () > 4
+          && key != "Xmp.darktable.image_id"
+          && key.find_first_not_of (variable_name_chars) == key.npos
+          && !std::ranges::contains (names, key))
+        names.push_back (name);
+    }
+  names.push_back (nullptr);
+  auto *list = metadata_variables (d.window ());
+  gtk_string_list_splice (
+      list, 0, g_list_model_get_n_items (G_LIST_MODEL (list)), names.data ());
 }
 
 void
@@ -317,7 +349,12 @@ extern const part metadata{
   .settings = { { "tagging",
                   N_ ("tagging and metadata"),
                   { &labels::omit_hierarchy, &labels::ask_delete,
-                    &labels::pretty_location } } }
+                    &labels::pretty_location } } },
+  .start = [] (desk &d) -> std::shared_ptr<void>
+    {
+      labels::update_variables (d, labels::editor_fields (d));
+      return {};
+    }
 };
 }
 }

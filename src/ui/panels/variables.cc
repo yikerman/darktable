@@ -6,11 +6,14 @@
 */
 
 #include "ui/panels/variables.hpp"
+#include "codecs/variable_fields.h"
+#include "core/contract.hpp"
 #include "ui/gtk_ffi.hpp"
 #include "ui/gui/desktop/input.h"
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <glib/gi18n.h>
 
 namespace dt
@@ -156,28 +159,110 @@ constexpr auto names = std::to_array<suggestion> ({
     { "FILE_FOLDER",
       N_ ("$(FILE_FOLDER) - folder containing the input image") },
     { "NL", N_ ("$(NL) - line break") },
-    { "Xmp.dc.title", N_ ("$(Xmp.dc.title) - from metadata") },
-    { "Xmp.dc.description", N_ ("$(Xmp.dc.description) - from metadata") },
-    { "Xmp.dc.publisher", N_ ("$(Xmp.dc.publisher) - from metadata") },
-    { "Xmp.dc.creator", N_ ("$(Xmp.dc.creator) - from metadata") },
-    { "Xmp.dc.rights", N_ ("$(Xmp.dc.rights) - from metadata") },
-    { "Xmp.acdsee.notes", N_ ("$(Xmp.acdsee.notes) - from metadata") },
-    { "Xmp.darktable.version_name",
-      N_ ("$(Xmp.darktable.version_name) - from metadata") },
-    { "Xmp.xmpMM.PreservedFileName",
-      N_ ("$(Xmp.xmpMM.PreservedFileName) - from metadata") },
 });
 
 struct completion
 {
   GtkEditable *field;
-  GtkPopover *popup = GTK_POPOVER (gtk_popover_new ());
+  gtk::owned<GtkWidget> popup = gtk::hold (gtk_scrolled_window_new ());
   GtkListBox *choices = GTK_LIST_BOX (gtk_list_box_new ());
-  GtkScrolledWindow *scroller
-      = GTK_SCROLLED_WINDOW (gtk_scrolled_window_new ());
+  GtkScrolledWindow *scroller = GTK_SCROLLED_WINDOW (popup.get ());
   int begin = 0;
-  std::vector<const char *> matches{};
+  std::vector<std::string> matches{};
+  gtk::owned<GtkStringList> metadata{};
+  gtk::connection changed{};
+  gtk::connections layout{};
   bool changing = false;
+
+  void
+  hide ()
+  {
+    layout.clear ();
+    if (auto *parent = gtk_widget_get_parent (popup.get ()))
+      gtk_overlay_remove_overlay (GTK_OVERLAY (parent), popup.get ());
+  }
+
+  bool
+  place (GtkOverlay *overlay, GtkWidget *child, GdkRectangle *box) const
+  {
+    if (child != popup.get ())
+      return false;
+    auto *area = GTK_WIDGET (overlay);
+    graphene_rect_t anchor;
+    if (!gtk_widget_compute_bounds (GTK_WIDGET (field), area, &anchor))
+      return false;
+    const int width = gtk_widget_get_width (area),
+              height = gtk_widget_get_height (area);
+    box->width = std::min (width, std::max (320, int (anchor.size.width)));
+    box->x = std::clamp (int (anchor.origin.x), 0, width - box->width);
+    const int top = std::clamp (int (anchor.origin.y), 0, height);
+    const int bottom = std::clamp (
+        int (std::ceil (anchor.origin.y + anchor.size.height)), 0, height);
+    int natural;
+    gtk_widget_measure (child, GTK_ORIENTATION_VERTICAL, box->width, nullptr,
+                        &natural, nullptr, nullptr);
+    box->height = std::min (natural, std::max (top, height - bottom));
+    box->y = height - bottom >= box->height ? bottom : top - box->height;
+    return true;
+  }
+
+  void
+  map (GtkWidget *widget)
+  {
+    auto *window = GTK_WINDOW (gtk_widget_get_root (widget));
+    while (auto *parent = gtk_window_get_transient_for (window))
+      window = parent;
+    metadata = gtk::hold (metadata_variables (window));
+    changed = gtk::connect (metadata.get (), "items-changed",
+                            [this] { update (); });
+    update ();
+  }
+
+  void
+  unmap ()
+  {
+    hide ();
+    changed = {};
+    metadata.reset ();
+  }
+
+  void
+  scrolled (GtkWidget *port)
+  {
+    graphene_rect_t bounds;
+    if (gtk_widget_compute_bounds (GTK_WIDGET (field), port, &bounds)
+        && bounds.origin.y < gtk_widget_get_height (port)
+        && bounds.origin.y + bounds.size.height > 0)
+      gtk_widget_queue_allocate (gtk_widget_get_parent (popup.get ()));
+    else
+      hide ();
+  }
+
+  void
+  show ()
+  {
+    if (gtk_widget_get_parent (popup.get ()))
+      return;
+    // on GTK 4.24 a layout change can send a press through a nonmodal
+    // popover to the control beneath it
+    GtkOverlay *overlay = nullptr;
+    for (auto *p = gtk_widget_get_parent (GTK_WIDGET (field)); p;
+         p = gtk_widget_get_parent (p))
+      {
+        if (GTK_IS_OVERLAY (p))
+          overlay = GTK_OVERLAY (p);
+        if (GTK_IS_SCROLLED_WINDOW (p))
+          layout.push_back (gtk::connect (
+              gtk_scrolled_window_get_vadjustment (GTK_SCROLLED_WINDOW (p)),
+              "value-changed", [this, p] { scrolled (p); }));
+      }
+    pre (overlay);
+    layout.push_back (gtk::connect (
+        overlay, "get-child-position",
+        [this] (GtkOverlay *host, GtkWidget *child, GdkRectangle *area)
+          { return place (host, child, area); }));
+    gtk_overlay_add_overlay (overlay, popup.get ());
+  }
 
   void
   insert (int i)
@@ -187,7 +272,7 @@ struct completion
     const auto cursor = gtk_editable_get_position (field);
     int position = begin;
     changing = true;
-    gtk_popover_popdown (popup);
+    hide ();
     gtk_editable_delete_text (field, begin, cursor);
     gtk_editable_insert_text (field, name.c_str (), -1, &position);
     gtk_editable_set_position (field, position);
@@ -197,12 +282,12 @@ struct completion
   bool
   key (guint code)
   {
-    if (matches.empty () || !gtk_widget_get_mapped (GTK_WIDGET (popup)))
+    if (matches.empty () || !gtk_widget_get_mapped (popup.get ()))
       return false;
     auto *row = gtk_list_box_get_selected_row (choices);
     int index = row ? gtk_list_box_row_get_index (row) : -1;
     if (code == GDK_KEY_Escape)
-      gtk_popover_popdown (popup);
+      hide ();
     else if ((code == GDK_KEY_Return || code == GDK_KEY_KP_Enter) && row)
       insert (index);
     else if (code == GDK_KEY_Down || code == GDK_KEY_Up)
@@ -226,7 +311,7 @@ struct completion
   void
   update ()
   {
-    if (changing)
+    if (changing || !metadata)
       return;
     int cursor = gtk_editable_get_position (field);
     g_autofree char *start = gtk_editable_get_chars (field, 0, cursor);
@@ -236,60 +321,80 @@ struct completion
         || !gtk_widget_has_focus (
             GTK_WIDGET (gtk_editable_get_delegate (field))))
       {
-        gtk_popover_popdown (popup);
+        hide ();
         return;
       }
     prefix.remove_prefix (token + 2);
     begin = cursor - g_utf8_strlen (prefix.data (), prefix.size ());
     matches.clear ();
     gtk_list_box_remove_all (choices);
+    auto append = [&] (const char *name, const char *description)
+      {
+        auto *label = gtk_label_new (description);
+        gtk_label_set_xalign (GTK_LABEL (label), 0);
+        gtk_label_set_ellipsize (GTK_LABEL (label), PANGO_ELLIPSIZE_END);
+        gtk_widget_set_tooltip_text (label, description);
+        gtk_list_box_append (choices, label);
+        matches.emplace_back (name);
+      };
     for (const auto &[name, description] : names)
       if (!g_ascii_strncasecmp (name, prefix.data (), prefix.size ()))
+        append (name, _ (description));
+    for (guint i = 0;
+         const auto *name = gtk_string_list_get_string (metadata.get (), i);
+         ++i)
+      if (!g_ascii_strncasecmp (name, prefix.data (), prefix.size ()))
         {
-          auto *label = gtk_label_new (_ (description));
-          gtk_label_set_xalign (GTK_LABEL (label), 0);
-          gtk_label_set_ellipsize (GTK_LABEL (label), PANGO_ELLIPSIZE_END);
-          gtk_widget_set_tooltip_text (label, _ (description));
-          gtk_list_box_append (choices, label);
-          auto *row
-              = gtk_list_box_get_row_at_index (choices, int (matches.size ()));
-          gtk_widget_set_focusable (GTK_WIDGET (row), false);
-          matches.push_back (name);
+          g_autofree char *description
+              = g_strdup_printf (_ ("$(%s) - from metadata"), name);
+          append (name, description);
         }
     if (matches.empty ())
-      gtk_popover_popdown (popup);
+      hide ();
     else
-      gtk_popover_popup (popup);
+      {
+        gtk_adjustment_set_value (
+            gtk_scrolled_window_get_vadjustment (scroller), 0);
+        // a scrollbar's minimum height would add blank space below one row
+        gtk_scrolled_window_set_policy (
+            scroller, GTK_POLICY_NEVER,
+            matches.size () == 1 ? GTK_POLICY_NEVER : GTK_POLICY_AUTOMATIC);
+        show ();
+      }
   }
 };
+}
+
+GtkStringList *
+metadata_variables (GtkWindow *window)
+{
+  struct metadata_model
+  {
+    gtk::owned<GtkStringList> names{ gtk_string_list_new (nullptr) };
+  };
+  if (auto *current = gtk::attached<metadata_model> (window))
+    return current->names.get ();
+  auto *list = gtk::attach<metadata_model> (window).names.get ();
+  for (const auto &field : variable_fields)
+    if (field.xmp ())
+      gtk_string_list_append (list, field.name);
+  return list;
 }
 
 void
 complete_variables (GtkEntry *entry)
 {
   auto state = std::make_shared<completion> (GTK_EDITABLE (entry));
-  auto *popup = state->popup;
-  gtk_popover_set_autohide (popup, false);
-  gtk_popover_set_has_arrow (popup, false);
-  gtk_popover_set_position (popup, GTK_POS_BOTTOM);
   auto *scroll = state->scroller;
-  gtk_scrolled_window_set_policy (scroll, GTK_POLICY_NEVER,
-                                  GTK_POLICY_AUTOMATIC);
-  gtk_widget_set_size_request (GTK_WIDGET (scroll), 320, -1);
+  gtk_widget_set_name (GTK_WIDGET (state->choices), "variable-completion");
+  gtk_widget_set_can_focus (state->popup.get (), false);
   gtk_scrolled_window_set_max_content_height (scroll, 260);
   gtk_scrolled_window_set_propagate_natural_height (scroll, true);
   gtk_scrolled_window_set_child (scroll, GTK_WIDGET (state->choices));
-  gtk_popover_set_child (popup, GTK_WIDGET (scroll));
-  gtk_widget_set_parent (GTK_WIDGET (popup), GTK_WIDGET (entry));
-  gtk::on (entry, "destroy",
-           [weak = gtk::weak (popup)]
-             {
-               if (weak)
-                 gtk_widget_unparent (GTK_WIDGET (weak.get ()));
-             });
   gtk::on (entry, "notify::cursor-position", [state] { state->update (); });
   gtk::on (entry, "notify::text", [state] { state->update (); });
-  gtk::on (entry, "unmap", [popup] { gtk_popover_popdown (popup); });
+  gtk::on (entry, "map", [state] (GtkWidget *w) { state->map (w); });
+  gtk::on (entry, "unmap", [state] { state->unmap (); });
   gtk::on (gtk_editable_get_delegate (GTK_EDITABLE (entry)),
            "notify::has-focus",
            [weak = std::weak_ptr (state)]
@@ -298,8 +403,11 @@ complete_variables (GtkEntry *entry)
                  held->update ();
              });
   gtk::on (state->choices, "row-activated",
-           [state] (GtkListBox *, GtkListBoxRow *row)
-             { state->insert (gtk_list_box_row_get_index (row)); });
+           [weak = std::weak_ptr (state)] (GtkListBox *, GtkListBoxRow *row)
+             {
+               if (auto held = weak.lock ())
+                 held->insert (gtk_list_box_row_get_index (row));
+             });
   bind_input (GTK_WIDGET (entry),
               { .key = [state] (guint code, GdkModifierType)
                   { return state->key (code); },

@@ -85,7 +85,9 @@ form::form (GtkWindow *parent, const char *title)
   gtk_widget_set_margin_end (GTK_WIDGET (root), 18);
   gtk_widget_set_margin_top (GTK_WIDGET (root), 12);
   gtk_widget_set_margin_bottom (GTK_WIDGET (root), 12);
-  gtk_window_set_child (window, GTK_WIDGET (root));
+  auto *overlay = gtk_overlay_new ();
+  gtk_overlay_set_child (GTK_OVERLAY (overlay), GTK_WIDGET (root));
+  gtk_window_set_child (window, overlay);
   auto *scroll = GTK_SCROLLED_WINDOW (gtk_scrolled_window_new ());
   gtk_scrolled_window_set_policy (scroll, GTK_POLICY_NEVER,
                                   GTK_POLICY_AUTOMATIC);

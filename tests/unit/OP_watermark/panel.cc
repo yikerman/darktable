@@ -138,14 +138,20 @@ main ()
     check (gtk_widget_grab_focus (GTK_WIDGET (text)));
     gtk_editable_set_text (text, "© $(exif.mod!");
     gtk_editable_set_position (text, 12);
-    auto *popup = GTK_POPOVER (gtk_widget_get_last_child (GTK_WIDGET (text)));
-    _wait ([&] { return gtk_widget_get_mapped (GTK_WIDGET (popup)); });
-    auto *scroll = GTK_SCROLLED_WINDOW (gtk_popover_get_child (popup));
-    auto *viewport = GTK_VIEWPORT (gtk_scrolled_window_get_child (scroll));
-    auto *list = GTK_LIST_BOX (gtk_viewport_get_child (viewport));
-    g_signal_emit_by_name (list, "row-activated",
-                           gtk_list_box_get_row_at_index (list, 0));
-    check (read ().text == "© $(EXIF.MODEL)!");
+    const auto complete = [&] (const char *expected)
+      {
+        int status;
+        check (g_spawn_command_line_sync (
+                   "xdotool search --onlyvisible --name '^watermark$' "
+                   "windowfocus --sync key Down Return",
+                   nullptr, nullptr, &status, nullptr)
+               && !status);
+        _wait ([&] { return read ().text == expected; });
+      };
+    complete ("© $(EXIF.MODEL)!");
+    gtk_editable_set_text (text, "$(Xmp.dc.ti");
+    gtk_editable_set_position (text, -1);
+    complete ("$(Xmp.dc.title)");
     gtk_editable_set_text (text, "Example");
     for (int i = 0; i < 9; ++i)
       {
@@ -243,7 +249,9 @@ main ()
   auto image = std::make_shared<bound_image> (store, selected, events);
   auto &editor = image->document.editor;
   auto *box = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 0));
-  gtk_window_set_child (window, GTK_WIDGET (box));
+  auto *overlay = gtk_overlay_new ();
+  gtk_overlay_set_child (GTK_OVERLAY (overlay), GTK_WIDGET (box));
+  gtk_window_set_child (window, overlay);
   std::function<void (std::array<float, 3>)> sample;
   {
     const auto id = editor.current ()->stack.back ().id;
