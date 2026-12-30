@@ -86,7 +86,6 @@ private:
   };
   struct drawing
   {
-    masks::coordinates view;
     mask_point origin;
     drawn_shape shape;
     masks::handle grip;
@@ -294,6 +293,8 @@ private:
   void take_canvas ();
   void hint (const canvas_frame &frame) const;
   void cancel ();
+  std::optional<masks::coordinates> drawing_view (const canvas_frame &frame,
+                                                  instance_id producer) const;
   bool drag (drag_phase phase, pointer_sample p, const canvas_frame &frame);
   bool scroll (pointer_sample p, double dy, const canvas_frame &frame);
   void secondary (pointer_sample p, const canvas_frame &frame);

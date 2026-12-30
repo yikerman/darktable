@@ -1530,6 +1530,23 @@ mask_editor::close_path ()
     use (tool::pan);
 }
 
+std::optional<masks::coordinates>
+mask_editor::drawing_view (const canvas_frame &frame,
+                           instance_id producer) const
+{
+  auto stage = mode == tool::edit ? frame.project (producer)
+                                  : project_control (frame, editor, producer);
+  if (!stage)
+    return {};
+  const auto &request = *frame.image->request;
+  const auto *op = editor.control (producer);
+  if (!op
+      || !same_control_input (request.closure.root, editor.accepted (), *op,
+                              request.options))
+    return {};
+  return masks::coordinates{ std::move (*stage), frame.map };
+}
+
 bool
 mask_editor::drag (drag_phase phase, pointer_sample p,
                    const canvas_frame &frame)
@@ -1556,7 +1573,6 @@ mask_editor::drag (drag_phase phase, pointer_sample p,
         object_point (p, frame);
       return true;
     }
-  const auto current = editor.accepted ();
   if (mode == tool::pick)
     {
       if (phase == drag_phase::begin)
@@ -1570,19 +1586,20 @@ mask_editor::drag (drag_phase phase, pointer_sample p,
       claim->redraw ();
       return true;
     }
+  std::optional<masks::coordinates> view;
   if (phase == drag_phase::begin)
     {
       resizing.cancel ();
-      const auto stage = project_control (frame, editor, *target);
-      if (!stage)
-        return false;
-      const masks::coordinates view{ *stage, frame.map };
-      const auto origin = view.normalize (pos);
       if (mode == tool::path)
         {
+          const auto stage = project_control (frame, editor, *target);
+          if (!stage)
+            return false;
+          const masks::coordinates space{ *stage, frame.map };
+          const auto origin = space.normalize (pos);
           if (path.knots.size () >= 3)
             {
-              const auto first = view.project (path.knots.front ().point);
+              const auto first = space.project (path.knots.front ().point);
               if (std::hypot (first.x - p.x, first.y - p.y) < 8)
                 {
                   close_path ();
@@ -1595,6 +1612,7 @@ mask_editor::drag (drag_phase phase, pointer_sample p,
           claim->redraw ();
           return true;
         }
+      const auto current = editor.accepted ();
       tree t (*current, *item (), last_id);
       if (mode == tool::edit)
         {
@@ -1612,18 +1630,17 @@ mask_editor::drag (drag_phase phase, pointer_sample p,
               auto shape = dt::drawing (part);
               if (!shape)
                 continue;
-              const auto where = frame.project (part.producer);
-              if (!where)
+              view = drawing_view (frame, part.producer);
+              if (!view)
                 continue;
-              const masks::coordinates space{ *where, frame.map };
-              auto hit = masks::locate (*shape, space, pos);
+              auto hit = masks::locate (*shape, *view, pos);
               if (!hit)
                 continue;
-              const auto point = space.normalize (pos);
+              const auto point = view->normalize (pos);
               hit = masks::press (*shape, *hit, point, p.modifiers);
-              active = drawing{ space,      point,   *shape,
-                                *hit,       node.at, std::move (t.change),
-                                p.modifiers };
+              t.write (node.at.id);
+              active = drawing{ point,   std::move (*shape),   *hit,
+                                node.at, std::move (t.change), p.modifiers };
               break;
             }
           if (!active)
@@ -1631,13 +1648,15 @@ mask_editor::drag (drag_phase phase, pointer_sample p,
         }
       else
         {
-          const auto shape = initial_shape (origin);
+          view = drawing_view (frame, *target);
+          if (!view)
+            return false;
+          const auto origin = view->normalize (pos);
           const auto at = t.add (destination (t), mask{ *target, 1.f });
           t.edge (at).opacity = defaults.opacity;
-          active = drawing{ view,       origin,
-                            shape,      { masks::grip::body },
-                            at,         std::move (t.change),
-                            p.modifiers };
+          active
+              = drawing{ origin, initial_shape (origin), { masks::grip::body },
+                         at,     std::move (t.change),   p.modifiers };
         }
       if (!begin ())
         {
@@ -1648,8 +1667,17 @@ mask_editor::drag (drag_phase phase, pointer_sample p,
   if (!active)
     return false;
   auto &d = *active;
-  const auto point = d.view.normalize (pos);
-  const auto bounds = d.view.stage.bounds;
+  auto &part = d.changes.changes.at (d.at.id);
+  if (phase != drag_phase::begin)
+    view = drawing_view (frame, part.producer);
+  if (!view)
+    {
+      end (true);
+      return true;
+    }
+  const auto point
+      = phase == drag_phase::begin ? d.origin : view->normalize (pos);
+  const auto bounds = view->stage.bounds;
   const float side = std::min (bounds.width, bounds.height);
   const float x = (point.x - d.origin.x) * bounds.width / side,
               y = (point.y - d.origin.y) * bounds.height / side;
@@ -1680,12 +1708,9 @@ mask_editor::drag (drag_phase phase, pointer_sample p,
           e->ry = std::max (.001f, std::abs (c * y - s * x));
         }
     }
-  auto &changes = d.changes;
-  if (mode == tool::edit)
-    changes.changes.insert_or_assign (d.at.id, current->masks.at (d.at.id));
-  _assign (changes.changes.at (d.at.id), shape);
-  changes.drag = token;
-  const bool ok = send (changes);
+  _assign (part, shape);
+  d.changes.drag = token;
+  const bool ok = send (d.changes);
   if (phase == drag_phase::end || !ok)
     {
       if (ok)
@@ -2144,19 +2169,19 @@ mask_editor::draw (GtkSnapshot *snapshot, const canvas_frame &frame)
     }
   else if (mode == tool::brush)
     {
-      if (active)
-        masks::paint_brush (cr, std::get<stroke> (active->shape),
-                            active->view);
-      else if (cursor)
-        if (const auto where = project_control (frame, editor, *target))
-          {
-            const masks::coordinates view{ *where, frame.map };
-            const mask_knot tip{ view.normalize (*cursor),
-                                 defaults.tip.effective_radius (),
-                                 float (defaults.tip.hardness),
-                                 float (defaults.opacity) };
-            masks::paint_brush (cr, stroke{ { tip } }, view);
-          }
+      if (const auto view = drawing_view (frame, *target))
+        {
+          if (active)
+            masks::paint_brush (cr, std::get<stroke> (active->shape), *view);
+          else if (cursor)
+            {
+              const mask_knot tip{ view->normalize (*cursor),
+                                   defaults.tip.effective_radius (),
+                                   float (defaults.tip.hardness),
+                                   float (defaults.opacity) };
+              masks::paint_brush (cr, stroke{ { tip } }, *view);
+            }
+        }
     }
   else
     for (const auto &node : masks::rows (*doc, item ()->coverage))
