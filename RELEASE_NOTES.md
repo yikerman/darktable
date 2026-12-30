@@ -89,6 +89,9 @@ changes (where available).
 
 ## Other Changes
 
+- Expand variables in import metadata using each photo's final name,
+  including files renamed to avoid a collision.
+
 - Keep the darkroom responsive when saving, updating or deleting
   a personal preset during an automatic photo save.
 
