@@ -89,6 +89,9 @@ changes (where available).
 
 ## Other Changes
 
+- Frame a place using its search result and keep the marker,
+  route or area when you recall a saved location.
+
 - Recognize renamed IT8 reference tables in darktable-chart.
   Show the loaded file names and keep the image and layout when
   a reference fails to load.
