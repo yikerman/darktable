@@ -219,15 +219,14 @@ struct controls : std::enable_shared_from_this<controls>
   bool
   drag (drag_phase phase, pointer_sample at, const canvas_frame &frame)
   {
-    if (phase == drag_phase::cancel)
-      {
-        finish (true);
-        return true;
-      }
     const auto p = context.find<vignette_settings> (id);
     const auto view = project_control (frame, context, id);
-    if (!p || !view)
-      return false;
+    if (phase == drag_phase::cancel || !p || !view
+        || !same_control_input (frame, context.editor, id))
+      {
+        finish (true);
+        return phase != drag_phase::begin;
+      }
     const auto pointer = view->reverse (frame.map.reverse ({ at.x, at.y }));
     if (phase == drag_phase::begin)
       {

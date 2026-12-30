@@ -768,10 +768,13 @@ mask_editor::refresh ()
       gtk_widget_set_sensitive (h.edit, editable);
       gtk_widget_set_sensitive (h.solo, editable);
     }
-  if (!path.knots.empty () && !same_control_input (*binding, doc, *item ()))
+  if ((!path.knots.empty () || mode == tool::object)
+      && !same_control_input (*binding, doc, *item ()))
     {
       path = {};
       sharp.clear ();
+      if (mode == tool::object)
+        clear_object ();
     }
   binding = std::make_shared<const valid_edit> (doc);
   dragged.reset ();
@@ -1555,6 +1558,8 @@ mask_editor::drag (drag_phase phase, pointer_sample p,
     {
       if (mode == tool::path)
         use (tool::pan);
+      else if (mode == tool::object)
+        object.press.reset ();
       else if (mode == tool::brush && claim && claim->active ())
         use (tool::edit);
       else
@@ -1568,8 +1573,19 @@ mask_editor::drag (drag_phase phase, pointer_sample p,
     return false;
   if (mode == tool::object)
     {
-      if (phase == drag_phase::end)
-        object_point (p, frame);
+      const auto view = drawing_view (frame, *target);
+      if (!view)
+        {
+          object.press.reset ();
+          return phase != drag_phase::begin;
+        }
+      if (phase == drag_phase::begin)
+        object.press = view->normalize (pos);
+      else if (phase == drag_phase::end)
+        {
+          if (const auto point = std::exchange (object.press, {}))
+            object_point (*point, p.modifiers);
+        }
       return true;
     }
   if (mode == tool::pick)

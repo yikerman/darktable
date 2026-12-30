@@ -14,6 +14,7 @@
 #include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 #include "tests/unit/support/render.h"
+#include "ui/gui/preferences_ai.hpp"
 #include "ui/masks/editor.hpp"
 
 #include <algorithm>
@@ -108,8 +109,12 @@ main ()
   auto *panel = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 0));
   gtk_box_append (row, GTK_WIDGET (panel));
   {
-    mask_editor masks (canvas, bound, events, store, workers, original, view,
-                       std::make_shared<render_dispatch> (), [] {});
+    settings_store preferences (files.config / "settings");
+    preferences.set (neural::enabled, true);
+    preferences.set (neural::provider, std::string ("CPU"));
+    mask_editor masks (
+        canvas, bound, events, store, workers, original, view,
+        std::make_shared<render_dispatch> (), [] {}, &preferences);
     masks.attach (panel, panel, target);
     masks.place (panel);
     gtk_window_present (window);
@@ -308,6 +313,45 @@ main ()
     check (shared.producer == producer
            && std::abs (128 * center.x - 48.5f) < .001
            && std::abs (96 * center.y - 64.5f) < .001);
+
+    // the prompt marker is independent of model availability and inference
+    if (ai::inference_available ())
+      {
+        image.stack = { { producer, exposure_settings{} },
+                        mirror,
+                        { target, exposure_settings{} } };
+        image.masks.clear ();
+        send (apply_revision{ editor.accepted (), cases::valid (image) });
+        click ("mask-object");
+        const auto before = editor.accepted ();
+        const render_options hidden{ .region = {}, .unframed = { flip } };
+        const auto marker = [&] (double x)
+          { return _brightness (canvas, at (x, 48.5)) != 0; };
+        for (bool stale_press : { true, false })
+          {
+            show (stale_press ? hidden : render_options{});
+            _sample (canvas, "down", at (32.5, 48.5));
+            show (stale_press ? render_options{} : hidden);
+            _sample (canvas, "up", at (32.5, 48.5));
+            show ();
+            check (!marker (32.5) && editor.current () == before);
+          }
+        _sample (canvas, "down", at (32.5, 48.5));
+        show (hidden);
+        _sample (canvas, "motion", at (32.5, 48.5));
+        show ();
+        _sample (canvas, "up", at (32.5, 48.5));
+        check (!marker (32.5) && editor.current () == before);
+
+        _sample (canvas, "down", at (95.5, 48.5));
+        send (replace_settings{ producer, exposure_settings{ 1 } });
+        _sample (canvas, "motion", at (91.5, 48.5));
+        _sample (canvas, "up", at (91.5, 48.5));
+        check (marker (95.5) && !marker (91.5) && !marker (32.5));
+        send (set_enabled{ flip, false });
+        show ();
+        check (!marker (95.5) && !marker (32.5) && !editor.dragging ());
+      }
   }
   gtk_window_destroy (window);
 }

@@ -7,12 +7,13 @@
 
 #include "ops/ashift/fit.h"
 #include "tests/unit/FRAME_PROJECTION/frame.h"
-#include "tests/unit/INPUT/fixtures.h"
 #include "tests/unit/OP_crop/labels.h"
 #include "tests/unit/support/gtk_x11.h"
 #include "tests/unit/support/profile.h"
 #include "ui/gtk_ffi.hpp"
 #include "ui/libs/modulegroups.hpp"
+
+#include <fstream>
 
 using namespace dt;
 using cases::check;
@@ -50,8 +51,9 @@ main ()
   g_log_set_writer_func (cases::popup_log, nullptr, nullptr);
   g_object_set (gtk_settings_get_default (), "gtk-enable-animations", false,
                 nullptr);
-  const auto source = profile.output / "chart.tif";
-  cases::write_chart (source);
+  const auto source = profile.output / "photo.ppm";
+  std::ofstream (source, std::ios::binary) << "P6\n320 180\n255\n"
+                                           << std::string (320 * 180 * 3, 64);
   edit_events events;
   catalog_store store (profile.database);
   const auto version = import_source (store, events, source);
@@ -70,8 +72,9 @@ main ()
   auto *host = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 0));
   gtk_window_set_child (window, GTK_WIDGET (host));
   {
-    cases::labels photo (320, 180);
-    auto original = std::make_shared<decoded_image> (photo.image);
+    const auto &resources = image->document.resources;
+    auto original = std::make_shared<decoded_image> (
+        decode_original (*editor.current (), resources));
     canvas_tool tool;
     panel_stack panels (host, store, image, events, {}, 0, editor_panels (),
                         {}, {}, {}, original,
@@ -97,16 +100,23 @@ main ()
     enter (rotation, "5 Return");
     check (current ().rotation == 5 && current ().cl > 0 && current ().ct > 0);
     const auto accepted = editor.current ();
+    const auto frame = [&] (render_options options = {})
+      {
+        const auto edit = editor.current ();
+        options.region = photo_bounds (*edit, *original, options);
+        const auto request = capture_request (edit, resources, options);
+        return canvas_frame{ { options.region, {}, { 0, 0 }, 1 },
+                             cases::preview_view (request, *original),
+                             original };
+      };
     const auto focused = [&]
       {
-        const auto preview = photo.photo ({ { id, current () } });
         render_options options{};
         tool.view (options);
-        const auto area = photo_bounds (preview, *original, options);
+        const auto shown = frame (options);
+        const auto area = shown.map.bounds;
         check (area.width > 320 && area.height > 180);
-        const auto shown = cases::preview_view (
-            photo.request (preview, options), *original);
-        return canvas_frame{ { area, {}, { 0, 0 }, 1 }, shown, original };
+        return shown;
       };
     const auto alpha = [&] (const canvas_frame &frame, int x, int y)
       {
@@ -206,19 +216,19 @@ main ()
     check (*document_session::open (store, version).editor.current ()
            == *editor.current ());
     check (panels.reset (id));
-    const auto frame = [&] ()
-      {
-        auto request = photo.request (photo.photo ({ { id, current () } }));
-        const auto shown = cases::preview_view (request, *original);
-        return canvas_frame{ { { 0, 0, 320, 180 }, {}, { 0, 0 }, 1 },
-                             shown,
-                             original };
-      };
     auto *grid
         = gtk_widget_get_next_sibling (gtk_widget_get_next_sibling (crop));
     auto *line = gtk_grid_get_child_at (GTK_GRID (grid), 1, 0);
     g_signal_emit_by_name (line, "clicked");
     auto picture = frame ();
+    const cases::labels other (320, 180);
+    const auto request = other.request (other.photo ({ { id, current () } }));
+    const canvas_frame different{
+      picture.map, cases::preview_view (request, other.image),
+      std::make_shared<decoded_image> (other.image)
+    };
+    check (request->closure.root->source != editor.current ()->source
+           && !tool.drag (drag_phase::begin, { 20, 30 }, different));
     check (tool.drag (drag_phase::begin, { 20, 30 }, picture));
     check (tool.drag (drag_phase::end, { 190, 40 }, picture));
     check (current ().lines.size () == 1

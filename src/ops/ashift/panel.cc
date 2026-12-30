@@ -5,6 +5,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "runtime/frame_output.h"
 #include "structure.h"
 #include "ui/gtk_ffi.hpp"
 #include "ui/gui/guides.hpp"
@@ -14,7 +15,6 @@
 
 #include <cmath>
 #include <glib/gi18n.h>
-#include <ranges>
 #include <utility>
 
 namespace dt::ops
@@ -51,6 +51,7 @@ struct scan_request
 
 struct motion
 {
+  valid_edit input;
   pixel_point from, last;
   mask_point start;
   guides before;
@@ -58,20 +59,6 @@ struct motion
   int endpoint = -1, edge = -1;
   std::optional<s> adjusted{};
 };
-
-auto
-_geometry_before (const edit &image, instance_id id)
-{
-  return image.stack
-         | std::views::take_while ([id] (const instance &item)
-                                     { return item.id != id; })
-         | std::views::filter (
-             [] (const instance &item)
-               {
-                 return item.enabled && operation (item.params.name).geometry;
-               })
-         | std::views::transform (&instance::params);
-}
 
 static double
 _distance (pixel_point p, pixel_point a, pixel_point b)
@@ -126,6 +113,15 @@ struct controls : std::enable_shared_from_this<controls>
                             original_frame (*c.original));
   }
 
+  control_projection
+  path (const canvas_frame &frame) const
+  {
+    return present (project_warp (frame.image->frame->projection,
+                                  *frame.image->request, c.editor.accepted (),
+                                  present (c.find (id))))
+        .before;
+  }
+
   pixel_rect
   bounds () const
   {
@@ -155,11 +151,13 @@ struct controls : std::enable_shared_from_this<controls>
   void
   refresh (const s &p)
   {
+    const auto moved = [&] (const valid_edit &input)
+      {
+        return !same_control_input (input, c.editor.current (),
+                                    present (c.find (id)));
+      };
     if ((waiting && waiting->edit != c.editor.current ())
-        || (detected
-            && !std::ranges::equal (
-                _geometry_before (**detected, id),
-                _geometry_before (*c.editor.current (), id))))
+        || (detected && moved (*detected)) || (drag && moved (drag->input)))
       cancel ();
     for (auto [slider, field] : sliders)
       bauhaus::set_value (slider, p.*field);
@@ -577,7 +575,13 @@ struct controls : std::enable_shared_from_this<controls>
       draw_guides (cr, current_guides (*c.preferences), x, y, width, height,
                    color);
     cairo_set_line_cap (cr, CAIRO_LINE_CAP_ROUND);
-    for (const auto &guide : lines)
+    // saved guides can be in original coordinates even when the input changed
+    std::optional<guides> retained;
+    if ((tool == mode::lines || tool == mode::quad)
+        && !same_control_input (frame, c.editor, id))
+      retained = ashift_guides (*current (), tool == mode::quad, path (frame),
+                                exif ());
+    for (const auto &guide : retained ? *retained : lines)
       {
         const auto &l = guide.line;
         const auto a
@@ -653,11 +657,18 @@ struct controls : std::enable_shared_from_this<controls>
   move (drag_phase phase, pointer_sample pointer, const canvas_frame &frame)
   {
     auto p = current ();
-    if (!p)
-      return false;
     const auto project = project_control (frame, c, id);
-    if (!project)
-      return false;
+    if (phase == drag_phase::cancel || !p || !project
+        || !same_control_input (frame, c.editor, id))
+      {
+        if (drag)
+          {
+            lines = std::move (drag->before);
+            drag.reset ();
+            redraw ();
+          }
+        return phase != drag_phase::begin;
+      }
     const auto &map = frame.map;
     const pixel_point at{ pointer.x, pointer.y };
     const auto point = project->normalize (map.reverse (at));
@@ -670,14 +681,14 @@ struct controls : std::enable_shared_from_this<controls>
             && (p->cropmode != ashift_crop::original
                 || frame.image->request->options.uncropped != id))
           return false;
-        drag = motion{
-          at,
-          at,
-          point,
-          lines,
-          secondary,
-          bool (pointer.modifiers & GDK_SHIFT_MASK) && tool != mode::none
-        };
+        drag = motion{ c.editor.accepted (),
+                       at,
+                       at,
+                       point,
+                       lines,
+                       secondary,
+                       bool (pointer.modifiers & GDK_SHIFT_MASK)
+                           && tool != mode::none };
         if (tool == mode::quad
             || (tool == mode::lines && !secondary && !drag->rectangle))
           {
@@ -707,13 +718,6 @@ struct controls : std::enable_shared_from_this<controls>
       }
     if (!drag)
       return false;
-    if (phase == drag_phase::cancel)
-      {
-        lines = std::move (drag->before);
-        drag.reset ();
-        redraw ();
-        return true;
-      }
     auto &d = *drag;
     d.last = at;
     if (tool == mode::none && !d.secondary)
@@ -816,7 +820,7 @@ struct controls : std::enable_shared_from_this<controls>
           }
         else if (tool == mode::quad)
           {
-            const auto before = path ();
+            const auto before = path (frame);
             p->quad = { lines[0].line.in (control_space::original, before),
                         lines[1].line.in (control_space::original, before) };
             send (*p, false);
@@ -824,7 +828,7 @@ struct controls : std::enable_shared_from_this<controls>
         else if (tool == mode::lines)
           {
             const bool excess = lines.size () > 50;
-            const auto before = path ();
+            const auto before = path (frame);
             p->lines.clear ();
             for (const auto &g : lines)
               if (g.selected && p->lines.size () < 50)

@@ -169,12 +169,13 @@ struct controls : std::enable_shared_from_this<controls>
   {
     const auto current = context.find<graduatednd_settings> (id);
     const auto view = project_control (f, context, id);
-    if (phase == drag_phase::cancel || !current || !view)
+    if (phase == drag_phase::cancel || !current || !view
+        || !same_control_input (f, context.editor, id))
       {
         finish (true);
         if (claim)
           claim->redraw ();
-        return false;
+        return phase != drag_phase::begin;
       }
     const auto point = _normalized (at, *view, f);
     const bool drawing = at.button == GDK_BUTTON_SECONDARY;

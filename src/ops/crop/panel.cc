@@ -394,9 +394,11 @@ struct controls : std::enable_shared_from_this<controls>
   drag (drag_phase phase, pointer_sample at, const canvas_frame &frame)
   {
     const auto place = placed (frame);
+    const bool cancel = phase == drag_phase::cancel
+                        || !same_control_input (frame, context.editor, id);
     if (phase == drag_phase::begin)
       {
-        if (!place)
+        if (cancel || !place)
           return false;
         const auto handle = hit (*place, at);
         if (!handle)
@@ -407,7 +409,7 @@ struct controls : std::enable_shared_from_this<controls>
       }
     if (!active)
       return true;
-    if (place && phase != drag_phase::cancel)
+    if (place && !cancel)
       {
         const auto &[token, input, start, handle, from] = *active;
         const auto to
@@ -422,8 +424,8 @@ struct controls : std::enable_shared_from_this<controls>
                 : shift ? scale_crop (input, start, handle, dx, dy, r)
                         : resize_crop (input, start, handle, dx, dy, r));
       }
-    if (phase != drag_phase::update)
-      finish (phase == drag_phase::cancel);
+    if (cancel || phase == drag_phase::end)
+      finish (cancel);
     return true;
   }
 

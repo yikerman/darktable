@@ -217,23 +217,20 @@ mask_editor::clear_object ()
 }
 
 void
-mask_editor::object_point (pointer_sample p, const canvas_frame &frame)
+mask_editor::object_point (mask_point point, GdkModifierType modifiers)
 {
-  auto where = project_control (frame, editor, *target);
-  if (!where || !claim || !binding || *binding != editor.accepted ())
+  if (!claim || !binding || *binding != editor.accepted ())
     return;
-  if ((p.modifiers & GDK_SHIFT_MASK) && (p.modifiers & GDK_CONTROL_MASK))
+  if ((modifiers & GDK_SHIFT_MASK) && (modifiers & GDK_CONTROL_MASK))
     {
       use (tool::object);
       return;
     }
-  const auto point
-      = masks::coordinates{ *where, frame.map }.normalize ({ p.x, p.y });
   if (point.x < 0 || point.x >= 1 || point.y < 0 || point.y >= 1)
     return;
   object.coverage.reset ();
   object.points.emplace_back (point, object.points.empty ()
-                                         || !(p.modifiers & GDK_SHIFT_MASK));
+                                         || !(modifiers & GDK_SHIFT_MASK));
   analyze_object ();
 }
 

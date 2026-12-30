@@ -292,8 +292,13 @@ struct controls : std::enable_shared_from_this<controls>
   bool accepted = false, place_chart = false;
   std::optional<checker_result> result{};
   int corner = -1;
-  mask_point anchor{};
-  std::array<float, 8> start{};
+  struct chart_drag
+  {
+    valid_edit input;
+    mask_point anchor;
+    std::array<float, 8> start;
+  };
+  std::optional<chart_drag> moving;
   controls (const panel_context &c, instance_id id) : c (c), id (id) {}
 
   auto
@@ -974,33 +979,52 @@ struct controls : std::enable_shared_from_this<controls>
     return found;
   }
 
+  void
+  cancel_move ()
+  {
+    request.corners = moving->start;
+    moving.reset ();
+  }
+
   bool
   move (drag_phase phase, pointer_sample at, const canvas_frame &frame)
   {
-    const auto view = frame.project (id);
-    if (!bound || !view || !c.find (id))
+    if (!bound)
       return false;
+    const auto view = frame.project (id);
+    if (phase == drag_phase::cancel || !view
+        || !same_control_input (frame, c.editor, id))
+      {
+        if (moving)
+          {
+            cancel_move ();
+            invalidate ();
+          }
+        return phase != drag_phase::begin;
+      }
     auto &q = request.corners;
     const auto p = view->normalize (frame.map.reverse ({ at.x, at.y }));
     if (phase == drag_phase::begin)
       {
         corner = nearest (at, frame, *view);
-        anchor = p;
-        start = q;
-        return corner >= 0;
+        if (corner < 0)
+          return false;
+        moving.emplace (c.editor.accepted (), p, q);
+        return true;
       }
-    if (phase == drag_phase::cancel)
-      q = start;
-    else
+    if (moving)
       {
+        const auto &[input, anchor, start] = *moving;
         auto next = start;
         next[corner] = std::clamp (start[corner] + (p.x - anchor.x), 0.f, 1.f);
         next[corner + 1]
             = std::clamp (start[corner + 1] + (p.y - anchor.y), 0.f, 1.f);
         if (convex (next))
           q = next;
+        if (phase == drag_phase::end)
+          moving.reset ();
+        invalidate ();
       }
-    invalidate ();
     return true;
   }
 
@@ -1027,6 +1051,7 @@ struct controls : std::enable_shared_from_this<controls>
   begin_chart ()
   {
     invalidate ();
+    moving.reset ();
     corner = -1;
     claim.reset ();
     if (!gtk_expander_get_expanded (GTK_EXPANDER (chart_box)))
@@ -1325,6 +1350,10 @@ struct controls : std::enable_shared_from_this<controls>
       return;
     updating = true;
     pending.reset ();
+    if (moving
+        && !same_control_input (moving->input, c.editor.current (),
+                                present (c.find (id))))
+      cancel_move ();
     invalidate ();
     const operation_values values = p;
     for (auto &[key, w] : fields)

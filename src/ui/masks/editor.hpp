@@ -212,6 +212,7 @@ private:
   };
   struct selection
   {
+    std::optional<mask_point> press;
     std::vector<std::pair<mask_point, bool>> points;
     std::optional<job<object_result>> pending;
     std::optional<image_buffer> coverage;
@@ -223,7 +224,7 @@ private:
   } object;
   void object_button (GtkBox *bar);
   void clear_object ();
-  void object_point (pointer_sample p, const canvas_frame &frame);
+  void object_point (mask_point point, GdkModifierType modifiers);
   void analyze_object ();
   void object_ready ();
   void apply_object ();
