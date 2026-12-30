@@ -89,6 +89,10 @@ changes (where available).
 
 ## Other Changes
 
+- Arrow keys move through photos immediately after you enter
+  culling or full preview. When you enter fixed culling with one
+  photo selected, the selection follows the displayed photos.
+
 - Closing the proof options returns keyboard navigation to the
   photo when you opened them from the canvas. Space advances to
   the next photo without turning proof off.
