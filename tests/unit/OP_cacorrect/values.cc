@@ -10,6 +10,7 @@
 #include "ops/cacorrect/settings.h"
 #include "session/edit_action.h"
 #include "tests/unit/OP_crop/labels.h"
+#include "tests/unit/UPGRADE/sample.h"
 
 using namespace dt;
 using namespace dt::ops;
@@ -56,6 +57,41 @@ _fit ()
         check (std::abs (result[y, x, k] - slopes (x, y)[k]) < 1e-5f);
 }
 
+static cacorrect_settings
+_saved ()
+{
+  const std::filesystem::path dir = DT_FIXTURES;
+  const auto image = decode_edit (cases::read_bytes (dir / "v1.edit"));
+  const auto &row = cases::step<cacorrect_settings> (*image);
+  const cacorrect_settings legacy{ passes::three, true, true };
+  check (row.enabled && row.params.as<cacorrect_settings> () == legacy);
+  check (*decode_edit (encode_edit (image)) == *image);
+
+  const auto preset = decode_settings (cases::read_bytes (dir / "v1.preset"));
+  check (preset == partial_settings{ legacy, { "iterations", "avoidshift" } });
+  check (decode_settings (encode_settings (preset)) == preset);
+  auto fresh = *image;
+  cases::step<cacorrect_settings> (fresh).params = cacorrect_settings{};
+  check (*checked (apply_preset (fresh, row.id, preset)) == *image);
+
+  // a preset carries the fit used to interpret its selected settings
+  for (const auto &key : preset.keys)
+    {
+      auto part = preset;
+      part.keys = { key };
+      const auto applied = checked (apply_preset (fresh, row.id, part));
+      const auto &item = cases::step<cacorrect_settings> (*applied);
+      const cacorrect_settings expected{ key == "iterations" ? passes::three
+                                                             : passes::twice,
+                                         key == "avoidshift", true };
+      check (item.params.as<cacorrect_settings> () == expected);
+      part.values = cacorrect_settings{};
+      const auto saved = decode_settings (encode_settings (part));
+      check (*checked (apply_preset (*applied, row.id, saved)) == fresh);
+    }
+  return row.params.as<cacorrect_settings> ();
+}
+
 static void
 _edits (const decoded_image &image)
 {
@@ -96,6 +132,7 @@ int
 main (int argc, char **argv)
 {
   _fit ();
+  const auto legacy = _saved ();
   const auto device = argc == 1 ? backend::cpu
                       : std::string_view (argv[1]) == "vulkan"
                           ? backend::vulkan
@@ -191,6 +228,12 @@ main (int argc, char **argv)
   for (int y = 5; y < 5 + h; ++y)
     for (int x = 0; x < w; ++x)
       check (shifted (x, y) == corrected (x + 3, y));
+
+  const cacorrect_settings current{ legacy.iterations, legacy.avoidshift };
+  check (cases::same (run (legacy), run (current), 0));
+  facts.active = { 88, 93, 512, 512 };
+  input = input.crop (facts.active);
+  check (!cases::same (run (legacy), run (current), 1e-4f));
 
   facts.fourth.emplace ();
   check (cases::same (input, run ({}), 0));

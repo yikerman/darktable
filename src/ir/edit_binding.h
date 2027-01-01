@@ -154,6 +154,7 @@ struct field_spec
   // records, assets or layers, so all of these are found at the top level
   std::vector<field_spec> record{};
   double reciprocal_step = 0; // in 1/value for a strictly positive range
+  bool implicit = false;      // travels with every preset, even a partial one
 };
 
 // the sensor as interpreted by this edit, including steps before demosaic

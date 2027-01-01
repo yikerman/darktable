@@ -1,4 +1,5 @@
 dt_test(OP_cacorrect values.cc dt_cache dt_operations dt_codec dt_action)
+target_compile_definitions(test_OP_cacorrect PRIVATE DT_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}")
 dt_device_tests(OP_cacorrect)
 if(BUILD_DESKTOP)
   dt_gtk_test(OP_cacorrect_PANEL panel.cc dt_darkroom dt_import TIFF::TIFF)

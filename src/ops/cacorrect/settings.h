@@ -23,6 +23,7 @@ struct cacorrect_settings
 
   passes iterations = passes::twice;
   bool avoidshift = false;
+  bool legacy_fit = false;
 
   bool operator== (const cacorrect_settings &) const = default;
 };

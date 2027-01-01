@@ -23,6 +23,12 @@ ca_grid::for_frame (const operation_frame &frame)
   return grid;
 }
 
+static void
+_keep_fit (operation_fields &fields)
+{
+  fields.emplace ("legacy_fit", true);
+}
+
 using s = cacorrect_settings;
 extern const operation_spec cacorrect_spec = operation_definition<s>{
   .label = N_ ("raw chromatic aberrations"),
@@ -38,7 +44,11 @@ extern const operation_spec cacorrect_spec = operation_definition<s>{
                 .label = N_ ("avoid colorshift"),
                 .tooltip = N_ (
                     "activate colorshift correction for blue & red channels"),
-                .hidden = true } },
+                .hidden = true },
+              { .key = "legacy_fit",
+                .value = &s::legacy_fit,
+                .label = N_ ("legacy sparse fit"),
+                .implicit = true } },
   .needs = [] (const s &, const operation_frame &frame, output_area window)
     { return ca_grid::for_frame (frame) ? frame.bounds : next (window); },
   .memory = [] (const s &p, const operation_frame &frame) -> operation_memory
@@ -57,6 +67,7 @@ extern const operation_spec cacorrect_spec = operation_definition<s>{
   .reads = picture::mosaic,
   .gives = picture::mosaic,
   .order = 5,
+  .upgrades = { _keep_fit },
   .instances = instance_policy::single,
   .purpose_variant = [] (const s &p, render_purpose purpose)
     { return purpose == render_purpose::preview && p.avoidshift; }

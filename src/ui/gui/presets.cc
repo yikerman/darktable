@@ -131,8 +131,13 @@ module_choices (catalog_store &store, const module_presets &input,
   const bool match = wheel || item->enabled;
   const auto caption = [&] (std::string label, const partial_settings &preset)
     {
+      const auto included = [&] (const field_spec &field)
+        {
+          return field.implicit
+                 || std::ranges::contains (preset.keys, field.key);
+        };
       if (preset.values == initial
-          && preset.keys.size () == initial.fields.size ()
+          && std::ranges::all_of (spec.fields, included)
           && (!preset.blend
               || *preset.blend
                      == preset_blend{ .producer = preset.blend->producer }))
@@ -1158,11 +1163,12 @@ _edit (GtkWidget *receiver, catalog_store &store, std::string op,
         blend = recipe_check (box, _ ("blending and masks"),
                               !old || old->blend.has_value ());
       for (const auto &field : spec.fields)
-        fields.emplace_back (
-            field.key,
-            recipe_check (
-                box, _ (field.label),
-                !old || std::ranges::contains (old->keys, field.key)));
+        if (!field.implicit)
+          fields.emplace_back (
+              field.key,
+              recipe_check (
+                  box, _ (field.label),
+                  !old || std::ranges::contains (old->keys, field.key)));
     }
   auto &links = gtk::attach<gtk::connections> (box);
   for (auto *toggle : { automatic, filter })

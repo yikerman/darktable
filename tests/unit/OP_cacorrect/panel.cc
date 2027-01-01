@@ -7,16 +7,60 @@
 
 #include "ops/cacorrect/settings.h"
 #include "session/prepare_import.h"
-#include "tests/unit/OP_crop/labels.h"
+#include "tests/unit/DESK/steps.h"
 #include "tests/unit/OP_demosaic/fixtures.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 #include "ui/gtk_ffi.hpp"
+#include "ui/gui/presets.hpp"
 #include "ui/views/darkroom.hpp"
 
 using namespace dt;
 using dt::ops::cacorrect_settings;
 using passes = cacorrect_settings::passes;
 using dt::cases::check;
+
+static void
+_presets (GtkWidget *receiver, catalog_store &store, const valid_edit &root,
+          instance_id id)
+{
+  edit_preset (receiver, store, root, id, {});
+  cases::wait ([] { return cases::window ("edit preset"); });
+  auto *dialog = GTK_WIDGET (cases::window ("edit preset"));
+  auto *name = cases::find (
+      dialog,
+      [] (GtkWidget *w)
+        {
+          return GTK_IS_ENTRY (w)
+                 && !g_strcmp0 (gtk_entry_get_placeholder_text (GTK_ENTRY (w)),
+                                "preset name");
+        });
+  check (name);
+  gtk_editable_set_text (GTK_EDITABLE (name), "full");
+  cases::click (dialog, "save");
+  const auto saved = load_preset (store, "cacorrect", "full");
+  check (saved
+         == partial_settings{ cacorrect_settings{},
+                              { "iterations", "avoidshift" } });
+  const cacorrect_settings legacy{ .legacy_fit = true };
+  save_preset (store, "old", { legacy, saved.keys }, {},
+               { .automatic = true });
+  const auto initial
+      = apply_defaults (store, checked (remove_instance (*root, id)), {});
+  check (cases::step<cacorrect_settings> (*initial.root).params == legacy);
+  const module_presets input{
+    root, id, cacorrect_settings{}, true, false, true
+  };
+  const auto rows = module_choices (store, input, {}, false);
+  check (rows.choices.size () == 2);
+  const auto &full = rows.choices[0].menu, &old = rows.choices[1].menu;
+  check (full.label == "full (default)" && full.selected == true
+         && old.label == "old" && old.selected == false);
+
+  save_preset (store, "partial", { cacorrect_settings{}, { "iterations" } });
+  const auto more = module_choices (store, input, {}, false);
+  check (more.selected () && more.selected ()->menu.label == "partial");
+}
 
 static bool
 _warning (GtkWidget *w)
@@ -77,19 +121,24 @@ main ()
   const auto id = entry ().id;
   auto *choice = GTK_DROP_DOWN (field ("iterations"));
   auto *button = GTK_CHECK_BUTTON (field ("avoidshift"));
-  check (choice && button && !warning () && room.panels ()->focus (id));
+  check (choice && button && !field ("legacy_fit") && !warning ()
+         && room.panels ()->focus (id));
+  _presets (GTK_WIDGET (choice), store,
+            room.current ()->document.editor.current (), id);
   check (gtk_drop_down_get_selected (choice) == 1
          && !gtk_check_button_get_active (button));
+  check (room.panels ()->preset (id, "old"));
+  wait ();
   for (unsigned i : { 0u, 2u, 3u, 1u, 4u })
     {
       gtk_drop_down_set_selected (choice, i);
       wait ();
-      check (values ().iterations == passes (i));
+      check (values ().legacy_fit && values ().iterations == passes (i));
     }
   gtk_check_button_set_active (button, true);
   wait ();
-  check (values ().avoidshift);
-  const cacorrect_settings saved{ passes::three, true };
+  check (values ().legacy_fit && values ().avoidshift);
+  const cacorrect_settings saved{ passes::three, true, true };
   save_preset (store, "check", { saved, { "iterations", "avoidshift" } });
   check (room.panels ()->preset (id, "check"));
   wait ();

@@ -44,6 +44,7 @@ struct ca_fit
       float, std::extents<int, std::dynamic_extent, std::dynamic_extent, 4>>;
 
   int order = 4;
+  bool legacy_fit = false;
   std::array<float, 4> sum{}, squares{}, count{};
 
   bool fit (const ca_grid &grid, statistics stats, field shifts);

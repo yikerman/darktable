@@ -907,14 +907,18 @@ void
 partial_settings::apply (operation_values &target,
                          input_kind destination) const
 {
+  const auto &spec = operation (values.name);
   const auto patch = [&] (const operation_values &source)
     {
       operation_fields changes;
       for (const auto &key : keys)
         changes.emplace (key, source.fields.at (key));
+      for (const auto &field : spec.fields)
+        if (field.implicit)
+          changes.emplace (field.key, source.fields.at (field.key));
       target.patch (changes);
     };
-  if (const auto &adapt = operation (values.name).adapt_mosaic)
+  if (const auto &adapt = spec.adapt_mosaic)
     patch (adapt (values, source_mosaic, destination));
   else
     patch (values);

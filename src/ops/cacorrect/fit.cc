@@ -147,10 +147,23 @@ ca_fit::fit (const ca_grid &grid, statistics stats, field shifts)
   const int blocks = std::ranges::min (accepted);
   if (blocks < 10)
     return false;
-  // the first sparse pass solves the prefix of the assembled matrix,
-  // later passes build the lower order system (cacorrect.c:812-838)
-  if (blocks < 32)
-    order = 2;
+  if (blocks < 32 && order == 4)
+    {
+      // v1 read the flat prefix as a 4x4 system (cacorrect.c:812-838).
+      // the bilinear terms 1, x, y, xy occupy these rows and columns
+      if (!legacy_fit)
+        {
+          constexpr std::array terms{ 0, 1, 4, 5 };
+          for (auto &m : normal)
+            for (int i = 0; i < 4; ++i)
+              for (int j = 0; j < 4; ++j)
+                m[i * 4 + j] = m[terms[i] * n + terms[j]];
+          for (auto &b : rhs)
+            for (int i = 0; i < 4; ++i)
+              b[i] = b[terms[i]];
+        }
+      order = 2;
+    }
   const int size = order * order;
   for (int k = 0; k < 4; ++k)
     if (!_solve (normal[k / 2], rhs[k], size))

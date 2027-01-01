@@ -44,7 +44,7 @@ cacorrect (device_chain &chain, const image_buffer &input,
       return *next;
     };
   auto current = input;
-  ca_fit fit;
+  ca_fit fit{ .legacy_fit = p.legacy_fit };
   const int passes = 1 + int (p.iterations);
   for (int i = 0; i < passes; ++i)
     {
