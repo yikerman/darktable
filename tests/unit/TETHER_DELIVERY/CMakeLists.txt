@@ -1,0 +1,5 @@
+dt_gtk_test(TETHER_DELIVERY delivery.cc dt_backup)
+if(BUILD_DESKTOP)
+  dt_desktop(test_TETHER_DELIVERY)
+  dt_gtk_run(TETHER_DELIVERY_2X env GDK_SCALE=2 $<TARGET_FILE:test_TETHER_DELIVERY>)
+endif()

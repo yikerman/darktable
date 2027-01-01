@@ -277,10 +277,11 @@ struct camera_mount::state : std::enable_shared_from_this<state>
 
   state (std::filesystem::path path, edit_events &events, work_queue &queue,
          bound_target monitor, camera::provider driver,
-         std::function<void (std::string, severity)> report)
+         std::function<void (std::string, severity)> report,
+         camera::delivery_queue deliveries)
       : events (events), report (std::move (report)),
         control (std::move (path), queue, std::move (monitor),
-                 std::move (driver), news.remote ())
+                 std::move (driver), news.remote (), std::move (deliveries))
   {
   }
 
@@ -403,7 +404,6 @@ struct camera_mount::state::picker : std::enable_shared_from_this<picker>
   files::form dialog;
   settings_store &settings;
   std::function<import_options ()> defaults;
-  camera::card_submit schedule;
   std::optional<ingest::copy_controls> rules;
   GtkCheckButton *only_new, *raw;
   GtkSelectionModel *selection
@@ -424,11 +424,9 @@ struct camera_mount::state::picker : std::enable_shared_from_this<picker>
   gtk::connections links;
 
   picker (state &s, GtkWindow *parent, settings_store &settings,
-          std::function<import_options ()> defaults,
-          camera::card_submit schedule)
+          std::function<import_options ()> defaults)
       : mounted (s.shared_from_this ()), dialog (parent, _ (title)),
-        settings (settings), defaults (std::move (defaults)),
-        schedule (std::move (schedule))
+        settings (settings), defaults (std::move (defaults))
   {
   }
 
@@ -503,8 +501,7 @@ struct camera_mount::state::picker : std::enable_shared_from_this<picker>
         options.raw_only = files::read (raw);
         check_download_names (options, chosen.front ().remote.name);
         rules->remember (options);
-        mounted->control.import_card (std::move (chosen), std::move (options),
-                                      schedule);
+        mounted->control.import_card (std::move (chosen), std::move (options));
         mounted->importing.emplace (total);
         if (!rules->repeat ())
           {
@@ -825,10 +822,11 @@ camera_mount::camera_mount (std::filesystem::path database,
                             edit_events &events, work_queue &workers,
                             bound_target monitor, camera::provider driver,
                             std::function<void (std::string, severity)> report,
-                            std::function<void (const std::string &)> remember)
+                            std::function<void (const std::string &)> remember,
+                            camera::delivery_queue queue)
     : data (std::make_shared<state> (std::move (database), events, workers,
                                      std::move (monitor), std::move (driver),
-                                     std::move (report)))
+                                     std::move (report), std::move (queue)))
 {
   data->remember = std::move (remember);
 }
@@ -854,7 +852,6 @@ camera_mount::needs_destination () const
 void
 camera_mount::import_panel (GtkBox *parent, settings_store &settings,
                             std::function<import_options ()> options,
-                            camera::card_submit schedule,
                             std::function<void ()> enter)
 {
   struct pick
@@ -951,11 +948,11 @@ camera_mount::import_panel (GtkBox *parent, settings_store &settings,
   ui.list = files::button (
       box, _ (state::picker::title),
       bind (
-          [dismissed, &settings, options, schedule] (state &s, pick &p)
+          [dismissed, &settings, options] (state &s, pick &p)
             {
               auto *parent = GTK_WINDOW (gtk_widget_get_root (p.list));
               p.chooser = std::make_shared<state::picker> (s, parent, settings,
-                                                           options, schedule);
+                                                           options);
               p.chooser->links.push_back (
                   gtk::connect (p.chooser->dialog.window, "unmap", dismissed));
               p.chooser->build ();
@@ -1066,11 +1063,11 @@ struct tether_view::state : std::enable_shared_from_this<state>
   }
 
   void
-  message (const std::string &s)
+  message (const std::string &s, severity level = severity::note)
   {
     const auto text = _utf8 (s);
-    if (callbacks.report)
-      return callbacks.report (text);
+    if (mounted->report)
+      return mounted->report (text, level);
     gtk_label_set_text (status, text.c_str ());
     gtk_widget_set_tooltip_text (GTK_WIDGET (status), text.c_str ());
   }
@@ -1089,7 +1086,7 @@ struct tether_view::state : std::enable_shared_from_this<state>
           }
         catch (const std::exception &e)
           {
-            self->message (e.what ());
+            self->message (e.what (), severity::warning);
           }
         if (self->attached && self->mapped)
           self->sensitivity ();
@@ -1683,8 +1680,11 @@ struct tether_view::state : std::enable_shared_from_this<state>
   void
   capture ()
   {
-    if (!control.connected () || control.busy () || !caps.capture)
+    if (!control.connected () || !caps.capture)
       return;
+    if (control.busy ())
+      return message (_ ("capture not started - camera busy"),
+                      severity::warning);
     g_autofree char *key = g_uuid_string_random ();
     const camera::sequence plan{
       key, gtk_toggle_button_get_active (sequence) ? files::read (count) : 1,
@@ -1733,7 +1733,11 @@ struct tether_view::state : std::enable_shared_from_this<state>
   from_camera (camera::report r)
   {
     if (r.lost && callbacks.lost)
-      return callbacks.lost ();
+      {
+        if (!r.error.empty ())
+          message (r.error, severity::warning);
+        return callbacks.lost ();
+      }
     if (r.devices)
       {
         cameras = std::move (*r.devices);
@@ -1803,7 +1807,7 @@ struct tether_view::state : std::enable_shared_from_this<state>
     else
       send_pan ();
     if (!r.error.empty ())
-      message (r.error);
+      message (r.error, severity::warning);
     else if (r.canceled)
       message (_ ("camera job canceled"));
     sensitivity ();
@@ -1967,6 +1971,8 @@ struct tether_view::state : std::enable_shared_from_this<state>
                                   {
                                     s.move (drag_phase::cancel, {});
                                     s.control.cancel ();
+                                    if (!s.control.busy ())
+                                      s.expected = 0;
                                     s.message (
                                         s.control.busy ()
                                             ? _ ("canceling camera job")

@@ -19,6 +19,7 @@ struct report
   std::shared_ptr<const destination> target{};
   std::optional<std::vector<property>> properties{};
   std::optional<std::vector<card_file>> files{};
+  std::optional<object> file_added{};
   std::optional<render_frame> image{};
   std::optional<bool> streaming{};
   std::vector<arrival> arrivals{};
@@ -31,9 +32,20 @@ struct report
 
 // the desktop orders imports with catalog backups. completion and cancellation
 // run on the owner thread, including cancellation before dispatch
-using card_work = std::move_only_function<report (std::stop_token)>;
-using card_submit = std::function<std::function<void ()> (
-    card_work, std::function<void (report)>)>;
+enum class delivery_kind
+{
+  card,
+  tether,
+  shutter
+};
+using delivery_work = std::move_only_function<report (std::stop_token)>;
+struct delivery_queue
+{
+  std::function<std::string ()> shutter_refusal;
+  std::function<std::function<void ()> (delivery_kind, delivery_work,
+                                        std::function<void (report)>)>
+      submit;
+};
 
 // poll on the owner thread. at most one operation holds the camera and
 // each new connection replaces the entire previous set of pending replies.
@@ -43,7 +55,7 @@ class controller
 public:
   controller (std::filesystem::path database, work_queue &workers,
               bound_target monitor, provider driver = gphoto (),
-              std::function<void ()> news = {});
+              std::function<void ()> news = {}, delivery_queue queue = {});
   ~controller ();
   controller (const controller &) = delete;
 
@@ -64,8 +76,7 @@ public:
   void capture (sequence settings);
   void list (bool hints = false);
   void download (std::vector<card_file> files);
-  void import_card (std::vector<card_file> files, import_options settings,
-                    const card_submit &submit);
+  void import_card (std::vector<card_file> files, import_options settings);
   void thumbnail (object file);
   void live (bool on);
   void frame_rate (int fps);

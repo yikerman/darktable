@@ -186,6 +186,7 @@ session::start (destination next, std::stop_token stop)
     {
       last_stem.clear ();
       extensions.clear ();
+      unregistered.clear ();
     }
   folder = std::move (path);
   active = std::move (target);
@@ -334,9 +335,32 @@ session::receive (catalog_store &store, const object &file,
   const auto original = camera->download (file, false, stop);
   // cameras can report both the direct capture reply and a file-added
   // event. a path on camera can also be reused for the very next shot
-  if (std::holds_alternative<resolved_source> (
-          resolve_source (store, original.id ())))
-    return { file, {}, {} };
+  const auto id = original.id ();
+  if (std::holds_alternative<resolved_source> (resolve_source (store, id)))
+    {
+      unregistered.erase (id);
+      return { file, {}, {} };
+    }
+
+  const auto reusable = [&] (const fs::path &path, fs::file_status entry)
+    {
+      return fs::is_regular_file (entry)
+             && fs::file_size (path) == original.bytes ().size ()
+             && can_import_at (store, path, id)
+             && std::holds_alternative<resolved_source> (
+                 resolve_source (id, path));
+    };
+  const auto admit = [&] (auto saved)
+    {
+      auto result = _admit (store, file, saved->second, original,
+                            output.defaults, output.jobcode, false);
+      unregistered.erase (saved);
+      return result;
+    };
+  if (auto saved = unregistered.find (id);
+      saved != unregistered.end ()
+      && reusable (saved->second, fs::symlink_status (saved->second)))
+    return admit (saved);
 
   // preserve the same sequence number for RAW and JPEG companions
   const auto stem = file.folder + "/" + name.stem ().string ();
@@ -353,7 +377,7 @@ session::receive (catalog_store &store, const object &file,
       // skip occupied names before staging a large file. copy_original
       // still publishes exclusively if a second writer wins this race
       const auto entry = fs::symlink_status (path);
-      if (!fs::exists (entry) && can_import_at (store, path, original.id ()))
+      if (!fs::exists (entry) && can_import_at (store, path, id))
         {
           try
             {
@@ -365,30 +389,28 @@ session::receive (catalog_store &store, const object &file,
           catch (const std::system_error &e)
             {
               if (e.code () != std::errc::file_exists)
-                throw;
+                throw fs::filesystem_error (_ ("cannot save camera file"),
+                                            path, e.code ());
             }
         }
       // an interrupted import can leave a verified original without a catalog
       // entry
-      else if (fs::is_regular_file (entry)
-               && fs::file_size (path) == original.bytes ().size ()
-               && can_import_at (store, path, original.id ())
-               && std::holds_alternative<resolved_source> (
-                   resolve_source (original.id (), path)))
+      else if (reusable (path, entry))
         break;
       next = _filename (output, name, ++number, collision);
       if (!tried.insert (next).second)
         next = std::format ("{}-{}{}", first.stem ().string (), collision,
                             first.extension ().string ());
     }
+  // publication reserves this stem for its companions, even if the catalog
+  // commit fails. a retry of an older file must not rewind the sequence
   if (number != counter)
     extensions.clear ();
   counter = number;
   last_stem = stem;
   extensions.insert (extension);
 
-  return _admit (store, file, std::move (path), original, output.defaults,
-                 output.jobcode, false);
+  return admit (unregistered.insert_or_assign (id, std::move (path)).first);
 }
 
 static std::vector<std::string>
@@ -530,7 +552,6 @@ session::capture (catalog_store &store, const sequence &shots,
           throw;
         }
       restore ();
-      check_canceled (stop);
     }
 }
 }

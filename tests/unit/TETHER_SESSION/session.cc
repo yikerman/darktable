@@ -7,6 +7,7 @@
 
 #include "tests/unit/CAMERA/device.h"
 #include "tests/unit/DESK/steps.h"
+#include "tests/unit/support/gtk_x11.h"
 #include "tests/unit/support/profile.h"
 #include "ui/libs/camera.hpp"
 
@@ -141,6 +142,7 @@ int
 main ()
 {
   profile paths;
+  g_log_set_writer_func (popup_log, nullptr, nullptr);
   g_set_application_name ("darktable");
   g_autoptr (GtkApplication) app = gtk_application_new (
       "org.darktable.test.session", G_APPLICATION_NON_UNIQUE);
@@ -239,7 +241,18 @@ main ()
     wait ([&] { return d.browse ().selection () == std::set{ first }; });
     _set (d, "jobcode", "field");
     _create (d);
-    _reenter (d);
+
+    // an event from the previous visit keeps that visit's sequence
+    source->block_listen = true;
+    wait ([&] { return !source->block_listen; });
+    check (source->entered.try_acquire_for (1s));
+    source->event_ready = true;
+    source->image
+        = [] (const auto &, bool) { return camera::test::swatch (223); };
+    check (d.show ("lighttable") && d.show ("tethering"));
+    source->proceed.release ();
+    _photo (d, 223, base / "work_field/take_0002.ppm", "field");
+    source->image = {};
     check (_text (d, "jobcode") == "field");
     source->event_ready = true;
     const auto second
@@ -247,7 +260,7 @@ main ()
     check (d.browse ().size () == 1 && d.browse ().anchor () == first);
     _create (d);
     wait ([&] { return d.browse ().selection () == std::set{ second }; });
-    check (d.browse ().size () == 1 && d.browse ().anchor () == second);
+    check (d.browse ().size () == 2 && d.browse ().anchor () == second);
     _set (d, "jobcode", "saved");
     _set (d, "filename", "legacy_{sequence}");
     _press (d, "apply camera preferences");

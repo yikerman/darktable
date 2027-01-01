@@ -36,6 +36,7 @@ struct state
   std::atomic_bool finder = false, lost = false, lose_receipt = false,
                    lose_download = false;
   std::atomic_bool stall = false, block_file = false, event_ready = false;
+  std::atomic_bool block_listen = false;
   std::binary_semaphore entered{ 0 }, proceed{ 0 };
   std::string program = "M", shutter = "1/500", iso = "100";
   std::vector<std::string> captured;
@@ -126,6 +127,8 @@ struct simulation final : device
   event
   listen (std::stop_token) override
   {
+    if (s->block_listen.exchange (false))
+      s->wait ();
     if (s->lost)
       throw disconnected ("camera removed");
     if (s->event_ready.exchange (false))

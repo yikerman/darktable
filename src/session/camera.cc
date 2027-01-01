@@ -13,6 +13,7 @@
 #include <glib/gi18n.h>
 #include <map>
 #include <set>
+#include <string_view>
 #include <utility>
 
 namespace dt::camera
@@ -98,6 +99,20 @@ struct link
 
 using command = std::function<void (link &, report &, std::stop_token)>;
 using clock = std::chrono::steady_clock;
+enum class origin
+{
+  monitor,
+  camera,
+  user
+};
+
+void
+_problem (report &r, std::string_view text)
+{
+  if (!r.error.empty ())
+    r.error += "\n";
+  r.error += text;
+}
 }
 
 struct controller::state
@@ -107,6 +122,7 @@ struct controller::state
   bound_target monitor;
   provider driver;
   std::function<void ()> news;
+  delivery_queue queue;
   std::shared_ptr<imports> changes = std::make_shared<imports> ();
   std::shared_ptr<link> channel{};
   struct ordered_job
@@ -115,27 +131,39 @@ struct controller::state
     std::function<void ()> cancel;
   };
   std::optional<std::variant<job<report>, ordered_job>> pending{};
-  command next{};
-  bool foreground = false, online = false, live = false, restart = false;
+  struct request
+  {
+    command op;
+    std::optional<delivery_kind> delivery;
+  };
+  std::optional<request> next{};
+  origin active = origin::monitor;
+  bool online = false, live = false, restart = false;
   bool leaving = false, bound = false;
   clock::time_point due{};
   std::chrono::milliseconds period{ 67 };
   std::uint64_t generation = 0, requested = 0;
   clock::time_point next_frame{};
 
+  bool
+  busy () const
+  {
+    return leaving || next || (pending && active != origin::monitor);
+  }
+
   void
-  submit (command op, bool user, const card_submit &ordered = {})
+  submit (command op, origin from, std::optional<delivery_kind> delivery = {})
   {
     // a transfer from the previous visit can still be in flight on entry
-    if (std::exchange (restart, false))
+    if (!leaving && std::exchange (restart, false))
       channel->active->restart_sequence ();
-    foreground = user;
+    active = from;
     requested = generation;
     auto run = [current = std::weak_ptr (channel), op = std::move (op),
-                user] (std::stop_token stop)
+                from] (std::stop_token stop)
       {
         report reply;
-        reply.completed = user;
+        reply.completed = from == origin::user;
         try
           {
             if (auto owner = current.lock ())
@@ -150,24 +178,24 @@ struct controller::state
         catch (const disconnected &error)
           {
             reply.lost = true;
-            reply.error = error.what ();
+            _problem (reply, error.what ());
           }
         catch (const std::exception &error)
           {
-            reply.error = error.what ();
+            _problem (reply, error.what ());
           }
         return reply;
       };
-    if (ordered)
+    if (delivery && queue.submit)
       {
         auto reply = std::make_shared<std::optional<report>> ();
-        auto cancel = ordered (std::move (run),
-                               [reply, wake = news] (report result)
-                                 {
-                                   *reply = std::move (result);
-                                   if (wake)
-                                     wake ();
-                                 });
+        auto cancel = queue.submit (*delivery, std::move (run),
+                                    [reply, wake = news] (report result)
+                                      {
+                                        *reply = std::move (result);
+                                        if (wake)
+                                          wake ();
+                                      });
         pending.emplace (ordered_job{ std::move (reply), std::move (cancel) });
       }
     else
@@ -207,29 +235,38 @@ struct controller::state
       }
     catch (const job_canceled &)
       {
-        return report{ .canceled = true, .completed = foreground };
+        return report{ .canceled = true, .completed = active == origin::user };
       }
   }
 
+  std::string
+  shutter_refusal (bool file_added = false) const
+  {
+    if (file_added)
+      return _ ("capture not started - receiving a camera file");
+    return queue.shutter_refusal ? queue.shutter_refusal () : std::string{};
+  }
+
   void
-  enqueue (command op, const card_submit &ordered = {})
+  enqueue (command op, std::optional<delivery_kind> delivery = {})
   {
     if (!online)
       throw std::logic_error ("no camera connected");
-    if (leaving || next || (pending && (foreground || ordered)))
+    if (busy ())
       throw std::logic_error ("camera busy");
     if (pending)
-      next = std::move (op);
+      next.emplace (std::move (op), delivery);
     else
-      submit (std::move (op), true, ordered);
+      submit (std::move (op), origin::user, delivery);
   }
 };
 
 controller::controller (std::filesystem::path path, work_queue &workers,
                         bound_target monitor, provider driver,
-                        std::function<void ()> news)
-    : impl (new state{ std::move (path), workers, std::move (monitor),
-                       std::move (driver), std::move (news) })
+                        std::function<void ()> news, delivery_queue queue)
+    : impl (std::make_unique<state> (std::move (path), workers,
+                                     std::move (monitor), std::move (driver),
+                                     std::move (news), std::move (queue)))
 {
 }
 
@@ -247,7 +284,7 @@ controller::connected () const
 bool
 controller::busy () const
 {
-  return impl->leaving || impl->next || (impl->foreground && impl->pending);
+  return impl->busy ();
 }
 
 void
@@ -285,8 +322,11 @@ controller::cancel ()
 void
 controller::leave ()
 {
-  if (busy ())
+  // a consumed file notification belongs to the mount, even between views
+  if (impl->pending && impl->active == origin::user)
     cancel ();
+  else
+    impl->next.reset ();
   impl->leaving = impl->online;
 }
 
@@ -299,7 +339,7 @@ controller::detect ()
   impl->channel = std::make_shared<link> ();
   impl->submit (
       [scan = impl->driver.detect] (link &, report &r, std::stop_token stop)
-        { r.devices = scan (stop); }, true);
+        { r.devices = scan (stop); }, origin::user);
 }
 
 void
@@ -351,7 +391,7 @@ controller::open (address id, std::function<destination ()> capture,
           r.target = active->target ();
           w.active = std::move (active);
         },
-      true);
+      origin::user);
 }
 
 void
@@ -394,6 +434,8 @@ controller::read_settings ()
 void
 controller::capture (sequence settings)
 {
+  if (auto why = impl->shutter_refusal (); !why.empty ())
+    throw std::invalid_argument (why);
   impl->enqueue (
       [shots = std::move (settings)] (link &w, report &, std::stop_token stop)
         {
@@ -401,7 +443,8 @@ controller::capture (sequence settings)
           w.active->capture (
               store, shots, [&] (arrival file) { w.post (std::move (file)); },
               stop);
-        });
+        },
+      delivery_kind::shutter);
 }
 
 void
@@ -459,9 +502,7 @@ _transfer (std::vector<card_file> files, std::optional<download_batch> batch)
             }
           catch (const std::exception &e)
             {
-              if (!r.error.empty ())
-                r.error += "\n";
-              r.error += file.remote.name + " - " + e.what ();
+              _problem (r, file.remote.name + " - " + e.what ());
             }
         }
     };
@@ -470,16 +511,15 @@ _transfer (std::vector<card_file> files, std::optional<download_batch> batch)
 void
 controller::download (std::vector<card_file> files)
 {
-  impl->enqueue (_transfer (std::move (files), {}));
+  impl->enqueue (_transfer (std::move (files), {}), delivery_kind::tether);
 }
 
 void
-controller::import_card (std::vector<card_file> files, import_options settings,
-                         const card_submit &submit)
+controller::import_card (std::vector<card_file> files, import_options settings)
 {
   impl->enqueue (
       _transfer (std::move (files), download_batch{ std::move (settings) }),
-      submit);
+      delivery_kind::card);
 }
 
 void
@@ -551,6 +591,7 @@ controller::poll (bool monitor)
       disconnect ();
       return r;
     }
+  auto file = std::exchange (r.file_added, {});
   if (s.leaving)
     {
       // keep durable changes and current device state, never an old preview,
@@ -558,13 +599,31 @@ controller::poll (bool monitor)
       r = { .target = std::move (r.target),
             .properties = std::move (r.properties),
             .imported = std::move (r.imported) };
-      if (!s.pending && !s.live)
+      if (!s.pending && !s.live && !file)
         s.leaving = false;
     }
   if (!s.online || s.pending)
     return r;
-  if (s.next)
-    s.submit (std::exchange (s.next, {}), true);
+  // a shutter behind a monitor read is provisional. the earlier event
+  // owns the camera and a backup may have claimed the catalog meanwhile
+  if (s.next && s.next->delivery == delivery_kind::shutter)
+    {
+      if (auto why = s.shutter_refusal (file.has_value ()); !why.empty ())
+        {
+          s.next.reset ();
+          r.completed = true;
+          _problem (r, why);
+        }
+    }
+  if (file)
+    s.submit (_transfer ({ { std::move (*file) } }, {}), origin::camera,
+              delivery_kind::tether);
+  else if (s.next)
+    {
+      auto request = std::move (*s.next);
+      s.next.reset ();
+      s.submit (std::move (request.op), origin::user, request.delivery);
+    }
   else if (s.leaving || !monitor || !s.bound)
     {
       if (s.live)
@@ -576,7 +635,7 @@ controller::poll (bool monitor)
                   w.active->live (false, stop);
                   reply.streaming = false;
                 },
-              true);
+              origin::user);
         }
     }
   else if (clock::now () >= s.due)
@@ -592,10 +651,11 @@ controller::poll (bool monitor)
                                                  std::stop_token stop)
             {
               auto event = w.active->listen (stop);
-              if (auto *file = std::get_if<object> (&event))
+              check_canceled (stop);
+              if (auto *added = std::get_if<object> (&event))
                 {
-                  auto store = catalog_store::existing (w.database);
-                  w.post (w.active->receive (store, *file, stop));
+                  found.file_added = std::move (*added);
+                  return;
                 }
               else if (std::holds_alternative<settings_changed> (event))
                 found.properties = w.active->settings (stop);
@@ -622,7 +682,7 @@ controller::poll (bool monitor)
                     }
                 }
             },
-          false);
+          origin::monitor);
     }
   else
     r.wait

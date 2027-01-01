@@ -12,6 +12,7 @@
 #include "session/jobs/film_jobs.hpp"
 
 #include <chrono>
+#include <map>
 #include <memory>
 #include <set>
 
@@ -120,5 +121,8 @@ private:
   unsigned counter = 0;
   std::string last_stem;
   std::set<std::string> extensions;
+  // reset the numbering on reentry, but keep failed imports for this
+  // destination
+  std::map<source_id, std::filesystem::path> unregistered;
 };
 }

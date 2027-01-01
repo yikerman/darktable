@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <glib/gi18n.h>
 #include <ranges>
+#include <utility>
 
 namespace dt
 {
@@ -193,8 +194,6 @@ _tether (desk &owner, view_spec::enter enter)
                                                     severity::warning);
                                       }));
                     },
-                  .report
-                  = [&d] (std::string text) { d.report (std::move (text)); },
                   .scope = [graph] (std::shared_ptr<const render_frame> frame)
                     { graph->show (std::move (frame)); },
                   .settings = &d.settings () });
@@ -251,6 +250,56 @@ _review (desk &d)
                              severity::warning, std::move (*list) };
         });
 }
+
+camera::delivery_queue
+_deliveries (desk &d)
+{
+  return {
+    .shutter_refusal = [&d] () -> std::string
+      {
+        const auto jobs = d.jobs ().entries ();
+        if (std::ranges::contains (jobs, job_kind::backup, &job_entry::kind))
+          return _ (
+              "capture not started - wait for the catalog backup to finish");
+        if (std::ranges::contains (jobs, job_kind::import, &job_entry::kind))
+          return _ ("capture not started - wait for the import to finish");
+        return {};
+      },
+    .submit =
+        [&d] (camera::delivery_kind kind, camera::delivery_work work,
+              std::function<void (camera::report)> finish)
+      {
+        const auto id = d.jobs ().start (
+            kind == camera::delivery_kind::shutter
+                ? _ ("capturing photographs")
+                : _ ("copy & import from camera"),
+            [work = std::move (work)] (std::stop_token stop,
+                                       job_progress &) mutable
+              { return work (stop); },
+            [kind, finish = std::move (finish)] (
+                std::optional<camera::report> report, bool canceled)
+              {
+                auto result = report ? std::move (*report)
+                                     : camera::report{ .canceled = canceled,
+                                                       .completed = true };
+                // a transfer can outlive its view and its connection. the
+                // picker adds its own counts to the terminal message
+                job_report notice;
+                if (kind != camera::delivery_kind::card
+                    && !result.error.empty ())
+                  {
+                    notice = { std::exchange (result.error, {}),
+                               severity::warning };
+                    result.canceled = false;
+                  }
+                finish (std::move (result));
+                return notice;
+              },
+            job_scope::catalog, job_kind::import);
+        return [&d, id] { d.jobs ().cancel (id); };
+      }
+  };
+}
 }
 
 void
@@ -259,26 +308,6 @@ attach_cameras (desk &d, GtkBox *panel)
   if (auto service = _cameras (d); service && service->available ())
     service->import_panel (
         panel, d.settings (), [&d] { return _capture_defaults (d); },
-        [&d] (camera::card_work work,
-              std::function<void (camera::report)> finish)
-          {
-            const auto id = d.jobs ().start (
-                _ ("copy & import from camera"),
-                [work = std::move (work)] (std::stop_token stop,
-                                           job_progress &) mutable
-                  { return work (stop); },
-                [finish = std::move (finish)] (
-                    std::optional<camera::report> report, bool canceled)
-                  {
-                    auto result = report ? std::move (*report)
-                                         : camera::report{ .completed = true };
-                    result.canceled |= canceled;
-                    finish (std::move (result));
-                    return job_report{};
-                  },
-                job_scope::catalog, job_kind::import);
-            return [&d, id] { d.jobs ().cancel (id); };
-          },
         [&d] { d.run ("view/tethering"); });
 }
 
@@ -394,11 +423,9 @@ handoff_part (printing::service printers, camera::provider cameras)
         auto service = std::make_shared<camera_mount> (
             d.opened ().catalog, d.events (), d.workers (), d.output ().device,
             cameras, [&d] (std::string text, severity level)
-              { d.report (text, level); },
-            [&d] (const std::string &code)
-              {
-                d.settings ().set_text ("plugins/session", "jobcode", code);
-              });
+              { d.report (text, level); }, [&d] (const std::string &code)
+              { d.settings ().set_text ("plugins/session", "jobcode", code); },
+            _deliveries (d));
         gtk::attach<camera_link> (d.window (), service);
         if (auto *panel = d.panels ().widget ("import"))
           attach_cameras (d, GTK_BOX (panel));

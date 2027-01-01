@@ -24,13 +24,13 @@ public:
                 work_queue &workers, bound_target monitor,
                 camera::provider driver,
                 std::function<void (std::string, severity)> report = {},
-                std::function<void (const std::string &)> remember = {});
+                std::function<void (const std::string &)> remember = {},
+                camera::delivery_queue queue = {});
   bool available () const;
   bool ready () const;
   bool needs_destination () const;
   void import_panel (GtkBox *parent, settings_store &settings,
                      std::function<import_options ()> options,
-                     camera::card_submit schedule,
                      std::function<void ()> enter);
 
 private:
@@ -48,7 +48,6 @@ public:
   {
     std::function<void (const camera::arrival &)> open_roll;
     std::function<void ()> lost;
-    std::function<void (std::string)> report;
     std::function<void (std::shared_ptr<const render_frame>)> scope;
     settings_store *settings = nullptr;
   };

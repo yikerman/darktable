@@ -200,6 +200,91 @@ _destinations (const cases::profile &paths)
 }
 
 static void
+_recovery (const cases::profile &paths)
+{
+  catalog_store store (paths.home / "recovery.db");
+  auto other = catalog_store::existing (store.file ());
+  auto source = std::make_shared<state> ();
+  session shots (where, simulated (source).connect (where, {}),
+                 { paths.output, "recovery" });
+  const auto folder = paths.output / "recovery";
+  const auto name = [&] (int n, std::string_view extension = "ppm")
+    { return folder / std::format ("recovery_{:04}.{}", n, extension); };
+  const auto receive = [&] (int color, const std::string &remote = "photo.ppm")
+    {
+      source->image
+          = [color] (const object &, bool) { return swatch (color); };
+      auto saved = shots.receive (store, { "/DCIM", remote }, {});
+      _require (saved.version
+                && version_location (store, *saved.version) == saved.path
+                && pinned_source::read (saved.path) == swatch (color));
+      return saved;
+    };
+  const auto failed = [&] (int color, int number)
+    {
+      const auto path = name (number);
+      catalog_write held (other);
+      try
+        {
+          receive (color);
+          _require (false);
+        }
+      catch (const std::runtime_error &e)
+        {
+          const std::string_view message = e.what ();
+          _require (message.contains (path.string ())
+                    && message.contains ("database is locked"));
+        }
+      _require (pinned_source::read (path) == swatch (color)
+                && source_versions (store, swatch (color).id ()).empty ());
+    };
+  failed (1, 1);
+  _require (receive (1).path == name (1)
+            && !std::filesystem::exists (name (2)));
+  failed (2, 2);
+  _require (receive (3).path == name (3)
+            && pinned_source::read (name (2)) == swatch (2));
+  _require (receive (2, "renamed.ppm").path == name (2)
+            && !std::filesystem::exists (name (4)));
+
+  // unrelated pairs keep their own slot even when the first file has
+  // a different extension and wouldn't collide on disk
+  failed (4, 4);
+  const auto jpeg = receive (5, "other.jpg");
+  const auto raw = receive (6, "other.ppm");
+  const auto retry = receive (4);
+  _require (retry.path == name (4) && jpeg.path == name (5, "jpg")
+            && raw.path == name (5));
+  const auto group = read_place (store, *jpeg.version)->group;
+  _require (read_place (store, *raw.version)->group == group
+            && read_place (store, *retry.version)->group != group);
+  failed (7, 6);
+  const auto companion = receive (8, "photo.jpg");
+  const auto paired = receive (7);
+  _require (paired.path == name (6) && companion.path == name (6, "jpg")
+            && read_place (store, *paired.version)->group
+                   == read_place (store, *companion.version)->group);
+
+  failed (11, 7);
+  std::filesystem::rename (name (7), paths.home / "moved.ppm");
+  copy_original (name (7), swatch (12));
+  _require (receive (11).path == name (8)
+            && pinned_source::read (name (7)) == swatch (12));
+  failed (13, 9);
+  std::filesystem::rename (name (9), paths.home / "missing.ppm");
+  _require (receive (13).path == name (10));
+
+  failed (14, 11);
+  shots.restart_sequence ();
+  _require (receive (14).path == name (11));
+  _require (receive (15).path == name (9));
+  failed (16, 12);
+  shots.start ({ paths.output, "changed" });
+  _require (receive (16).path == paths.output / "changed/changed_0013.ppm"
+            && pinned_source::read (name (12)) == swatch (16));
+}
+
+static void
 _card_copy (const cases::profile &paths)
 {
   namespace fs = std::filesystem;
@@ -337,6 +422,7 @@ main ()
   catalog_store store (paths.database);
   _frames (paths);
   _destinations (paths);
+  _recovery (paths);
   _card_copy (paths);
   _companions (paths);
   auto data = std::make_shared<state> ();
