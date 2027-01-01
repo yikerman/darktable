@@ -89,6 +89,9 @@ changes (where available).
 
 ## Other Changes
 
+- Close the hidden application window when the desktop fails to
+  open a catalog.
+
 - Choose false color or grayscale for individual parametric mask
   channels in the module preferences.
 
