@@ -26,6 +26,7 @@
 #include "ui/panels/operation_gui.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <deque>
 #include <exception>
@@ -247,6 +248,8 @@ struct panel_stack::state : std::enable_shared_from_this<state>
     instance_id id{};
     std::string_view name{};
   };
+  static constexpr std::array mosaic_order{ "highlights", "cacorrect",
+                                            "hotpixels", "rawdenoise" };
   std::vector<module_position> order;
   slider_profile sliders;
   std::optional<color_document> document;
@@ -1548,12 +1551,25 @@ struct panel_stack::state : std::enable_shared_from_this<state>
             crossed, [] (const module_position &p)
               { return p.module && gtk_widget_get_visible (p.module); }))
       return false;
-    // the panel reverses processing order. earlier edits can have crops
-    // on either side of orientation, so only forbid a new crossing
-    if (from < to && from->name == "crop")
-      return !std::ranges::contains (crossed, "flip", &module_position::name);
-    if (from > to && from->name == "flip")
-      return !std::ranges::contains (crossed, "crop", &module_position::name);
+    const auto crosses = [&] (std::string_view name)
+      {
+        return std::ranges::contains (crossed, name, &module_position::name);
+      };
+    if (from->name == "demosaic" || crosses ("demosaic"))
+      return false;
+    // the panel reverses processing order. allow repairs of saved reversals
+    const auto reverses
+        = [&] (std::string_view earlier, std::string_view later)
+      {
+        if (from < to)
+          std::swap (earlier, later);
+        return from->name == earlier && crosses (later);
+      };
+    if (reverses ("flip", "crop"))
+      return false;
+    for (auto [earlier, later] : std::views::pairwise (mosaic_order))
+      if (reverses (earlier, later))
+        return false;
     return true;
   }
 
@@ -2250,10 +2266,16 @@ struct panel_stack::state : std::enable_shared_from_this<state>
       }
     if (groups)
       {
-        // a search may have left the other header unbuilt
-        for (const auto *name : { "flip", "crop" })
-          if (!std::ranges::contains (order, name, &module_position::name))
-            pending (name, nullptr);
+        // hidden and unavailable headers still constrain movement
+        const auto missing = [&] (std::string_view name)
+          {
+            if (!std::ranges::contains (order, name, &module_position::name))
+              pending (name, nullptr);
+          };
+        for (auto name : mosaic_order)
+          missing (name);
+        for (auto name : { "demosaic", "flip", "crop" })
+          missing (name);
         std::ranges::reverse (order);
       }
     GtkWidget *previous = nullptr;

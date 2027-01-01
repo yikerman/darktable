@@ -18,7 +18,9 @@
 #include "ui/gui/desktop/transfer.h"
 #include "ui/gui/module_header.hpp"
 
+#include <array>
 #include <format>
+#include <ranges>
 
 using namespace dt;
 using namespace dt::cases;
@@ -101,6 +103,26 @@ _drag (GtkWidget *source, GtkWidget *destination, bool above)
 }
 
 static void
+_blocked (darkroom &room, instance_id id, const char *action)
+{
+  const auto &editor = room.current ()->document.editor;
+  const auto before = editor.current ();
+  const auto count = editor.revisions ().size ();
+  auto *popup = _instance_menu (room, id);
+  auto *entry = find (
+      GTK_WIDGET (popup),
+      [action] (GtkWidget *w)
+        {
+          return GTK_IS_LABEL (w)
+                 && !g_strcmp0 (gtk_label_get_text (GTK_LABEL (w)), action);
+        });
+  check (entry && !gtk_widget_is_sensitive (entry));
+  activate_preset (popup, action);
+  gtk_popover_popdown (popup);
+  check (editor.current () == before && editor.revisions ().size () == count);
+}
+
+static void
 _crop_order (desktop &d)
 {
   auto &room = *d.editor ();
@@ -114,26 +136,7 @@ _crop_order (desktop &d)
   gtk_editable_set_text (GTK_EDITABLE (search), "crop");
   const auto crop = panels.prepare ("crop").value ();
   const auto perspective = panels.prepare ("ashift").value ();
-  const auto blocked = [&] (instance_id id, const char *action)
-    {
-      const auto before = editor.current ();
-      const auto count = editor.revisions ().size ();
-      auto *popup = _instance_menu (room, id);
-      auto *entry
-          = find (GTK_WIDGET (popup),
-                  [action] (GtkWidget *w)
-                    {
-                      return GTK_IS_LABEL (w)
-                             && !g_strcmp0 (gtk_label_get_text (GTK_LABEL (w)),
-                                            action);
-                    });
-      check (entry && !gtk_widget_is_sensitive (entry));
-      activate_preset (popup, action);
-      gtk_popover_popdown (popup);
-      check (editor.current () == before
-             && editor.revisions ().size () == count);
-    };
-  blocked (crop, "move down");
+  _blocked (room, crop, "move down");
   auto *source = _heading (room, crop);
   gtk_test_widget_wait_for_draw (source);
   const auto count = editor.revisions ().size ();
@@ -168,17 +171,17 @@ _crop_order (desktop &d)
   auto image = *original;
   image.stack = { turn, left, top };
   check (panels.apply_recipe (valid (image), {}));
-  blocked (crop, "move down");
+  _blocked (room, crop, "move down");
   auto *open = _instance_menu (room, top.id);
   turn.enabled = true;
   image.stack = { left, turn, top };
   check (panels.apply_recipe (valid (image), {}));
   const auto prior = editor.current ();
   check (activate_preset (open, "move down") && editor.current () == prior);
-  blocked (top.id, "move down");
+  _blocked (room, top.id, "move down");
   panels.groups ().show (module_view::active);
-  blocked (turn.id, "move up");
-  blocked (top.id, "move down");
+  _blocked (room, turn.id, "move up");
+  _blocked (room, top.id, "move down");
   auto *orientation = _heading (room, turn.id);
   gtk_test_widget_wait_for_draw (orientation);
   _drag (orientation, _heading (room, top.id), true);
@@ -190,7 +193,7 @@ _crop_order (desktop &d)
   check (d.run ("undo") && editor.current () == prior);
   _instance (room, turn.id, "move down");
   check (*editor.current () == image);
-  blocked (left.id, "move down");
+  _blocked (room, left.id, "move down");
   _instance (room, top.id, "move down");
   image.stack = { turn, top, left };
   check (*editor.current () == image);
@@ -204,9 +207,90 @@ _crop_order (desktop &d)
   check (panels.apply_recipe (valid (image), {}));
   gtk_editable_set_text (GTK_EDITABLE (search), "orientation");
   _heading (room, later.id);
-  blocked (turn.id, "move up");
+  _blocked (room, turn.id, "move up");
   check (d.run ("undo") && editor.current () == original);
+  panels.groups ().show (std::size_t{ 0 });
+  _blocked (room, panels.prepare ("highlights").value (), "move up");
+  _blocked (room, perspective, "move down");
+  gtk_editable_set_text (GTK_EDITABLE (search), "ext");
+  _blocked (room, panels.prepare ("rasterfile").value (), "move up");
+  _blocked (room, panels.prepare ("enlargecanvas").value (), "move down");
   panels.groups ().show (module_view::active);
+}
+
+static void
+_mosaic_order (desktop &d, const profile &paths)
+{
+  const auto file = paths.output / "sensor.dng";
+  write_bayer (file);
+  const auto photo = import_photos (d.store (), d.events (),
+                                    std::array{ prepare_import (file) })
+                         .front ();
+  wait ([&] { return !d.busy () && d.browse ().size () == 2; });
+  check (d.open (photo));
+  auto &room = *d.editor ();
+  wait (
+      [&]
+        {
+          return !d.busy () && room.current ()
+                 && room.current ()->document.version ().id == photo;
+        });
+  auto &panels = *room.panels ();
+  auto &editor = room.current ()->document.editor;
+  auto *bar = d.panels ().widget ("modulegroups");
+  auto *search
+      = find (bar, [] (GtkWidget *w) { return GTK_IS_SEARCH_ENTRY (w); });
+  check (search);
+  gtk_editable_set_text (GTK_EDITABLE (search), "raw");
+  const auto denoise = panels.prepare ("rawdenoise").value ();
+  const auto ca = panels.prepare ("cacorrect").value ();
+  _blocked (room, denoise, "move down");
+  _blocked (room, ca, "move up");
+  auto *source = _heading (room, denoise);
+  gtk_test_widget_wait_for_draw (source);
+  const auto original = editor.current ();
+  const auto count = editor.revisions ().size ();
+  _drag (source, _heading (room, ca), false);
+  check (editor.current () == original
+         && editor.revisions ().size () == count);
+
+  const auto black = panels.prepare ("rawprepare").value ();
+  const auto highlights = panels.prepare ("highlights").value ();
+  const auto hot = panels.prepare ("hotpixels").value ();
+  const auto demosaic = panels.prepare ("demosaic").value ();
+  auto image = *original;
+  image.stack.clear ();
+  for (auto id : { black, highlights, ca, hot, denoise, demosaic })
+    {
+      image.stack.push_back (*editor.control (id));
+      image.stack.back ().enabled = true;
+    }
+  check (panels.apply_recipe (valid (image), {}));
+  panels.groups ().show (module_view::active);
+  check (
+      room.current ()->actions.send (editor.id (), set_enabled{ hot, false })
+      == action_result::changed);
+  _blocked (room, ca, "move up");
+  _blocked (room, denoise, "move down");
+  check (d.run ("undo") && *editor.current () == image);
+  const std::array order{ highlights, ca, hot, denoise, demosaic };
+  for (auto [first, second] : std::views::pairwise (order))
+    {
+      _blocked (room, first, "move up");
+      _blocked (room, second, "move down");
+      if (second == demosaic)
+        continue;
+      // saved reversals remain valid and either header can repair them
+      check (room.current ()->actions.send (editor.id (),
+                                            reorder{ second, first })
+             == action_result::changed);
+      const auto reversed = editor.current ();
+      _instance (room, first, "move down");
+      check (*editor.current () == image);
+      check (d.run ("undo") && editor.current () == reversed);
+      _instance (room, second, "move up");
+      check (*editor.current () == image);
+    }
 }
 
 static void
@@ -555,6 +639,7 @@ main ()
   _menus (d);
   _crop_order (d);
   _names (d);
+  _mosaic_order (d, paths);
   _narrow_caption ();
   d.close ();
   wait ([&] { return !d.window (); });
