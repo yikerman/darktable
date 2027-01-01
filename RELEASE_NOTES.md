@@ -89,6 +89,9 @@ changes (where available).
 
 ## Other Changes
 
+- Keep diagnostic views, masks and channel previews at the same
+  brightness when switching to native display on managed screens.
+
 - Show the photo's output levels in the histogram and waveform
   for tethered stills, independently of the monitor profile.
 
