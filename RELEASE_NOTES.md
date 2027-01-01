@@ -89,6 +89,9 @@ changes (where available).
 
 ## Other Changes
 
+- Keep gamut and RAW clipping warning colors consistent on
+  color-managed displays.
+
 - Keep print and camera settings in the directory selected with
   --configdir.
 
