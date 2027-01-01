@@ -17,6 +17,8 @@
 #include <algorithm>
 #include <cmath>
 #include <glib/gi18n.h>
+#include <memory>
+#include <tuple>
 #include <utility>
 
 namespace dt
@@ -79,9 +81,21 @@ desk::desk (GtkApplication *app, options options)
     : setup (std::move (options)), database (_open (setup.catalog)),
       preference (bind_target ({ DT_COLORSPACE_LIN_REC709, "",
                                  DT_INTENT_RELATIVE_COLORIMETRIC, 0,
-                                 DT_HDR_REFERENCE_WHITE_NITS })),
-      host (open_window (app, "darktable"))
+                                 DT_HDR_REFERENCE_WHITE_NITS }))
 {
+  // even a hidden application window keeps GTK running
+  const auto discard = [this] (GtkWindow *window)
+    {
+      if (shown.widget)
+        unmount ();
+      if (shell.center)
+        let_go ();
+      gtk_window_destroy (window);
+    };
+  std::unique_ptr<GtkWindow, decltype (discard)> opening_window (
+      open_window (app, "darktable"), discard);
+  host = opening_window.get ();
+
   report (setup.notice, severity::warning);
   auto &stored = settings ();
   if (!stored.problem ().empty ())
@@ -313,6 +327,7 @@ desk::desk (GtkApplication *app, options options)
       {
         report (error.what (), severity::error);
       }
+  std::ignore = opening_window.release ();
 }
 
 void
