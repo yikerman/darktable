@@ -89,6 +89,9 @@ changes (where available).
 
 ## Other Changes
 
+- Keep the selected edit when using undo and redo after restoring
+  a compressed, truncated or discarded history stack.
+
 - Show the new photo's preset menu after leaving the darkroom
   during an automatic save.
 
