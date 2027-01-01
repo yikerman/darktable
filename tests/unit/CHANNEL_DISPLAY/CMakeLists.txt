@@ -1,0 +1,5 @@
+if(BUILD_DESKTOP)
+  dt_gtk_test(CHANNEL_DISPLAY channels.cc TIFF::TIFF)
+  dt_desktop(test_CHANNEL_DISPLAY)
+  dt_gtk_run(CHANNEL_DISPLAY_2X env GDK_SCALE=2 $<TARGET_FILE:test_CHANNEL_DISPLAY>)
+endif()

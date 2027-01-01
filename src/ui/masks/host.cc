@@ -41,8 +41,10 @@ mask_editor::place (GtkBox *host, GtkBox *stage, GtkOverlay *surface,
 void
 mask_editor::configure ()
 {
+  const bool previous_color = false_color;
   if (preferences)
     {
+      false_color = preferences->get (masks::channel_display);
       const auto next = masks::placement (preferences->get (masks::position));
       const bool changed = next != position;
       position = next;
@@ -65,6 +67,8 @@ mask_editor::configure ()
         reveal ();
     }
   relocate ();
+  if (previous_color != false_color && channel && claim && claim->active ())
+    claim->render ();
 }
 
 void

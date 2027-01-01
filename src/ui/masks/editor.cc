@@ -1481,7 +1481,10 @@ mask_editor::take_canvas ()
                     o.show_mask = true;
                   }
                 if (channel && find_instance (*editor.current (), channel->id))
-                  o.channel = channel;
+                  {
+                    o.channel = channel;
+                    o.false_color = false_color;
+                  }
               }
           },
         .ended =

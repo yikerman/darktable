@@ -147,6 +147,7 @@ private:
   std::optional<gesture> token;
   std::optional<drawing> active;
   std::optional<channel_view> channel;
+  bool false_color = masks::channel_display.initial;
   std::optional<pixel_point> cursor, start;
   struct
   {

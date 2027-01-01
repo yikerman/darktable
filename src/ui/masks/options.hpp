@@ -77,6 +77,16 @@ inline const setting<int> position{
     { 1, N_ ("utility module, left panel") },
     { 2, N_ ("separate panel, beside the canvas") } }
 };
+inline const setting<int> channel_display{
+  "darkroom/ui",
+  "channel_display",
+  N_ ("display of individual color channels"),
+  1,
+  0,
+  1,
+  { { 1, N_ ("false color"), "false color" },
+    { 0, N_ ("grayscale"), "grayscale" } }
+};
 inline const setting<bool> scroll_down{
   "masks", "masks_scroll_down_increases",
   N_ ("scroll down to increase mask parameters"), false

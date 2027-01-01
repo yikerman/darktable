@@ -1167,12 +1167,17 @@ extern const part modules{
   = { { "modules",
         N_ ("modules"),
         { &single_module, &group_only, &activate_expand, &scroll_to_module,
-          &automatic_name, &rename_new, &module_warnings, &header_buttons },
+          &automatic_name, &rename_new, &module_warnings, &header_buttons,
+          &dt::masks::channel_display },
         [] (desk &d)
           {
             set_preset_naming (d.store (), d.settings ().get (automatic_name));
-            if (auto *room = d.editor (); room && room->panels ())
-              room->panels ()->refresh ();
+            if (auto *room = d.editor ())
+              {
+                if (room->panels ())
+                  room->panels ()->refresh ();
+                room->configure_masks ();
+              }
           } } }
 };
 extern const part history{
