@@ -89,6 +89,9 @@ changes (where available).
 
 ## Other Changes
 
+- Allow copying an original file when an image used as an overlay
+  is offline.
+
 - Prevent a delayed module order reset from changing the next photo.
 
 - Click the color swatch to show a large patch. Limit scopes to the
