@@ -89,6 +89,9 @@ changes (where available).
 
 ## Other Changes
 
+- Keep live color samples updated under display overlays and allow
+  samples from active module pickers to be added to the color picker.
+
 - Keep gamut and RAW clipping warning colors consistent on
   color-managed displays.
 
