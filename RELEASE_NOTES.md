@@ -89,6 +89,10 @@ changes (where available).
 
 ## Other Changes
 
+- Improve raw chromatic aberrations correction when few image
+  regions provide a reliable estimate. Existing edits and presets
+  retain their previous correction.
+
 - Remember imported camera files across restarts when using
   "select new". This upgrades the catalog to version 9.
 
