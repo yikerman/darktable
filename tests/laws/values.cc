@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <set>
 #include <source_location>
+#include <span>
 
 using namespace dt;
 using namespace dt::laws;
@@ -107,7 +108,7 @@ _vary (dice &d, instance &item)
 }
 
 void
-_vary (dice &d, mask &part)
+_vary (dice &d, mask &part, picture stage)
 {
   auto &[producer, value, opacity, invert, enabled, refine, name] = part;
   auto &[from, feather, blur, contrast, brightness, details, first] = refine;
@@ -120,7 +121,8 @@ _vary (dice &d, mask &part)
       {
         auto &[child, combine, on, strength, inverse, edge] = member;
         on = d.one_in (2);
-        edge.brightness = d.number (-1, 1);
+        const auto member_brightness = d.number (-1, 1);
+        edge.brightness = stage == picture::mosaic ? 0.f : member_brightness;
       }
 }
 
@@ -136,7 +138,12 @@ _any (dice &d)
   for (auto &item : stack)
     _vary (d, item);
   for (auto &[id, part] : masks)
-    _vary (d, part);
+    {
+      const auto &producer = *find_instance (result, part.producer);
+      const auto stage
+          = operation (producer.params.name).formats (input.kind).gives;
+      _vary (d, part, stage);
+    }
   return result;
 }
 
@@ -189,7 +196,10 @@ _saved (trial &t, const valid_edit &image)
   const auto read = decode_edit (bytes);
   t.check (*read == writable && encode_edit (read) == bytes);
 
-  // damaged bytes are refused, or they are the saved form of another edit
+  constexpr auto header_size = sizeof ("darktable-edit") + sizeof ("version")
+                               + sizeof (edit_encoding);
+  const auto current_header = std::span (bytes).first (header_size);
+  // readable older encodings can differ from the current saved form
   for (int i = 0; i < 20; ++i)
     {
       auto damaged = bytes;
@@ -209,7 +219,16 @@ _saved (trial &t, const valid_edit &image)
       std::optional<valid_edit> other;
       if (_refused ([&] { other = decode_edit (damaged); }))
         continue;
-      t.check (encode_edit (*other) == damaged);
+      const auto canonical = encode_edit (*other);
+      if (std::ranges::equal (std::span (damaged).first (header_size),
+                              current_header))
+        t.check (canonical == damaged);
+      else
+        {
+          const auto upgraded = decode_edit (canonical);
+          t.check (*upgraded == **other
+                   && encode_edit (upgraded) == canonical);
+        }
     }
 }
 
