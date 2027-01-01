@@ -89,6 +89,9 @@ changes (where available).
 
 ## Other Changes
 
+- Keep tethered photos in the catalog when a backup runs during
+  transfer. A busy camera reports a refused shutter request.
+
 - Keep crops, perspective guides, gradients, vignette centers,
   color charts and object mask points in place when switching
   tools during a preview update.
