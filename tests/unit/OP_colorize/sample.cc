@@ -46,17 +46,16 @@ main ()
       return 3;
     wait ();
 
-    const auto original = editor.current ();
-    const auto id = original->stack.back ().id;
+    const auto id = editor.current ()->stack.back ().id;
     const auto pick = [&] (point_in<space::shown> point)
       {
-        const auto before = editor.current ();
         auto *hue = room.panels ()->control (id);
         auto *button = gtk_widget_get_last_child (hue);
         if (!gtk_widget_get_sensitive (button))
           g_error ("picker is inactive");
         g_signal_emit_by_name (button, "clicked");
         wait ();
+        const auto before = editor.current ();
         auto *canvas = room.canvas ();
         gtk_test_widget_wait_for_draw (canvas);
         const auto pixel = canvas_mapping (canvas)->forward (point);
@@ -79,8 +78,9 @@ main ()
         while (editor.current () == before)
           g_main_context_iteration (nullptr, true);
         wait ();
+        return before;
       };
-    pick ({ 1, 1 });
+    const auto original = pick ({ 1, 1 });
     const auto &picked = editor.current ()->stack.back ().params;
     if (std::abs (picked.get ("hue") - 1.f / 3) > 1e-6f
         || picked.get ("saturation") != 1)

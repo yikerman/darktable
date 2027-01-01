@@ -59,7 +59,7 @@ struct tint_picker
 {
   fields &owner;
   const char *hue, *saturation;
-  GtkWidget *slider;
+  GtkWidget *slider, *button;
   GtkColorDialogButton *swatch;
   tint_transfer sample_transfer;
   GdkRGBA shown{};
@@ -90,8 +90,7 @@ struct fields
   bool attached = true;
   std::vector<std::pair<const field_spec *, GtkWidget *>> widgets;
   std::list<tint_picker> tints{};
-  // a second picker supersedes the first even when the edit stays the same
-  std::shared_ptr<const edit_session::snapshot> pending{};
+  std::shared_ptr<const valid_edit> pending{};
 
   void
   replace (const char *key, field_value value)
@@ -164,7 +163,11 @@ struct fields
     attached = false;
     pending.reset ();
     for (auto &tint : tints)
-      tint.links.clear ();
+      {
+        if (context.cancel_pick)
+          context.cancel_pick (tint.button);
+        tint.links.clear ();
+      }
     if (const auto ending = std::exchange (active, {}))
       context.actions.send (context.editor.id (), end_drag{ *ending, true });
   }
@@ -205,19 +208,19 @@ void
 _pick (tint_picker *p)
 {
   auto &owner = p->owner;
-  const auto request = owner.context.pick;
-  owner.pending = std::make_shared<const edit_session::snapshot> (
-      owner.context.editor.current ());
-  request (owner.id,
-           [weak = std::weak_ptr (owner.pending), p] (std::array<float, 3> rgb)
-             {
-               const auto ticket = weak.lock ();
-               if (!ticket)
-                 return;
-               p->owner.pending.reset ();
-               if (*ticket == p->owner.context.editor.current ())
-                 p->apply (rgb, p->sample_transfer);
-             });
+  const auto *item = owner.context.find (owner.id);
+  if (!item)
+    return;
+  const auto space = operation (item->params.name).model == color_model::lab
+                         ? measurement_space::linear_rec709
+                         : measurement_space::working;
+  owner.context.arm ({ .button = p->button,
+                       .id = owner.id,
+                       .space = space,
+                       .extent = sample_extent::point,
+                       .canceled = [&owner] { owner.pending.reset (); } },
+                     owner.pending, [p] (const picked_colors &sample)
+                       { p->apply (sample.input.mean, p->sample_transfer); });
 }
 
 void
@@ -278,7 +281,7 @@ add_tint_picker (const panel_content &panel, const char *hue,
   auto *s = field_control (panel, saturation);
   bauhaus::set_hue_gradient (h);
   auto *button = bauhaus::add_picker (h, label);
-  gtk_widget_set_sensitive (button, bool (owner.context.pick));
+  gtk_widget_set_sensitive (button, bool (owner.context.pick_area));
   GtkColorDialogButton *swatch = nullptr;
   if (section)
     {
@@ -303,10 +306,10 @@ add_tint_picker (const panel_content &panel, const char *hue,
       gtk_box_append (GTK_BOX (row), sliders);
       gtk_box_append (GTK_BOX (row), GTK_WIDGET (swatch));
     }
-  auto &picker
-      = owner.tints.emplace_back (owner, hue, saturation, s, swatch, transfer);
+  auto &picker = owner.tints.emplace_back (owner, hue, saturation, s, button,
+                                           swatch, transfer);
   picker.refresh (present (owner.context.find<operation_values> (owner.id)));
-  if (owner.context.pick)
+  if (owner.context.pick_area)
     picker.links.push_back (
         gtk::connect (button, "clicked", [p = &picker] { _pick (p); }));
   if (swatch)

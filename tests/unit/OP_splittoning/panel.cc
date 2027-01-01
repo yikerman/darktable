@@ -31,17 +31,26 @@ main ()
   actions.send (editor.id (),
                 add_instance{ { id, defaults ("splittoning") } });
   auto values = [&] { return editor.current ()->stack.front ().params; };
-  std::function<void (std::array<float, 3>)> sample;
-  panel_context context{ editor,
-                         actions,
-                         events,
-                         {},
-                         0,
-                         [&] (instance_id target, auto callback)
+  picker_control armed{};
+  prepare_sample prepare;
+  panel_context context{ .editor = editor,
+                         .actions = actions,
+                         .events = events,
+                         .facts = {},
+                         .pick_area
+                         = [&] (picker_control control, prepare_sample next)
                            {
-                             if (target == id)
-                               sample = std::move (callback);
+                             if (armed.canceled)
+                               armed.canceled ();
+                             armed = std::move (control);
+                             prepare = std::move (next);
                            } };
+  const auto reading = [] (std::array<float, 3> rgb)
+    {
+      return picked_colors{
+        .input = { .mean = rgb, .minimum = rgb, .maximum = rgb }
+      };
+    };
   const auto def
       = std::ranges::find (editor_panels (), std::string_view ("splittoning"),
                            &panel_definition::name);
@@ -93,15 +102,17 @@ main ()
   actions.send (editor.id (), redo{});
 
   g_signal_emit_by_name (gtk_widget_get_last_child (shadow), "clicked");
-  if (!sample)
+  if (armed.button != gtk_widget_get_last_child (shadow) || armed.id != id
+      || armed.extent != sample_extent::point
+      || armed.space != measurement_space::working)
     return 5;
-  auto stale = sample;
+  const auto stale = prepare ();
   g_signal_emit_by_name (gtk_widget_get_last_child (highlight), "clicked");
   const auto before = editor.current ();
-  stale ({ 1, 0, 0 });
+  stale (reading ({ 1, 0, 0 }));
   if (editor.current () != before)
     return 6;
-  sample ({ .6f, .5f, .2f });
+  prepare () (reading ({ .6f, .5f, .2f }));
   if (std::abs (values ().get ("highlight_hue") - .125f) > 1e-6f
       || std::abs (values ().get ("highlight_saturation") - .5f) > 1e-6f)
     return 7;
@@ -125,6 +136,7 @@ main ()
 
   const auto edited = editor.current ();
   g_signal_emit_by_name (gtk_widget_get_last_child (shadow), "clicked");
+  const auto late = prepare ();
   connection.reset ();
   quick.unbind ();
   panel.unbind ();
@@ -133,7 +145,7 @@ main ()
   gtk_color_dialog_button_set_rgba (swatch, &red);
   g_object_unref (quick.widget);
   g_object_unref (panel.widget);
-  sample ({ 1, 0, 0 });
+  late (reading ({ 1, 0, 0 }));
   if (editor.current () != edited)
     return 13;
 }

@@ -31,17 +31,26 @@ main ()
   edit_actions actions (editor, events);
   const instance_id id{ 1 };
   actions.send (editor.id (), add_instance{ { id, defaults ("colorize") } });
-  std::function<void (std::array<float, 3>)> sample;
-  panel_context context{ editor,
-                         actions,
-                         events,
-                         {},
-                         0,
-                         [&] (instance_id target, auto deliver)
+  picker_control armed{};
+  prepare_sample prepare;
+  panel_context context{ .editor = editor,
+                         .actions = actions,
+                         .events = events,
+                         .facts = {},
+                         .pick_area
+                         = [&] (picker_control control, prepare_sample next)
                            {
-                             if (target == id)
-                               sample = std::move (deliver);
+                             if (armed.canceled)
+                               armed.canceled ();
+                             armed = std::move (control);
+                             prepare = std::move (next);
                            } };
+  const auto reading = [] (std::array<float, 3> rgb)
+    {
+      return picked_colors{
+        .input = { .mean = rgb, .minimum = rgb, .maximum = rgb }
+      };
+    };
   const auto definition
       = std::ranges::find (editor_panels (), std::string_view ("colorize"),
                            &panel_definition::name);
@@ -95,10 +104,13 @@ main ()
     return 3;
   const auto before = editor.current ();
   g_signal_emit_by_name (button, "clicked");
-  if (!sample)
+  if (armed.button != button || armed.id != id
+      || armed.extent != sample_extent::point
+      || armed.space != measurement_space::linear_rec709)
     return 4;
   // linear Rec.709 converted to sRGB (.22091636, .46135613, .63425274)
-  sample ({ .04f, .18f, .36f });
+  const auto first = prepare ();
+  first (reading ({ .04f, .18f, .36f }));
   if (std::abs (values ().get ("hue") - .56971586f) > 1e-5f
       || std::abs (values ().get ("saturation") - .48333876f) > 1e-5f
       || values ().get ("lightness") != 40
@@ -109,8 +121,9 @@ main ()
     g_error ("picked hue %g, saturation %g", values ().get ("hue"),
              values ().get ("saturation"));
   const auto after = editor.current ();
+  const auto undone = prepare ();
   actions.send (editor.id (), undo{});
-  sample ({ 1, 0, 0 });
+  undone (reading ({ 1, 0, 0 }));
   if (editor.current () != before)
     return 6;
   actions.send (editor.id (), redo{});
@@ -121,13 +134,12 @@ main ()
 
   auto *quick_picker = gtk_widget_get_last_child (quick.primary);
   g_signal_emit_by_name (quick_picker, "clicked");
-  sample ({ .18f, .18f, .18f });
+  prepare () (reading ({ .18f, .18f, .18f }));
   if (values ().get ("hue") != 0 || values ().get ("saturation") != 0)
     return 12;
   const auto neutral = editor.current ();
-  g_signal_emit_by_name (quick_picker, "clicked");
   // preserve the hue of extended sRGB (-.1292, .4845292, 1.121871)
-  sample ({ -.01f, .2f, 1.3f });
+  prepare () (reading ({ -.01f, .2f, 1.3f }));
   if (std::abs (values ().get ("hue") - .58490616f) > 1e-5f
       || values ().get ("saturation") != 1)
     return 13;
@@ -163,13 +175,14 @@ main ()
     return 9;
   g_signal_emit_by_name (button, "clicked");
   const auto detached = editor.current ();
+  const auto late = prepare ();
   connection.reset ();
   quick.unbind ();
   panel.unbind ();
   gtk_spin_button_set_value (bauhaus::entry (hue), 270);
   g_object_unref (quick.widget);
   g_object_unref (panel.widget);
-  sample ({ 0, 0, 1 });
+  late (reading ({ 0, 0, 1 }));
   if (editor.current () != detached)
     return 10;
 }
