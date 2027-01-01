@@ -89,6 +89,9 @@ changes (where available).
 
 ## Other Changes
 
+- Remember imported camera files across restarts when using
+  "select new". This upgrades the catalog to version 9.
+
 - Allow darktable-chart to fit only a tone curve or to add just
   one or two color patches in the editor and with --csv.
 
