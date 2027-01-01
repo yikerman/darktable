@@ -7,8 +7,12 @@
 
 #include "session/automation/dbus.hpp"
 
+#include <atomic>
+#include <exception>
 #include <gio/gio.h>
 #include <limits>
+#include <string_view>
+#include <utility>
 
 namespace dt
 {
@@ -25,10 +29,12 @@ struct dbus_service::state
 
   static void call (GDBusConnection *, const char *, const char *,
                     const char *, const char *method, GVariant *arguments,
-                    GDBusMethodInvocation *invocation, gpointer data);
+                    GDBusMethodInvocation *invocation, gpointer data) noexcept;
+  static void opened (GDBusMethodInvocation *invocation, const reply &r,
+                      const std::weak_ptr<state> &weak) noexcept;
   static GVariant *property (GDBusConnection *, const char *, const char *,
                              const char *, const char *name, GError **,
-                             gpointer data);
+                             gpointer data) noexcept;
 };
 
 static std::string
@@ -50,7 +56,8 @@ _interface (bool lua)
 }
 
 static void
-_return_text (GDBusMethodInvocation *invocation, const std::string &text)
+_return_text (GDBusMethodInvocation *invocation,
+              const std::string &text) noexcept
 {
   g_autofree char *safe = g_utf8_make_valid (text.data (), text.size ());
   g_dbus_method_invocation_return_value (invocation,
@@ -59,87 +66,135 @@ _return_text (GDBusMethodInvocation *invocation, const std::string &text)
 
 static void
 _return_error (GDBusMethodInvocation *invocation, const char *name,
-               const std::string &text)
+               std::string_view text) noexcept
 {
   g_autofree char *safe = g_utf8_make_valid (text.data (), text.size ());
   g_dbus_method_invocation_return_dbus_error (invocation, name, safe);
 }
 
+static void
+_report_exception (GDBusMethodInvocation *invocation) noexcept
+{
+  const auto report = [invocation] (const char *name, const char *message)
+    {
+      if (invocation)
+        _return_error (invocation, name, message);
+      else
+        g_printerr ("darktable: D-Bus: %s\n", message);
+    };
+  try
+    {
+      throw;
+    }
+  catch (const job_canceled &)
+    {
+      report ("org.darktable.Error.canceled", "canceled");
+    }
+  catch (const std::exception &error)
+    {
+      report ("org.darktable.Error.failed", error.what ());
+    }
+  catch (...)
+    {
+      report ("org.darktable.Error.failed", "unexpected automation error");
+    }
+}
+
+void
+dbus_service::state::opened (GDBusMethodInvocation *invocation, const reply &r,
+                             const std::weak_ptr<state> &weak) noexcept
+try
+  {
+    const auto *body = r.body.as<record> ();
+    const auto *images = body ? body->at ("images").as<list> () : nullptr;
+    if (!images || images->empty ())
+      {
+        const auto status
+            = r.status == outcome::completed ? outcome::invalid : r.status;
+        const auto name
+            = std::string ("org.darktable.Error.") + outcome_name (status);
+        return _return_error (invocation, name.c_str (), r.message);
+      }
+    const auto id = *images->front ().as<std::int64_t> ();
+    if (id > std::numeric_limits<gint32>::max ())
+      return _return_error (invocation, "org.darktable.Error.failed",
+                            "the image ID does not fit this interface");
+    g_dbus_method_invocation_return_value (std::exchange (invocation, nullptr),
+                                           g_variant_new ("(i)", gint32 (id)));
+    if (const auto self = weak.lock (); self && self->host.open)
+      self->host.open (version_id{ id });
+  }
+catch (...)
+  {
+    _report_exception (invocation);
+  }
+
 void
 dbus_service::state::call (GDBusConnection *, const char *, const char *,
                            const char *, const char *method,
                            GVariant *arguments,
-                           GDBusMethodInvocation *invocation, gpointer data)
+                           GDBusMethodInvocation *invocation,
+                           gpointer data) noexcept
 {
-  // a reply can close the application, and this object with it
-  const auto self = static_cast<dbus_service *> (data)->data;
-  if (g_str_equal (method, "Quit"))
+  using slot = std::atomic<GDBusMethodInvocation *>;
+  std::shared_ptr<slot> pending;
+  try
     {
-      if (!self->host.quit)
+      // a reply can close the application, and this object with it
+      const auto self = static_cast<dbus_service *> (data)->data;
+      if (g_str_equal (method, "Quit"))
         {
-          _return_error (invocation, "org.darktable.Error.unavailable",
-                         "Quit is unavailable - no application to close");
+          if (!self->host.quit)
+            return _return_error (
+                invocation, "org.darktable.Error.unavailable",
+                "Quit is unavailable - no application to close");
+          g_dbus_method_invocation_return_value (
+              std::exchange (invocation, nullptr), nullptr);
+          self->host.quit ();
           return;
         }
-      g_dbus_method_invocation_return_value (invocation, nullptr);
-      self->host.quit ();
-      return;
-    }
 
-  const char *text;
-  g_variant_get (arguments, "(&s)", &text);
-  if (g_str_equal (method, "Lua"))
-    {
-      self->host.lua (text,
-                      [invocation] (bool succeeded, const std::string &result)
-                        {
-                          if (succeeded)
-                            _return_text (invocation, result);
-                          else
-                            _return_error (invocation,
-                                           "org.darktable.Error.LuaError",
-                                           result);
-                        });
-      return;
-    }
-
-  self->commands.submit (
-      "import_images", { { "paths", list{ text } } },
-      [invocation, weak = std::weak_ptr (self)] (const reply &r)
+      // a host can invoke or retain the receiver before throwing. only one
+      // path can consume GLib's invocation
+      pending = std::make_shared<slot> (invocation);
+      const char *text;
+      g_variant_get (arguments, "(&s)", &text);
+      if (g_str_equal (method, "Lua"))
         {
-          const auto *body = r.body.as<record> ();
-          const auto *images
-              = body ? body->at ("images").as<list> () : nullptr;
-          if (!images || images->empty ())
+          self->host.lua (
+              text,
+              [pending] (bool succeeded, const std::string &result) noexcept
+                {
+                  if (auto *call = pending->exchange (nullptr))
+                    {
+                      if (succeeded)
+                        _return_text (call, result);
+                      else
+                        _return_error (call, "org.darktable.Error.LuaError",
+                                       result);
+                    }
+                });
+          return;
+        }
+
+      self->commands.submit (
+          "import_images", { { "paths", list{ text } } },
+          [pending, weak = std::weak_ptr (self)] (const reply &r) noexcept
             {
-              const auto status = r.status == outcome::completed
-                                      ? outcome::invalid
-                                      : r.status;
-              _return_error (invocation,
-                             (std::string ("org.darktable.Error.")
-                              + outcome_name (status))
-                                 .c_str (),
-                             r.message);
-              return;
-            }
-          const auto id = *images->front ().as<std::int64_t> ();
-          if (id > std::numeric_limits<gint32>::max ())
-            {
-              _return_error (invocation, "org.darktable.Error.failed",
-                             "the image ID does not fit this interface");
-              return;
-            }
-          g_dbus_method_invocation_return_value (
-              invocation, g_variant_new ("(i)", gint32 (id)));
-          if (const auto self = weak.lock (); self && self->host.open)
-            self->host.open (version_id{ id });
-        });
+              if (auto *call = pending->exchange (nullptr))
+                opened (call, r, weak);
+            });
+    }
+  catch (...)
+    {
+      _report_exception (pending ? pending->exchange (nullptr) : invocation);
+    }
 }
 
 GVariant *
 dbus_service::state::property (GDBusConnection *, const char *, const char *,
                                const char *, const char *name, GError **,
-                               gpointer data)
+                               gpointer data) noexcept
 {
   const auto &host = static_cast<dbus_service *> (data)->data->host;
   if (g_str_equal (name, "LuaEnabled"))
@@ -173,9 +228,9 @@ dbus_service::dbus_service (GDBusConnection *connection,
   g_dbus_connection_set_exit_on_close (connection, false);
   data->name = g_bus_own_name_on_connection (
       connection, "org.darktable.service", G_BUS_NAME_OWNER_FLAGS_NONE,
-      [] (GDBusConnection *, const char *, gpointer p)
+      [] (GDBusConnection *, const char *, gpointer p) noexcept
         { static_cast<state *> (p)->owned = true; },
-      [] (GDBusConnection *, const char *, gpointer p)
+      [] (GDBusConnection *, const char *, gpointer p) noexcept
         { static_cast<state *> (p)->owned = false; }, data.get (), nullptr);
 }
 

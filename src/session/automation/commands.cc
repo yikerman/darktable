@@ -1431,8 +1431,6 @@ command_service::core::drain ()
       waiting.pop_front ();
       start (std::move (call));
     }
-  if (waiting.size () == 1 && options.wake)
-    events.wake_after_publication (options.wake);
 }
 
 bool
@@ -1488,10 +1486,17 @@ command_service::submit (std::string name, record arguments, receiver receive)
   const auto owner = data;
   core::request call{ std::move (name), std::move (arguments),
                       std::move (receive), owner->generation.get_token () };
-  ++owner->outstanding;
   if (call.stop.stop_requested ())
-    return owner->answer (call, { outcome::canceled, {}, "canceled" });
+    {
+      ++owner->outstanding;
+      return owner->answer (call, { outcome::canceled, {}, "canceled" });
+    }
+  // a failed wake registration must leave no request to run later
+  if (owner->events.publishing () && owner->waiting.empty ()
+      && owner->options.wake)
+    owner->events.wake_after_publication (owner->options.wake);
   owner->waiting.push_back (std::move (call));
+  ++owner->outstanding;
   owner->drain ();
 }
 

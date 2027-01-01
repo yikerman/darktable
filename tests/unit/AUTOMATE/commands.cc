@@ -263,6 +263,47 @@ reentrancy (workspace &w, std::int64_t a)
 }
 
 void
+admission (workspace &w)
+{
+  struct wake
+  {
+    std::stop_token stop;
+    explicit wake (std::stop_token stop) : stop (stop) {}
+    wake (const wake &other) : stop (other.stop) { check_canceled (stop); }
+    void
+    operator() () const noexcept
+    {
+    }
+  };
+  std::stop_source copies;
+  int replies = 0, observed = 0;
+  command_service service (w.store, w.events, w.workers,
+                           { .wake = wake (copies.get_token ()) });
+  service.observe ([&] (const auto &, const auto &) noexcept { ++observed; });
+  const auto submit = [&]
+    {
+      service.submit ("list_images", {},
+                      [&] (const reply &) noexcept { ++replies; });
+    };
+  const auto listener
+      = w.events.subscribe ([&] (const edit_event &) { submit (); });
+  copies.request_stop ();
+  bool refused = false;
+  try
+    {
+      w.events.publish (catalog_change{});
+    }
+  catch (const job_canceled &)
+    {
+      refused = true;
+    }
+  check (refused && !service.poll ());
+  check (replies == 0 && observed == 0, "a rejected request ran");
+  submit ();
+  check (!service.poll () && replies == 1 && observed == 1);
+}
+
+void
 deliveries (workspace &w, std::int64_t a, std::int64_t b)
 {
   int submissions = 0;
@@ -740,6 +781,7 @@ main ()
       edits_and_batches (w, a, b);
       versions (w, a, b);
       reentrancy (w, a);
+      admission (w);
       deliveries (w, a, b);
       catalog (w, a, b);
       previews (w);

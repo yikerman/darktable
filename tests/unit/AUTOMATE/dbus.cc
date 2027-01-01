@@ -12,7 +12,9 @@
 #include "session/lua/runtime.h"
 #endif
 
+#include <functional>
 #include <gio/gio.h>
+#include <utility>
 
 using namespace dt;
 using namespace dt::cases;
@@ -145,7 +147,8 @@ _exercise (const profile &paths, GTestDBus *bus)
   g_variant_get (opened->body.get (), "(i)", &id);
   check (id > 0 && find_version (store, version_id{ id })
          && shown == std::vector{ version_id{ id } });
-  check (_call (client.get (), "Open", g_variant_new ("(s)", "/nowhere.tif"))
+  const auto missing = paths.home / "missing.tif";
+  check (_call (client.get (), "Open", g_variant_new ("(s)", missing.c_str ()))
              ->error.starts_with ("org.darktable.Error.failed"));
   check (shown.size () == 1);
 
@@ -203,6 +206,119 @@ _exercise (const profile &paths, GTestDBus *bus)
 #endif
 }
 
+static void
+_callbacks (const profile &paths, GTestDBus *bus)
+{
+  const auto server = _connect (bus), client = _connect (bus);
+  catalog_store store (paths.home / "callbacks.db");
+  edit_events events;
+  work_queue workers;
+  int observed = 0, shown = 0, quits = 0;
+  version_id selected{};
+  command_service service (store, events, workers);
+  service.observe ([&] (const auto &, const reply &) noexcept { ++observed; });
+  using completion = std::function<void (bool, const std::string &)>;
+  std::function<void (completion)> execute;
+  dbus_host host{ .data_dir = "/data",
+                  .config_dir = "/config",
+                  .quit =
+                      [&]
+                    {
+                      ++quits;
+                      throw job_canceled{};
+                    },
+                  .open =
+                      [&] (version_id id)
+                    {
+                      selected = id;
+                      if (++shown == 1)
+                        throw catalog_error (1, "cannot show image");
+                    },
+                  .lua = [&] (const auto &, completion done)
+                    { execute (std::move (done)); } };
+  std::optional<dbus_service> remote;
+  remote.emplace (server.get (), service, std::move (host));
+  _wait ([&] { return remote->connected (); });
+
+  const auto open = [&] (const std::filesystem::path &input)
+    {
+      auto result = _send (client.get (), "org.darktable.service.Remote",
+                           "Open", g_variant_new ("(s)", input.c_str ()));
+      _wait (
+          [&]
+            {
+              service.poll ();
+              return result->finished;
+            });
+      check (!service.poll ());
+      return result;
+    };
+  const auto a = paths.output / "a.tif", b = paths.output / "b.tif";
+  write_flat (a, .25f);
+  write_flat (b, .75f);
+  const auto folder = open (paths.output);
+  gint32 id = 0;
+  check (folder->error.empty (), folder->error);
+  g_variant_get (folder->body.get (), "(i)", &id);
+  check (id > 0 && selected == version_id{ id } && shown == 1 && observed == 1
+         && version_location (store, selected) == a
+         && location_versions (store, b).size () == 1);
+  const auto file = open (b);
+  check (file->error.empty (), file->error);
+  g_variant_get (file->body.get (), "(i)", &id);
+  check (id > 0 && selected == version_id{ id } && shown == 2 && observed == 2
+         && version_location (store, selected) == b);
+  service.stop ();
+  check (open (a)->error.starts_with ("org.darktable.Error.canceled ")
+         && shown == 2 && observed == 3);
+
+  const auto invoke = [&] (auto handler)
+    {
+      execute = handler;
+      return _call (client.get (), "Lua", g_variant_new ("(s)", ""));
+    };
+  const auto failed
+      = invoke ([] (completion) { throw std::runtime_error ("before"); });
+  check (failed->error.starts_with ("org.darktable.Error.failed ")
+         && failed->error.ends_with ("before"));
+  struct host_error
+  {
+  };
+  check (invoke ([] (completion) { throw host_error{}; })
+             ->error.starts_with ("org.darktable.Error.failed "));
+  completion later;
+  const auto canceled = invoke (
+      [&] (completion done)
+        {
+          later = std::move (done);
+          throw job_canceled{};
+        });
+  check (canceled->error.starts_with ("org.darktable.Error.canceled "));
+  std::exchange (later, {}) (true, "late");
+  const auto completed = invoke (
+      [] (completion done)
+        {
+          done (true, "complete");
+          throw job_canceled{};
+        });
+  check (completed->error.empty (), completed->error);
+  const char *value;
+  g_variant_get (completed->body.get (), "(&s)", &value);
+  check (g_str_equal (value, "complete"));
+  check (_call (client.get (), "Quit")->error.empty () && quits == 1);
+
+  execute = [&] (completion done) { later = std::move (done); };
+  const auto pending = _send (client.get (), "org.darktable.service.Remote",
+                              "Lua", g_variant_new ("(s)", ""));
+  _wait ([&] { return bool (later); });
+  check (!pending->finished);
+  remote.reset ();
+  later (false, "closing");
+  _wait ([&] { return pending->finished; });
+  check (pending->error.starts_with ("org.darktable.Error.LuaError ")
+         && pending->error.ends_with ("closing"));
+}
+
 int
 main ()
 {
@@ -215,6 +331,7 @@ main ()
   try
     {
       _exercise (paths, bus);
+      _callbacks (paths, bus);
     }
   catch (const std::exception &error)
     {
