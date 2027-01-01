@@ -8,6 +8,7 @@
 #pragma once
 
 #include "session/cups_print.hpp"
+#include <filesystem>
 #include <gtk/gtk.h>
 
 namespace dt
@@ -19,6 +20,7 @@ public:
   {
     version_id image;
     std::vector<printing::printer> devices;
+    std::filesystem::path config;
     std::function<void (version_id, const bound_target &, bool)> show;
   };
   print_view (std::filesystem::path database, browse_session &browse,

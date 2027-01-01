@@ -33,7 +33,7 @@ _print (desk &d, version_id id, printing::service device,
       d.opened ().catalog, d.browse (), d.events (), d.workers (), d.engine (),
       d.output ().device, std::move (device),
       print_view::entry{
-          id, std::move (printers),
+          id, std::move (printers), d.settings ().file ().parent_path (),
           [&d] (version_id selected, const bound_target &printer, bool replace)
             { proof_in_darkroom (d, selected, printer, replace); } });
   return { .widget = view->widget (),

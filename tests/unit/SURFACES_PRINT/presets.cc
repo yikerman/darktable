@@ -98,7 +98,7 @@ main ()
   std::vector<const part *> parts (all.begin (), all.end ());
   std::ranges::replace (parts, &dt::parts::handoff, &simulated);
 
-  const auto config_path = paths.config / "darktable";
+  const auto config_path = paths.home / "studio";
   std::filesystem::create_directory (config_path);
   const auto ini = config_path / "print-gtk4.ini";
   std::ofstream (ini)
@@ -188,6 +188,8 @@ main ()
     _choose (d, legacy);
     check (near (top, 8) && near (width, 30.1));
   }
+  check (!std::filesystem::exists (paths.config / "darktable"
+                                   / "print-gtk4.ini"));
   g_autoptr (GKeyFile) file = g_key_file_new ();
   check (g_key_file_load_from_file (file, ini.c_str (), G_KEY_FILE_NONE,
                                     nullptr));

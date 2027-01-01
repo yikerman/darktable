@@ -80,11 +80,12 @@ main ()
   gtk_init ();
   action last = action::cancel;
   const auto changed = [&] (action a) { last = a; };
-  const auto config = paths.config / "darktable" / "print-gtk4.ini";
+  const auto directory = paths.config / "darktable";
+  const auto config = directory / "print-gtk4.ini";
   {
     const auto root
         = dt::gtk::hold (gtk_box_new (GTK_ORIENTATION_VERTICAL, 0));
-    controls panel (GTK_BOX (root.get ()), {}, changed, true);
+    controls panel (GTK_BOX (root.get ()), {}, changed);
     panel.destinations ({});
     auto *top = GTK_SPIN_BUTTON (_field (root.get (), "top margin"));
     auto *other = _field (root.get (), "right margin");
@@ -125,7 +126,7 @@ main ()
   {
     const auto root
         = dt::gtk::hold (gtk_box_new (GTK_ORIENTATION_VERTICAL, 0));
-    controls panel (GTK_BOX (root.get ()), {}, changed, true);
+    controls panel (GTK_BOX (root.get ()), {}, changed, directory);
     panel.destinations (studio);
     _ticket (panel, "studio", "letter", "photographic-glossy");
     auto *lock = _lock (root.get ());
@@ -146,7 +147,7 @@ main ()
   {
     const auto root
         = dt::gtk::hold (gtk_box_new (GTK_ORIENTATION_VERTICAL, 0));
-    controls panel (GTK_BOX (root.get ()), {}, changed, true);
+    controls panel (GTK_BOX (root.get ()), {}, changed, directory);
     panel.destinations (studio);
     _ticket (panel, "lab", "square", "");
     check (!gtk_check_button_get_active (_lock (root.get ())));
@@ -157,7 +158,7 @@ main ()
   {
     const auto root
         = dt::gtk::hold (gtk_box_new (GTK_ORIENTATION_VERTICAL, 0));
-    controls panel (GTK_BOX (root.get ()), {}, changed, true);
+    controls panel (GTK_BOX (root.get ()), {}, changed, directory);
     check (gtk_check_button_get_active (_lock (root.get ()))
            && panel.read_page ().inset == margins{ 31, 19, 17, 15 });
     gtk_check_button_set_active (_lock (root.get ()), false);

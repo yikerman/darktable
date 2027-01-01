@@ -39,9 +39,11 @@ struct preferences
   std::map<std::string, std::string> labels;
 
   static std::filesystem::path
-  path ()
+  path (const settings_store *settings)
   {
-    return std::filesystem::path (g_get_user_config_dir ()) / "darktable"
+    return (settings ? settings->file ().parent_path ()
+                     : std::filesystem::path (g_get_user_config_dir ())
+                           / "darktable")
            / "camera-gtk4.ini";
   }
 
@@ -54,14 +56,14 @@ struct preferences
   }
 
   static preferences
-  load ()
+  load (const std::filesystem::path &file_path)
   {
     preferences result;
-    if (!std::filesystem::exists (path ()))
+    if (!std::filesystem::exists (file_path))
       return result;
     g_autoptr (GKeyFile) file = g_key_file_new ();
     g_autoptr (GError) error = nullptr;
-    if (!g_key_file_load_from_file (file, path ().c_str (), G_KEY_FILE_NONE,
+    if (!g_key_file_load_from_file (file, file_path.c_str (), G_KEY_FILE_NONE,
                                     &error))
       throw std::runtime_error (error->message);
     g_autofree char *code
@@ -112,7 +114,7 @@ struct preferences
   }
 
   void
-  save () const
+  save (const std::filesystem::path &file_path) const
   {
     validate ();
     g_autoptr (GKeyFile) file = g_key_file_new ();
@@ -127,9 +129,9 @@ struct preferences
       }
     g_key_file_set_string_list (file, "session", "labels", items.data (),
                                 items.size ());
-    std::filesystem::create_directories (path ().parent_path ());
+    std::filesystem::create_directories (file_path.parent_path ());
     g_autoptr (GError) error = nullptr;
-    if (!g_key_file_save_to_file (file, path ().c_str (), &error))
+    if (!g_key_file_save_to_file (file, file_path.c_str (), &error))
       throw std::runtime_error (error->message);
   }
 };
@@ -928,13 +930,13 @@ camera_mount::import_panel (GtkBox *parent, settings_store &settings,
   ui.open = files::button (
       box, _ ("mount camera"),
       bind (
-          [options] (state &s, pick &p)
+          [options, file = preferences::path (&settings)] (state &s, pick &p)
             {
               s.selected = files::read (p.devices);
               s.control.mount (s.cameras.at (s.selected),
-                               [settings = options ()] () mutable
+                               [settings = options (), file] () mutable
                                  {
-                                   return preferences::load ().initial (
+                                   return preferences::load (file).initial (
                                        std::move (settings));
                                  });
             }));
@@ -1884,10 +1886,11 @@ struct tether_view::state : std::enable_shared_from_this<state>
         gtk_box_append (panel, GTK_WIDGET (session.get ()));
         gtk_box_append (panel, GTK_WIDGET (shown.get ()));
       }
+    const auto file = preferences::path (callbacks.settings);
     preferences saved;
     try
       {
-        saved = preferences::load ();
+        saved = preferences::load (file);
       }
     catch (const std::exception &e)
       {
@@ -1923,12 +1926,12 @@ struct tether_view::state : std::enable_shared_from_this<state>
     control.frame_rate (saved.fps);
     files::button (session.get (), _ ("apply camera preferences"),
                    run (
-                       [] (state &s)
+                       [file] (state &s)
                          {
                            preferences{ files::read (s.jobcode),
                                         files::read (s.pattern),
                                         files::read (s.fps), s.pinned }
-                               .save ();
+                               .save (file);
                            if (s.mounted->remember)
                              s.mounted->remember (files::read (s.jobcode));
                            s.control.frame_rate (files::read (s.fps));

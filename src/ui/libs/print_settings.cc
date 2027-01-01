@@ -29,13 +29,6 @@ _choices (GtkDropDown *drop, const std::vector<std::string> &labels)
 
 constexpr char current[] = "settings", prefix[] = "preset ";
 
-std::filesystem::path
-_path ()
-{
-  return std::filesystem::path (g_get_user_config_dir ()) / "darktable"
-         / "print-gtk4.ini";
-}
-
 std::string
 _preset_value (GKeyFile *file)
 {
@@ -81,9 +74,16 @@ _find (const std::vector<std::string> &names, const std::string &name,
 }
 
 controls::controls (GtkBox *root, std::vector<std::string> names,
-                    std::function<void (action)> callback, bool hosted)
-    : styles (std::move (names)), respond (std::move (callback))
+                    std::function<void (action)> callback,
+                    std::optional<std::filesystem::path> host_config)
+    : settings_file ((host_config
+                          ? *host_config
+                          : std::filesystem::path (g_get_user_config_dir ())
+                                / "darktable")
+                     / "print-gtk4.ini"),
+      styles (std::move (names)), respond (std::move (callback))
 {
+  const bool hosted = host_config.has_value ();
   if (hosted)
     files::compact (root);
   const auto button = [&] (GtkBox *row, const char *text, action a)
@@ -195,10 +195,10 @@ controls::controls (GtkBox *root, std::vector<std::string> names,
   append = files::toggle (color, _ ("append style to the edit"), true);
 
   units (0);
-  if (std::filesystem::exists (_path ()))
+  if (std::filesystem::exists (settings_file))
     {
       g_autoptr (GError) error = nullptr;
-      if (!g_key_file_load_from_file (file.get (), _path ().c_str (),
+      if (!g_key_file_load_from_file (file.get (), settings_file.c_str (),
                                       G_KEY_FILE_NONE, &error))
         g_warning ("cannot read print settings - %s", error->message);
     }
@@ -472,9 +472,9 @@ void
 controls::save ()
 {
   exchange (file.get (), setting_io::save);
-  std::filesystem::create_directories (_path ().parent_path ());
+  std::filesystem::create_directories (settings_file.parent_path ());
   g_autoptr (GError) error = nullptr;
-  if (!g_key_file_save_to_file (file.get (), _path ().c_str (), &error))
+  if (!g_key_file_save_to_file (file.get (), settings_file.c_str (), &error))
     throw std::runtime_error (error->message);
 }
 

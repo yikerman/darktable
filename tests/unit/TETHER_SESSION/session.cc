@@ -11,6 +11,7 @@
 #include "tests/unit/support/profile.h"
 #include "ui/libs/camera.hpp"
 
+#include <fstream>
 #include <source_location>
 
 using namespace dt;
@@ -153,7 +154,13 @@ main ()
   std::vector<const part *> parts (all.begin (), all.end ());
   std::ranges::replace (parts, &dt::parts::handoff, &devices);
 
-  const auto config = paths.config / "desktop.ini";
+  const auto selected = paths.home / "studio";
+  const auto config = selected / "desktop.ini";
+  const auto shared = paths.config / "darktable";
+  std::filesystem::create_directory (shared);
+  std::ofstream (shared / "camera-gtk4.ini")
+      << "[session]\njobcode=other\nfilename=other_{sequence}\n"
+         "fps=8\nlabels=iso;speed;\n";
   const auto base = paths.output / "shoots";
   const auto pattern = "take_$(SEQUENCE).$(FILE_EXTENSION)";
   {
@@ -263,7 +270,10 @@ main ()
     check (d.browse ().size () == 2 && d.browse ().anchor () == second);
     _set (d, "jobcode", "saved");
     _set (d, "filename", "legacy_{sequence}");
+    gtk_spin_button_set_value (GTK_SPIN_BUTTON (_field (d, "live view fps")),
+                               22);
     _press (d, "apply camera preferences");
+    check (std::filesystem::exists (selected / "camera-gtk4.ini"));
     check (_pending (d));
     _reenter (d);
     check (_text (d, "jobcode") == "field"
@@ -289,6 +299,9 @@ main ()
     wait ([&] { return !d.busy (); });
     _mount (d);
     check (_text (d, "jobcode") == "last");
+    check (gtk_spin_button_get_value_as_int (
+               GTK_SPIN_BUTTON (_field (d, "live view fps")))
+           == 22);
     check (_text (d, "filename") == "legacy_{sequence}");
     _press (d, "capture");
     _photo (d, 2, paths.output / "work_last/legacy_0001.ppm", "last");

@@ -11,6 +11,7 @@
 #include "ui/gtk_ffi.hpp"
 #include "ui/gui/preferences_dialogs.hpp"
 
+#include <filesystem>
 #include <optional>
 
 namespace dt::printing
@@ -38,7 +39,8 @@ class controls
 {
 public:
   controls (GtkBox *root, std::vector<std::string> styles,
-            std::function<void (action)> respond, bool hosted = false);
+            std::function<void (action)> respond,
+            std::optional<std::filesystem::path> host_config = {});
   ~controls ();
   controls (const controls &) = delete;
 
@@ -75,6 +77,7 @@ private:
   std::unique_ptr<files::profile_fields> output;
   bool updating = true;
   unsigned current_unit = 0;
+  const std::filesystem::path settings_file;
   std::vector<std::string> styles;
   std::vector<printer> devices;
   std::function<void (action)> respond;

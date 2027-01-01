@@ -196,7 +196,7 @@ struct print_view::state : std::enable_shared_from_this<state>
             if (auto s = weak.lock (); s && s->mapped)
               s->command (a);
           },
-        host.has_value ());
+        host.transform ([] (const entry &e) { return e.config; }));
     gtk::attach<panel_instance> (
         side.get (),
         panel_instance{
