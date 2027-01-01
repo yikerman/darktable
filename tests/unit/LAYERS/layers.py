@@ -6,6 +6,7 @@ includes and for the CMake check, and expects both to report it.
 """
 
 import argparse
+import posixpath
 import re
 import subprocess
 import sys
@@ -32,7 +33,7 @@ def violations(root, rules):
     for path in sorted(root.rglob("*")):
         name = path.relative_to(root).as_posix()
         # the code of others, and a submodule with test images
-        if path.suffix in (".cc", ".c", ".h", ".hpp", ".inc") and not name.startswith(("external/", "tests/")):
+        if path.suffix in (".cc", ".c", ".mm", ".h", ".hpp", ".inc") and not name.startswith(("external/", "tests/")):
             files[name] = INCLUDE.findall(path.read_text(errors="replace"))
 
     found, edges, system = [], {}, {}
@@ -43,17 +44,20 @@ def violations(root, rules):
             continue
         edges[name], system[name] = [], set()
         for kind, target in includes:
-            local = (Path(name).parent / target).as_posix()
-            resolved = next((c for c in (local, target) if c in files), None) if kind == '"' else None
+            search = (posixpath.dirname(name), "") if kind == '"' else ("",)
+            candidates = (posixpath.normpath(posixpath.join(directory, target)) for directory in search)
+            resolved = next((candidate for candidate in candidates if candidate in files), None)
             if resolved:
                 edges[name].append(resolved)
             elif TOOLKIT.match(target):
                 system[name].add("GTK")
+                continue
             elif target == "sqlite3.h":
                 system[name].add("sqlite3.h")
+                continue
             elif not GENERATED.fullmatch(target):
                 continue
-            owner = rules.layer(resolved or "kernels") if resolved or GENERATED.fullmatch(target) else layer
+            owner = rules.layer(resolved or "kernels")
             if not owner or owner == layer or owner in rules.uses[layer]:
                 continue
             found.append(f"{name}: {layer} includes {target} of {owner}")
@@ -75,8 +79,10 @@ def violations(root, rules):
 
 CLEAN = {
     "core/value.h": "",
-    "ir/edit.h": '#include "core/value.h"',
-    "runtime/evaluate.cc": '#include "ir/edit.h"\n#include "kernels/blur.h"',
+    "core/shadow/ir/edit.h": "",
+    "core/shadow/local.cc": '#include "ir/edit.h"',
+    "ir/edit.h": '#include "../core/value.h"',
+    "runtime/evaluate.cc": '#include <ir/edit.h>\n#include "kernels/blur.h"',
     "ops/other/settings.h": "",
     "ops/other/process.h": '#include "settings.h"',
     "ops/other/panel.cc": '#include "ui/panel.hpp"\n#include <gtk/gtk.h>',
@@ -88,6 +94,9 @@ CLEAN = {
 }
 PLANTED = [
     ("core/value.h", '#include "ir/edit.h"', "core includes ir/edit.h of ir"),
+    ("core/value.h", '#include "../ir/edit.h"', "core includes ../ir/edit.h of ir"),
+    ("core/shadow/local.cc", '#include <ir/edit.h>', "core includes ir/edit.h of ir"),
+    ("core/platform.mm", '#include "ir/edit.h"', "core includes ir/edit.h of ir"),
     ("runtime/evaluate.cc", '#include "ops/other/process.h"', "runtime includes ops/other/process.h of ops"),
     ("catalog/store.h", '#include "dt_hl_blur_cpu.h"', "catalog includes dt_hl_blur_cpu.h of kernels"),
     ("session/open.cc", "#include <gdk/gdk.h>", "session reaches GTK"),
@@ -95,6 +104,7 @@ PLANTED = [
     ("ops/other/process.h", '#include "ui/panel.hpp"', "ops includes ui/panel.hpp of ui"),
     ("ui/panel.hpp", "#include <sqlite3.h>", "ui reaches sqlite3.h"),
     ("session/open.cc", '#include "catalog/sql.h"', "session reaches sqlite3.h through catalog/sql.h"),
+    ("session/open.cc", '#include <catalog/../catalog/sql.h>', "session reaches sqlite3.h through catalog/sql.h"),
     ("common/old.h", "", "in no layer"),
 ]
 
