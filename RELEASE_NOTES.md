@@ -89,6 +89,9 @@ changes (where available).
 
 ## Other Changes
 
+- Show the new photo's preset menu after leaving the darkroom
+  during an automatic save.
+
 - Keep tethered photos in the catalog when a backup runs during
   transfer. A busy camera reports a refused shutter request.
 
