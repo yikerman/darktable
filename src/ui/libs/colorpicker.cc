@@ -26,8 +26,15 @@ const setting<int> model{
 const setting<int> statistic{
   "ui_last", "colorpicker_mode", N_ ("statistic"), 0, 0, 2
 };
-const setting<bool> visible_marks{ "ui_last", "colorpicker_display_samples",
-                                   N_ ("display samples on image"), true };
+const setting<bool> visible_marks{
+  "ui_last", "colorpicker_display_samples",
+  N_ ("display samples on image/vectorscope")
+};
+const setting<bool> restrict_scope{ "ui_last",
+                                    "colorpicker_restrict_histogram",
+                                    N_ ("restrict scope to selection") };
+const setting<bool> large_patch{ "ui_last", "colorpicker_large",
+                                 N_ ("click to (un)hide large color patch") };
 
 const auto &
 _stat (const auto &value, unsigned choice)
@@ -45,6 +52,12 @@ struct patch
   std::optional<device_values> device{};
   std::array<std::array<float, 9>, 3> labels{};
   picker_values working{};
+
+  const std::array<float, 3> &
+  swatch (unsigned stat) const
+  {
+    return _stat (codes, stat);
+  }
 
   void
   project (dt_colorspaces_color_profile_type_t space)
@@ -109,7 +122,7 @@ struct patch
                                 100 * _stat (*device, stat)[i]);
         return value;
       }
-    return {};
+    return _ ("◎");
   }
 };
 
@@ -167,8 +180,9 @@ struct screen_picker::state : std::enable_shared_from_this<state>
   gtk::owned<GtkBox> box
       = gtk::hold (GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 3)));
   GtkDropDown *model_choice{}, *stat_choice{};
-  GtkWidget *button{}, *add{};
-  GtkCheckButton *display{};
+  GtkWidget *button{}, *add{}, *large{}, *hovered{};
+  GtkBox *saved_rows{};
+  GtkCheckButton *display{}, *limit{};
   gtk::connections links;
   std::vector<sample_row> rows;
   std::shared_ptr<canvas_claim> claim{};
@@ -191,24 +205,47 @@ struct screen_picker::state : std::enable_shared_from_this<state>
   }
 
   void
+  markers ()
+  {
+    const auto stat = gtk_drop_down_get_selected (stat_choice);
+    const bool restricted = gtk_check_button_get_active (limit);
+    const bool show = gtk_check_button_get_active (display);
+    std::vector<scope_point> colors;
+    for (const auto &row : rows)
+      {
+        const bool first = &row == &rows.front ();
+        if (!row.result || (first ? !restricted || area : !show))
+          continue;
+        using enum scope_point::role;
+        colors.push_back ({ _stat (row.result->codes, stat),
+                            row.result->target,
+                            first                ? primary
+                            : row.row == hovered ? selected
+                                                 : live });
+      }
+    const auto &selection = drag ? *drag : rows.front ().selection;
+    room.graphs->samples (std::move (colors),
+                          restricted && claim ? &selection : nullptr);
+    redraw ();
+  }
+
+  void
   publish ()
   {
     const auto stat = gtk_drop_down_get_selected (stat_choice);
-    std::vector<scope_point> colors;
+    const auto mode = gtk_drop_down_get_selected (model_choice);
     std::vector<picker_values> working, lab;
+    gtk_widget_queue_draw (large);
     for (auto &row : rows)
       {
+        gtk_widget_set_hexpand (row.swatch, mode == 8);
         gtk_widget_queue_draw (row.swatch);
-        const auto result
-            = row.result ? row.result->text (
-                               gtk_drop_down_get_selected (model_choice), stat)
-                         : std::string{};
+        const auto result = row.result ? row.result->text (mode, stat)
+                            : &row == &rows.front () && !claim
+                                ? patch{}.text (mode, stat)
+                                : std::string{};
         gtk_label_set_text (row.value, result.c_str ());
-        if (!row.result || (&row == &rows.front () && !claim))
-          continue;
-        colors.push_back (
-            { _stat (row.result->codes, stat), row.result->target });
-        if (&row != &rows.front ())
+        if (row.result && &row != &rows.front ())
           {
             working.push_back (row.result->working);
             lab.push_back (row.result->lab);
@@ -216,10 +253,9 @@ struct screen_picker::state : std::enable_shared_from_this<state>
       }
     gtk_widget_set_sensitive (add, bool (claim)
                                        && rows.front ().result.has_value ());
-    room.graphs->samples (std::move (colors));
+    markers ();
     if (room.modules)
       room.modules->samples (working, lab);
-    redraw ();
   }
 
   void
@@ -228,6 +264,12 @@ struct screen_picker::state : std::enable_shared_from_this<state>
     if (pending)
       pending->cancel ();
     pending.reset ();
+  }
+
+  bool
+  frozen (const sample_row &row) const
+  {
+    return row.locked || (&row == &rows.front () && !claim && room.current ());
   }
 
   void
@@ -251,11 +293,11 @@ struct screen_picker::state : std::enable_shared_from_this<state>
     std::vector<std::optional<pixel_rect>> regions (rows.size ());
     std::vector<std::optional<patch>> result (rows.size ());
     for (std::size_t i = 0; i < rows.size (); ++i)
-      if (rows[i].locked)
+      if (frozen (rows[i]))
         result[i] = rows[i].result;
-      else if (i || claim)
-        regions[i] = rows[i].selection.region (
-            unchanged<space::shown> (bounds), bounds);
+      else
+        regions[i] = (!i && drag ? *drag : rows[i].selection)
+                         .region (unchanged<space::shown> (bounds), bounds);
     pending = workers.submit (
         [image, regions = std::move (regions), result = std::move (result),
          space = frame->request->closure.root->working] (
@@ -297,10 +339,27 @@ struct screen_picker::state : std::enable_shared_from_this<state>
   {
     claim.reset ();
     drag.reset ();
-    rows.front ().result.reset ();
     gtk_widget_unset_state_flags (button, GTK_STATE_FLAG_CHECKED);
     publish ();
     submit ();
+  }
+
+  void
+  reset ()
+  {
+    cancel ();
+    hovered = nullptr;
+    while (rows.size () > 1)
+      {
+        auto *row = rows.back ().row;
+        rows.pop_back ();
+        gtk_box_remove (saved_rows, row);
+      }
+    rows.front ().result.reset ();
+    stop ();
+    gtk_drop_down_set_selected (model_choice, 0);
+    gtk_drop_down_set_selected (stat_choice, 0);
+    gtk_check_button_set_active (display, false);
   }
 
   void
@@ -318,6 +377,7 @@ struct screen_picker::state : std::enable_shared_from_this<state>
       return;
     if (claim)
       return stop ();
+    rows.front ().result.reset ();
     choose (box_pick);
     claim = claim_canvas (
         room.canvas (),
@@ -329,6 +389,8 @@ struct screen_picker::state : std::enable_shared_from_this<state>
                 {
                   switching = false;
                   drag.reset ();
+                  if (claim)
+                    submit ();
                   redraw ();
                   return true;
                 }
@@ -366,8 +428,8 @@ struct screen_picker::state : std::enable_shared_from_this<state>
                 {
                   rows.front ().selection = *drag;
                   drag.reset ();
-                  submit ();
                 }
+              submit ();
               redraw ();
               return true;
             },
@@ -410,32 +472,90 @@ struct screen_picker::state : std::enable_shared_from_this<state>
               run (*self, it);
           }
       };
-    auto *swatch = drawing_area (
-        _ ("sample"), 32, 22,
-        [lookup] (const paint_context &ctx)
-          {
-            lookup (
-                [&] (state &s, auto it)
+    const auto paint = [lookup] (const paint_context &ctx)
+      {
+        lookup (
+            [&] (state &s, auto it)
+              {
+                if (it->result)
                   {
-                    if (!it->result)
-                      return;
-                    const auto &rgb
-                        = _stat (it->result->codes,
-                                 gtk_drop_down_get_selected (s.stat_choice));
+                    const auto &rgb = it->result->swatch (
+                        gtk_drop_down_get_selected (s.stat_choice));
                     cairo_set_source_rgb (ctx.cr, rgb[0], rgb[1], rgb[2]);
-                    cairo_paint (ctx.cr);
-                  });
-          });
+                  }
+                else if (it == s.rows.begin () && !s.claim)
+                  cairo_set_source_rgb (ctx.cr, 0, 0, 0);
+                else
+                  return;
+                cairo_paint (ctx.cr);
+              });
+      };
+    auto *swatch = drawing_area (_ ("sample"), 32, 22, paint);
+    const auto highlight
+        = [weak = weak_from_this (), row = GTK_WIDGET (row)] (bool inside)
+      {
+        if (auto self = weak.lock (); self && inside != (self->hovered == row))
+          {
+            self->hovered = inside ? row : nullptr;
+            self->markers ();
+          }
+      };
+    const input_handlers hover{ .motion = [highlight] (pointer_sample)
+                                  { highlight (true); },
+                                .leave = [highlight] { highlight (false); } };
+    bind_input (GTK_WIDGET (row), hover);
     gtk_label_set_ellipsize (label, PANGO_ELLIPSIZE_END);
     gtk_widget_set_hexpand (GTK_WIDGET (label), true);
     gtk_box_append (row, swatch);
     gtk_box_append (row, GTK_WIDGET (label));
-    if (!rows.empty ())
+    const bool first = rows.empty ();
+    if (first)
+      {
+        large = drawing_area (_ ("sample"), 32, 80, paint);
+        gtk_widget_set_visible (large,
+                                preferences && preferences->get (large_patch));
+        gtk_box_prepend (box.get (), large);
+        const auto toggle = [weak = weak_from_this ()] (pointer_sample, int)
+          {
+            if (auto self = weak.lock ())
+              {
+                const bool visible = !gtk_widget_get_visible (self->large);
+                if (self->preferences)
+                  self->preferences->set (large_patch, visible);
+                self->hovered = nullptr;
+                gtk_widget_set_visible (self->large, visible);
+                self->redraw ();
+              }
+            return true;
+          };
+        for (auto *widget : { swatch, large })
+          {
+            gtk_widget_set_tooltip_text (widget, _ (large_patch.label));
+            auto handlers = widget == large ? hover : input_handlers{};
+            handlers.any_press = toggle;
+            bind_input (widget, std::move (handlers));
+          }
+        gtk_box_append (row, add);
+      }
+    else
       {
         auto *lock = gtk_toggle_button_new ();
         gtk_button_set_icon_name (GTK_BUTTON (lock),
                                   "changes-prevent-symbolic");
         gtk_widget_set_tooltip_text (lock, _ ("lock sample"));
+        gtk_widget_set_tooltip_text (
+            swatch,
+            _ ("hover to highlight sample on canvas,\nclick to lock sample"));
+        bind_input (swatch,
+                    { .press = [lock = gtk::weak (GTK_TOGGLE_BUTTON (lock))] (
+                                   pointer_sample)
+                        {
+                          if (lock)
+                            gtk_toggle_button_set_active (
+                                lock.get (),
+                                !gtk_toggle_button_get_active (lock.get ()));
+                          return true;
+                        } });
         gtk_box_append (row, lock);
         gtk::on (lock, "toggled",
                  [lookup] (GtkToggleButton *button)
@@ -458,15 +578,17 @@ struct screen_picker::state : std::enable_shared_from_this<state>
                          [] (state &s, auto it)
                            {
                              auto *row = it->row;
+                             if (s.hovered == row)
+                               s.hovered = nullptr;
                              s.rows.erase (it);
-                             gtk_box_remove (s.box.get (), row);
+                             gtk_box_remove (s.saved_rows, row);
                              s.publish ();
                              s.submit ();
                            });
                    });
       }
     rows.push_back ({ selection, GTK_WIDGET (row), swatch, label });
-    gtk_box_append (box.get (), GTK_WIDGET (row));
+    gtk_box_append (first ? box.get () : saved_rows, GTK_WIDGET (row));
   }
 
   void
@@ -474,9 +596,10 @@ struct screen_picker::state : std::enable_shared_from_this<state>
   {
     auto *header = GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 3));
     button = bauhaus::picker_button (_ ("pick color from image"));
-    gtk_widget_set_tooltip_text (button,
-                                 _ ("pick color from image\nctrl+click or "
-                                    "right-click to select an area"));
+    gtk_widget_set_tooltip_text (
+        button, _ ("pick color from image\nctrl+click or "
+                   "right-click to select an area\n"
+                   "ctrl+click on canvas to switch between point/area"));
     links.push_back (gtk::connect (
         button, "clicked",
         [this]
@@ -490,7 +613,6 @@ struct screen_picker::state : std::enable_shared_from_this<state>
           }));
     bind_input (button, { .secondary = [this] (pointer_sample) { arm (true); },
                           .capture = true });
-    gtk_box_append (header, button);
     const std::array<const char *, 10> models{
       _ ("RGB"), _ ("RGB%"), _ ("Lab"),    _ ("LCh"),  _ ("HSL"),
       _ ("HSV"), _ ("hex"),  _ ("device"), _ ("none"), nullptr
@@ -501,6 +623,8 @@ struct screen_picker::state : std::enable_shared_from_this<state>
       {
         auto *widget
             = GTK_DROP_DOWN (gtk_drop_down_new_from_strings (names.data ()));
+        gtk_widget_set_hexpand (GTK_WIDGET (widget), true);
+        gtk_widget_set_tooltip_text (GTK_WIDGET (widget), _ (key.label));
         if (preferences)
           gtk_drop_down_set_selected (widget, preferences->get (key));
         links.push_back (gtk::connect (
@@ -515,8 +639,8 @@ struct screen_picker::state : std::enable_shared_from_this<state>
         gtk_box_append (header, GTK_WIDGET (widget));
         return widget;
       };
-    model_choice = choice (models, model);
     stat_choice = choice (stats, statistic);
+    model_choice = choice (models, model);
     add = gtk_button_new_from_icon_name ("list-add-symbolic");
     gtk_widget_set_tooltip_text (add, _ ("add sample"));
     links.push_back (gtk::connect (add, "clicked",
@@ -528,29 +652,44 @@ struct screen_picker::state : std::enable_shared_from_this<state>
                                        publish ();
                                        submit ();
                                      }));
-    gtk_widget_set_sensitive (add, false);
-    gtk_box_append (header, add);
+    gtk_box_append (header, button);
     gtk_box_append (box.get (), GTK_WIDGET (header));
     append ({ { .5, .5 }, { .5, .5 } });
-    display = GTK_CHECK_BUTTON (
-        gtk_check_button_new_with_label (_ (visible_marks.label)));
-    gtk_check_button_set_active (
-        display, !preferences || preferences->get (visible_marks));
-    links.push_back (gtk::connect (
-        display, "toggled",
-        [this]
-          {
-            if (preferences)
-              preferences->set (visible_marks,
-                                bool (gtk_check_button_get_active (display)));
-            redraw ();
-          }));
-    gtk_box_append (box.get (), GTK_WIDGET (display));
+    gtk_box_append (box.get (), gtk_label_new (_ ("live samples")));
+    saved_rows = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 3));
+    gtk_box_append (box.get (), GTK_WIDGET (saved_rows));
+    const auto option = [this] (const setting<bool> &key)
+      {
+        auto *control = GTK_CHECK_BUTTON (gtk_check_button_new ());
+        auto *text = gtk_label_new (_ (key.label));
+        gtk_label_set_ellipsize (GTK_LABEL (text), PANGO_ELLIPSIZE_MIDDLE);
+        gtk_check_button_set_child (control, text);
+        gtk_widget_set_tooltip_text (GTK_WIDGET (control), _ (key.label));
+        gtk_check_button_set_active (control,
+                                     preferences && preferences->get (key));
+        links.push_back (gtk::connect (
+            control, "toggled",
+            [this, control, &key]
+              {
+                if (preferences)
+                  preferences->set (
+                      key, bool (gtk_check_button_get_active (control)));
+                markers ();
+              }));
+        gtk_box_append (box.get (), GTK_WIDGET (control));
+        return control;
+      };
+    display = option (visible_marks);
+    limit = option (restrict_scope);
+    publish ();
     links.push_back (gtk::connect (box.get (), "unmap",
                                    [this]
                                      {
+                                       hovered = nullptr;
                                        if (claim)
                                          stop ();
+                                       else
+                                         markers ();
                                      }));
   }
 
@@ -582,20 +721,26 @@ struct screen_picker::state : std::enable_shared_from_this<state>
   draw (GtkSnapshot *snapshot, const canvas_frame &frame)
   {
     if (!claim
-        && (rows.size () == 1 || !gtk_check_button_get_active (display)))
+        && (rows.size () == 1
+            || (!hovered && !gtk_check_button_get_active (display))))
       return;
     const auto bounds = GRAPHENE_RECT_INIT (
         0, 0, float (gtk_widget_get_width (room.canvas ())),
         float (gtk_widget_get_height (room.canvas ())));
     auto *cr = gtk_snapshot_append_cairo (snapshot, &bounds);
+    const auto stat = gtk_drop_down_get_selected (stat_choice);
     for (const auto &entry : rows)
       {
         const bool first = &entry == &rows.front ();
-        if (first ? !claim : !gtk_check_button_get_active (display))
+        const bool highlighted = entry.row == hovered;
+        if (first ? !claim
+                  : !highlighted && !gtk_check_button_get_active (display))
           continue;
         const auto selected = first && drag ? *drag : entry.selection;
         draw_sample (cr, frame.map, selected,
-                     first ? area : selected.start != selected.end, first);
+                     first ? area : selected.start != selected.end, first,
+                     highlighted,
+                     entry.result ? &entry.result->swatch (stat) : nullptr);
       }
     cairo_destroy (cr);
   }
@@ -603,7 +748,8 @@ struct screen_picker::state : std::enable_shared_from_this<state>
 
 void
 draw_sample (cairo_t *cr, const canvas_transform &map, const sample_box &box,
-             bool area, bool primary)
+             bool area, bool primary, bool highlighted,
+             const std::array<float, 3> *swatch)
 {
   const auto position = [&] (pixel_point p)
     {
@@ -611,6 +757,8 @@ draw_sample (cairo_t *cr, const canvas_transform &map, const sample_box &box,
       return pixel_point{ std::floor (pt.x) + .5, std::floor (pt.y) + .5 };
     };
   const auto a = position (box.start), b = position (box.end);
+  const double half = swatch ? std::round (.5 * map.scale) : 0;
+  const double size = std::max (4., half) * (highlighted ? 2 : 1);
   cairo_save (cr);
   cairo_set_line_cap (cr, CAIRO_LINE_CAP_SQUARE);
   if (area)
@@ -623,7 +771,7 @@ draw_sample (cairo_t *cr, const canvas_transform &map, const sample_box &box,
     }
   else
     {
-      const double radius = primary ? 16 : 20;
+      const double radius = (primary ? 4 : 5) * size;
       if (primary)
         cairo_arc (cr, a.x, a.y, radius, 0, 2 * G_PI);
       cairo_move_to (cr, a.x - radius, a.y);
@@ -632,16 +780,26 @@ draw_sample (cairo_t *cr, const canvas_transform &map, const sample_box &box,
       cairo_rel_line_to (cr, 0, 2 * radius);
     }
   cairo_set_source_rgba (cr, 0, 0, 0, .4);
-  cairo_set_line_width (cr, 3);
+  cairo_set_line_width (cr, highlighted ? 6 : 3);
   cairo_stroke_preserve (cr);
-  if (area && !primary)
+  if (area && !primary && !highlighted)
     {
       const double dash = 4.;
       cairo_set_dash (cr, &dash, 1, 0);
     }
-  cairo_set_line_width (cr, 1);
+  cairo_set_line_width (cr, highlighted ? 2 : 1);
   cairo_set_source_rgba (cr, 1, 1, 1, .8);
   cairo_stroke (cr);
+  if (!area && swatch)
+    {
+      if (!highlighted && half >= 4)
+        cairo_rectangle (cr, a.x - half, a.y, 2 * half, 2 * half);
+      else
+        cairo_arc (cr, a.x, a.y, size, 0, 2 * G_PI);
+      const auto &[r, g, b] = *swatch;
+      cairo_set_source_rgb (cr, r, g, b);
+      cairo_fill (cr);
+    }
   cairo_restore (cr);
 }
 
@@ -681,6 +839,17 @@ screen_picker::busy () const
   return data->pending.has_value ();
 }
 void
+darkroom::reset_color_picker ()
+{
+  color_picker ();
+  samples->reset ();
+}
+void
+screen_picker::reset ()
+{
+  data->reset ();
+}
+void
 screen_picker::refresh ()
 {
   data->submit ();
@@ -690,7 +859,7 @@ screen_picker::retire ()
 {
   data->cancel ();
   for (auto &row : data->rows)
-    if (!row.locked)
+    if (!data->frozen (row))
       row.result.reset ();
   data->publish ();
 }

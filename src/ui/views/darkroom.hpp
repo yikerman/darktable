@@ -185,6 +185,7 @@ public:
   GtkWidget *snapshots ();
   void take_snapshot ();
   GtkWidget *color_picker ();
+  void reset_color_picker ();
   void configure_inspection ();
   void set_warnings (std::optional<gamut_warning> gamut,
                      std::optional<raw_warning> raw);

@@ -10,6 +10,8 @@
 #include "core/coords.hpp"
 #include "ui/gui/settings.hpp"
 
+#include <array>
+
 namespace dt::inspection
 {
 inline const setting<std::string> info_pattern{
@@ -94,7 +96,9 @@ struct canvas_frame;
 struct canvas_transform;
 struct sample_box;
 void draw_sample (cairo_t *cr, const canvas_transform &map,
-                  const sample_box &box, bool area, bool primary);
+                  const sample_box &box, bool area, bool primary,
+                  bool highlighted = false,
+                  const std::array<float, 3> *swatch = nullptr);
 
 class screen_picker
 {
@@ -106,6 +110,7 @@ public:
   bool wanted () const;
   const sample_box *at (pixel_point widget, const canvas_transform &map) const;
   bool busy () const;
+  void reset ();
   void refresh ();
   void retire ();
   void draw (GtkSnapshot *snapshot, const canvas_frame &frame);

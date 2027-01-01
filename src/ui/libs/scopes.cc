@@ -109,13 +109,18 @@ struct vertex
 
 struct graph
 {
+  struct marker
+  {
+    double x, y;
+    scope_point::role kind;
+  };
   std::string profile;
   std::vector<scope_mark> marks;
   scope_counts histogram{};
   Buffer<uint8_t, 3> wave;
   Buffer<uint8_t, 2> density;
   std::array<vertex, ring_steps> ring{};
-  std::vector<std::pair<double, double>> markers;
+  std::vector<marker> markers;
   double radius = 0;
 };
 
@@ -213,12 +218,10 @@ _ring (graph &result, const bound_target &target, scope_space type,
 static graph
 _measure (const scope_image &source, mode selected, bool vertical,
           scope_space type, bool linear, std::span<const scope_point> samples,
-          std::stop_token stop)
+          const std::optional<sample_box> &selection, std::stop_token stop)
 {
   check_canceled (stop);
   graph result;
-  const auto &codes = source.codes;
-  const auto size = codes.bounds ();
   const auto &profile = source.target;
   result.marks = scope_grid (profile.settings);
   if (profile.settings.type == DT_COLORSPACE_SRGB)
@@ -229,6 +232,22 @@ _measure (const scope_image &source, mode selected, bool vertical,
     for (const auto &[id, name] : files::profiles)
       if (id == profile.settings.type)
         result.profile = _ (name);
+  auto size = source.codes.bounds ();
+  if (selection)
+    {
+      // libs/histogram.c:157-160 rounds both excluded margins down
+      const auto [a, b] = *selection;
+      const int x = int (a.x * size.width), y = int (a.y * size.height);
+      size.x += x;
+      size.y += y;
+      size.width -= x + int (size.width - b.x * size.width);
+      size.height -= y + int (size.height - b.y * size.height);
+      if (selected == mode::histogram && (!size.width || !size.height))
+        return result;
+      size.width = std::max (1, size.width);
+      size.height = std::max (1, size.height);
+    }
+  const auto codes = selection ? source.codes.crop (size) : source.codes;
   if (selected == mode::histogram)
     {
       device_stats stats{ backend::cpu };
@@ -275,10 +294,15 @@ _measure (const scope_image &source, mode selected, bool vertical,
               const double factor
                   = length ? _scale (length / result.radius, linear) / length
                            : 0;
-              result.markers.emplace_back (x * factor, y * factor);
+              result.markers.push_back (
+                  { x * factor, y * factor, group[i].kind });
             }
         }
       result.density = Buffer<uint8_t, 2> (diameter, diameter);
+      // a point sits over the whole distribution, including in split mode
+      const auto &density
+          = size.width == 1 && size.height == 1 ? source.codes : codes;
+      size = density.bounds ();
       if (size.width < 2 || size.height < 2)
         {
           result.density.fill (0);
@@ -286,7 +310,7 @@ _measure (const scope_image &source, mode selected, bool vertical,
         }
       auto average = image_buffer::allocate (
           { 0, 0, size.width / 2, size.height / 2 }, codes.format ());
-      if (dt_hl_scope_average_cpu (codes.raw (), average.raw ()))
+      if (dt_hl_scope_average_cpu (density.raw (), average.raw ()))
         throw std::runtime_error (_ ("cannot average scope samples"));
       auto xy = _coordinates ({ average, profile }, type);
       check_canceled (stop);
@@ -356,6 +380,8 @@ static void
 _histogram (cairo_t *cr, int w, int h, const scope_counts &values, bool linear,
             const std::array<bool, 3> &channels)
 {
+  if (!values.columns)
+    return;
   const auto scale
       = [linear] (double n) { return linear ? n : std::log1p (n); };
   // zero is excluded from the RGB maximum (common/histogram.c)
@@ -563,10 +589,15 @@ _vector (cairo_t *cr, int w, int h, graph &data, scope_space type, bool linear,
   cairo_fill (cr);
   cairo_set_line_width (cr, 1.5 / radius);
   cairo_set_source_rgb (cr, 1, 1, 1);
-  for (const auto &[x, y] : data.markers)
+  for (const auto &[x, y, kind] : data.markers)
     {
-      cairo_arc (cr, x, y, 4 / radius, 0, turn);
-      cairo_stroke (cr);
+      using enum scope_point::role;
+      const double r = kind == primary ? 3 : kind == selected ? 6 : 4;
+      cairo_arc (cr, x, y, r / radius, 0, turn);
+      if (kind == live)
+        cairo_stroke (cr);
+      else
+        cairo_fill (cr);
     }
 }
 }
@@ -605,8 +636,8 @@ struct scopes::state : std::enable_shared_from_this<state>
   std::optional<graph> reading{};
   std::optional<job<graph>> pending;
   std::weak_ptr<const render_frame> source;
-  // colorpicker.cc:689 withdraws unlocked points at the start of each edit
   std::vector<scope_point> points;
+  std::optional<sample_box> selection;
   std::vector<GtkWidget *> icons;
   gtk::wakeup done{ [this] { finish (); } };
   struct adjustment
@@ -880,15 +911,15 @@ struct scopes::state : std::enable_shared_from_this<state>
       return;
     source = frame;
     pending = workers.submit (
-        [ticket = source, selection = selected, transpose = vertical,
-         color_space = type, linear = vector_linear,
-         markers = points] (std::stop_token stop)
+        [ticket = source, mode = selected, transpose = vertical,
+         color_space = type, linear = vector_linear, markers = points,
+         region = selection] (std::stop_token stop)
           {
             const auto owner = ticket.lock ();
             if (!owner)
               throw job_canceled{};
-            return _measure (*owner->scope, selection, transpose, color_space,
-                             linear, markers, stop);
+            return _measure (*owner->scope, mode, transpose, color_space,
+                             linear, markers, region, stop);
           },
         done.remote ());
   }
@@ -1485,12 +1516,17 @@ scopes::refresh ()
   panel->refresh ();
 }
 void
-scopes::samples (std::vector<scope_point> values)
+scopes::samples (std::vector<scope_point> values, const sample_box *selection)
 {
-  if (values == panel->points)
+  const auto &old = panel->selection;
+  const bool changed = selection ? !old || old->start != selection->start
+                                       || old->end != selection->end
+                                 : old.has_value ();
+  if (!changed && values == panel->points)
     return;
+  panel->selection = selection ? std::optional (*selection) : std::nullopt;
   panel->points = std::move (values);
-  if (panel->vectors ())
+  if (changed || panel->vectors ())
     panel->refresh (true);
 }
 

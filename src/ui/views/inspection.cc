@@ -240,9 +240,15 @@ extern const part inspection_controls{
         .views = { "darkroom" },
         .side = panel_side::left,
         .position = 14,
-        .build = [] (desk &d)
-          { return panel_instance{ d.editor ()->color_picker () }; },
+        .build =
+            [] (desk &d)
+          {
+            return panel_instance{ .widget = d.editor ()->color_picker (),
+                                   .reset = [&d]
+                                     { d.editor ()->reset_color_picker (); } };
+          },
         .expanded = false,
+        .resettable = true,
         .help = "module-reference/utility-modules/darkroom/color-picker/" } },
   .actions
   = { { "second_pin",

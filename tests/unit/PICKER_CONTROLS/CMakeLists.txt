@@ -1,0 +1,5 @@
+if(BUILD_DESKTOP)
+  dt_gtk_test(PICKER_CONTROLS controls.cc TIFF::TIFF)
+  dt_desktop(test_PICKER_CONTROLS)
+  dt_gtk_run(PICKER_CONTROLS_2X env GDK_SCALE=2 $<TARGET_FILE:test_PICKER_CONTROLS>)
+endif()

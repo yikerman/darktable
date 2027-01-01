@@ -6,8 +6,8 @@
 */
 
 #include "ops/colorzones/settings.h"
-#include "tests/unit/COLOR_BOUNDARY/check.h"
 #include "tests/unit/INPUT/fixtures.h"
+#include "tests/unit/PICKER_CONTROLS/widgets.h"
 #include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 #include "ui/views/darkroom.hpp"
@@ -189,16 +189,14 @@ main ()
   click (picker);
   check (active (picker));
   auto *samples = room.color_picker ();
-  auto *header = gtk_widget_get_first_child (samples);
-  click (gtk_widget_get_first_child (header));
+  click (cases::picker_widget (samples, "pick color from image"));
   check (!active (picker));
   _send (at (0) + "click 1");
   _wait (ready);
-  auto *add = gtk_widget_get_last_child (header);
+  auto *add = cases::picker_widget (samples, "add sample");
   check (gtk_widget_is_sensitive (add));
   click (add);
-  auto *remove
-      = gtk_widget_get_last_child (gtk_widget_get_last_child (samples));
+  auto *remove = cases::picker_widget (samples, "remove sample");
   auto *lock = GTK_TOGGLE_BUTTON (gtk_widget_get_prev_sibling (remove));
   gtk_toggle_button_set_active (lock, true);
   _wait (ready);

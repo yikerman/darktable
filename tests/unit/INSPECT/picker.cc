@@ -9,6 +9,7 @@
 #include "ops/lut3d/settings.h"
 #include "ops/watermark/settings.h"
 #include "tests/unit/INPUT/fixtures.h"
+#include "tests/unit/PICKER_CONTROLS/widgets.h"
 #include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 #include "ui/views/darkroom.hpp"
@@ -311,11 +312,9 @@ main ()
     _check (readings.size () == count_before_cancel);
     const auto accepted = room.current ()->document.editor.current ();
     auto *samples = room.color_picker ();
-    auto *header = gtk_widget_get_first_child (samples);
-    auto *button = gtk_widget_get_first_child (header);
-    auto *add = gtk_widget_get_last_child (header);
-    auto *row1 = gtk_widget_get_next_sibling (header);
-    auto *label = GTK_LABEL (gtk_widget_get_last_child (row1));
+    auto *button = cases::picker_widget (samples, "pick color from image");
+    auto *add = cases::picker_widget (samples, "add sample");
+    auto *label = GTK_LABEL (gtk_widget_get_prev_sibling (add));
     g_signal_emit_by_name (button, "clicked");
     _wait (ready);
     const auto sampled = std::string (gtk_label_get_text (label));
@@ -342,7 +341,7 @@ main ()
     _check (gtk_widget_get_sensitive (add));
     send (focus + move ({ 0., 1. }) + "click 1");
     _wait ([&] { return ready () && value () != area; });
-    auto *marks = GTK_CHECK_BUTTON (gtk_widget_get_next_sibling (row1));
+    auto *marks = cases::sample_marks (samples);
     gtk_check_button_set_active (marks, false);
     send (focus + move ({ 2., 1. }) + "click 3");
     _wait ([&] { return ready () && value () == area; });

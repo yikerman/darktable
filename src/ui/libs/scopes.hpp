@@ -19,6 +19,7 @@ namespace dt
 {
 class darkroom;
 struct render_frame;
+struct sample_box;
 class settings_store;
 class work_queue;
 namespace ops
@@ -37,8 +38,15 @@ std::vector<scope_mark> scope_grid (const dt_color_target_t &target);
 
 struct scope_point
 {
+  enum class role
+  {
+    live,
+    primary,
+    selected
+  };
   std::array<float, 3> codes;
   bound_target target;
+  role kind = role::live;
 
   bool operator== (const scope_point &) const = default;
 };
@@ -54,7 +62,8 @@ public:
   GtkWidget *widget () const;
   void refresh ();
   void show (std::shared_ptr<const render_frame> frame);
-  void samples (std::vector<scope_point> values);
+  void samples (std::vector<scope_point> values,
+                const sample_box *selection = nullptr);
   const ops::harmony_panel_services *services () const;
 
 private:

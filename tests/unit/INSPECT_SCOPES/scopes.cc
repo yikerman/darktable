@@ -14,6 +14,7 @@
 #include "ops/highlights/settings.h"
 #include "runtime/photo.h"
 #include "tests/unit/INPUT/fixtures.h"
+#include "tests/unit/PICKER_CONTROLS/widgets.h"
 #include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 #include "ui/gui/workspace.hpp"
@@ -249,9 +250,9 @@ _markers (darkroom &room, work_queue &queue, instance_id exposure)
       picker.refresh ();
     };
   const auto wait = [&] { _wait ([&] { return !picker.busy (); }); };
-  auto *header = gtk_widget_get_first_child (picker.widget ());
-  auto *button = gtk_widget_get_first_child (header);
-  auto *add = gtk_widget_get_last_child (header);
+  auto *button
+      = cases::picker_widget (picker.widget (), "pick color from image");
+  auto *add = cases::picker_widget (picker.widget (), "add sample");
   show (DT_COLORSPACE_LIN_REC709, DT_COLORSPACE_SRGB, true);
   g_autoptr (GListModel) controls = gtk_widget_observe_controllers (button);
   for (guint i = 0; i < g_list_model_get_n_items (controls); ++i)
@@ -275,15 +276,24 @@ _markers (darkroom &room, work_queue &queue, instance_id exposure)
 
   show (DT_COLORSPACE_LIN_REC709, DT_COLORSPACE_SRGB, false);
   wait ();
-  auto *stat = GTK_DROP_DOWN (gtk_widget_get_prev_sibling (add));
+  auto *stat
+      = GTK_DROP_DOWN (cases::picker_widget (picker.widget (), "statistic"));
   auto *overlay = mode;
   while (overlay && !GTK_IS_OVERLAY (overlay))
     overlay = gtk_widget_get_next_sibling (overlay);
   _check (overlay);
   auto *graph = gtk_overlay_get_child (GTK_OVERLAY (overlay));
+  auto *display = cases::sample_marks (picker.widget ());
+  _check (!gtk_check_button_get_active (display));
+  gtk_check_button_set_active (display, true);
   gtk_drop_down_set_selected (stat, 1);
   _wait ([&] { return _marker (graph, true); });
   gtk_drop_down_set_selected (stat, 2);
+  _wait ([&] { return _marker (graph, false); });
+  gtk_check_button_set_active (display, false);
+  _wait ([&] { return !_marker (graph, false); });
+  _check (curves.size () == 1);
+  gtk_check_button_set_active (display, true);
   _wait ([&] { return _marker (graph, false); });
 
   g_signal_emit_by_name (button, "clicked");
@@ -294,7 +304,8 @@ _markers (darkroom &room, work_queue &queue, instance_id exposure)
   _check (gtk_widget_get_sensitive (add));
   g_signal_emit_by_name (add, "clicked");
   wait ();
-  auto *row = gtk_widget_get_last_child (picker.widget ());
+  auto *row = gtk_widget_get_last_child (
+      gtk_widget_get_prev_sibling (GTK_WIDGET (display)));
   auto *lock = gtk_widget_get_prev_sibling (gtk_widget_get_last_child (row));
   gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (lock), true);
   wait ();
@@ -334,18 +345,17 @@ _locked_marker (darkroom &room)
   _check (view->accept (view->request (image->request), data));
 
   auto *picker = room.color_picker ();
-  auto *header = gtk_widget_get_first_child (picker);
-  auto *button = gtk_widget_get_first_child (header);
-  auto *add = gtk_widget_get_last_child (header);
+  auto *button = cases::picker_widget (picker, "pick color from image");
+  auto *add = cases::picker_widget (picker, "add sample");
   g_signal_emit_by_name (button, "clicked");
   _wait ([&] { return gtk_widget_get_sensitive (add); });
   g_signal_emit_by_name (add, "clicked");
   _wait ([&] { return !room.busy (); });
-  auto *row = gtk_widget_get_last_child (picker);
-  auto *remove = gtk_widget_get_last_child (row);
+  auto *remove = cases::picker_widget (picker, "remove sample");
   auto *lock = gtk_widget_get_prev_sibling (remove);
   gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (lock), true);
   g_signal_emit_by_name (button, "clicked");
+  gtk_check_button_set_active (cases::sample_marks (picker), true);
   auto *overlay = mode;
   while (overlay && !GTK_IS_OVERLAY (overlay))
     overlay = gtk_widget_get_next_sibling (overlay);
