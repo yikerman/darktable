@@ -89,6 +89,9 @@ changes (where available).
 
 ## Other Changes
 
+- Show the photo's output levels in the histogram and waveform
+  for tethered stills, independently of the monitor profile.
+
 - Improve raw chromatic aberrations correction when few image
   regions provide a reliable estimate. Existing edits and presets
   retain their previous correction.
