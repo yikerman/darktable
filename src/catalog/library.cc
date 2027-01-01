@@ -87,6 +87,18 @@ _initial_facts (catalog_store &store, catalog_write &tx, version_id id,
   catalog_detail::change_version (tx, id, initial, described);
 }
 
+bool
+known_camera_file (catalog_store &store, std::string_view basename,
+                   std::int64_t modified)
+{
+  return statement (
+             store,
+             "SELECT 1 FROM camera_imports c JOIN versions v ON v.id=c.version"
+             " WHERE c.basename=? AND c.modified=? AND v.removed=0",
+             basename, modified)
+      .step ();
+}
+
 std::vector<version_id>
 import_photos (catalog_store &store, edit_events &events,
                std::span<const photo_import> photos)
@@ -124,6 +136,15 @@ import_photos (catalog_store &store, edit_events &events,
           _pair (tx, id, photo);
           notice.versions.push_back (id);
         }
+      // a transfer can restore the original of an already edited version
+      if (const auto &file = photo.camera)
+        statement (tx,
+                   "INSERT INTO camera_imports(version,basename,modified) "
+                   "VALUES(?,?,?)"
+                   " ON CONFLICT(version) DO UPDATE SET "
+                   "basename=excluded.basename,modified=excluded.modified",
+                   id.value, file->basename, file->modified)
+            .run ();
       versions.push_back (id);
     }
 

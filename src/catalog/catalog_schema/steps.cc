@@ -255,11 +255,21 @@ CREATE VIEW version_history AS
   FROM versions v LEFT JOIN recipe_origins r ON r.revision=v.head AND r.initial=v.initial;
 )SQL";
 
+// unrelated originals can share a camera filename and timestamp
+static constexpr char _camera_imports[] = R"SQL(
+CREATE TABLE camera_imports(
+  version INTEGER PRIMARY KEY REFERENCES versions ON DELETE CASCADE,
+  basename TEXT NOT NULL,
+  modified INTEGER NOT NULL CHECK(modified<>0)
+) STRICT;
+CREATE INDEX camera_imports_by_file ON camera_imports(basename,modified);
+)SQL";
+
 std::span<const char *const>
 catalog_steps ()
 {
   static constexpr const char *steps[]{ _library_facts, _photo_locations,
-                                        _recipe_origins };
+                                        _recipe_origins, _camera_imports };
   return steps;
 }
 }

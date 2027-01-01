@@ -6,13 +6,12 @@
 */
 
 #include "session/camera.hpp"
+#include "catalog/library.h"
 #include "codecs/input.h"
 #include "runtime/photo.h"
 
 #include <algorithm>
 #include <glib/gi18n.h>
-#include <map>
-#include <set>
 #include <string_view>
 #include <utility>
 
@@ -46,28 +45,6 @@ struct imports
 {
   std::mutex mutex;
   std::vector<version_id> committed;
-  // only a selection hint, scoped to this open catalog. never an identity
-  std::map<std::pair<std::string, std::int64_t>, std::set<version_id>>
-      observations;
-
-  bool
-  known (catalog_store &store, const card_file &file)
-  {
-    if (!file.modified)
-      return false;
-    std::set<version_id> candidates;
-    {
-      std::lock_guard lock (mutex);
-      const auto found
-          = observations.find ({ file.remote.name, *file.modified });
-      if (found == observations.end ())
-        return false;
-      candidates = found->second;
-    }
-    return std::ranges::any_of (
-        candidates,
-        [&] (version_id id) { return find_version (store, id).has_value (); });
-  }
 };
 
 struct link
@@ -79,17 +56,12 @@ struct link
   std::function<void ()> news{};
 
   void
-  post (arrival file, std::optional<std::int64_t> modified = {})
+  post (arrival file)
   {
     {
       std::lock_guard lock (changes->mutex);
       if (file.version)
-        {
-          changes->committed.push_back (*file.version);
-          if (modified)
-            changes->observations[{ file.remote.name, *modified }].insert (
-                *file.version);
-        }
+        changes->committed.push_back (*file.version);
       received.push_back (std::move (file));
     }
     if (news)
@@ -460,7 +432,9 @@ controller::list (bool hints)
               for (auto &file : files)
                 {
                   check_canceled (stop);
-                  file.known = w.changes->known (store, file);
+                  file.known = file.modified
+                               && known_camera_file (store, file.remote.name,
+                                                     *file.modified);
                 }
             }
           r.files = std::move (files);
@@ -487,8 +461,7 @@ _transfer (std::vector<card_file> files, std::optional<download_batch> batch)
           try
             {
               if (batch)
-                w.post (w.active->receive (store, file, *batch, stop),
-                        file.modified);
+                w.post (w.active->receive (store, file, *batch, stop));
               else
                 w.post (w.active->receive (store, file.remote, stop));
             }

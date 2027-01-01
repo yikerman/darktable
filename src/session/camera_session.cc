@@ -274,7 +274,8 @@ card_file::raw () const
 static arrival
 _admit (catalog_store &store, const object &file, fs::path path,
         const pinned_source &original, const import_options &settings,
-        const std::string &jobcode, bool card)
+        const std::string &jobcode, bool preserve_name,
+        std::optional<std::int64_t> modified = {})
 {
   try
     {
@@ -284,8 +285,10 @@ _admit (catalog_store &store, const object &file, fs::path path,
       if (photo.defaults->source != original.id ())
         throw std::runtime_error ("transferred file changed");
       photo.initial.metadata["jobcode"] = jobcode;
-      if (card && file.name != path.filename ())
+      if (preserve_name && file.name != path.filename ())
         photo.initial.metadata.try_emplace ("preserved_filename", file.name);
+      if (modified.value_or (0))
+        photo.camera.emplace (file.name, *modified);
       edit_events events;
       const auto version
           = import_photos (store, events, std::span{ &photo, 1 }).front ();
@@ -313,7 +316,7 @@ session::receive (catalog_store &store, const card_file &file,
     return { file.remote, {}, {} };
   const auto path = batch.save (store, file.path (), original);
   return _admit (store, file.remote, path, original, batch.settings,
-                 batch.settings.jobcode, true);
+                 batch.settings.jobcode, true, file.modified);
 }
 
 arrival

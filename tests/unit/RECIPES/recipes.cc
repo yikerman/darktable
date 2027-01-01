@@ -44,7 +44,8 @@ _upgrade (const cases::profile &paths)
     {
       check (statement (
                  store,
-                 "SELECT 1 FROM pragma_user_version() WHERE user_version=8")
+                 "SELECT 1 FROM pragma_user_version() WHERE user_version=?",
+                 first_catalog + std::ssize (catalog_steps ()))
                  .step ());
       check (read_activity (store, { 1 }).edited
              && version_location (store, { 1 }) == "/photograph");

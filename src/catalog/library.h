@@ -36,7 +36,17 @@ struct photo_import
     std::string time, username, modified;
   };
   std::optional<calculated_fields> calculated{};
+  struct camera_file
+  {
+    std::string basename;
+    std::int64_t modified; // camera time in Unix seconds
+  };
+  std::optional<camera_file> camera{};
 };
+
+// for selection only. a match cannot identify the original
+bool known_camera_file (catalog_store &store, std::string_view basename,
+                        std::int64_t modified);
 
 // originals of the same name in one folder form a group, led by the raw file
 std::vector<version_id> import_photos (catalog_store &store,

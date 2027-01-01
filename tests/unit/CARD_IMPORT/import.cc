@@ -421,7 +421,13 @@ main ()
   _press (root, "detect cameras");
   _press (root, "mount camera");
   auto *dialog = _open (root);
-  check (_chosen (_list (dialog)).size () == 6 && source->downloaded == 10);
+  check (_chosen (_list (dialog)) == std::vector<std::string>{ "/D/alone.jpg" }
+         && source->downloaded == 10);
+  click (dialog, "select all");
+  check (_chosen (_list (dialog)).size () == 6);
+  click (dialog, "select new");
+  check (_chosen (_list (dialog)) == std::vector<std::string>{ "/D/alone.jpg" }
+         && source->downloaded == 10);
   gtk_selection_model_select_item (_list (dialog), 0, true);
   source->image = [] (const auto &, bool) { return swatch (31); };
   click (dialog, title);

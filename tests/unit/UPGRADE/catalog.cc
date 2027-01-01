@@ -280,6 +280,31 @@ _upgrade (const cases::profile &paths)
       return 13;
   }
 
+  // a matching title in a version 8 catalog is no evidence of a transfer
+  const workspace previous (paths.home / "previous");
+  _steps.assign_range (released_steps ().first (8 - first_catalog));
+  {
+    catalog_store old (previous.file);
+    if (!_version_is (old, 8) || _edits (old) != edits)
+      return 24;
+  }
+  cases::run_raw (previous.file,
+                  "INSERT INTO version_metadata VALUES"
+                  "(1,'title','other.ppm-1970:01:01 00:01:57')");
+  _steps.assign_range (released_steps ().first (9 - first_catalog));
+  {
+    catalog_store current (previous.file);
+    if (!_version_is (current, 9) || _edits (current) != edits
+        || !fs::exists (previous.file.string () + ".v8")
+        || load_owned_revision (current, revision_id{ 2 }).root->stack.size ()
+               != 3
+        || read_facts (current, { 1 }).metadata.at ("title")
+               != "other.ppm-1970:01:01 00:01:57"
+        || statement (current, "SELECT 1 FROM camera_imports").step ())
+      return 25;
+  }
+  _steps = _test_steps;
+
   // one step at a time gives the same catalog, and keeps the name of an
   // existing backup
   const workspace two (paths.home / "two");
