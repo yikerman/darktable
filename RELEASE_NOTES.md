@@ -89,6 +89,9 @@ changes (where available).
 
 ## Other Changes
 
+- Allow darktable-chart to fit only a tone curve or to add just
+  one or two color patches in the editor and with --csv.
+
 - Keep the selected edit when using undo and redo after restoring
   a compressed, truncated or discarded history stack.
 
