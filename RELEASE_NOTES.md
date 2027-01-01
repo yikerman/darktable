@@ -89,6 +89,8 @@ changes (where available).
 
 ## Other Changes
 
+- Prevent a delayed module order reset from changing the next photo.
+
 - Click the color swatch to show a large patch. Limit scopes to the
   picker selection or show saved samples on the photo and vectorscope.
 
