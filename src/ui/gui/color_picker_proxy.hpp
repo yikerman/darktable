@@ -16,6 +16,7 @@ namespace dt
 struct sample_box
 {
   pixel_point start{ .02, .02 }, end{ .98, .98 };
+  static sample_box point (pixel_point p);
   bool
   has_corners () const
   {

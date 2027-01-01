@@ -161,14 +161,14 @@ darkroom::darkroom (editor_host place, catalog_store &store,
   scope = graphs->widget ();
   gtk_box_append (controls.get (), scope);
   for (const auto *event : { "map", "unmap" })
-    links.push_back (
-        gtk::connect (scope, event,
-                      [this]
-                        {
-                          if (shown && primary.canvas
-                              && gtk_widget_get_mapped (primary.canvas.get ()))
-                            request (primary);
-                        }));
+    links.push_back (gtk::connect (
+        scope, event,
+        [this]
+          {
+            if (shown && primary.canvas && !(samples && samples->wanted ())
+                && gtk_widget_get_mapped (primary.canvas.get ()))
+              request (primary);
+          }));
   links.push_back (
       gtk::connect (host.window, "notify::focus-widget",
                     [this]
@@ -1214,6 +1214,8 @@ darkroom::clear_sample ()
     sampling.reset ();
   if (abandoned && (abandoned->prepare || abandoned->reduce))
     {
+      if (samples)
+        samples->refresh ();
       if (abandoned->button)
         gtk_widget_unset_state_flags (abandoned->button.get (),
                                       GTK_STATE_FLAG_CHECKED);
@@ -1292,7 +1294,7 @@ darkroom::take_canvas ()
 void
 darkroom::draw_selection (GtkSnapshot *snapshot, const canvas_frame &frame)
 {
-  if (!selection || !picker)
+  if (!selection || !picker || picker->button)
     return;
   if (picker->region ()
       && (picker->waiting || selection->start == selection->end))
@@ -1369,6 +1371,7 @@ darkroom::arm (picker_control control, prepare_sample prepare,
   picker->canceled = std::move (control.canceled);
   picker->unmap = gtk::connect (button, "unmap", [this] { clear_sample (); });
   gtk_widget_set_state_flags (button, GTK_STATE_FLAG_CHECKED, false);
+  color_picker ();
   sampling->redraw ();
   measure_sample ();
 }
@@ -1377,6 +1380,8 @@ void
 darkroom::measure_sample (GdkModifierType modifiers)
 {
   const auto current = picker;
+  if (current->button && !current->waiting)
+    samples->refresh ();
   current->cancel ();
   current->modifiers = modifiers;
   const auto frame = primary.view->accepted ();
@@ -1524,6 +1529,8 @@ darkroom::finish_sample ()
                       ->get (target->extent);
       picker = std::move (target);
     }
+  else if (samples)
+    samples->refresh ();
 }
 
 std::function<void ()>
@@ -1633,15 +1640,17 @@ darkroom::pick (drag_phase phase, pointer_sample p, const canvas_frame &frame)
   const auto r = frame.map.bounds;
   auto point = frame.map.fraction ({ p.x, p.y });
   const bool area = picker && picker->extent == sample_extent::area;
+  const bool preview
+      = picker && picker->measurement.grid == measurement_grid::preview;
   if (phase == drag_phase::begin)
     {
-      if (point.x < 0 || point.y < 0 || point.x >= 1 || point.y >= 1)
+      if (!preview
+          && (point.x < 0 || point.y < 0 || point.x >= 1 || point.y >= 1))
         return false;
       if (picker)
         picker->cancel ();
       // edit pickers own the modifiers at release
-      if (picker && picker->button && p.modifiers == GDK_CONTROL_MASK
-          && picker->measurement.grid == measurement_grid::preview)
+      if (preview && picker->button && p.modifiers == GDK_CONTROL_MASK)
         {
           picker->switching = true;
           picker->extent = picker->extent == sample_extent::point
@@ -1658,9 +1667,7 @@ darkroom::pick (drag_phase phase, pointer_sample p, const canvas_frame &frame)
           // extend preview areas by one processed pixel. native edit
           // regions retain the exact half-open interval
           const double margin
-              = picker->measurement.grid == measurement_grid::preview
-                    ? frame.map.grid.scale * frame.map.scale
-                    : 0.;
+              = preview ? frame.map.grid.scale * frame.map.scale : 0.;
           picker->drag.emplace (selection && !picker->region () ? &*selection
                                                                 : nullptr,
                                 point, frame.map.extent (), margin);
@@ -1668,18 +1675,25 @@ darkroom::pick (drag_phase phase, pointer_sample p, const canvas_frame &frame)
     }
   else if (!selection)
     return false;
-  point.x = std::clamp (point.x, 0., area ? 1. : 1. - .5 / r.width);
-  point.y = std::clamp (point.y, 0., area ? 1. : 1. - .5 / r.height);
-  selection = area ? picker->drag->box (point) : sample_box{ point, point };
+  if (!preview && !area)
+    {
+      point.x = std::clamp (point.x, 0., 1. - .5 / r.width);
+      point.y = std::clamp (point.y, 0., 1. - .5 / r.height);
+    }
+  selection = area ? picker->drag->box (point) : sample_box::point (point);
   sampling->redraw ();
-  if (picker && !area && picker->measurement.grid == measurement_grid::preview)
+  if (preview && !area)
     {
       if (phase != drag_phase::end)
         measure_sample (p.modifiers);
       return true;
     }
   if (phase != drag_phase::end)
-    return true;
+    {
+      if (picker && picker->button)
+        samples->refresh ();
+      return true;
+    }
   if (picker)
     {
       measure_sample (p.modifiers);
@@ -1802,7 +1816,7 @@ darkroom::navigation_mapped (std::function<void ()> refresh)
   const bool changed = bool (navigation) != bool (refresh);
   navigation = std::move (refresh);
   if (!changed || !current () || !primary.canvas
-      || gtk_widget_get_mapped (scope)
+      || gtk_widget_get_mapped (scope) || (samples && samples->wanted ())
       || !gtk_widget_get_mapped (primary.canvas.get ()))
     return;
   render_options options{};
@@ -1955,7 +1969,7 @@ darkroom::request (screen &s)
       auto main = capture (std::move (tool), true);
       const auto id = s.view->request (main);
       if (&s == &primary && s.view->busy () && _diagnostic (main->options)
-          && (navigation || gtk_widget_get_mapped (scope)))
+          && (navigation || main->options.scope))
         {
           // a tool can omit later stages and their resources
           const auto last = s.view->accepted ();
@@ -2309,6 +2323,8 @@ darkroom::poll ()
               if (navigation)
                 navigation ();
               graphs->refresh ();
+              if (samples)
+                samples->refresh ();
             }
         }
       catch (const std::exception &error)

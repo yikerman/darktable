@@ -381,6 +381,11 @@ _locked_marker (darkroom &room)
   _check (room.panel_frame () != prior
           && view->accepted ()->frame->mask_displayed);
   _wait ([&] { return _marker (graph, true); });
+  gtk_widget_set_visible (room.scopes (), false);
+  _wait ([&] { return !room.busy (); });
+  _check (!room.panel_frame () && view->accepted ()->frame->mask_displayed);
+  gtk_widget_set_visible (room.scopes (), true);
+  _wait ([&] { return !room.busy () && _marker (graph, true); });
   g_signal_emit_by_name (remove, "clicked");
   _wait ([&] { return !_marker (graph, true); });
   tool.reset ();

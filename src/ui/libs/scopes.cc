@@ -238,8 +238,9 @@ _measure (const scope_image &source, mode selected, bool vertical,
       // libs/histogram.c:157-160 rounds both excluded margins down
       const auto [a, b] = *selection;
       const int x = int (a.x * size.width), y = int (a.y * size.height);
-      size.x += x;
-      size.y += y;
+      // a waveform needs one pixel even at the excluded right or bottom edge
+      size.x += std::min (x, size.width - 1);
+      size.y += std::min (y, size.height - 1);
       size.width -= x + int (size.width - b.x * size.width);
       size.height -= y + int (size.height - b.y * size.height);
       if (selected == mode::histogram && (!size.width || !size.height))

@@ -124,7 +124,10 @@ main ()
   _split (file);
   desktop d (app, paths.database, paths.config / "desktop.ini",
              [] (settings_store &prefs)
-               { prefs.set_text ("layout", "height", "940"); });
+               {
+                 prefs.set_text ("layout", "width", "1280");
+                 prefs.set_text ("layout", "height", "940");
+               });
   import_files (d, { file });
   wait ([&] { return !d.busy () && d.browse ().size () == 1; });
   check (d.open (d.browse ().page (0, 1).cell (0).id));
@@ -253,6 +256,37 @@ main ()
   _peaks (graph, true, false);
   _press (arm);
   _peaks (graph, true, true);
+  set_magnification (canvas, { zoom_mode::fixed, 1. });
+  wait ([&] { return ready () && canvas_mapping (canvas)->grid.scale == 1; });
+  const auto point = [&] (int x, int y, std::string_view expected)
+    {
+      const auto map = canvas_mapping (canvas).value ();
+      const auto p = map.forward ({ x - .5, y - .5 });
+      check (p.x >= 0 && p.x < gtk_widget_get_width (canvas) && p.y >= 0
+             && p.y < gtk_widget_get_height (canvas));
+      send (_move (canvas, p.x / gtk_widget_get_width (canvas),
+                   p.y / gtk_widget_get_height (canvas))
+            + "click 1");
+      gtk_test_widget_wait_for_draw (canvas);
+      wait (ready);
+      g_print ("position %d,%d gives %s\n", x, y, gtk_label_get_text (value));
+      check (reading () == expected);
+    };
+  const auto edges = [&]
+    {
+      point (319, 240, "56   80   104");
+      point (320, 240, "208   184   160");
+      point (-3, 240, "56   80   104");
+      point (640, 240, "56   80   104");
+      point (642, 240, "56   80   104");
+      point (480, -3, "208   184   160");
+      point (160, 480, "208   184   160");
+      point (160, 482, "208   184   160");
+    };
+  _press (arm);
+  edges ();
+  _peaks (graph, false, false);
+  _press (arm);
   check (editor.current () == initial && editor.revisions ().size () == count);
   check (room.add_operation ("colorzones"));
   wait (ready);
@@ -268,7 +302,21 @@ main ()
   wait ([&] { return ready () && gtk_widget_has_css_class (tool, "active"); });
   _peaks (graph, true, true);
   const auto before = editor.current ();
-  drag (.27);
+  edges ();
+  point (480, 240, "208   184   160");
+  _press (add);
+  auto *saved = picker_widget (panel, "lock sample");
+  auto *stored = GTK_LABEL (gtk_widget_get_prev_sibling (saved));
+  point (160, 240, "56   80   104");
+  check (std::string_view (gtk_label_get_text (stored)) == "208   184   160");
+  _press (reset);
+  wait (ready);
+  check (gtk_widget_has_css_class (tool, "active")
+         && reading () == "56   80   104");
+  point (480, 240, "208   184   160");
   _peaks (graph, true, true);
+  _press (arm, 3);
+  _peaks (graph, false, true);
+  check (!gtk_widget_has_css_class (tool, "active"));
   check (before == editor.current ());
 }

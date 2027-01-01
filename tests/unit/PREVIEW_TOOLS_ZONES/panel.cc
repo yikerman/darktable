@@ -154,6 +154,9 @@ main ()
   const auto histogram = _graph (graph);
   click (picker);
   check (active (picker));
+  auto *samples = room.color_picker ();
+  auto *add = cases::picker_widget (samples, "add sample");
+  check (gtk_widget_get_sensitive (add));
   const auto initial_marker = _graph (graph);
   _send (at (1));
   _wait (ready);
@@ -188,12 +191,10 @@ main ()
   check (!active (picker));
   click (picker);
   check (active (picker));
-  auto *samples = room.color_picker ();
   click (cases::picker_widget (samples, "pick color from image"));
   check (!active (picker));
   _send (at (0) + "click 1");
   _wait (ready);
-  auto *add = cases::picker_widget (samples, "add sample");
   check (gtk_widget_is_sensitive (add));
   click (add);
   auto *remove = cases::picker_widget (samples, "remove sample");
@@ -267,10 +268,11 @@ main ()
   entered.acquire ();
   _send (at (1) + " click 1");
   _wait ([&] { return room.busy (); });
+  check (!gtk_widget_get_sensitive (add));
   room.set_proof (bind_target (root.output));
   release.release ();
   _wait (ready);
-  check (!active (picker));
+  check (!active (picker) && !gtk_widget_get_sensitive (add));
   click (picker);
   check (active (picker));
   auto button = gtk::hold (picker);

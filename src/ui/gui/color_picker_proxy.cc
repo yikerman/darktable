@@ -56,19 +56,32 @@ sample_box::region (const transform<space::input, space::shown> &map,
 
 namespace
 {
+pixel_point
+_clipped (pixel_point p)
+{
+  return { std::clamp (p.x, 0., 1.), std::clamp (p.y, 0., 1.) };
+}
+
 sample_box
 _padded (pixel_point a, pixel_point b, pixel_point delta)
 {
-  return { { std::max (0., std::min (a.x, b.x) - delta.x),
-             std::max (0., std::min (a.y, b.y) - delta.y) },
-           { std::min (1., std::max (a.x, b.x) + delta.x),
-             std::min (1., std::max (a.y, b.y) + delta.y) } };
+  return { _clipped ({ std::min (a.x, b.x) - delta.x,
+                       std::min (a.y, b.y) - delta.y }),
+           _clipped ({ std::max (a.x, b.x) + delta.x,
+                       std::max (a.y, b.y) + delta.y }) };
 }
+}
+
+sample_box
+sample_box::point (pixel_point p)
+{
+  p = _clipped (p);
+  return { p, p };
 }
 
 sample_drag::sample_drag (const sample_box *previous, pixel_point press,
                           pixel_point size, double margin)
-    : press (press), anchor (press),
+    : press (press), anchor (_clipped (press)),
       padding{ margin / size.x, margin / size.y }, initial{ press, press }
 {
   // native row and column picks have no distinct corners to resize

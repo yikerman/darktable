@@ -197,6 +197,32 @@ struct screen_picker::state : std::enable_shared_from_this<state>
   {
   }
 
+  const sample_box *
+  primary () const
+  {
+    if (claim)
+      return drag ? &*drag : &rows.front ().selection;
+    return room.picker && room.picker->button ? &*room.selection : nullptr;
+  }
+
+  bool
+  primary_area () const
+  {
+    return room.picker && room.picker->button
+               ? room.picker->extent == sample_extent::area
+               : area;
+  }
+
+  bool
+  wanted () const
+  {
+    // a native receiver releases its picker while publishing its own edit
+    return primary () || (room.selection && !room.picker)
+           || std::ranges::any_of (rows.begin () + 1, rows.end (),
+                                   [] (const sample_row &row)
+                                     { return !row.locked; });
+  }
+
   void
   redraw ()
   {
@@ -214,7 +240,7 @@ struct screen_picker::state : std::enable_shared_from_this<state>
     for (const auto &row : rows)
       {
         const bool first = &row == &rows.front ();
-        if (!row.result || (first ? !restricted || area : !show))
+        if (!row.result || (first ? !restricted || primary_area () : !show))
           continue;
         using enum scope_point::role;
         colors.push_back ({ _stat (row.result->codes, stat),
@@ -223,9 +249,8 @@ struct screen_picker::state : std::enable_shared_from_this<state>
                             : row.row == hovered ? selected
                                                  : live });
       }
-    const auto &selection = drag ? *drag : rows.front ().selection;
     room.graphs->samples (std::move (colors),
-                          restricted && claim ? &selection : nullptr);
+                          restricted && claim ? primary () : nullptr);
     redraw ();
   }
 
@@ -241,7 +266,7 @@ struct screen_picker::state : std::enable_shared_from_this<state>
         gtk_widget_set_hexpand (row.swatch, mode == 8);
         gtk_widget_queue_draw (row.swatch);
         const auto result = row.result ? row.result->text (mode, stat)
-                            : &row == &rows.front () && !claim
+                            : &row == &rows.front () && !primary ()
                                 ? patch{}.text (mode, stat)
                                 : std::string{};
         gtk_label_set_text (row.value, result.c_str ());
@@ -251,7 +276,7 @@ struct screen_picker::state : std::enable_shared_from_this<state>
             lab.push_back (row.result->lab);
           }
       }
-    gtk_widget_set_sensitive (add, bool (claim)
+    gtk_widget_set_sensitive (add, primary () && !pending
                                        && rows.front ().result.has_value ());
     markers ();
     if (room.modules)
@@ -269,37 +294,47 @@ struct screen_picker::state : std::enable_shared_from_this<state>
   bool
   frozen (const sample_row &row) const
   {
-    return row.locked || (&row == &rows.front () && !claim && room.current ());
+    return row.locked
+           || (&row == &rows.front () && !primary () && room.current ());
   }
 
   void
   submit ()
   {
     cancel ();
-    if (!room.view ())
+    gtk_widget_set_sensitive (add, false);
+    if (!room.view () || !room.current ())
       return;
     const auto frame = room.view ()->accepted ();
+    const auto *selected = primary ();
     if (!frame || !room.view ()->current (frame->id)
-        || (!claim && rows.size () == 1))
+        || (!selected && rows.size () == 1))
       return;
-    if (!frame->frame->scope)
+    const auto photo = room.panel_frame ();
+    if (wanted () && (!photo || !photo->scope))
       {
         if (!frame->request->options.scope)
           room.request (room.primary);
         return;
       }
-    const auto &image = *frame->frame->scope;
-    const auto bounds = tag<space::input> (image.codes.bounds ());
     std::vector<std::optional<pixel_rect>> regions (rows.size ());
     std::vector<std::optional<patch>> result (rows.size ());
     for (std::size_t i = 0; i < rows.size (); ++i)
-      if (frozen (rows[i]))
-        result[i] = rows[i].result;
-      else
-        regions[i] = (!i && drag ? *drag : rows[i].selection)
-                         .region (unchanged<space::shown> (bounds), bounds);
+      {
+        if (!frozen (rows[i]))
+          {
+            const auto bounds
+                = tag<space::input> (photo->scope->codes.bounds ());
+            regions[i]
+                = (i ? rows[i].selection : *selected)
+                      .region (unchanged<space::shown> (bounds), bounds);
+          }
+        // skipped edges retain the last reading on this frame
+        if (!regions[i])
+          result[i] = rows[i].result;
+      }
     pending = workers.submit (
-        [image, regions = std::move (regions), result = std::move (result),
+        [photo, regions = std::move (regions), result = std::move (result),
          space = frame->request->closure.root->working] (
             std::stop_token stop) mutable
           {
@@ -307,7 +342,7 @@ struct screen_picker::state : std::enable_shared_from_this<state>
               {
                 check_canceled (stop);
                 if (regions[i])
-                  result[i] = _read (image, *regions[i], space);
+                  result[i] = _read (*photo->scope, *regions[i], space);
                 if (result[i])
                   result[i]->project (space);
               }
@@ -395,12 +430,9 @@ struct screen_picker::state : std::enable_shared_from_this<state>
                   return true;
                 }
               const auto &map = frame.map;
-              auto point = map.fraction ({ p.x, p.y });
+              const auto point = map.fraction ({ p.x, p.y });
               if (phase == drag_phase::begin)
                 {
-                  if (point.x < 0 || point.y < 0 || point.x >= 1
-                      || point.y >= 1)
-                    return false;
                   if (p.modifiers == GDK_CONTROL_MASK)
                     {
                       switching = true;
@@ -419,18 +451,22 @@ struct screen_picker::state : std::enable_shared_from_this<state>
                     switching = false;
                   return true;
                 }
-              point.x = std::clamp (point.x, 0.,
-                                    area ? 1. : 1. - .5 / map.bounds.width);
-              point.y = std::clamp (point.y, 0.,
-                                    area ? 1. : 1. - .5 / map.bounds.height);
-              drag = area ? resize->box (point) : sample_box{ point, point };
+              const auto next
+                  = area ? resize->box (point) : sample_box::point (point);
+              const bool changed = !drag || drag->start != next.start
+                                   || drag->end != next.end;
               if (phase == drag_phase::end)
                 {
-                  rows.front ().selection = *drag;
+                  rows.front ().selection = next;
                   drag.reset ();
                 }
-              submit ();
-              redraw ();
+              else
+                drag = next;
+              if (changed)
+                {
+                  submit ();
+                  redraw ();
+                }
               return true;
             },
           .secondary =
@@ -483,7 +519,7 @@ struct screen_picker::state : std::enable_shared_from_this<state>
                         gtk_drop_down_get_selected (s.stat_choice));
                     cairo_set_source_rgb (ctx.cr, rgb[0], rgb[1], rgb[2]);
                   }
-                else if (it == s.rows.begin () && !s.claim)
+                else if (it == s.rows.begin () && !s.primary ())
                   cairo_set_source_rgb (ctx.cr, 0, 0, 0);
                 else
                   return;
@@ -646,7 +682,7 @@ struct screen_picker::state : std::enable_shared_from_this<state>
     links.push_back (gtk::connect (add, "clicked",
                                    [this]
                                      {
-                                       append (rows.front ().selection);
+                                       append (*primary ());
                                        rows.back ().result
                                            = rows.front ().result;
                                        publish ();
@@ -720,7 +756,8 @@ struct screen_picker::state : std::enable_shared_from_this<state>
   void
   draw (GtkSnapshot *snapshot, const canvas_frame &frame)
   {
-    if (!claim
+    const auto *selection = primary ();
+    if (!selection
         && (rows.size () == 1
             || (!hovered && !gtk_check_button_get_active (display))))
       return;
@@ -733,13 +770,13 @@ struct screen_picker::state : std::enable_shared_from_this<state>
       {
         const bool first = &entry == &rows.front ();
         const bool highlighted = entry.row == hovered;
-        if (first ? !claim
+        if (first ? !selection
                   : !highlighted && !gtk_check_button_get_active (display))
           continue;
-        const auto selected = first && drag ? *drag : entry.selection;
+        const auto &selected = first ? *selection : entry.selection;
         draw_sample (cr, frame.map, selected,
-                     first ? area : selected.start != selected.end, first,
-                     highlighted,
+                     first ? primary_area () : selected.start != selected.end,
+                     first, highlighted,
                      entry.result ? &entry.result->swatch (stat) : nullptr);
       }
     cairo_destroy (cr);
@@ -831,7 +868,7 @@ screen_picker::widget () const
 bool
 screen_picker::wanted () const
 {
-  return data->claim || data->rows.size () > 1;
+  return data->wanted ();
 }
 bool
 screen_picker::busy () const

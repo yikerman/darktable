@@ -49,6 +49,22 @@ _wait (auto ready,
 void
 _projection ()
 {
+  const rect_in<space::input> photo{ 0, 0, 64, 48 };
+  const auto measured = [&] (pixel_point press, pixel_point end)
+    {
+      const auto fraction
+          = [] (pixel_point p) { return pixel_point{ p.x / 64, p.y / 48 }; };
+      const sample_drag drag (nullptr, fraction (press), { 64, 48 }, 1);
+      return drag.box (fraction (end))
+          .region (unchanged<space::shown> (photo), photo);
+    };
+  _check (measured ({ -3, 24.5 }, { -3, 24.5 }) == pixel_rect{ 0, 23, 1, 2 });
+  _check (!measured ({ 67, 24.5 }, { 67, 24.5 }));
+  _check (measured ({ 12.25, 5.75 }, { -4, -5 }) == pixel_rect{ 0, 0, 13, 6 });
+  _check (measured ({ 55.5, 42.25 }, { 67, 50 })
+          == pixel_rect{ 54, 41, 10, 7 });
+  _check (measured ({ -3, 24 }, { -4, 24 }) == pixel_rect{ 0, 23, 1, 2 });
+  _check (measured ({ 67, 24 }, { 66, 24 }) == pixel_rect{ 63, 23, 1, 2 });
   const rect_in<space::input> bounds{ 0, 0, 32, 32 };
   for (bool warped : { false, true })
     {
@@ -197,9 +213,19 @@ main ()
     set_magnification (canvas, { zoom_mode::fixed, .5 });
     _wait (ready);
     _check (canvas_mapping (canvas)->bounds == pixel_rect{ 0, 0, 3, 2 });
+    auto *samples = room.color_picker ();
+    auto *add = cases::picker_widget (samples, "add sample");
+    auto *label = GTK_LABEL (gtk_widget_get_prev_sibling (add));
     arm (0);
     _wait (ready);
     _check (readings.size () == 1);
+    _check (gtk_widget_get_sensitive (add));
+    // the same inset on the rounded preview covers two delivered samples
+    const auto &codes = room.panel_frame ()->scope->codes;
+    const auto code = [&] (int c)
+      { return std::lround (127.5 * (codes (0, 0, c) + codes (1, 0, c))); };
+    _check (gtk_label_get_text (label)
+            == std::format ("{}   {}   {}", code (0), code (1), code (2)));
     const auto first = readings.front ();
     // [0,4) by [0,2) covers the eight samples at top left
     for (int c = 0; c < 3; ++c)
@@ -304,6 +330,7 @@ main ()
     release.release ();
     _wait (ready);
     _check (readings.size () == count_before_cancel);
+    _check (!gtk_widget_get_sensitive (add));
     hold ();
     arm (1);
     _check (room.open (photo));
@@ -311,10 +338,7 @@ main ()
     _wait (ready);
     _check (readings.size () == count_before_cancel);
     const auto accepted = room.current ()->document.editor.current ();
-    auto *samples = room.color_picker ();
     auto *button = cases::picker_widget (samples, "pick color from image");
-    auto *add = cases::picker_widget (samples, "add sample");
-    auto *label = GTK_LABEL (gtk_widget_get_prev_sibling (add));
     g_signal_emit_by_name (button, "clicked");
     _wait (ready);
     const auto sampled = std::string (gtk_label_get_text (label));
@@ -339,8 +363,15 @@ main ()
     const auto area = value ();
     _check (room.key (GDK_KEY_Escape, {}));
     _check (gtk_widget_get_sensitive (add));
-    send (focus + move ({ 0., 1. }) + "click 1");
+    send (focus + move ({ 0., 1. }) + "mousedown 1");
     _wait ([&] { return ready () && value () != area; });
+    // releasing an already measured selection must leave Add available
+    hold ();
+    send (focus + "mouseup 1");
+    gtk_test_widget_wait_for_draw (canvas);
+    _check (gtk_widget_get_sensitive (add));
+    release.release ();
+    _wait (ready);
     auto *marks = cases::sample_marks (samples);
     gtk_check_button_set_active (marks, false);
     send (focus + move ({ 2., 1. }) + "click 3");
