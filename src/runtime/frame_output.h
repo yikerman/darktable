@@ -9,6 +9,8 @@
 
 #include "runtime/evaluate.h"
 
+#include <span>
+
 namespace dt
 {
 struct frame_projection;
@@ -85,6 +87,8 @@ render_frame make_frame (const render_request &request,
                          std::stop_token stop = {},
                          bool check_display = false);
 image_buffer encode_frame (const render_frame &frame);
+image_buffer warning_palette (const display_targets &display,
+                              std::span<const std::array<float, 4>> colors);
 mask_band pick_band (const image_buffer &channel, mask_channel component,
                      pixel_rect region, float boost = 0);
 }

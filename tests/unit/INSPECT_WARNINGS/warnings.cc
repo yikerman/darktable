@@ -16,6 +16,8 @@
 #include "tests/unit/support/press.h"
 #include "tests/unit/support/render.h"
 
+#include <cmath>
+
 using namespace dt;
 using cases::check;
 using cases::rgba;
@@ -77,6 +79,20 @@ struct scene
   }
 };
 
+// sRGB window codes to Rec.2020 light (ITU-R BT.2087)
+void
+_managed (rgba mark, rgba window)
+{
+  const auto decode = [] (float v)
+    { return v <= .04045 ? v / 12.92 : std::pow ((v + .055) / 1.055, 2.4); };
+  const double r = decode (window[0]), g = decode (window[1]),
+               b = decode (window[2]);
+  cases::close (mark[0], .6274 * r + .3293 * g + .0433 * b, .0002);
+  cases::close (mark[1], .0691 * r + .9195 * g + .0114 * b, .0002);
+  cases::close (mark[2], .0164 * r + .0880 * g + .8956 * b, .0002);
+  check (mark[3] == window[3]);
+}
+
 void
 _patches ()
 {
@@ -108,10 +124,13 @@ _patches ()
       const auto delivery = _target (profile, 1000);
       s.options.gamut = gamut_warning{ .upper = 100 };
       const auto marked = make_frame (*s.request (delivery), { pixels, {} });
+      s.options.display->tones = window_encoding::srgb;
+      const auto managed = make_frame (*s.request (delivery), { pixels, {} });
+      s.options.display->tones = window_encoding::monitor;
       s.options.gamut.reset ();
       const auto clean = make_frame (*s.request (delivery), { pixels, {} });
-      check (!clean.warnings && marked.warnings && marked.scope
-             && clean.scope);
+      check (!clean.warnings && marked.warnings && managed.warnings
+             && clean.scope && marked.scope && managed.scope);
       check (marked.scope->target == delivery);
       for (int i = 0; i < 12; ++i)
         {
@@ -125,6 +144,14 @@ _patches ()
                                 : flags[i] == 'd' ? dark
                                                   : photo;
           check (_at (*marked.warnings, x, y) == expected);
+          check (_at (managed.pixels, x, y) == photo
+                 && _at (managed.scope->codes, x, y)
+                        == _at (clean.scope->codes, x, y));
+          const auto shown = _at (*managed.warnings, x, y);
+          if (flags[i] == '.')
+            check (shown == photo);
+          else
+            _managed (shown, expected);
         }
       if (profile != DT_COLORSPACE_SRGB)
         cases::close (marked.scope->codes (7, 10),
@@ -163,7 +190,27 @@ _thresholds ()
   pixels (2, 0, 1) = -.01f;
   s.options.gamut = gamut_warning{ 2 };
   f = frame ();
-  check (_at (*f.warnings, 2, 0) == rgba{ .934f, .7f, .371f, .375f });
+  // 568e41788a src/develop/pixelpipe_hb.c:2433
+  constexpr rgba pastel{ .934f, .7f, .371f, .375f };
+  check (_at (*f.warnings, 2, 0) == pastel);
+  s.options.display->tones = window_encoding::srgb;
+  f = frame ();
+  _managed (_at (*f.warnings, 0, 0), { .512f, .934f, .371f, .375f });
+  _managed (_at (*f.warnings, 2, 0), pastel);
+  _managed (_at (*f.warnings, 5, 0), { .371f, .434f, .934f, .375f });
+  const auto icc = bind_target ({ DT_COLORSPACE_FILE, "brg.icc",
+                                  DT_INTENT_RELATIVE_COLORIMETRIC, 0, 203 },
+                                builtin_icc (DT_COLORSPACE_BRG));
+  s.options.display = display_targets{ icc };
+  f = frame ();
+  check (_at (*f.warnings, 2, 0) == pastel);
+  check (f.monitor_codes
+         && _at (*f.warnings, 3, 0) == _at (*f.monitor_codes, 3, 0));
+  s.options.display->tones = window_encoding::srgb;
+  f = frame ();
+  for (int c = 0; c < 3; ++c)
+    cases::close ((*f.warnings) (2, 0, c), pastel[(c + 2) % 3], .0002);
+  check ((*f.warnings) (2, 0, 3) == pastel[3]);
   s.options.gamut->upper = 101;
   check (cases::refuses (frame));
   s.options.gamut.reset ();
@@ -277,6 +324,13 @@ _borders ()
   s.options.gamut->colorscheme = 0;
   f = frame ();
   check (stats.reused && _at (*f.warnings, 2, 2) == neutral);
+  s.options.display->tones = window_encoding::srgb;
+  f = frame ();
+  check (stats.reused);
+  _managed (_at (*f.warnings, 2, 2), neutral);
+  s.options.display->tones = window_encoding::monitor;
+  f = frame ();
+  check (stats.reused && _at (*f.warnings, 2, 2) == neutral);
   s.options.gamut->upper = 25;
   f = frame ();
   check (!stats.reused && _at (*f.warnings, 2, 2) == rgba{ 0, 0, 0, .375f });
@@ -338,6 +392,17 @@ _sensor ()
   check ((*f.warnings) (0, 40, 2) == 0
          && (*f.warnings) (0, 40, 0) == f.pixels (0, 40, 0));
   check (_at (f.scope->codes, 0, 40) == _at (f.scope->codes, 1, 40));
+  s.options.display->tones = window_encoding::srgb;
+  check (_at (*frame ().warnings, 0, 40) == rgba{ .5f, .5f, 0, .375f });
+  s.options.raw = raw_warning{ 1, 1, .5f };
+  f = frame ();
+  _managed (_at (*f.warnings, 0, 40), { 0, 1, 0, .375f });
+  check (_at (*f.warnings, 1, 40) == neutral);
+  s.options.raw->mode = 0;
+  f = frame ();
+  _managed (_at (*f.warnings, 1, 39), bright);
+  _managed (_at (*f.warnings, 0, 40), dark);
+  s.options.display->tones = window_encoding::monitor;
   source.facts.decoder = image_decoder::xtrans;
   source.facts.xtrans = cases::fuji;
   source.facts.white = 1023;

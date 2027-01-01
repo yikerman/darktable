@@ -552,18 +552,44 @@ _scope (const image_buffer &light, profile_type encoding,
   return { _encode (rgb, space, target), target };
 }
 
+image_buffer
+warning_palette (const display_targets &display,
+                 std::span<const std::array<float, 4>> colors)
+{
+  auto codes
+      = image_buffer::allocate ({ 0, 0, int (colors.size ()), 1 },
+                                { color_model::rgb, channel_role::alpha });
+  for (int i = 0; i < std::ssize (colors); ++i)
+    std::ranges::copy (colors[i], &codes (i, 0));
+  if (display.tones == window_encoding::monitor)
+    return codes;
+  constexpr auto space = DT_COLORSPACE_LIN_REC709;
+  const auto light = _decode_rgb (codes, display.window_profile (), space);
+  return _encode (light, space, display.monitor);
+}
+
 static image_buffer
 _mark (const render_frame &frame, int scheme,
        const std::optional<image_buffer> &delivery,
        const std::optional<image_buffer> &device)
 {
+  // window codes from develop/pixelpipe_hb.c:2428-2436
+  using palette = std::array<std::array<float, 4>, 3>;
+  constexpr std::array schemes{
+    palette{ { { 0, 0, 0, 1 }, { 1, 1, 1, 1 }, { .5f, .5f, .5f, 1 } } },
+    palette{ { { 1, 0, 0, 1 }, { 0, 0, 1, 1 }, { 0, 1, 1, 1 } } },
+    palette{ { { .371f, .434f, .934f, 1 },
+               { .512f, .934f, .371f, 1 },
+               { .934f, .700f, .371f, 1 } } }
+  };
+  const auto colors = warning_palette (*frame.display, schemes[scheme]);
   const auto codes = encode_frame (frame);
   auto painted = image_buffer::allocate (codes.bounds (), codes.format (),
                                          codes.grid ());
   const auto &base = delivery ? *delivery : *device;
   const auto &extra = device ? *device : base;
-  if (dt_hl_gamut_warning_cpu (codes.raw (), base.raw (), extra.raw (), scheme,
-                               painted.raw ()))
+  if (dt_hl_gamut_warning_cpu (codes.raw (), base.raw (), extra.raw (),
+                               colors.raw (), painted.raw ()))
     throw std::runtime_error ("gamut warning failed");
   return painted;
 }

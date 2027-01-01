@@ -248,6 +248,12 @@ main ()
   options.show_mask = false;
   if (display () != photo)
     return 45;
+  options.gamut.emplace ();
+  const auto managed = display ();
+  options.display->tones = window_encoding::monitor;
+  if (key () != kc || display () == managed)
+    return 46;
+  options.gamut.reset ();
   options.display.reset ();
   image.stack.push_back ({ instance_id{ 5 }, sigmoid_settings{} });
   auto high = bind_target (
@@ -304,6 +310,20 @@ main ()
   options.detail = true;
   auto raw_key = [&] { return make_cache_key (*capture (), raw); };
   const auto original = raw_key ();
+  options.display = display_targets{ two };
+  for (int mode : { 0, 1, 2 })
+    {
+      options.raw = raw_warning{ mode };
+      const auto screen = [&]
+        { return make_cache_key (*capture (), raw, cache_stage::display); };
+      options.display->tones = window_encoding::monitor;
+      const auto user = screen ();
+      options.display->tones = window_encoding::srgb;
+      if (raw_key () != original || (screen () == user) != (mode == 2))
+        return 47;
+    }
+  options.raw.reset ();
+  options.display.reset ();
   const auto raw_image = evaluate_photo (capture (), raw);
   if (!cache.publish (original, raw_image)
       || !_same (*cache.find (original)->detail, *raw_image.detail))

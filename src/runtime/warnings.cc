@@ -35,6 +35,10 @@ make_frame (const render_request &request, const evaluated_image &image,
   const mosaic_pattern pattern (facts);
   const edit_projection view (*root, root->stack.front ().id,
                               original_frame (*original), request.options);
+  constexpr std::array<std::array<float, 4>, 4> marks{
+    { { 1, 0, 0, 1 }, { 0, 1, 0, 1 }, { 0, 0, 1, 1 }, { 0, 0, 0, 1 } }
+  };
+  const auto colors = warning_palette (*frame.display, marks);
   const auto codes = frame.warnings ? *frame.warnings : encode_frame (frame);
   const auto bounds = codes.bounds ();
   auto output
@@ -56,11 +60,11 @@ make_frame (const render_request &request, const evaluated_image &image,
             positions (x, j, 1) = float (p.y);
           }
       auto strip = output.crop ({ bounds.x, y, bounds.width, height });
-      if (dt_hl_raw_warning_cpu (codes.raw (), positions.raw_buffer (),
-                                 original->raw ().raw (), pattern.filters,
-                                 pattern.words[0], pattern.words[1],
-                                 pattern.words[2], level, raw->mode,
-                                 raw->colorscheme, strip.raw ()))
+      if (dt_hl_raw_warning_cpu (
+              codes.raw (), positions.raw_buffer (), original->raw ().raw (),
+              pattern.filters, pattern.words[0], pattern.words[1],
+              pattern.words[2], level, raw->mode, raw->colorscheme,
+              colors.raw (), strip.raw ()))
         throw std::runtime_error ("raw warning failed");
       y += height;
     }

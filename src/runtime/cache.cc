@@ -246,7 +246,8 @@ make_cache_key (const render_request &request, const decoded_image &original,
       key->raw = o.raw;
       key->scope = o.scope;
       key->monitor = _target (o.display->monitor);
-      if (o.show_mask || o.channel || (o.view && o.view->monitor_codes))
+      if (o.show_mask || o.channel || (o.view && o.view->monitor_codes)
+          || o.gamut || (o.raw && o.raw->mode != 2))
         key->tones = o.display->tones;
       key->show_mask = o.show_mask;
       if (o.show_mask && !o.channel)
