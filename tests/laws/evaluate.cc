@@ -13,16 +13,35 @@
 #include "tests/laws/op_laws.hpp"
 #include "tests/laws/pictures.hpp"
 
+#include <cmath>
 #include <cstdio>
 #include <format>
-#include <numeric>
 
 using namespace dt;
 using namespace dt::laws;
 
 namespace
 {
-using finding = std::optional<std::string>;
+enum class cause
+{
+  contract,
+  numeric,
+  exception
+};
+
+struct issue
+{
+  std::string what;
+  cause why = cause::contract;
+
+  issue
+  with (const std::string &context) const
+  {
+    return { context + what, why };
+  }
+};
+
+using finding = std::optional<issue>;
 
 struct trial
 {
@@ -71,6 +90,38 @@ _disturbed (dice &d, const decoded_image &original, float amount)
   return result;
 }
 
+bool _too_bright (const trial &t, backend device);
+
+constexpr float decoder_limit = 1e9f;
+
+struct sample_domain
+{
+  const trial &image;
+  backend device;
+  bool overflowed = false, spoiled = false;
+
+  bool
+  bright ()
+  {
+    if (!overflowed)
+      overflowed = _too_bright (image, device);
+    return overflowed;
+  }
+
+  // only a finite stage outside the decoder range can explain matching
+  // spoiled samples. keep checking every other sample and result
+  bool
+  equal (float u, float v)
+  {
+    if (std::isfinite (u))
+      return u == v;
+    if (u != v && !(std::isnan (u) && std::isnan (v)))
+      return false;
+    spoiled = bright ();
+    return spoiled;
+  }
+};
+
 struct comparison
 {
   const effort &run;
@@ -96,6 +147,8 @@ struct comparison
     std::vector<evaluated_image> disturbed{};
     // a filter rounds relative to the brightest sample that it adds
     float rounding = 0;
+    sample_domain *domain = nullptr;
+    bool provisional = false;
   };
 
   finding
@@ -103,6 +156,8 @@ struct comparison
         pixel_rect region, const tolerance &allowed, auto member)
   {
     const auto r = a.bounds ();
+    const bool rgb = a.format ().model == color_model::rgb;
+    bool only_extreme = true;
     sample_difference worst;
     double most = 0;
     for (int y = region.y; y < region.y + region.height; ++y)
@@ -110,33 +165,68 @@ struct comparison
         for (int c = 0; c < a.channels (); ++c)
           {
             const float u = a (x, y, c), v = b (x, y, c);
+            const bool color = rgb && c < 3;
+            if (!std::isfinite (u) || !std::isfinite (v))
+              {
+                if (color && allowed.domain && allowed.domain->equal (u, v))
+                  continue;
+                return issue{ std::format (
+                    "nonfinite sample at {},{} channel {}: {} and {}", x, y, c,
+                    u, v) };
+              }
             if (u == v)
               continue;
-            float unsure = allowed.rounding / 10;
+            float unsure = color ? allowed.rounding / 10 : 0;
             for (const auto &other : allowed.disturbed)
               for (int j = std::max (r.y, y - 1);
                    j <= std::min (r.y + r.height - 1, y + 1); ++j)
                 for (int i = std::max (r.x, x - 1);
                      i <= std::min (r.x + r.width - 1, x + 1); ++i)
-                  unsure
-                      = std::max (unsure, std::abs ((*member (other)) (i, j, c)
-                                                    - a (i, j, c)));
+                  {
+                    const float delta
+                        = std::abs ((*member (other)) (i, j, c) - a (i, j, c));
+                    if (!std::isfinite (delta))
+                      return issue{ std::format (
+                          "nonfinite perturbation at {},{} channel {}", i, j,
+                          c) };
+                    unsure = std::max (unsure, delta);
+                  }
             const auto limit = allowed.relative * std::max (1.f, std::abs (u))
                                + 10 * unsure;
-            const auto off = std::abs (u - v) / limit;
-            if (!(off <= most))
+            if (!std::isfinite (limit))
+              return issue{ "nonfinite tolerance" };
+            const float delta = std::abs (u - v);
+            if (limit == 0 || !std::isfinite (delta))
+              return issue{ describe (
+                  sample_difference{ delta, x, y, c, u, v }) };
+            const auto off = delta / limit;
+            if (off > 1 && (!color || std::abs (u) <= decoder_limit))
+              only_extreme = false;
+            if (off > most)
               {
                 most = off;
-                worst = { std::abs (u - v), x, y, c, u, v };
+                worst = { delta, x, y, c, u, v };
               }
           }
     note (law, float (most));
     if (most <= 1)
       return {};
-    return std::format ("{},{} channel {} is {} and not {}, {} times what is "
-                        "allowed",
-                        worst.x, worst.y, worst.c, worst.actual,
-                        worst.expected, most);
+    // every error must be in an out-of-range reference color. an unrelated
+    // highlight cannot excuse another sample or any subsequent check
+    if (!allowed.provisional)
+      {
+        if (only_extreme && allowed.domain && !allowed.domain->spoiled
+            && allowed.domain->bright ())
+          return {};
+        if (run.measure)
+          return {};
+      }
+    return issue{ std::format (
+                      "{},{} channel {} is {} and not {}, {} times what is "
+                      "allowed",
+                      worst.x, worst.y, worst.c, worst.actual, worst.expected,
+                      most),
+                  cause::numeric };
   }
 
   finding
@@ -146,11 +236,16 @@ struct comparison
     if (a.plane.has_value () != b.plane.has_value ()
         || a.detail.has_value () != b.detail.has_value ()
         || a.observations.size () != b.observations.size ())
-      return "another set of results";
-    if (a.pixels.format () != b.pixels.format ()
-        || a.pixels.grid () != b.pixels.grid ()
-        || !contains (b.pixels.bounds (), region))
-      return "another format, grid or size";
+      return issue{ "another set of results" };
+    const auto compatible = [&] (const image_buffer &u, const image_buffer &v)
+      {
+        return u.format () == v.format () && u.grid () == v.grid ()
+               && u.bounds () == region && v.bounds () == region;
+      };
+    if (!compatible (a.pixels, b.pixels)
+        || (a.plane && !compatible (*a.plane, *b.plane))
+        || (a.detail && !compatible (*a.detail, *b.detail)))
+      return issue{ "another format, grid or size" };
     if (auto bad = same (law, a.pixels, b.pixels, region, allowed,
                          [] (const evaluated_image &e) { return &e.pixels; }))
       return bad;
@@ -158,42 +253,46 @@ struct comparison
       if (auto bad
           = same (law + ", mask", *a.plane, *b.plane, region, allowed,
                   [] (const evaluated_image &e) { return &*e.plane; }))
-        return "mask: " + *bad;
+        return bad->with ("mask: ");
     if (a.detail)
       if (auto bad
           = same (law + ", detail", *a.detail, *b.detail, region, allowed,
                   [] (const evaluated_image &e) { return &*e.detail; }))
-        return "detail: " + *bad;
+        return bad->with ("detail: ");
     return {};
   }
 };
 
 finding
-_observed (const evaluated_image &a, const evaluated_image &b)
+_observed (const evaluated_image &a, const evaluated_image &b,
+           sample_domain &domain)
 {
+  const auto equal = [&] (float u, float v) { return domain.equal (u, v); };
   for (std::size_t i = 0; i < a.observations.size (); ++i)
     {
       const auto &u = a.observations[i], &v = b.observations[i];
       if (u.request != v.request || u.format != v.format || u.grid != v.grid)
-        return "another measurement";
+        return issue{ "another measurement" };
       if (const auto *p = std::get_if<picker_values> (&u.values))
         {
           const auto &q = std::get<picker_values> (v.values);
-          if (p->mean != q.mean || p->minimum != q.minimum
-              || p->maximum != q.maximum)
-            return "the picker shows another color";
+          if (!std::ranges::equal (p->mean, q.mean, equal)
+              || !std::ranges::equal (p->minimum, q.minimum, equal)
+              || !std::ranges::equal (p->maximum, q.maximum, equal))
+            return issue{ "the picker shows another color" };
         }
       else if (!std::ranges::equal (
                    std::get<scope_counts> (u.values).values (),
                    std::get<scope_counts> (v.values).values ()))
-        return "the scope counts other samples";
+        return issue{ "the scope counts other samples" };
     }
   return {};
 }
 
 comparison::tolerance
-_rounding (const trial &t, int pictures = 2)
+_rounding (sample_domain &domain, int pictures = 2)
 {
+  const auto &t = domain.image;
   // each operation adds its own rounding, and the later ones act on it
   float sum = 1e-6f;
   for (const auto &item : t.image->stack)
@@ -205,7 +304,7 @@ _rounding (const trial &t, int pictures = 2)
   for (const auto &[id, part] : t.image->masks)
     if (part.refine.feather > 0)
       sum = std::max (sum, 3e-5f);
-  comparison::tolerance result{ sum };
+  comparison::tolerance result{ .relative = sum, .domain = &domain };
   dice d (3);
   for (int i = 0; i < pictures; ++i)
     {
@@ -225,12 +324,13 @@ _rounding (const trial &t, int pictures = 2)
 }
 
 finding
-_check (const trial &t, comparison &seen)
+_check (sample_domain &domain, comparison &seen)
 {
+  const auto &t = domain.image;
   const auto &original = t.photo.original;
   const auto request = capture_request (t.image, t.photo.available, t.options);
   const auto cold = evaluate_photo (request, original);
-  auto allowed = _rounding (t);
+  auto allowed = _rounding (domain);
 
   dice d (seen.seed + 1);
   const auto region = t.options.region;
@@ -245,7 +345,8 @@ _check (const trial &t, comparison &seen)
       options.stats = &stats;
       const auto result = evaluate_tiled (request, original, budget, options);
       if (stats.retry_code)
-        return std::format ("the device failed with {}", stats.retry_code);
+        return issue{ std::format ("the device failed with {}",
+                                   stats.retry_code) };
       // most differences need no closer look. a tie of a direction shows only
       // in some of the pictures
       float limit = statement{}.device.limit;
@@ -253,19 +354,23 @@ _check (const trial &t, comparison &seen)
         if (const auto *said = statement_for (item.params.name))
           limit = std::max (limit, said->device.limit);
       allowed.relative = limit;
-      if (!seen.same ("device", cold, result, region, allowed))
-        return {};
-      allowed = _rounding (t, 16);
+      allowed.provisional = true;
+      if (auto bad = seen.same ("device", cold, result, region, allowed);
+          !bad || bad->why != cause::numeric)
+        return bad;
+      allowed = _rounding (domain, 16);
       allowed.relative = limit;
-      allowed.rounding = 1e-6f * largest (cold.pixels);
+      const float peak = largest (cold.pixels);
+      if (peak <= decoder_limit)
+        allowed.rounding = 1e-6f * peak;
       return seen.same ("device, ties", cold, result, region, allowed);
     }
 
   const auto tiled = evaluate_tiled (request, original, budget, tiles);
   if (auto bad = seen.same ("tiles", cold, tiled, region, allowed))
-    return std::format ("in tiles of {}x{}, ", tiles.width, tiles.height)
-           + *bad;
-  if (auto bad = _observed (cold, tiled))
+    return bad->with (
+        std::format ("in tiles of {}x{}, ", tiles.width, tiles.height));
+  if (auto bad = _observed (cold, tiled, domain))
     return bad;
 
   // the second result is that of the first
@@ -273,14 +378,15 @@ _check (const trial &t, comparison &seen)
   render_stats stats;
   const auto first = renderer.render (request, original, {}, &stats);
   if (stats.reused)
-    return "an empty cache had the picture";
+    return issue{ "an empty cache had the picture" };
   if (auto bad = seen.same ("tiles", cold, first, region, allowed))
-    return "from the dispatcher, " + *bad;
+    return bad->with ("from the dispatcher, ");
   const auto warm = renderer.render (request, original, {}, &stats);
-  if (auto bad = seen.same ("cache", first, warm, region, { 0 }))
-    return "from the cache, " + *bad;
-  if (auto bad = _observed (first, warm))
-    return "from the cache, " + *bad;
+  if (auto bad = seen.same ("cache", first, warm, region,
+                            { .relative = 0, .domain = &domain }))
+    return bad->with ("from the cache, ");
+  if (auto bad = _observed (first, warm, domain))
+    return bad->with ("from the cache, ");
   seen.reused += stats.reused;
 
   // another edit never gets the picture of this one
@@ -292,10 +398,13 @@ _check (const trial &t, comparison &seen)
     return {};
   const auto next
       = capture_request (changed.image, t.photo.available, t.options);
-  if (auto bad = seen.same ("tiles", evaluate_photo (next, original),
-                            renderer.render (next, original), region,
-                            _rounding (changed)))
-    return "from the cache after a change, " + *bad;
+  sample_domain after{ changed, seen.run.device };
+  auto bad = seen.same ("tiles", evaluate_photo (next, original),
+                        renderer.render (next, original), region,
+                        _rounding (after));
+  domain.overflowed |= after.overflowed;
+  if (bad)
+    return bad->with ("from the cache after a change, ");
   return {};
 }
 
@@ -317,10 +426,15 @@ _too_bright (const trial &t, backend device)
         continue;
       options.through = item.id;
       options.region = photo_bounds (*t.image, t.photo.original, options);
+      tile_stats stats;
       const auto stage = evaluate_tiled (
           capture_request (t.image, t.photo.available, options),
-          t.photo.original, memory_budget (SIZE_MAX), { .device = device });
-      if (largest (stage.pixels) > 1e9f)
+          t.photo.original, memory_budget (SIZE_MAX),
+          { .stats = &stats, .device = device });
+      const auto peak = largest (stage.pixels);
+      if (stats.retry_code || !std::isfinite (peak))
+        return false;
+      if (peak > decoder_limit)
         return true;
       if (item.id == t.options.through)
         break;
@@ -333,15 +447,16 @@ _run (const trial &t, comparison &seen)
 {
   try
     {
-      auto found = _check (t, seen);
-      if (!found || !_too_bright (t, seen.run.device))
-        return found;
-      ++seen.overflowed;
-      return {};
+      sample_domain domain{ t, seen.run.device };
+      auto found = _check (domain, seen);
+      if (domain.overflowed)
+        ++seen.overflowed;
+      return found;
     }
   catch (const std::exception &error)
     {
-      return std::string ("exception: ") + error.what ();
+      return issue{ std::string ("exception: ") + error.what (),
+                    cause::exception };
     }
 }
 
@@ -357,7 +472,7 @@ _reduce (trial &t, finding &found, const comparison &seen)
       trial simpler{ t.photo, *image, std::move (options) };
       auto unused = seen;
       if (auto still = _run (simpler, unused);
-          still && !still->starts_with ("exception"))
+          still && still->why == found->why && still->why != cause::exception)
         {
           t.image = simpler.image;
           t.options = simpler.options;
@@ -410,13 +525,13 @@ main (int argc, char **argv)
       seen.seed = run->seed + i;
       auto t = _trial (seen.seed);
       auto found = _run (t, seen);
-      if (!found || run->measure)
+      if (!found)
         continue;
       _reduce (t, found, seen);
       std::fprintf (stderr,
                     "%s\n  %s%s\n  repeat: test_LAWS_EVALUATE%s --cases 1 "
                     "--seed %llu\n",
-                    found->c_str (), describe (*t.image).c_str (),
+                    found->what.c_str (), describe (*t.image).c_str (),
                     describe (t.options).c_str (), argument (run->device),
                     (unsigned long long)seen.seed);
       return 1;

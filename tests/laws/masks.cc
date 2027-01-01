@@ -231,11 +231,13 @@ _feathered (algebra &m)
 void
 _blending (algebra &m)
 {
-  auto wanted = m.candidate;
-  const auto r = wanted.bounds ();
+  const auto r = m.candidate.bounds ();
+  auto wanted = image_buffer::allocate (r, rgba, m.candidate.grid ());
   for (int y = r.y; y < r.y + r.height; ++y)
     for (int x = r.x; x < r.x + r.width; ++x)
-      wanted (x, y, 3) = m.picture (x, y, 3);
+      for (int channel = 0; channel < 4; ++channel)
+        wanted (x, y, channel)
+            = (channel == 3 ? m.picture : m.candidate) (x, y, channel);
   instance item{ producer, {} };
   const auto blended = [&]
     { return cases::blend_scene (m.picture, m.candidate, item, m.planes); };
