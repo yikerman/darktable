@@ -446,6 +446,34 @@ _history (trial &t, const photograph &photo)
                && session.revisions ().size () == past.size ()
                && session.dragging () == drag);
     }
+
+  if (drag)
+    session.cancel (*drag);
+  if (past.size () < 2)
+    return;
+
+  // a restored list can have several rows beyond the point of the change
+  const auto cut = std::size_t (t.d.below (int (past.size () - 1)));
+  session.select (past[cut], cut);
+  const auto result
+      = t.d.one_in (3)
+            ? session.reset_history ({ past.front (), t.d.one_in (2) })
+            : session.reshape (t.d.among (
+                  { history_edit::compress, history_edit::truncate }));
+  t.check (result == edit_result::changed && session.undo ());
+  const auto selected
+      = std::size_t (t.d.from (int (cut + 1), int (past.size () - 1)));
+  t.check (session.select (past[selected], selected) == edit_result::changed);
+  for (auto i = selected; i > cut; --i)
+    t.check (session.undo ());
+  for (auto i = cut; i < selected; ++i)
+    t.check (session.redo ());
+  t.check (session.selected () == selected
+           && session.current () == past[selected]
+           && std::ranges::equal (session.revisions (), past)
+           && !session.initial_after_reset ());
+  for (std::size_t i = 1; i < past.size (); ++i)
+    t.check (session.before (i) == past[i - 1]);
 }
 }
 

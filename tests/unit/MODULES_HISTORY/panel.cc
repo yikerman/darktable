@@ -114,7 +114,16 @@ main ()
   check (doc.editor.revisions ().size () == 3
          && doc.editor.accepted () == two);
   check (d.run ("undo") && doc.editor.revisions ().size () == 4);
+  check (d.run ("redo") && doc.editor.revisions ().size () == 3);
+  check (d.run ("undo") && doc.editor.revisions ().size () == 4);
   click (panel, "3   exposure");
+  check (d.run ("undo") && doc.editor.accepted () == two);
+  check (d.run ("redo") && doc.editor.accepted () == third
+         && doc.editor.selected () == 3
+         && doc.editor.revisions ().size () == 4);
+  auto *restored = button (panel, "3   exposure");
+  check (restored
+         && gtk_toggle_button_get_active (GTK_TOGGLE_BUTTON (restored)));
 
   auto *compare
       = _tool (gtk_widget_get_parent (second),

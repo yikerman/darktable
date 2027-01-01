@@ -135,4 +135,55 @@ main ()
   send (select_revision{ opening, 1 }, rejected);
   send (select_revision{ opening, 5 });
   _check (editor.selected () == 5);
+
+  send (discard_history{ opening, { opening, true } });
+  const auto start = ev (1);
+  const auto prior = ev (2);
+  const auto kept = ev (3);
+  send (history_edit::compress);
+  send (apply_revision{ kept, opening });
+  const auto equal = ev (3);
+  _check (kept != equal && *kept == *equal);
+  for (const auto &change :
+       { edit_command{ history_edit::truncate },
+         edit_command{ history_edit::compress },
+         edit_command{ discard_history{ opening, { opening, false } } } })
+    {
+      send (select_revision{ opening, 2 });
+      send (change);
+      const auto count = editor.revisions ().size ();
+      const auto initial = editor.initial_after_reset ();
+      send (undo{});
+      send (select_revision{ kept, 3 }, rejected);
+      send (select_revision{ equal, 4 }, rejected);
+      send (select_revision{ opening, 2 }, unchanged);
+      const auto cancel = actions.begin (editor.id (), a).value ();
+      send (replace_settings{ a, exposure_settings{ 4 }, cancel });
+      send (select_revision{ equal, 3 }, rejected);
+      send (end_drag{ cancel, true });
+      send (redo{});
+      _check (editor.revisions ().size () == count
+              && editor.initial_after_reset () == initial);
+
+      // the older compression and both redos still apply from row one
+      send (undo{});
+      send (select_revision{ kept, 1 });
+      send (undo{});
+      expect (kept, { opening, start, prior, kept });
+      send (redo{});
+      _check (send (redo{}) == opening && editor.selected () == 2);
+      send (redo{});
+      _check (editor.revisions ().size () == count
+              && editor.initial_after_reset () == initial);
+
+      send (undo{});
+      send (select_revision{ equal, 3 });
+      _check (send (undo{}) == opening && editor.selected () == 2);
+      send (redo{});
+      expect (equal, { opening, kept, opening, equal });
+      _check (editor.selected () == 3 && editor.before (1) == prior
+              && editor.before (2) == kept && editor.before (3) == opening
+              && editor.initial_after_reset ()
+                     == reset_origin{ opening, true });
+    }
 }

@@ -212,6 +212,9 @@ edit_session::select (const snapshot &revision, std::optional<std::size_t> row)
     return edit_result::rejected;
   if (*row == cursor)
     return edit_result::unchanged;
+  // past the checkpoint, redo must follow the selected list
+  if (applied < changes.size () && *row > changes[applied].at)
+    branch ();
   cursor = *row;
   return edit_result::changed;
 }
