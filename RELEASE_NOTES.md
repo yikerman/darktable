@@ -89,6 +89,9 @@ changes (where available).
 
 ## Other Changes
 
+- Respect the order of RAW processing steps when moving modules,
+  including when module search hides a neighboring step.
+
 - Keep live color samples updated under display overlays and allow
   samples from active module pickers to be added to the color picker.
 
