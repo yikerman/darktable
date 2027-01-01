@@ -736,16 +736,16 @@ _order_panel (desk &d)
           _order (d, std::move (order));
         }
     };
-  gtk::on (reset, "clicked", restore);
-  gtk::on (menu, "clicked",
-           [&d, menu] { d.panels ().menu ("ioporder", menu); });
-
   struct order_display
   {
     module_order shown;
     edit_events::subscription listener;
+    gtk::connections links;
   };
   auto display = std::make_shared<order_display> ();
+  display->links.push_back (gtk::connect (reset, "clicked", restore));
+  display->links.push_back (gtk::connect (
+      menu, "clicked", [&d, menu] { d.panels ().menu ("ioporder", menu); }));
   const auto update
       = [&d, row, status, state = display.get ()] (bool presets_changed)
     {

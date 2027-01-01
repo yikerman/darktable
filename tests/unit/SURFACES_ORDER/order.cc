@@ -70,6 +70,84 @@ _sidebars (desktop &d)
   wait ([&] { return left ("tagging") && !button (window, "styles"); });
 }
 
+static void
+_check_visit (desktop &d, const profile &paths, version_id first,
+              GtkWidget *row)
+{
+  auto menu = gtk::hold (gtk_widget_get_last_child (row));
+  auto reset = gtk::hold (gtk_widget_get_prev_sibling (menu.get ()));
+  check (GTK_IS_BUTTON (reset.get ()) && GTK_IS_BUTTON (menu.get ()));
+
+  const auto popup = [] (GtkWidget *w) { return GTK_IS_POPOVER_MENU (w); };
+  wait ([&] { return !find (menu.get (), popup); });
+  check (d.show ("lighttable"));
+  wait ([&] { return !d.busy () && !d.editor (); });
+  check (!gtk_widget_get_root (reset.get ())
+         && !gtk_widget_get_root (menu.get ()));
+  const auto file = paths.output / "order-second.tif";
+  write_chart (file, 1, false);
+  const auto second = import_photos (d.store (), d.events (),
+                                     std::array{ prepare_import (file) })
+                          .front ();
+  check (second != first);
+  wait ([&] { return !d.busy () && d.browse ().size () == 2; });
+  check (d.open (second));
+  wait ([&] { return !d.busy () && d.editor () && d.editor ()->current (); });
+
+  auto &room = *d.editor ();
+  const auto bound = room.current ();
+  check (bound->document.version ().id == second);
+  auto &editor = bound->document.editor;
+  check (room.add_operation ("velvia") && room.add_operation ("exposure"));
+  auto *live = d.panels ().widget ("ioporder");
+  check (live && gtk_widget_get_mapped (live));
+  auto *live_reset
+      = gtk_widget_get_prev_sibling (gtk_widget_get_last_child (live));
+  check (live_reset != reset.get ());
+  wait ([&] { return _label (live, "default"); });
+  const auto normal = editor.current ();
+  _choose (live, "color first");
+  wait ([&] { return _label (live, "color first"); });
+  const auto custom = editor.current ();
+  check (*custom != *normal);
+  const auto count = editor.revisions ().size ();
+  g_signal_emit_by_name (reset.get (), "clicked");
+  if (*editor.current () != *custom || editor.revisions ().size () != count)
+    g_error ("previous panel reset the next photo (history %zu to %zu)", count,
+             editor.revisions ().size ());
+
+  check (!find (menu.get (), popup));
+  g_signal_emit_by_name (menu.get (), "clicked");
+  check (!find (menu.get (), popup));
+  check (_label (live, "color first"));
+
+  g_signal_emit_by_name (live_reset, "clicked");
+  check (*editor.current () == *normal
+         && editor.revisions ().size () == count + 1);
+  wait ([&] { return _label (live, "default"); });
+  check (d.run ("undo") && *editor.current () == *custom);
+  wait ([&] { return _label (live, "color first"); });
+  check (d.run ("redo") && *editor.current () == *normal);
+  wait ([&] { return _label (live, "default"); });
+
+  check (d.show ("lighttable"));
+  wait ([&] { return !d.busy () && !d.editor (); });
+  g_signal_emit_by_name (reset.get (), "clicked");
+  g_signal_emit_by_name (menu.get (), "clicked");
+  check (!find (menu.get (), popup));
+  check (d.open (first));
+  wait (
+      [&]
+        {
+          const auto *room = d.editor ();
+          return !d.busy () && room && room->current ()
+                 && room->current ()->document.version ().id == first;
+        });
+  auto *reopened = d.panels ().widget ("ioporder");
+  check (reopened && gtk_widget_get_mapped (reopened)
+         && _label (reopened, "default"));
+}
+
 int
 main ()
 {
@@ -138,6 +216,7 @@ main ()
   _choose (row, "color first");
   check (editor.current () == before);
   wait ([&] { return posted (d, "a mask comes after its reader"); });
+  _check_visit (d, paths, photo, row);
   d.close ();
   wait ([&] { return !d.window (); });
 }
