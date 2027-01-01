@@ -89,6 +89,9 @@ changes (where available).
 
 ## Other Changes
 
+- Click the color swatch to show a large patch. Limit scopes to the
+  picker selection or show saved samples on the photo and vectorscope.
+
 - Keep diagnostic views, masks and channel previews at the same
   brightness when switching to native display on managed screens.
 
