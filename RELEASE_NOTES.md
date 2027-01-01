@@ -89,6 +89,9 @@ changes (where available).
 
 ## Other Changes
 
+- Keep print and camera settings in the directory selected with
+  --configdir.
+
 - Allow copying an original file when an image used as an overlay
   is offline.
 
