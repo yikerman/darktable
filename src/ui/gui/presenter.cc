@@ -175,6 +175,16 @@ _refresh (GtkWidget *widget)
 
 namespace
 {
+// the parent takes the floating reference on success
+struct discard_floating
+{
+  void
+  operator() (GtkWidget *widget) const noexcept
+  {
+    gtk::hold (widget).reset ();
+  }
+};
+
 struct DtSnapshotArea
 {
   GtkDrawingArea parent;
@@ -209,11 +219,12 @@ snapshot_area (const char *label, int width, int height, snapshot_draw draw,
   auto *widget = GTK_WIDGET (g_object_new (
       dt_snapshot_area_get_type (), "accessible-role", role, "content-width",
       width, "content-height", height, nullptr));
+  std::unique_ptr<GtkWidget, discard_floating> pending (widget);
   gtk_accessible_update_property (GTK_ACCESSIBLE (widget),
                                   GTK_ACCESSIBLE_PROPERTY_LABEL, label, -1);
   gtk::attach<snapshot_draw> (widget, std::move (draw));
   gtk_widget_set_overflow (widget, GTK_OVERFLOW_HIDDEN);
-  return widget;
+  return pending.release ();
 }
 
 static GdkTexture *
@@ -403,13 +414,15 @@ _snapshot (GtkWidget *widget, GtkSnapshot *snapshot)
 static void
 _dispose (GObject *object)
 {
-  auto &state = _state (GTK_WIDGET (object));
-  state.refresh = {};
-  state.scale_changed = {};
-  state.moved = {};
-  state.overlay = {};
-  if (state.owner)
-    state.owner->end ();
+  if (auto *state = gtk::attached<canvas_state> (object))
+    {
+      state->refresh = {};
+      state->scale_changed = {};
+      state->moved = {};
+      state->overlay = {};
+      if (state->owner)
+        state->owner->end ();
+    }
 }
 
 static void
@@ -481,9 +494,18 @@ dt_canvas_class_init (DtCanvasClass *type)
 }
 
 static void
-dt_canvas_init (DtCanvas *canvas)
+dt_canvas_init (DtCanvas *)
 {
-  auto *widget = GTK_WIDGET (canvas);
+}
+}
+
+GtkWidget *
+image_canvas (const char *label, std::shared_ptr<render_view> view,
+              std::shared_ptr<const decoded_image> original,
+              std::function<void ()> refresh)
+{
+  auto *widget = GTK_WIDGET (g_object_new (dt_canvas_get_type (), nullptr));
+  std::unique_ptr<GtkWidget, discard_floating> pending (widget);
   gtk::attach<canvas_state> (widget);
   gtk_widget_set_overflow (widget, GTK_OVERFLOW_HIDDEN);
   gtk_widget_set_focusable (widget, true);
@@ -528,7 +550,11 @@ dt_canvas_init (DtCanvas *canvas)
                state.layer.reset ();
 #endif
              });
-}
+  gtk_accessible_update_property (GTK_ACCESSIBLE (widget),
+                                  GTK_ACCESSIBLE_PROPERTY_LABEL, label, -1);
+  bind_canvas (widget, std::move (view), std::move (original),
+               std::move (refresh));
+  return pending.release ();
 }
 
 static double
@@ -857,7 +883,7 @@ canvas_claim::detach (bool notify) noexcept
                                                      held->point, held->frame);
                   });
   if (notify && last->ended)
-    gtk::guard ("ended", last->ended);
+    gtk::guard ("ended", [&] { last->ended (); });
   if (viewed)
     gtk::guard ("refresh", [&] { _refresh (widget); });
 }
@@ -1175,18 +1201,5 @@ bind_canvas (GtkWidget *canvas, std::shared_ptr<render_view> view,
             return s.held && tool->finish_pen_stroke
                    && tool->finish_pen_stroke ();
           } });
-}
-
-GtkWidget *
-image_canvas (const char *label, std::shared_ptr<render_view> view,
-              std::shared_ptr<const decoded_image> original,
-              std::function<void ()> refresh)
-{
-  auto *canvas = GTK_WIDGET (g_object_new (dt_canvas_get_type (), nullptr));
-  gtk_accessible_update_property (GTK_ACCESSIBLE (canvas),
-                                  GTK_ACCESSIBLE_PROPERTY_LABEL, label, -1);
-  bind_canvas (canvas, std::move (view), std::move (original),
-               std::move (refresh));
-  return canvas;
 }
 }

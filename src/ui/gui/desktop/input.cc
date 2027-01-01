@@ -363,31 +363,24 @@ bind_input (GtkWidget *widget, input_handlers handlers)
     {
       state->links.push_back (gtk::connect (emitter, signal, std::move (run)));
     };
-  const auto add = [&] (auto *object)
+  const auto add = [&] (auto &pending)
     {
-      auto *controller = GTK_EVENT_CONTROLLER (object);
+      auto *controller = GTK_EVENT_CONTROLLER (pending.get ());
       if (state->handlers.capture)
         gtk_event_controller_set_propagation_phase (controller,
                                                     GTK_PHASE_CAPTURE);
       state->controllers.push_back (controller);
       gtk_widget_add_controller (widget, controller);
+      return pending.release ();
     };
   // each callback holds the binding, which it can replace
 
   GtkGesture *primary = nullptr;
   if (state->handlers.drag)
     {
-      primary = gtk_gesture_drag_new ();
-      std::vector<GtkGesture *> gestures{ primary, gtk_gesture_stylus_new () };
-      if (state->handlers.drag_secondary)
+      const auto drag = [&] (GtkGesture *gesture)
         {
-          auto *secondary = gtk_gesture_drag_new ();
-          gtk_gesture_single_set_button (GTK_GESTURE_SINGLE (secondary),
-                                         GDK_BUTTON_SECONDARY);
-          gestures.push_back (secondary);
-        }
-      for (auto *gesture : gestures)
-        {
+          gtk::owned<GtkGesture> pending (gesture);
           const bool pen = GTK_IS_GESTURE_STYLUS (gesture);
           link (
               gesture, pen ? "down" : "drag-begin",
@@ -403,7 +396,16 @@ bind_input (GtkWidget *widget, input_handlers handlers)
                   { _drag<drag_phase::end> (from, x, y, _binding (widget)); });
           link (gesture, "cancel", [widget] (GtkGesture *from)
                   { _cancel (from, _binding (widget)); });
-          add (gesture);
+          return add (pending);
+        };
+      primary = drag (gtk_gesture_drag_new ());
+      drag (gtk_gesture_stylus_new ());
+      if (state->handlers.drag_secondary)
+        {
+          auto *secondary = gtk_gesture_drag_new ();
+          gtk_gesture_single_set_button (GTK_GESTURE_SINGLE (secondary),
+                                         GDK_BUTTON_SECONDARY);
+          drag (secondary);
         }
       link (widget, "unmap", [widget] { _binding (widget)->cancel (); });
     }
@@ -412,35 +414,36 @@ bind_input (GtkWidget *widget, input_handlers handlers)
     {
       // group at the same propagation phase so claiming a drag cannot reset
       // the click count. GTK delivers to the last controller first
-      auto *click = gtk_gesture_click_new ();
+      gtk::owned<GtkGesture> click (gtk_gesture_click_new ());
       if (state->handlers.any_press)
-        gtk_gesture_single_set_button (GTK_GESTURE_SINGLE (click), 0);
-      link (click, "pressed",
+        gtk_gesture_single_set_button (GTK_GESTURE_SINGLE (click.get ()), 0);
+      link (click.get (), "pressed",
             [widget] (GtkGestureClick *from, int count, double x, double y)
               { _primary (from, count, x, y, _binding (widget)); });
       if (state->handlers.click)
-        link (click, "released",
+        link (click.get (), "released",
               [widget] (GtkGestureClick *from, int count, double x, double y)
                 {
                   if (gtk_widget_contains (widget, x, y))
                     _binding (widget)->handlers.click (
                         _sample (GTK_EVENT_CONTROLLER (from), x, y), count);
                 });
-      add (click);
-      if (primary)
-        gtk_gesture_group (primary, click);
+      if (auto *added = add (click); primary)
+        gtk_gesture_group (primary, added);
     }
   if (state->handlers.motion || state->handlers.leave
       || state->handlers.scroll)
     {
-      auto *motion = gtk_event_controller_motion_new ();
+      gtk::owned<GtkEventController> motion (
+          gtk_event_controller_motion_new ());
       for (const char *signal : { "motion", "enter" })
-        link (motion, signal,
+        link (motion.get (), signal,
               [widget, enter = std::string_view (signal) == "enter"] (
                   GtkEventControllerMotion *from, double x, double y)
                 { _motion (from, x, y, _binding (widget), enter); });
       if (state->handlers.leave)
-        link (motion, "leave", [widget] { _leave (_binding (widget)); });
+        link (motion.get (), "leave",
+              [widget] { _leave (_binding (widget)); });
       add (motion);
     }
   for (const auto button : { GDK_BUTTON_SECONDARY, GDK_BUTTON_MIDDLE })
@@ -448,17 +451,18 @@ bind_input (GtkWidget *widget, input_handlers handlers)
       if (!(button == GDK_BUTTON_MIDDLE ? state->handlers.middle
                                         : state->handlers.secondary))
         continue;
-      auto *gesture = gtk_gesture_click_new ();
-      gtk_gesture_single_set_button (GTK_GESTURE_SINGLE (gesture), button);
-      link (gesture, "pressed",
+      gtk::owned<GtkGesture> gesture (gtk_gesture_click_new ());
+      gtk_gesture_single_set_button (GTK_GESTURE_SINGLE (gesture.get ()),
+                                     button);
+      link (gesture.get (), "pressed",
             [widget] (GtkGestureClick *from, int, double x, double y)
               { _button (from, x, y, _binding (widget)); });
       add (gesture);
     }
   if (state->handlers.pinch)
     {
-      auto *gesture = gtk_gesture_zoom_new ();
-      link (gesture, "begin",
+      gtk::owned<GtkGesture> gesture (gtk_gesture_zoom_new ());
+      link (gesture.get (), "begin",
             [widget] (GtkGesture *from)
               {
                 const auto state = _binding (widget);
@@ -466,7 +470,7 @@ bind_input (GtkWidget *widget, input_handlers handlers)
                 state->pinch = 1;
                 gtk_gesture_set_state (from, GTK_EVENT_SEQUENCE_CLAIMED);
               });
-      link (gesture, "scale-changed",
+      link (gesture.get (), "scale-changed",
             [widget] (GtkGestureZoom *from, double scale)
               {
                 const auto state = _binding (widget);
@@ -482,21 +486,21 @@ bind_input (GtkWidget *widget, input_handlers handlers)
     }
   if (state->handlers.scroll)
     {
-      auto *scroll
-          = gtk_event_controller_scroll_new (GtkEventControllerScrollFlags (
+      gtk::owned<GtkEventController> scroll (
+          gtk_event_controller_scroll_new (GtkEventControllerScrollFlags (
               GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES
               | (state->handlers.discrete
                      ? GTK_EVENT_CONTROLLER_SCROLL_DISCRETE
-                     : 0)));
-      link (scroll, "scroll",
+                     : 0))));
+      link (scroll.get (), "scroll",
             [widget] (GtkEventControllerScroll *from, double dx, double dy)
               { return _scroll (from, dx, dy, _binding (widget)); });
       add (scroll);
     }
   if (state->handlers.key || state->handlers.drag)
     {
-      auto *keys = gtk_event_controller_key_new ();
-      link (keys, "key-pressed",
+      gtk::owned<GtkEventController> keys (gtk_event_controller_key_new ());
+      link (keys.get (), "key-pressed",
             [widget] (GtkEventControllerKey *from, guint key, guint,
                       GdkModifierType modifiers)
               { return _key (from, key, modifiers, _binding (widget)); });
@@ -505,8 +509,9 @@ bind_input (GtkWidget *widget, input_handlers handlers)
 
   if (state->handlers.event)
     {
-      auto *events = gtk_event_controller_legacy_new ();
-      link (events, "event",
+      gtk::owned<GtkEventController> events (
+          gtk_event_controller_legacy_new ());
+      link (events.get (), "event",
             [widget] (GtkEventControllerLegacy *, GdkEvent *event)
               { return _binding (widget)->handlers.event (event); });
       add (events);
