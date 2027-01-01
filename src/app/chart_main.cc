@@ -73,8 +73,8 @@ main (int argc, char **argv)
               unsigned n;
               const auto end = count.data () + count.size ();
               const auto number = std::from_chars (count.data (), end, n);
-              if (number.ec != std::errc{} || number.ptr != end || n < 3
-                  || n > 49)
+              if (number.ec != std::errc{} || number.ptr != end
+                  || n > max_anchors)
                 return _usage (false);
               std::ifstream stream (argv[2]);
               save (fit (read_csv (stream), n), argv[4]);

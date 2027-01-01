@@ -636,7 +636,8 @@ struct editor
     attach (reference, _ ("reference image"), images, side, 1);
     _button (side, _ ("reset corners"), [this] { update (_reset_corners); });
     gtk_box_append (
-        side, bauhaus::slider (_ ("maximum patches"), { 3, 49, 1, 24, 0 }, 24,
+        side, bauhaus::slider (_ ("maximum patches"),
+                               { 0, max_anchors, 1, 24, 0 }, 24,
                                [this] (drag_phase phase, double value)
                                  {
                                    if (phase != drag_phase::end)
