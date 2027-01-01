@@ -89,6 +89,9 @@ changes (where available).
 
 ## Other Changes
 
+- Keep color pickers active for repeated selections in colorize,
+  graduated density and split toning.
+
 - Close the hidden application window when the desktop fails to
   open a catalog.
 
