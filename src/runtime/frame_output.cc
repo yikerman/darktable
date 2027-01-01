@@ -117,14 +117,14 @@ _encode (const image_buffer &input, profile_type encoding,
 {
   if (target.model == color_model::xyz)
     return _xyz (input, encoding, xyz_encoding::icc_d50);
-  if (_linear (target) != DT_COLORSPACE_NONE)
+  if (const auto space = _linear (target); space != DT_COLORSPACE_NONE)
     {
       const auto transfer = dt_colorspaces_hdr_transfer (target.settings.type);
-      if (transfer)
-        return _hdr (input, DT_HDR_NONE, transfer);
-      if (target.linear_rgb)
-        return input;
-      return _convert (input, encoding, encoding, 1.f, 1);
+      if (!transfer && !target.linear_rgb)
+        return _convert (input, encoding, space, 1.f, 1);
+      const auto rgb
+          = encoding == space ? input : _convert (input, encoding, space);
+      return transfer ? _hdr (rgb, DT_HDR_NONE, transfer) : rgb;
     }
 
   const auto source = icc::open (linear_icc (encoding));
@@ -155,13 +155,7 @@ output_rgb (const render_request &request, const image_buffer &working)
   const auto source = request.closure.root->working;
   if (target.model != color_model::rgb)
     return _convert (working, source, DT_COLORSPACE_LIN_REC2020);
-  const auto space = _linear (target);
-  if (space == DT_COLORSPACE_NONE)
-    return _encode (working, source, target);
-  if (!target.linear_rgb
-      && !dt_colorspaces_hdr_transfer (target.settings.type))
-    return _convert (working, source, space, 1.f, 1);
-  return _encode (_convert (working, source, space), space, target);
+  return _encode (working, source, target);
 }
 
 static image_buffer
@@ -626,7 +620,7 @@ make_frame (const render_request &request, const evaluated_image &image,
     {
       // keep the exact codes for the monitor and a linear copy for sampling
       const auto space = DT_COLORSPACE_LIN_REC2020;
-      return { _decode_rgb (image.pixels, display->monitor, space),
+      return { _decode_rgb (image.pixels, display->window_profile (), space),
                request.delivery,
                display,
                space,
@@ -800,9 +794,10 @@ make_frame (const render_request &request, const evaluated_image &image,
     }
   if (overlay || image.channel)
     {
-      const auto &monitor = display->monitor;
+      // the gray under a mask also uses window codes (iop/gamma.c:313-338)
+      const auto window = display->window_profile ();
       const auto codes = monitor_codes ? *monitor_codes
-                                       : _encode (pixels, encoding, monitor);
+                                       : _encode (pixels, encoding, window);
       const auto &plane = overlay ? *image.plane : *image.channel;
       const auto &probe = image.channel ? *image.channel : plane;
       auto painted = image_buffer::allocate (codes.bounds (), codes.format (),
@@ -814,19 +809,7 @@ make_frame (const render_request &request, const evaluated_image &image,
               view ? view->mask_scale : 1.f, painted.raw ()))
         throw std::runtime_error ("mask display failed");
       monitor_codes = painted;
-      if (const auto transfer
-          = dt_colorspaces_hdr_transfer (monitor.settings.type))
-        pixels = _convert (_hdr (painted, transfer, DT_HDR_NONE),
-                           _linear (monitor), encoding);
-      else
-        {
-          const auto profile = icc::open (output_icc (monitor).value ());
-          const auto light = icc::open (linear_icc (encoding));
-          pixels = icc::transform<float> (painted, painted.format (),
-                                          profile.get (), TYPE_RGBA_FLT,
-                                          light.get (), TYPE_RGBA_FLT,
-                                          INTENT_RELATIVE_COLORIMETRIC, false);
-        }
+      pixels = _decode_rgb (painted, window, encoding);
     }
   render_frame frame{ std::move (pixels),
                       request.delivery,

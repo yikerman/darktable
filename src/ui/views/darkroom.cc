@@ -1073,7 +1073,9 @@ darkroom::present_on (screen &s, const display_output &output)
   const auto previous = std::exchange (s.output, output);
   if (&s == &primary && modules && previous.device != output.device)
     modules->display (output.device);
-  if (s.view && output.image != previous.image)
+  if (s.view
+      && (output.image != previous.image
+          || output.compositor_managed != previous.compositor_managed))
     request (s);
 }
 
@@ -1856,8 +1858,7 @@ darkroom::request (screen &s)
       // until then the last picture stays
       auto original = pinned ? s.input : shown->originals.find (*root);
       render_options tool{};
-      tool.display
-          = display_targets{ s.output.image, simulation, simulate_paper };
+      tool.display = s.output.targets (simulation, simulate_paper);
       if (&s == &primary)
         {
           adjust_view (s.canvas.get (), tool);

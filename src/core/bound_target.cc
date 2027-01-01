@@ -289,6 +289,16 @@ bind_target (dt_color_target_t t, std::optional<pinned_asset> profile)
 }
 
 bound_target
+display_targets::window_profile () const
+{
+  if (tones == window_encoding::monitor)
+    return monitor;
+  return bind_target ({ DT_COLORSPACE_SRGB, "",
+                        DT_INTENT_RELATIVE_COLORIMETRIC, 0,
+                        DT_HDR_REFERENCE_WHITE_NITS });
+}
+
+bound_target
 bind_proof (dt_color_target_t t, std::optional<pinned_asset> profile)
 {
   return _bind (t, std::move (profile), true);

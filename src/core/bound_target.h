@@ -55,11 +55,20 @@ struct bound_target
   bool operator== (const bound_target &other) const;
 };
 
+enum class window_encoding
+{
+  monitor,
+  srgb
+};
+
 struct display_targets
 {
   bound_target monitor;
   std::optional<bound_target> proof{};
   bool paper = false;
+  window_encoding tones = window_encoding::monitor;
+
+  bound_target window_profile () const;
 };
 
 // whether an RGB profile is a matrix and nothing else

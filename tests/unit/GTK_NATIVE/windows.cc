@@ -155,11 +155,14 @@ main ()
         const auto frame = shown (proof);
         if (!frame)
           return false;
-        const auto &target = frame->frame->display->monitor;
+        const auto &display = *frame->frame->display;
+        const auto &target = display.monitor;
         if (!x11)
           return target.settings.type == DT_COLORSPACE_LIN_REC2020
-                 && target.settings.peak == 203;
-        return target.profile
+                 && target.settings.peak == 203
+                 && display.window_profile ().settings.type
+                        == DT_COLORSPACE_SRGB;
+        return target.profile && display.window_profile () == target
                && target.profile->id () == pinned_asset (profile).id ();
       };
     const auto place = [&] (bool proof, const char *connector)
@@ -270,6 +273,12 @@ main ()
                        && shown (false)->frame->display->monitor.settings.type
                               == DT_COLORSPACE_LIN_REC709;
               });
+        const auto wide
+            = bind_target ({ DT_COLORSPACE_LIN_REC2020, "",
+                             DT_INTENT_RELATIVE_COLORIMETRIC, 0, 203 });
+        room.set_monitor (wide);
+        settle ();
+        check (shown (false)->frame->display->window_profile () == wide);
         daemon->publish ("Virtual-0", left);
         wait ([&] { return !room.busy () && made_for (false, left); });
       }

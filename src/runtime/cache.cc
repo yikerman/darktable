@@ -78,6 +78,7 @@ struct cache_key::inputs
   bool detail;
   std::vector<branch> upstream;
   std::optional<target_key> delivery, proof, monitor;
+  window_encoding tones = window_encoding::monitor;
   bool paper = false;
   std::optional<render_purpose> purpose{};
   std::optional<instance_id> first_effect{};
@@ -245,6 +246,8 @@ make_cache_key (const render_request &request, const decoded_image &original,
       key->raw = o.raw;
       key->scope = o.scope;
       key->monitor = _target (o.display->monitor);
+      if (o.show_mask || o.channel || (o.view && o.view->monitor_codes))
+        key->tones = o.display->tones;
       key->show_mask = o.show_mask;
       if (o.show_mask && !o.channel)
         key->mask_mix = o.mask_mix;

@@ -5,6 +5,8 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "chart.h"
+#include "codecs/input.h"
 #include "ops/atrous/settings.h"
 #include "ops/colorharmonizer/palette.h"
 #include "ops/contrastntexture/settings.h"
@@ -41,29 +43,14 @@ _check (bool ok, std::source_location at = std::source_location::current ())
 static void
 _displays ()
 {
-  constexpr pixel_rect bounds{ 0, 0, 32, 32 };
   const pinned_source source (std::array<std::uint8_t, 1>{ 3 });
   revision_resources files;
   files.originals.emplace (source.id (), source);
   edit image{};
   image.source = source.id ();
-  input_facts facts{};
-  facts.full = facts.active = bounds;
-  facts.working = image.working;
-  auto pixels = image_buffer::allocate (
-      bounds, { color_model::rgb, channel_role::alpha });
-  // the tone equalizer maps [1/256,1] to [0,1], then takes the square root
-  for (int y = 0; y < bounds.height; ++y)
-    for (int x = 0; x < bounds.width; ++x)
-      {
-        for (int c = 0; c < 3; ++c)
-          pixels (x, y, c) = (1.f + 255.f / 4) / 256;
-        pixels (x, y, 3) = .75f;
-      }
-  pixels (0, 0, 0) = 1;
-  const decoded_image original{ source.id (), facts, pixels };
+  const auto original = cases::tone_chart (source.id (), .75f);
   constexpr instance_id id{ 1 };
-  render_options options{ .region = bounds,
+  render_options options{ .region = original.rgb ().bounds (),
                           .through = id,
                           .display
                           = display_targets{ bind_target (image.output) } };
@@ -83,24 +70,68 @@ _displays ()
             _check (codes (0, 0, c) == result.pixels (0, 0, c));
         }
       else
-        _check (!frame.monitor_codes && codes (16, 16, 3) == .75f
-                && codes (16, 16) > .5f);
-      return codes;
+        _check (!frame.monitor_codes && codes (16, 16, 3) == .75f);
+      return frame;
     };
-  show (contrastntexture_settings{}, {});
-  const auto contrast = show (
-      contrastntexture_settings{},
-      view_of<contrastntexture_settings> (id, contrastntexture_view{}));
-  _check (std::lround (255 * contrast (16, 16)) == 128);
+  const auto photo = [&] { return show (contrastntexture_settings{}, {}); };
+  const auto contrast = [&]
+    {
+      return show (
+          contrastntexture_settings{},
+          view_of<contrastntexture_settings> (id, contrastntexture_view{}));
+    };
+  _check (encode_frame (photo ()) (16, 16) > .5f);
+  _check (std::lround (255 * encode_frame (contrast ()) (16, 16)) == 128);
   const auto mask
       = show (toneequal_settings{ .method = toneequal_method::mean,
                                   .details = toneequal_filter::none },
               view_of<toneequal_settings> (id, toneequal_view{ true }));
-  _check (std::lround (255 * mask (16, 16)) == 128);
-  const auto sat
-      = show (satcurvergb_settings{},
-              view_of<satcurvergb_settings> (id, satcurvergb_view{}));
-  _check (sat (0, 0, 1) < sat (0, 0));
+  _check (std::lround (255 * encode_frame (mask) (16, 16)) == 128);
+
+  const auto saturation = [&] (const pinned_asset &profile)
+    {
+      const auto frame
+          = show (satcurvergb_settings{},
+                  view_of<satcurvergb_settings> (id, satcurvergb_view{}));
+      const auto codes = encode_frame (frame);
+      _check (codes (0, 0, 1) < codes (0, 0));
+      const auto expected = transformed (
+          rgb_transform (profile, linear_icc (DT_COLORSPACE_LIN_REC2020)),
+          codes);
+      for (int c = 0; c < 3; ++c)
+        _check (std::abs (frame.pixels (0, 0, c) - expected (0, 0, c))
+                < .0002f);
+    };
+  const auto srgb = builtin_icc (DT_COLORSPACE_SRGB);
+  saturation (srgb);
+  const auto linear = std::pow ((.5 + .055) / 1.055, 2.4);
+  for (const float peak : { 203.f, 812.f })
+    {
+      const auto wide
+          = bind_target ({ DT_COLORSPACE_LIN_REC2020, "",
+                           DT_INTENT_RELATIVE_COLORIMETRIC, 0, peak });
+      if (peak > 203)
+        image.output = wide.settings;
+      options.display = display_targets{ wide };
+      _check (contrast ().pixels (16, 16) == .5f);
+      const auto plain = photo ();
+      options.display->tones = window_encoding::srgb;
+      const auto managed = contrast ();
+      _check (std::abs (managed.pixels (16, 16) - linear) < 1e-5
+              && encode_frame (managed) (16, 16) == .5f);
+      const auto restored = photo ();
+      _check (restored.pixels (16, 16) == plain.pixels (16, 16));
+      _check (std::abs (restored.pixels (31, 31) - (peak > 203 ? 2 : 1))
+              < 1e-5);
+      saturation (srgb);
+    }
+
+  const auto icc = bind_target (
+      { DT_COLORSPACE_FILE, "", DT_INTENT_RELATIVE_COLORIMETRIC, 0, 203 },
+      builtin_icc (DT_COLORSPACE_BRG));
+  options.display = display_targets{ icc };
+  _check (options.display->window_profile () == icc);
+  saturation (*icc.profile);
 }
 
 static void

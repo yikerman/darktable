@@ -15,6 +15,7 @@
 #include <lcms2.h>
 #include <memory>
 #include <optional>
+#include <utility>
 
 namespace dt
 {
@@ -29,6 +30,16 @@ struct display_output
 
   bool compositor_managed = false;
   std::optional<display_gamut> gamut{};
+
+  display_targets
+  targets (std::optional<bound_target> proof = {}, bool paper = false) const
+  {
+    // an untagged window uses sRGB independently of the image surface
+    // (gui/presenter_wayland.c:512-520)
+    return { image, std::move (proof), paper,
+             compositor_managed ? window_encoding::srgb
+                                : window_encoding::monitor };
+  }
 
   bool operator== (const display_output &) const = default;
 };

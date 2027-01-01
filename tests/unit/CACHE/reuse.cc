@@ -233,12 +233,21 @@ main ()
     return 20;
   options.purpose = render_purpose::preview;
   options.display = display_targets{ one, {} };
-  const auto display
-      = make_cache_key (*capture (), input, cache_stage::display);
+  const auto display = [&]
+    { return make_cache_key (*capture (), input, cache_stage::display); };
+  const auto first_screen = display ();
   options.display->monitor = two;
-  if (key () != kc
-      || make_cache_key (*capture (), input, cache_stage::display) == display)
+  if (key () != kc || display () == first_screen)
     return 21;
+  const auto photo = display ();
+  options.show_mask = true;
+  const auto mask_preview = display ();
+  options.display->tones = window_encoding::srgb;
+  if (key () != kc || display () == mask_preview)
+    return 44;
+  options.show_mask = false;
+  if (display () != photo)
+    return 45;
   options.display.reset ();
   image.stack.push_back ({ instance_id{ 5 }, sigmoid_settings{} });
   auto high = bind_target (

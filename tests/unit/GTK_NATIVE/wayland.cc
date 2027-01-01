@@ -6,8 +6,12 @@
 */
 
 #include "codecs/input.h"
+#include "ops/contrastntexture/settings.h"
+#include "ops/exposure/settings.h"
+#include "ops/toneequal/settings.h"
 #include "runtime/frame_output.h"
 #include "screen.h"
+#include "tests/unit/OPERATION_READINGS/chart.h"
 #include "tests/unit/support/edits.h"
 #include "ui/gtk_ffi.hpp"
 #include "ui/gui/display.hpp"
@@ -20,6 +24,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <future>
 #include <memory>
 #include <semaphore>
 #include <source_location>
@@ -161,6 +166,15 @@ struct view
   }
 
   void
+  present (const request_ptr &request, render_frame frame)
+  {
+    check (receiver->accept (
+        receiver->request (request),
+        std::make_shared<const render_frame> (std::move (frame))));
+    check (present_canvas (canvas));
+  }
+
+  void
   show (const request_ptr &request, int width, int height, auto color,
         float peak = 203,
         dt_colorspaces_color_profile_type_t encoding
@@ -178,12 +192,8 @@ struct view
     pixels (0, 0, 3) = .25f;
     const auto target = bind_target (
         { encoding, "", DT_INTENT_RELATIVE_COLORIMETRIC, 0, peak });
-    check (receiver->accept (
-        receiver->request (request),
-        std::make_shared<const render_frame> (
-            render_frame{ pixels, request->delivery, display_targets{ target },
-                          encoding })));
-    check (present_canvas (canvas));
+    present (request, { pixels, request->delivery, display_targets{ target },
+                        encoding });
   }
 
   bool
@@ -291,6 +301,13 @@ _code (double light)
   return int (std::lround (255 * std::pow (std::min (light, 1.), 1 / 2.2)));
 }
 
+static float
+_srgb (float light)
+{
+  return light <= .0031308f ? 12.92f * light
+                            : 1.055f * std::pow (light, 1.f / 2.4f) - .055f;
+}
+
 // ITU-R BT.2087: Rec.709 light in Rec.2020 primaries
 static rgb
 _wide (float r, float g, float b)
@@ -298,6 +315,86 @@ _wide (float r, float g, float b)
   return { .6274f * r + .3293f * g + .0433f * b,
            .0691f * r + .9195f * g + .0114f * b,
            .0164f * r + .0880f * g + .8956f * b };
+}
+
+static void
+_diagnostics (view &screen)
+{
+  using namespace dt::ops;
+  const pinned_source source (std::array<std::uint8_t, 1>{ 3 });
+  revision_resources resources;
+  resources.originals.emplace (source.id (), source);
+  const auto original = cases::tone_chart (source.id (), 1);
+  constexpr instance_id id{ 1 };
+  edit image{};
+  image.source = source.id ();
+  render_options options{ .region = original.rgb ().bounds (),
+                          .through = id,
+                          .display = screen.display->output ().targets () };
+  const auto show
+      = [&] (const char *name, operation_values settings,
+             std::optional<operation_view> diagnostic, rgb expected)
+    {
+      image.stack = { { id, std::move (settings), true, options.plane } };
+      options.view = std::move (diagnostic);
+      const auto request
+          = capture_request (cases::valid (image), resources, options);
+      auto frame
+          = std::async (std::launch::async,
+                        [&]
+                          {
+                            return make_frame (
+                                *request, evaluate_photo (request, original));
+                          })
+                .get ();
+      const bool tones = options.view || options.show_mask;
+      check (frame.monitor_codes.has_value () == tones);
+
+      hold_next = true;
+      screen.present (request, std::move (frame));
+      _wait_presented ({ &screen }, false);
+      wait ([] { return entered.try_acquire (); });
+      g_autoptr (GdkColorState) fallback
+          = tones ? gdk_color_state_get_srgb ()
+                  : gdk_color_state_get_rec2100_linear ();
+      check (!screen.managed (fallback));
+      const auto [x, y] = screen.device ({ 16, 16 });
+      const auto gtk = cases::screenshot (screen.connector).at (x, y);
+      resume.release ();
+      _wait_presented ({ &screen });
+      const auto native = cases::screenshot (screen.connector).at (x, y);
+      std::printf ("%s %s: GTK %d %d %d, native %d %d %d\n", screen.connector,
+                   name, gtk[0], gtk[1], gtk[2], native[0], native[1],
+                   native[2]);
+      for (int c = 0; c < 3; ++c)
+        {
+          const auto light = std::pow ((expected[c] + .055) / 1.055, 2.4);
+          check (std::abs (gtk[c] - std::lround (255 * expected[c])) <= 2);
+          check (std::abs (native[c] - _code (light)) <= 2);
+        }
+    };
+  const float gray = _srgb (cases::half_mask);
+  const auto photo = [&]
+    { show ("photo", contrastntexture_settings{}, {}, { gray, gray, gray }); };
+  photo ();
+  show ("contrast", contrastntexture_settings{},
+        view_of<contrastntexture_settings> (id, contrastntexture_view{}),
+        { .5f, .5f, .5f });
+  show ("equalizer",
+        toneequal_settings{ .method = toneequal_method::mean,
+                            .details = toneequal_filter::none },
+        view_of<toneequal_settings> (id, toneequal_view{ true }),
+        { .5f, .5f, .5f });
+  options.plane = mask_id{ 7 };
+  image.masks.emplace (*options.plane, mask{ id, .25f });
+  options.show_mask = true;
+  // gamma.c:313-338 mixes the window codes with coverage before tinting
+  const float base = .75f * _srgb (.7f * gray + .3f * .25f);
+  show ("mask", exposure_settings{}, {}, { base + .25f, base + .25f, base });
+  options.show_mask = false;
+  options.plane.reset ();
+  image.masks.clear ();
+  photo ();
 }
 
 int
@@ -344,6 +441,7 @@ main ()
           { DT_COLORSPACE_FILE, "", DT_INTENT_RELATIVE_COLORIMETRIC, 0, 203 },
           builtin_icc (DT_COLORSPACE_SRGB)));
       check (out == before);
+      _diagnostics (*v);
     }
 
   // dark gray, a saturated Rec.709 color, white, and light above the peak
@@ -399,7 +497,6 @@ main ()
   check (beside[0] > 200
          && beside == cases::screenshot ("Virtual-1").at (1000, 400));
   check (sampled == before_marks);
-  marks.reset ();
 
   // the same geometry with other pixels, then the same pixels moved
   hold_next = true;
@@ -407,16 +504,16 @@ main ()
                 { return light[3 - (x >= 32) - 2 * (y >= 32)]; });
   _wait_presented ({ &dense }, false);
   wait ([] { return entered.try_acquire (); });
+  const auto [mark_x, mark_y] = dense.device ({ 16, 16 });
+  check (cases::screenshot (dense.connector).at (mark_x, mark_y) == marked[0]);
+  marks.reset ();
+  _wait_presented ({ &dense }, false);
   g_autoptr (GdkColorState) wide = gdk_color_state_get_rec2100_linear ();
   check (!dense.managed (wide));
   check (plain.managed () && verify (plain, codes));
   const auto fallback = cases::screenshot ("Virtual-1");
-  const auto srgb = [] (double v)
-    {
-      const auto signal
-          = v < .0031308 ? 12.92 * v : 1.055 * std::pow (v, 1 / 2.4) - .055;
-      return int (std::lround (255 * signal));
-    };
+  const auto srgb
+      = [] (float v) { return int (std::lround (255 * _srgb (v))); };
   const std::array<std::array<int, 3>, 4> transient{
     { codes[3],
       codes[2],
