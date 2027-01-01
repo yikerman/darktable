@@ -286,6 +286,42 @@ delivery_options (const photo_delivery &delivery, const edit &image,
   return options;
 }
 
+static pinned_export
+_pin (const photo_export &item, const photo_delivery &delivery,
+      std::optional<decoded_image> &decoded, std::stop_token stop)
+{
+  validate_masks (delivery, item.output);
+  if (item.output.format == export_format::copy)
+    return pin_export (item.root, item.resources, {}, item.output);
+
+  const auto &image = *item.root;
+  const auto &resources = item.resources;
+  if (!resources.originals.at (image.source))
+    throw std::invalid_argument ("original is offline or has changed");
+  std::optional<pinned_asset> profile;
+  if (!delivery.profile && image.output_profile)
+    profile = resources.assets.at (*image.output_profile);
+  const auto target
+      = bind_delivery (image.output, std::move (profile), delivery.profile);
+  decoded = decode_original (image, resources);
+  check_canceled (stop);
+  auto options = delivery_options (delivery, image, *decoded, target.model);
+  if (item.variables)
+    {
+      auto v = *item.variables;
+      const auto crop = photo_bounds (image, *decoded);
+      v.crop = { crop.width, crop.height };
+      v.exported = { options.region.width, options.region.height };
+      options.variables
+          = std::make_shared<const output_variables> (std::move (v));
+    }
+  auto output = item.output;
+  if (!delivery.mask.empty () && !output.mask_name)
+    output.mask_name = delivery.mask;
+  return pin_export (item.root, resources, std::move (options),
+                     std::move (output), target);
+}
+
 std::vector<batch_outcome>
 run_batch (const photo_batch &batch, std::stop_token stop,
            const file_handoff &after_file)
@@ -299,46 +335,12 @@ run_batch (const photo_batch &batch, std::stop_token stop,
         throw std::invalid_argument ("duplicate batch output path");
       results.push_back ({ item.version, path });
     }
-  const auto &delivery = batch.delivery;
   return _run (
       std::move (results), stop, after_file,
       [&] (std::size_t i, auto &decoded)
         {
           const auto &item = batch.items[i];
-          validate_masks (delivery, item.output);
-          const auto &image = *item.root;
-          const auto &resources = item.resources;
-          const auto &source = resources.originals.at (image.source);
-          if (!source)
-            throw std::invalid_argument ("original is offline or has changed");
-          std::optional<pinned_asset> profile;
-          if (!delivery.profile && image.output_profile)
-            profile = resources.assets.at (*image.output_profile);
-          const auto target = bind_delivery (image.output, std::move (profile),
-                                             delivery.profile);
-          render_options options{ { 0, 0, 1, 1 } };
-          if (item.output.format != export_format::copy)
-            {
-              decoded = decode_original (image, resources);
-              check_canceled (stop);
-              options
-                  = delivery_options (delivery, image, *decoded, target.model);
-              if (item.variables)
-                {
-                  auto v = *item.variables;
-                  const auto crop = photo_bounds (image, *decoded);
-                  v.crop = { crop.width, crop.height };
-                  v.exported = { options.region.width, options.region.height };
-                  options.variables
-                      = std::make_shared<const output_variables> (
-                          std::move (v));
-                }
-            }
-          auto output = item.output;
-          if (!delivery.mask.empty () && !output.mask_name)
-            output.mask_name = delivery.mask;
-          auto job = pin_export (item.root, resources, std::move (options),
-                                 std::move (output), target);
+          auto job = _pin (item, batch.delivery, decoded, stop);
           if (batch.create_directories)
             {
               validate_export (job);
@@ -508,6 +510,28 @@ capture_exports (catalog_store &store, std::span<const version_id> ids,
 {
   namespace fs = std::filesystem;
   original_bindings originals;
+  const bool copies_only
+      = !sidecars
+        && std::ranges::all_of (
+            settings, [] (const auto &s)
+              { return s.output.format == export_format::copy; });
+  const auto load = [&] (revision_id revision)
+    {
+      if (!copies_only)
+        return load_revision (store, revision, originals);
+
+      auto doc = load_owned_revision (store, revision);
+      const auto source = doc.root->source;
+      auto [it, fresh] = originals.try_emplace (source);
+      if (fresh)
+        {
+          auto file = resolve_source (store, source);
+          if (auto *value = std::get_if<resolved_source> (&file))
+            it->second = std::move (value->source);
+        }
+      doc.resources.originals.at (source) = it->second;
+      return doc;
+    };
   std::map<version_id, live_export> documents;
   std::map<std::string, edit_style> styles;
   std::set<fs::path> reserved;
@@ -584,7 +608,7 @@ capture_exports (catalog_store &store, std::span<const version_id> ids,
                   if (!version || !version->head)
                     throw std::invalid_argument (
                         _ ("version has no saved edit"));
-                  auto doc = load_revision (store, *version->head, originals);
+                  auto doc = load (*version->head);
                   documents.emplace (id,
                                      live_export{ id, std::move (doc.root),
                                                   std::move (doc.resources) });

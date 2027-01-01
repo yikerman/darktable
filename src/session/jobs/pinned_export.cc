@@ -7,6 +7,7 @@
 
 #include "session/jobs/pinned_export.h"
 
+#include <ranges>
 #include <stdexcept>
 
 namespace dt
@@ -21,9 +22,31 @@ pin_export (edit_session::snapshot root, const revision_resources &available,
       || output.path.native ().find ('\0') != std::string::npos)
     throw std::invalid_argument ("missing or invalid export filename");
   output.path = std::filesystem::absolute (output.path);
-  options.purpose = render_purpose::export_file;
-  return { capture_request (root, available, std::move (options),
-                            std::move (replacement)),
-           std::move (output) };
+  request_ptr request;
+  const pinned_source *original;
+  if (output.format == export_format::copy)
+    {
+      if (options.plane || options.all_masks)
+        throw std::invalid_argument ("invalid mask layer selection");
+      const auto source = available.originals.find (root->source);
+      if (source == available.originals.end () || !source->second
+          || source->second->id () != root->source)
+        throw std::invalid_argument ("original is offline or has changed");
+      original = &*source->second;
+    }
+  else
+    {
+      options.purpose = render_purpose::export_file;
+      request = capture_request (root, available, std::move (options),
+                                 std::move (replacement));
+      original = &request->original ();
+    }
+  // an offline layer can return before publication and must still be protected
+  const auto &originals
+      = request ? request->closure.resources.originals : available.originals;
+  return { .request = std::move (request),
+           .output = std::move (output),
+           .original = *original,
+           .originals = { std::from_range, std::views::keys (originals) } };
 }
 }

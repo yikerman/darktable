@@ -12,6 +12,7 @@
 #include "ir/request.h"
 #include "session/edit_session.h"
 
+#include <set>
 #include <utility>
 
 namespace dt
@@ -20,9 +21,11 @@ class render_dispatch;
 
 struct pinned_export
 {
-  request_ptr request;
+  request_ptr request; // empty for a byte copy
   export_output output;
   std::shared_ptr<render_dispatch> execution{};
+  pinned_source original;
+  std::set<source_id> originals;
 };
 
 pinned_export pin_export (edit_session::snapshot root,

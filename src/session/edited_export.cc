@@ -52,8 +52,6 @@ std::optional<encoding_job>
 _check (const pinned_export &job)
 {
   const auto &out = job.output;
-  const auto &request = *job.request;
-  const auto &options = request.options;
   const auto name = out.path.filename ();
   if (name.empty () || name == "." || name == ".."
       || out.path.native ().find ('\0') != std::string::npos)
@@ -67,22 +65,26 @@ _check (const pinned_export &job)
   if (out.format != export_format::jxl
       && (out.decoding_speed || !out.keep_profile))
     throw std::invalid_argument ("JPEG XL settings require JPEG XL");
-  if ((out.pdf && out.format != export_format::pdf)
+  if ((out.format == export_format::copy) != (job.request == nullptr)
+      || (out.pdf && out.format != export_format::pdf)
       || (out.webp != webp_hint::automatic
           && out.format != export_format::webp)
       || (out.cinema != cinema_preset::none
           && out.format != export_format::j2k))
     throw std::invalid_argument ("settings do not match the selected format");
-  if (options.all_masks && (!supports_masks (out.format) || out.mask_name))
-    throw std::invalid_argument (_ ("invalid mask layer selection"));
   if (out.format == export_format::copy)
     {
       if (out.selected_metadata || !out.metadata.empty () || out.quality
-          || out.compression || out.mask_name || out.discard_alpha)
+          || out.compression || out.tiff_predictor || out.mask_name
+          || out.discard_alpha)
         throw std::invalid_argument ("a copy preserves the original bytes");
       return {};
     }
 
+  const auto &request = *job.request;
+  const auto &options = request.options;
+  if (options.all_masks && (!supports_masks (out.format) || out.mask_name))
+    throw std::invalid_argument (_ ("invalid mask layer selection"));
   const auto *codec = find_encoder (out.format);
   if (!codec || (codec->available && !codec->available ()))
     throw std::invalid_argument ("encoder unavailable");
@@ -203,7 +205,7 @@ reconcile_file (const std::filesystem::path &path, file_result result)
 file_result
 detail::publish_file (const std::filesystem::path &path, std::stop_token stop,
                       const std::function<void (int)> &write,
-                      const revision_resources *replace)
+                      const std::set<source_id> *replace)
 {
   const auto parent = path.parent_path ();
   temporary temp (parent);
@@ -218,7 +220,7 @@ detail::publish_file (const std::filesystem::path &path, std::stop_token stop,
       if (!std::filesystem::is_regular_file (path))
         throw std::invalid_argument ("expected a regular file");
       const auto existing = pinned_source::read (path);
-      if (!existing || replace->originals.contains (existing->id ()))
+      if (!existing || replace->contains (existing->id ()))
         throw std::invalid_argument (
             "cannot replace an original or unreadable file");
     }
@@ -261,7 +263,7 @@ _deliver (const pinned_export &job, const decoded_image *input,
     {
       auto encoding = _check (job);
       const auto *replace = job.output.collision == collision_policy::replace
-                                ? &job.request->closure.resources
+                                ? &job.originals
                                 : nullptr;
       return detail::publish_file (
           path, stop,
@@ -270,7 +272,7 @@ _deliver (const pinned_export &job, const decoded_image *input,
               if (encoding)
                 _encode (fd, std::move (*encoding), job, input, stop);
               else
-                write_bytes (fd, job.request->original ().bytes (), stop);
+                write_bytes (fd, job.original.bytes (), stop);
             },
           replace);
     }

@@ -1,0 +1,7 @@
+dt_test(COPY_ORIGINAL copy.cc dt_batch dt_import TIFF::TIFF)
+if(BUILD_DESKTOP)
+  dt_gtk_test(COPY_ORIGINAL_DESKTOP desktop.cc TIFF::TIFF)
+  dt_desktop(test_COPY_ORIGINAL_DESKTOP)
+  add_dependencies(test_COPY_ORIGINAL_DESKTOP darktable-cli)
+  target_compile_definitions(test_COPY_ORIGINAL_DESKTOP PRIVATE DT_CLI_PATH="$<TARGET_FILE:darktable-cli>")
+endif()

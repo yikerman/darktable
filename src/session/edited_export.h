@@ -10,6 +10,7 @@
 #include "session/jobs/pinned_export.h"
 
 #include <functional>
+#include <set>
 
 namespace dt
 {
@@ -49,6 +50,6 @@ namespace detail
 file_result publish_file (const std::filesystem::path &path,
                           std::stop_token stop,
                           const std::function<void (int)> &write,
-                          const revision_resources *replace = nullptr);
+                          const std::set<source_id> *replace = nullptr);
 }
 }

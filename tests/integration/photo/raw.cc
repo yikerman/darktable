@@ -153,12 +153,15 @@ main ()
   if (*reopened.editor.current () != value)
     return 10;
   options.region = photo_bounds (value, decoded);
-  auto sdr = capture ();
+  options.purpose = render_purpose::export_file;
+  const auto file = paths.output / "raw.tif";
+  const auto sdr
+      = pin_export (doc.editor.current (), doc.resources, options, { file });
   auto hdr = capture_request (reopened.editor.current (), reopened.resources,
                               options,
                               bind_target ({ DT_COLORSPACE_PQ_REC2020, "",
                                              DT_INTENT_PERCEPTUAL, 0, 1000 }));
-  const auto narrow = evaluate_photo (sdr, decoded);
+  const auto narrow = evaluate_photo (sdr.request, decoded);
   const auto bright = evaluate_photo (hdr, decoded);
   if (_same (narrow.pixels, bright.pixels)
       || !_same (*narrow.plane, *bright.plane)
@@ -175,8 +178,7 @@ main ()
                               decode_source (original))
                   .pixels))
     return 13;
-  const auto file = paths.output / "raw.tif";
-  if (deliver_file ({ sdr, { file } }).status != file_status::delivered)
+  if (deliver_file (sdr).status != file_status::delivered)
     return 14;
   const auto readback
       = decode_source (*pinned_source::read (file), decode_quality::full,
