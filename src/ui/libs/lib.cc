@@ -451,7 +451,8 @@ struct panel_stack::state : std::enable_shared_from_this<state>
   unbind ()
   {
     cancel_steps ();
-    clear_preset_focus (root);
+    if (preset_window)
+      clear_preset_focus (preset_window.get ());
     ++generation;
     publish ({});
     for (auto &r : rows)
@@ -909,6 +910,7 @@ struct panel_stack::state : std::enable_shared_from_this<state>
   };
   std::optional<navigation> navigating;
   std::optional<valid_edit> parked;
+  gtk::weak<GtkWidget> preset_window;
   gtk::weak<GtkPopover> popup;
   struct activation
   {
@@ -972,8 +974,10 @@ struct panel_stack::state : std::enable_shared_from_this<state>
     std::optional<preset_entry> prior;
     if (const auto *entry = remembered (target))
       prior = *entry;
+    // the host can remove the page from its window before unbind
+    preset_window = GTK_WIDGET (gtk_widget_get_root (root));
     focus_preset (
-        root, store, context.workers,
+        preset_window.get (), store, context.workers,
         [target, before = context.editor.current (), input = std::move (input),
          resources = std::move (resources),
          prior = std::move (prior)] (catalog_store &reader)

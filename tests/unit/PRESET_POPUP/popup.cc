@@ -5,6 +5,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "ops/lens/settings.h"
 #include "ops/lowlight/settings.h"
 #include "session/prepare_import.h"
 #include "tests/unit/DESK/steps.h"
@@ -135,6 +136,73 @@ _has (GtkPopover *menu, const char *label)
                           && !g_strcmp0 (label,
                                          gtk_label_get_text (GTK_LABEL (w)));
                  });
+}
+
+void
+_leave (desktop &d, version_id next)
+{
+  auto *window = GTK_WIDGET (d.window ());
+  auto &room = *d.editor ();
+  auto &panels = *room.panels ();
+  auto photo = room.current ();
+  auto &editor = photo->document.editor;
+  const ops::lens_settings soft{ .method = ops::lens_method::manual,
+                                 .v_strength = .25f };
+  auto strong = soft;
+  strong.v_strength = .75f;
+  save_preset (d.store (), "soft", { soft, { "method", "v_strength" } });
+  save_preset (d.store (), "strong", { strong, { "method", "v_strength" } });
+  check (room.add_operation (soft));
+  const auto id = editor.current ()->stack.back ().id;
+  check (panels.focus (id) && room.save ());
+  wait ([&] { return !d.busy (); });
+  check (panels.focus (input_colors));
+  wait ([&] { return !d.busy (); });
+  check (preset_to_update (window).name == "soft");
+
+  // one match is running and the next is waiting for the photo's save
+  check (photo->actions.send (editor.id (), replace_settings{ id, strong })
+         == action_result::changed);
+  const auto saved = editor.current ();
+  _arm (pause_at::rows);
+  check (panels.focus (id));
+  wait ([] { return arrived.load (); });
+  check (room.save () && room.saving ());
+  check (panels.focus (output_colors));
+  check (reading_presets (window) && preset_to_update (window).name.empty ());
+  check (d.show ("lighttable") && room.leaving ());
+  wait ([&] { return !d.editor () && !d.busy (); });
+  check (!reading_presets (window)
+         && preset_to_update (window).name == "soft");
+  check (*read_document (d.store (), photo->document.version ().id).root
+         == *saved);
+
+  check (d.open (next));
+  wait ([&] { return d.editor () && d.editor ()->current () && !d.busy (); });
+  const auto other = d.editor ()->current ();
+  auto &replacement = *d.editor ()->panels ();
+  check (other->document.version ().id == next);
+  check (replacement.focus (input_colors));
+  wait ([] { return arrived == 2; });
+  check (reading_presets (window) && d.busy ()
+         && preset_to_update (window).name.empty ());
+  const auto target = present (replacement.prepare ("lens"));
+  check (replacement.focus (target) && replacement.focused () == target);
+  auto &destination = other->document.editor;
+  check (!destination.control (target)->enabled);
+  auto *menu = replacement.menu (target);
+  check (menu);
+  _responsive (replacement);
+  const auto closed = rows_closed.load ();
+  _release ();
+  wait ([&] { return rows_closed == closed + 2 && !d.busy (); });
+  wait_presets (menu);
+  check (_has (menu, "update preset soft")
+         && !_has (menu, "update preset strong"));
+  check (activate_preset (menu, "soft"));
+  wait ([&] { return !d.busy (); });
+  check (destination.control (target)->enabled
+         && destination.control (target)->params == soft);
 }
 
 void
@@ -433,7 +501,7 @@ _exercise (desktop &d, version_id next)
 }
 
 int
-main ()
+main (int argc, char **argv)
 {
   profile paths;
   check (sqlite3_auto_extension (reinterpret_cast<void (*) ()> (_observe))
@@ -458,5 +526,12 @@ main ()
   check (d.open (ids.front ()));
   wait ([&] { return !d.busy () && d.editor ()->current (); });
   d.panels ().show ("scopes", false);
-  _exercise (d, ids.back ());
+  if (argc == 2 && std::string_view (argv[1]) == "leave")
+    {
+      _leave (d, ids.back ());
+      d.close ();
+      wait ([&] { return !d.window (); });
+    }
+  else
+    _exercise (d, ids.back ());
 }

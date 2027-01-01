@@ -15,6 +15,7 @@
 #include "tests/unit/support/edits.h"
 #include "tests/unit/support/gtk_x11.h"
 #include "tests/unit/support/profile.h"
+#include "ui/views/preview.hpp"
 
 using namespace dt;
 using namespace dt::cases;
@@ -119,11 +120,13 @@ _modules (desktop &d)
 void
 _history (desktop &d, version_id from, version_id to)
 {
+  d.settings ().set (prefer_hover, false);
   auto &browse = d.browse ();
   const auto select = [&] (version_id id)
     {
       check (browse.select ({ browse.generation (), id }));
       wait ([&] { return !d.busy (); });
+      check (d.targets ().versions == std::vector{ id });
     };
   check (d.panels ().reveal ("copy_history"));
   auto *history = d.panels ().widget ("copy_history");
