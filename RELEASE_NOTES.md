@@ -89,6 +89,9 @@ changes (where available).
 
 ## Other Changes
 
+- Choose false color or grayscale for individual parametric mask
+  channels in the module preferences.
+
 - Respect the order of RAW processing steps when moving modules,
   including when module search hides a neighboring step.
 
