@@ -39,11 +39,13 @@ main ()
   const auto recycled = capture_thumbnail (
       store, page, 1, thumbnail_kind::edited, 10, monitor);
   auto preview = render_thumbnail (jpeg);
-  if (preview.frame.pixels.bounds () != pixel_rect{ 0, 0, 2, 2 }
+  if (preview.frame.scope
+      || preview.frame.pixels.bounds () != pixel_rect{ 0, 0, 2, 2 }
       || current_thumbnail (session, edited, preview))
     return 1;
-  if (render_thumbnail (proxy).frame.pixels.bounds ()
-      != pixel_rect{ 0, 0, 2, 3 })
+  const auto small = render_thumbnail (proxy);
+  if (small.frame.scope
+      || small.frame.pixels.bounds () != pixel_rect{ 0, 0, 2, 3 })
     return 2;
 
   work_queue queue;
@@ -62,7 +64,8 @@ main ()
   session.refresh (store);
   release.set_value ();
   auto previous = task->get ();
-  if (!head || previous.frame.pixels.bounds () != pixel_rect{ 0, 0, 3, 5 }
+  if (!head || previous.frame.scope
+      || previous.frame.pixels.bounds () != pixel_rect{ 0, 0, 3, 5 }
       || previous.frame.target () != monitor
       || previous.ticket->version.head == head)
     return 3;
@@ -91,6 +94,82 @@ main ()
   auto now = render_thumbnail (current);
   if (!current_thumbnail (session, current, now)
       || now.frame.pixels.bounds ().width != 4
-      || now.ticket->version.id != ids[1])
+      || now.ticket->version.id != ids[1] || now.frame.scope)
     return 7;
+
+  auto hdr = **current->root;
+  hdr.output = { DT_COLORSPACE_PQ_REC2020, "", DT_INTENT_RELATIVE_COLORIMETRIC,
+                 0, 1000 };
+  if (!save_revision (store, events, current->version, cases::valid (hdr),
+                      current->resources))
+    return 8;
+  session.refresh (store);
+  const auto screen
+      = bind_target ({ DT_COLORSPACE_PQ_REC2020, "",
+                       DT_INTENT_RELATIVE_COLORIMETRIC, 0, 600 });
+  const auto photo = session.page (*session.position (ids[1]), 1);
+  const auto load = [&] (thumbnail_kind kind, const bound_target &device)
+    {
+      return render_thumbnail (
+                 capture_thumbnail (store, photo, 0, kind, 4, device))
+          .frame;
+    };
+  const auto plain = load (thumbnail_kind::edited, screen);
+  const auto measured = load (thumbnail_kind::edited_with_scope, screen);
+  const auto linear = load (thumbnail_kind::edited_with_scope, monitor);
+  if (plain.scope || !measured.scope || measured.target () != screen
+      || measured.scope->target != measured.delivery
+      || measured.scope->target.settings != hdr.output || !linear.scope
+      || linear.scope->target != measured.scope->target
+      || linear.target () != monitor)
+    return 9;
+  const auto &codes = measured.scope->codes;
+  const auto bounds = plain.pixels.bounds ();
+  if (codes.bounds () != bounds || measured.pixels.bounds () != bounds
+      || codes.grid () != plain.pixels.grid () || codes.grid ().scale != .8
+      || measured.pixels.grid () != codes.grid ()
+      || linear.scope->codes.bounds () != bounds
+      || linear.scope->codes.grid () != codes.grid ())
+    return 10;
+  for (int y = bounds.y; y < bounds.y + bounds.height; ++y)
+    for (int x = bounds.x; x < bounds.x + bounds.width; ++x)
+      for (int c = 0; c < plain.pixels.channels (); ++c)
+        if (plain.pixels (x, y, c) != measured.pixels (x, y, c)
+            || linear.scope->codes (x, y, c) != codes (x, y, c))
+          return 11;
+
+  const auto rejected = [&] (render_options options)
+    {
+      try
+        {
+          capture_request (*current->root, current->resources, options);
+          return false;
+        }
+      catch (const std::invalid_argument &)
+        {
+          return true;
+        }
+    };
+  render_options options{ bounds };
+  options.scope = true;
+  for (const auto purpose :
+       { render_purpose::preview, render_purpose::export_file,
+         render_purpose::thumbnail })
+    {
+      options.purpose = purpose;
+      if (!rejected (options))
+        return 12;
+    }
+  options.display = display_targets{ monitor, {} };
+  options.purpose = render_purpose::export_file;
+  if (!rejected (options))
+    return 13;
+  options.purpose = render_purpose::thumbnail;
+  options.gamut = gamut_warning{};
+  if (!rejected (options))
+    return 14;
+  options.gamut.reset ();
+  options.raw = raw_warning{};
+  if (!rejected (options))
+    return 15;
 }

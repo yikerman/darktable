@@ -1120,14 +1120,14 @@ desk::refresh_collection (bool saved)
 }
 
 thumb_table::loader
-desk::thumbnails (bool detect) const
+desk::thumbnails (bool detect, thumbnail_kind kind) const
 {
   return [path = setup.catalog, engine = execution, output = screen->output (),
-          detect, filters = preferred_filters (settings ())] (
+          detect, kind, filters = preferred_filters (settings ())] (
              const browse_page &row, int size, std::stop_token stop)
     {
       auto store = catalog_store::read_only (path);
-      auto ticket = capture_thumbnail (store, row, 0, thumbnail_kind::edited,
+      auto ticket = capture_thumbnail (store, row, 0, kind,
                                        std::ceil (size * output.scale),
                                        output.device, detect, filters);
       return render_thumbnail (std::move (ticket), stop, engine);

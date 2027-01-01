@@ -1276,8 +1276,9 @@ struct tether_view::state : std::enable_shared_from_this<state>
     if (auto index = browse.position (*id))
       page = browse.page (*index, 1);
     still = workers.submit (
-        [path = database, page = std::move (page), id = *id, load = load,
-         scope = !live && callbacks.scope] (std::stop_token stop) mutable
+        [path = database, page = std::move (page), id = *id,
+         load = !live && callbacks.still ? callbacks.still ()
+                                         : load] (std::stop_token stop) mutable
           {
             if (page.rows.empty ())
               {
@@ -1290,9 +1291,6 @@ struct tether_view::state : std::enable_shared_from_this<state>
               }
             auto frame = load (page, 1600, stop).frame;
             check_canceled (stop);
-            if (scope)
-              frame.scope
-                  = scope_image{ encode_frame (frame), frame.target () };
             return frame;
           },
         news.remote ());

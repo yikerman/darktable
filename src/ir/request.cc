@@ -109,7 +109,9 @@ capture_request (const valid_edit &root, const revision_resources &available,
   if (options.display && options.display->monitor.model != color_model::rgb)
     throw std::invalid_argument ("display requires RGB");
 
-  if ((options.gamut || options.raw || options.scope)
+  if (options.scope && !options.display)
+    throw std::invalid_argument ("scope requires a display");
+  if ((options.gamut || options.raw)
       && (options.purpose != render_purpose::preview || !options.display))
     throw std::invalid_argument ("inspection requires a preview display");
   if (const auto &g = options.gamut;

@@ -257,7 +257,9 @@ public:
   {
     return screen->output ();
   }
-  thumb_table::loader thumbnails (bool detect = false) const;
+  thumb_table::loader thumbnails (bool detect = false,
+                                  thumbnail_kind kind
+                                  = thumbnail_kind::edited) const;
   module_hooks modules ();
 
   // set and store values, or restore all of them and throw

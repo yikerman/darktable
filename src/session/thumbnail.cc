@@ -17,6 +17,13 @@
 
 namespace dt
 {
+static bool
+_edited (thumbnail_kind kind)
+{
+  return kind == thumbnail_kind::edited
+         || kind == thumbnail_kind::edited_with_scope;
+}
+
 thumbnail_ticket
 capture_thumbnail (catalog_store &store, const browse_page &page,
                    std::size_t index, thumbnail_kind kind, int extent,
@@ -33,7 +40,7 @@ capture_thumbnail (catalog_store &store, const browse_page &page,
                              std::move (monitor), {},       {} };
   request.detect = detect;
   request.filters = filters;
-  if (row.head && kind == thumbnail_kind::edited)
+  if (row.head && _edited (kind))
     {
       auto revision = load_revision (store, *row.head);
       request.root = revision.root;
@@ -120,7 +127,8 @@ render_thumbnail (thumbnail_ticket ticket, std::stop_token stop,
           = std::make_shared<const output_variables> (std::move (v));
     }
   options.purpose = render_purpose::thumbnail;
-  if (ticket->kind != thumbnail_kind::edited)
+  options.scope = ticket->kind == thumbnail_kind::edited_with_scope;
+  if (!_edited (ticket->kind))
     options.quality = render_quality::proxy;
   options.grid.scale = scale;
   options.region = photo_bounds (*root, decoded, options);

@@ -20,7 +20,8 @@ enum class thumbnail_kind
 {
   camera,
   proxy,
-  edited
+  edited,
+  edited_with_scope
 };
 
 struct thumbnail_request

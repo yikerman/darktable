@@ -194,6 +194,12 @@ _tether (desk &owner, view_spec::enter enter)
                                                     severity::warning);
                                       }));
                     },
+                  .still =
+                      [&d]
+                    {
+                      return d.thumbnails (false,
+                                           thumbnail_kind::edited_with_scope);
+                    },
                   .scope = [graph] (std::shared_ptr<const render_frame> frame)
                     { graph->show (std::move (frame)); },
                   .settings = &d.settings () });

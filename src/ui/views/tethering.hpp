@@ -48,6 +48,7 @@ public:
   {
     std::function<void (const camera::arrival &)> open_roll;
     std::function<void ()> lost;
+    std::function<thumb_table::loader ()> still;
     std::function<void (std::shared_ptr<const render_frame>)> scope;
     settings_store *settings = nullptr;
   };
